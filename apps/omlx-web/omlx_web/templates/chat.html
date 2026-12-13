@@ -669,12 +669,14 @@
         border-radius: 9999px;
         padding: 0;
         cursor: pointer;
-        background: var(--border-normal);
-        transition: background-color 0.2s ease;
+        background: var(--switch-off-track);
+        box-shadow: inset 0 0 0 1px var(--switch-off-border);
+        transition: background-color 0.2s ease, box-shadow 0.2s ease;
     }
 
     .svg-allow-switch.is-on {
         background: var(--timeline-accent);
+        box-shadow: none;
     }
 
     .svg-allow-switch-knob {
@@ -684,13 +686,14 @@
         width: 0.875rem;
         height: 0.875rem;
         border-radius: 50%;
-        background: rgb(var(--palette-white));
+        background: var(--switch-knob-off);
         box-shadow: 0 1px 2px rgb(var(--palette-black) / 0.15);
-        transition: transform 0.2s ease;
+        transition: transform 0.2s ease, background-color 0.2s ease;
     }
 
     .svg-allow-switch.is-on .svg-allow-switch-knob {
         transform: translateX(0.875rem);
+        background: var(--switch-knob-on);
     }
 
     .svg-allow-warning {
@@ -897,14 +900,14 @@
 
     /* Input area */
     .input-container {
-        border: 1px solid var(--border-normal);
+        border: 1px solid var(--border-control);
         border-radius: 1.5rem;
         background: var(--bg-primary);
         transition: border-color 0.2s;
     }
 
     .input-container:focus-within {
-        border-color: var(--text-tertiary);
+        border-color: var(--focus-ring-color);
     }
 
     .input-container textarea {
@@ -1409,10 +1412,7 @@
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                <div x-show="apiKeyError" x-cloak role="alert"
-                    class="mb-4 px-3.5 py-2.5 rounded-xl border text-sm"
-                    style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"
-                    x-text="apiKeyError"></div>
+                {% call ui.status_banner('apiKeyError', kind='alert', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
                 <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     aria-label="{{ t('login.login.label_api_key') }}"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
@@ -1623,13 +1623,11 @@
 
         <!-- Messages area with rail -->
         <div class="flex-1 min-h-0 relative">
-            <div x-show="isTemporaryChat()" x-cloak
-                class="absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1 bg-surface-alt border border-line rounded-full text-xs text-fg-secondary whitespace-nowrap shadow-sm pointer-events-none"
-                style="top: 1rem;" role="status">
+            {% call ui.status_banner('isTemporaryChat()', kind='status', cls='absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1 bg-surface-alt border border-line rounded-full text-xs text-fg-secondary whitespace-nowrap shadow-sm pointer-events-none', attrs='style="top: 1rem;"') %}
                 <i data-lucide="message-square-dashed" class="w-3.5 h-3.5"></i>
                 <span class="md:hidden">{{ t('chat.temporary_chat') }}</span>
                 <span class="max-md:hidden">{{ t('chat.temporary_chat_notice') }}</span>
-            </div>
+            {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
                  role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
@@ -1644,9 +1642,7 @@
                         <h2 class="text-2xl font-bold">{{ t('chat.welcome_heading') }}</h2>
                     </div>
                     <!-- Diagnostic empty or error state when no chat models loaded -->
-                    <div x-show="modelsLoadState === 'empty' || modelsLoadState === 'error'" x-cloak
-                        class="w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center"
-                        role="status">
+                    {% call ui.status_banner("modelsLoadState === 'empty' || modelsLoadState === 'error'", kind='status', cls='w-full max-w-[460px] mx-auto bg-surface-alt border border-line rounded-xl p-6 flex flex-col items-center text-center') %}
                         <div class="w-10 h-10 rounded-lg bg-surface border border-line flex items-center justify-center mb-3.5 text-fg-secondary">
                             <i x-show="modelsLoadState === 'empty'" data-lucide="package" class="w-5 h-5"></i>
                             <i x-show="modelsLoadState === 'error'" data-lucide="alert-circle" class="w-5 h-5" style="color: var(--danger-text);"></i>
@@ -1667,7 +1663,7 @@
                                 {{ t('chat.models_retry') }}
                             </button>
                         </div>
-                    </div>
+                    {% endcall %}
                     <!-- Default welcome copy when models are ready or loading -->
                     <div x-show="modelsLoadState !== 'empty' && modelsLoadState !== 'error'">
                         <p class="text-fg-tertiary mb-6 whitespace-pre-line">{{ t('chat.welcome_description') }}</p>
@@ -1842,7 +1838,7 @@
                                     </div>
                                 </template>
                                 <template x-if="getTurnVariantsForUser(index).length > 1">
-                                    <div class="response-tabs w-full">
+                                    <div class="response-tabs w-full" role="group" aria-label="{{ t('chat.response_variants_label') }}">
                                         <template x-for="(variant, vi) in getTurnVariantsForUser(index)"
                                             :key="variant.id">
                                             <div class="response-tab-group"
@@ -1855,6 +1851,7 @@
                                                     title="{{ t('chat.generating_tooltip') }}"></span>
                                                 <button type="button" class="response-tab text-xs"
                                                     :class="{ 'response-tab--active': isActiveVariantForUser(index, variant.id) }"
+                                                    :aria-pressed="isActiveVariantForUser(index, variant.id) ? 'true' : 'false'"
                                                     @click="selectVariant(index, variant.id)"
                                                     x-text="variantTabLabel(variant, vi)"></button>
                                                 <button type="button" class="response-tab-delete"
@@ -1979,18 +1976,17 @@
                                 </div>
                                 <div class="flex gap-1" x-data="{ contextOpen: false }">
                                     <!-- Timeline toggle: only visible when timeline data is attached -->
-                                    <button type="button" x-show="msg._perfLog?.length > 0"
-                                        @click="msg._perfVisible = !msg._perfVisible"
-                                        class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
-                                        :style="msg._perfVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
-                                        :title="msg._perfVisible
-                                            ? window.t('chat.hide_info_tooltip')
-                                            : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)"
-                                        :aria-label="msg._perfVisible
-                                            ? window.t('chat.hide_info_tooltip')
-                                            : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)">
+                                    {% call ui.disclosure_button(
+                                        'msg._perfVisible',
+                                        'msg._perfVisible = !msg._perfVisible',
+                                        cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt',
+                                        show_expr='msg._perfLog?.length > 0',
+                                        style_expr="msg._perfVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'",
+                                        title_expr="msg._perfVisible ? window.t('chat.hide_info_tooltip') : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)",
+                                        aria_label_expr="msg._perfVisible ? window.t('chat.hide_info_tooltip') : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)"
+                                    ) %}
                                         <i data-lucide="activity" class="w-4 h-4"></i>
-                                    </button>
+                                    {% endcall %}
                                     <button type="button" @click="copyMarkdown(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                         title="{{ t('chat.copy_tooltip') }}" aria-label="{{ t('chat.copy_tooltip') }}">
@@ -2067,51 +2063,51 @@
                         </div>
 
                         <!-- Inline Error Card -->
-                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)"
-                            x-data="{ detailsOpen: false }"
-                            class="chat-error-card"
-                            data-chat-error-card
-                            :class="{ 'mt-3': hasPartialAssistantContent(msg) }"
-                            role="alert">
-                            <div class="chat-error-card-header">
-                                <div class="chat-error-card-title">
-                                    <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
-                                    <span>{{ t('chat.error_card.title') }}</span>
+                        {% call ui.status_banner("msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)", kind='alert', attrs='x-data="{ detailsOpen: false }"') %}
+                            <div class="chat-error-card"
+                                data-chat-error-card
+                                :class="{ 'mt-3': hasPartialAssistantContent(msg) }">
+                                <div class="chat-error-card-header">
+                                    <div class="chat-error-card-title">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 chat-error-card-icon"></i>
+                                        <span>{{ t('chat.error_card.title') }}</span>
+                                    </div>
+                                    <div class="chat-error-card-meta">
+                                        <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
+                                        <span x-show="errorBadgeLabel(msg._error)"
+                                            class="chat-error-card-badge"
+                                            x-text="errorBadgeLabel(msg._error)"></span>
+                                    </div>
                                 </div>
-                                <div class="chat-error-card-meta">
-                                    <span class="chat-error-card-model" x-text="variantModelLabel(msg)"></span>
-                                    <span x-show="errorBadgeLabel(msg._error)"
-                                        class="chat-error-card-badge"
-                                        x-text="errorBadgeLabel(msg._error)"></span>
+                                <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
+                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
+                                <div class="chat-error-card-actions">
+                                    <button type="button"
+                                        class="chat-error-btn-retry"
+                                        data-chat-error-retry
+                                        :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
+                                        :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
+                                        @click="retryFailedMessage(index)">
+                                        <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                                        <span>{{ t('chat.error_card.retry') }}</span>
+                                    </button>
+                                    <button type="button"
+                                        class="chat-error-btn-dismiss"
+                                        :disabled="isCurrentChatStreaming()"
+                                        @click="dismissErrorMessage(index)">
+                                        {{ t('chat.error_card.dismiss') }}
+                                    </button>
+                                    {{ ui.disclosure_button(
+                                        'detailsOpen',
+                                        'detailsOpen = !detailsOpen',
+                                        cls='chat-error-btn-details',
+                                        show_expr='Boolean(msg._error?.raw)',
+                                        x_text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')",
+                                        attrs='data-chat-error-details-toggle'
+                                    ) }}
                                 </div>
                             </div>
-                            <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
-                            <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
-                            <div class="chat-error-card-actions">
-                                <button type="button"
-                                    class="chat-error-btn-retry"
-                                    data-chat-error-retry
-                                    :disabled="Boolean(msg._transcription) || isCurrentChatStreaming()"
-                                    :title="msg._transcription ? window.t('chat.error_card.retry_disabled_audio') : window.t('chat.error_card.retry')"
-                                    @click="retryFailedMessage(index)">
-                                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-                                    <span>{{ t('chat.error_card.retry') }}</span>
-                                </button>
-                                <button type="button"
-                                    class="chat-error-btn-dismiss"
-                                    :disabled="isCurrentChatStreaming()"
-                                    @click="dismissErrorMessage(index)">
-                                    {{ t('chat.error_card.dismiss') }}
-                                </button>
-                                <button type="button"
-                                    x-show="Boolean(msg._error?.raw)"
-                                    class="chat-error-btn-details"
-                                    data-chat-error-details-toggle
-                                    @click="detailsOpen = !detailsOpen"
-                                    x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
-                                </button>
-                            </div>
-                        </div>
+                        {% endcall %}
                     </div>
                 </template>
 
@@ -2129,12 +2125,16 @@
                         </div>
                         <div class="flex gap-1">
                             <!-- Timeline toggle for streaming -->
-                            <button type="button" @click="toggleCurrentStreamTimeline()"
-                                class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
-                                :style="currentStream()?.statusTimelineVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
-                                title="{{ t('chat.toggle_info_tooltip') }}" aria-label="{{ t('chat.toggle_info_tooltip') }}">
+                            {% call ui.disclosure_button(
+                                'currentStream()?.statusTimelineVisible',
+                                'toggleCurrentStreamTimeline()',
+                                cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt',
+                                style_expr="currentStream()?.statusTimelineVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'",
+                                title=t('chat.toggle_info_tooltip'),
+                                aria_label=t('chat.toggle_info_tooltip')
+                            ) %}
                                 <i data-lucide="activity" class="w-4 h-4"></i>
-                            </button>
+                            {% endcall %}
                             <button type="button" @click="stopStreaming()"
                                 class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                 title="{{ t('chat.stop_tooltip') }}" aria-label="{{ t('chat.stop_tooltip') }}">
@@ -2149,7 +2149,7 @@
                             <template x-for="(entry, idx) in (currentStream()?.statusLog || [])" :key="idx">
                                 <div class="flex items-center gap-2 text-xs font-mono"
                                     style="color:var(--text-tertiary);">
-                                    <span x-text="entry.t" style="min-width:6ch;flex-shrink:0;opacity:0.5;"></span>
+                                    <span x-text="entry.t" style="min-width:6ch;flex-shrink:0;"></span>
                                     <!-- Inline SVGs avoid Lucide re-init issues inside x-for -->
                                     <span x-show="entry.icon === 'wrench'" style="flex-shrink:0;display:inline-flex;">
                                         <svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none"
@@ -2388,12 +2388,17 @@
                                 </button>
                                 <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
-                                <button x-show="!hasAsrSupport()" class="composer-menu-item" @click="toggleWebSearch()"
-                                    :title="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')">
+                                {% call ui.inline_switch(
+                                    'chatSettings.webSearchEnabled',
+                                    'toggleWebSearch()',
+                                    cls='composer-menu-item',
+                                    show_expr='!hasAsrSupport()',
+                                    aria_label=t('chat.composer.web_search'),
+                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')"
+                                ) %}
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
-                                    <span class="composer-switch" :class="{ 'is-on': chatSettings.webSearchEnabled }"></span>
-                                </button>
+                                {% endcall %}
                             </div>
                         </div>
 
@@ -2508,11 +2513,7 @@
                         </div>
 
                         <!-- Muted model status pill when no chat model is loaded -->
-                        <span x-show="!currentModel || availableModels.length === 0" x-cloak
-                            class="composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none"
-                            role="status"
-                            x-text="modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')">
-                        </span>
+                        {% call ui.status_banner('!currentModel || availableModels.length === 0', kind='status', cls='composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none', attrs="x-text=\"modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')\"", tag='span') %}{% endcall %}
 
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
@@ -2563,13 +2564,16 @@
 
                                 <!-- Advanced: thinking budget -->
                                 <div x-show="advanced" x-cloak class="mt-3 pt-3 border-t border-line space-y-2">
-                                    <button class="w-full flex items-center justify-between text-xs disabled:opacity-50 disabled:cursor-not-allowed"
-                                        :disabled="!thinkingModes().includes('on_limit') || reasoningLevel() === 'off'"
-                                        @click="setThinkingBudgetEnabled(thinkingModeValue() !== 'on_limit')"
-                                        style="color: var(--text-primary);">
+                                    {% call ui.inline_switch(
+                                        "thinkingModeValue() === 'on_limit'",
+                                        "setThinkingBudgetEnabled(thinkingModeValue() !== 'on_limit')",
+                                        cls='w-full flex items-center justify-between text-xs disabled:opacity-50 disabled:cursor-not-allowed',
+                                        disabled_expr="!thinkingModes().includes('on_limit') || reasoningLevel() === 'off'",
+                                        aria_label=t('chat.reasoning.budget'),
+                                        style='color: var(--text-primary);'
+                                    ) %}
                                         <span>{{ t('chat.reasoning.budget') }}</span>
-                                        <span class="composer-switch" :class="{ 'is-on': thinkingModeValue() === 'on_limit' }"></span>
-                                    </button>
+                                    {% endcall %}
                                     <div x-show="thinkingModeValue() === 'on_limit'" class="flex items-center gap-2">
                                         <input type="number"
                                             aria-label="{{ t('chat.reasoning.budget') }}"
@@ -2683,8 +2687,9 @@
         <!-- Sidebar Header with tabs -->
         <div class="p-4 border-b border-line flex-shrink-0">
             <div class="flex items-center gap-1">
-                <div class="flex flex-1 items-center gap-1">
-                    <button @click="rightSidebarTab = 'profile'"
+                <div class="flex flex-1 items-center gap-1" role="group" aria-label="{{ t('chat.settings_tabs_label') }}">
+                    <button type="button" @click="rightSidebarTab = 'profile'"
+                        :aria-pressed="rightSidebarTab === 'profile' ? 'true' : 'false'"
                         class="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-caption font-bold uppercase tracking-wider transition-colors"
                         :class="rightSidebarTab === 'profile'
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
@@ -2692,7 +2697,8 @@
                         <i data-lucide="user" class="w-3 h-3"></i>
                         <span>{{ t('chat.profile_tab') }}</span>
                     </button>
-                    <button @click="rightSidebarTab = 'chat'"
+                    <button type="button" @click="rightSidebarTab = 'chat'"
+                        :aria-pressed="rightSidebarTab === 'chat' ? 'true' : 'false'"
                         class="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-caption font-bold uppercase tracking-wider transition-colors"
                         :class="rightSidebarTab === 'chat'
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
@@ -7914,31 +7920,9 @@
         }, 0);
     },
 
-    _copyFallback(text) {
-        window.omlxCommon.copyFallback(text);
-    },
-
     _copyText(text) {
-        const announce = () => {
-            if (typeof window.omlxAnnounce === 'function') {
-                window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-            }
-        };
-        return new Promise((resolve) => {
-            if (navigator.clipboard && window.isSecureContext) {
-                navigator.clipboard.writeText(text).then(() => {
-                    announce();
-                    resolve();
-                }).catch(() => {
-                    this._copyFallback(text);
-                    announce();
-                    resolve();
-                });
-            } else {
-                this._copyFallback(text);
-                announce();
-                resolve();
-            }
+        return window.omlxCommon.copyText(text, {
+            announceKey: 'cluster.common.copied',
         });
     },
 
@@ -8809,6 +8793,9 @@
                 e.stopPropagation();
                 this._copyText(codeBlock.textContent).then(() => {
                     copyBtn.innerHTML = copyIcon + ' Copied!';
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite');
+                    }
                     setTimeout(() => copyBtn.innerHTML = copyIcon + ' Copy', 2000);
                 });
             };

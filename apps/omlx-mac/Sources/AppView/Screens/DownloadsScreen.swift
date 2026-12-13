@@ -49,7 +49,15 @@ struct DownloadsScreen: View {
             )
 
             if vm.source == .hf {
-                AddFromHFSection(
+                AddModelSection(
+                    sectionTitle: String(localized: "downloads.hf.section.title",
+                                         defaultValue: "Add Model from Hugging Face",
+                                         comment: "Section heading above the Hugging Face download form"),
+                    repoPlaceholder: "mlx-community/Llama-3.2-3B-Instruct-4bit",
+                    mirrorPlaceholder: String(localized: "downloads.hf.mirror.placeholder",
+                                              defaultValue: "https://hf-mirror.com  (empty = huggingface.co)",
+                                              comment: "Placeholder for the HF mirror endpoint input"),
+                    sourceLabel: DownloadSource.hf.label,
                     repoText: $vm.repoText,
                     isStarting: vm.isStarting,
                     mirrorHost: vm.mirrorHost,
@@ -61,6 +69,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.searchLoading,
                     searchError: vm.searchError,
                     searchDismissed: vm.searchDismissed,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onSubmit: { vm.requestDownload(client: services.client) },
                     onSaveMirror: { vm.saveMirror(client: services.client) },
                     onResetMirror: { vm.resetMirror(client: services.client) },
@@ -77,7 +86,15 @@ struct DownloadsScreen: View {
                     Task { await vm.loadRecommended(client: services.client) }
                 }
             } else if vm.source == .ms {
-                AddFromMSSection(
+                AddModelSection(
+                    sectionTitle: String(localized: "downloads.ms.section.title",
+                                         defaultValue: "Add Model from ModelScope",
+                                         comment: "Section heading above the ModelScope download form"),
+                    repoPlaceholder: "mlx-community/Qwen2.5-7B-Instruct-4bit",
+                    mirrorPlaceholder: String(localized: "downloads.ms.mirror.placeholder",
+                                              defaultValue: "https://modelscope.cn  (empty = ModelScope default)",
+                                              comment: "Placeholder for the ModelScope mirror endpoint input"),
+                    sourceLabel: DownloadSource.ms.label,
                     repoText: $vm.msRepoText,
                     isStarting: vm.isStarting,
                     mirrorHost: vm.msMirrorHost,
@@ -89,6 +106,7 @@ struct DownloadsScreen: View {
                     searchLoading: vm.msSearchLoading,
                     searchError: vm.msSearchError,
                     searchDismissed: vm.msSearchDismissed,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onSubmit: { vm.startDownload(client: services.client) },
                     onSaveMirror: { vm.saveMsMirror(client: services.client) },
                     onResetMirror: { vm.resetMsMirror(client: services.client) },
@@ -131,6 +149,7 @@ struct DownloadsScreen: View {
                     sort: $vm.recommendedSort,
                     format: vm.source == .hf ? $vm.hfModelFormat : nil,
                     isLoading: vm.recommendedLoading,
+                    memoryFitBudget: vm.memoryFitBudget,
                     onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
                     onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
                     onShowCard: { repo in vm.showModelCard(repoId: repo) }
@@ -143,6 +162,7 @@ struct DownloadsScreen: View {
             ModelCardSheet(
                 target: target,
                 client: services.client,
+                memoryFitBudget: vm.memoryFitBudget,
                 onDownload: { repo, files in
                     // Sheet dismisses itself before this fires; the
                     // download lands in the Active section under
@@ -195,9 +215,13 @@ private struct SourceSwitcher: View {
     }
 }
 
-// MARK: - Add from HF
+// MARK: - Add model
 
-private struct AddFromHFSection: View {
+private struct AddModelSection: View {
+    let sectionTitle: String
+    let repoPlaceholder: String
+    let mirrorPlaceholder: String
+    let sourceLabel: String
     @Binding var repoText: String
     let isStarting: Bool
     let mirrorHost: String
@@ -209,6 +233,7 @@ private struct AddFromHFSection: View {
     let searchLoading: Bool
     let searchError: String?
     let searchDismissed: Bool
+    let memoryFitBudget: MemoryFitBudget?
     let onSubmit: () -> Void
     let onSaveMirror: () -> Void
     let onResetMirror: () -> Void
@@ -225,9 +250,7 @@ private struct AddFromHFSection: View {
     }
 
     var body: some View {
-        SectionHeader(String(localized: "downloads.hf.section.title",
-                              defaultValue: "Add Model from Hugging Face",
-                              comment: "Section heading above the Hugging Face download form"))
+        SectionHeader(sectionTitle)
 
         ListGroup {
             FreeRow(isLast: true) {
@@ -235,7 +258,7 @@ private struct AddFromHFSection: View {
                     HStack(spacing: 8) {
                         TextInput(
                             text: $repoText,
-                            placeholder: "mlx-community/Llama-3.2-3B-Instruct-4bit",
+                            placeholder: repoPlaceholder,
                             mono: true
                         )
                         .frame(maxWidth: .infinity)
@@ -262,7 +285,8 @@ private struct AddFromHFSection: View {
                             results: searchResults,
                             isLoading: searchLoading,
                             searchError: searchError,
-                            sourceLabel: DownloadSource.hf.label,
+                            sourceLabel: sourceLabel,
+                            memoryFitBudget: memoryFitBudget,
                             onPick: onPickResult,
                             onDismiss: onDismissSearch,
                             onRetry: onRetrySearch,
@@ -319,170 +343,7 @@ private struct AddFromHFSection: View {
         HStack(spacing: 8) {
             TextInput(
                 text: $mirrorDraft,
-                placeholder: String(localized: "downloads.hf.mirror.placeholder",
-                                    defaultValue: "https://hf-mirror.com  (empty = huggingface.co)",
-                                    comment: "Placeholder for the HF mirror endpoint input"),
-                mono: true
-            )
-            .frame(maxWidth: .infinity)
-            .focused($mirrorFocused)
-            .onSubmit { onSaveMirror() }
-            Button(String(localized: "downloads.mirror.reset",
-                          defaultValue: "Reset",
-                          comment: "Button that clears the mirror endpoint back to the default")) {
-                mirrorDraft = ""
-                onResetMirror()
-            }
-            .buttonStyle(.omlx(.plain, size: .small))
-            .disabled(mirrorBusy || (!mirrorIsCustom && mirrorDraft.isEmpty))
-            Button(String(localized: "common.cancel",
-                          defaultValue: "Cancel",
-                          comment: "Generic cancel button")) {
-                isEditingMirror = false
-                mirrorDraft = ""
-            }
-            .buttonStyle(.omlx(.normal, size: .small))
-            .disabled(mirrorBusy)
-            Button(String(localized: "common.save",
-                          defaultValue: "Save",
-                          comment: "Generic save button")) { onSaveMirror() }
-                .buttonStyle(.omlx(.primary, size: .small))
-                .disabled(mirrorBusy)
-        }
-        .onAppear { mirrorFocused = true }
-    }
-}
-
-// MARK: - Add from MS
-
-/// Visual + behavioral parallel of AddFromHFSection for the ModelScope flow.
-/// Keeps the two source forms structurally identical so users moving between
-/// them aren't relearning the affordances — only labels + placeholders change.
-private struct AddFromMSSection: View {
-    @Binding var repoText: String
-    let isStarting: Bool
-    let mirrorHost: String
-    let mirrorIsCustom: Bool
-    @Binding var isEditingMirror: Bool
-    @Binding var mirrorDraft: String
-    let mirrorBusy: Bool
-    let searchResults: [MSModelInfo]
-    let searchLoading: Bool
-    let searchError: String?
-    let searchDismissed: Bool
-    let onSubmit: () -> Void
-    let onSaveMirror: () -> Void
-    let onResetMirror: () -> Void
-    let onPickResult: (MSModelInfo) -> Void
-    let onDismissSearch: () -> Void
-    let onRetrySearch: () -> Void
-    let onShowCard: (String) -> Void
-
-    @Environment(\.omlxTheme) private var theme
-    @FocusState private var mirrorFocused: Bool
-
-    private var showsDropdown: Bool {
-        !searchDismissed && (searchLoading || !searchResults.isEmpty || searchError != nil)
-    }
-
-    var body: some View {
-        SectionHeader(String(localized: "downloads.ms.section.title",
-                              defaultValue: "Add Model from ModelScope",
-                              comment: "Section heading above the ModelScope download form"))
-
-        ListGroup {
-            FreeRow(isLast: true) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        TextInput(
-                            text: $repoText,
-                            placeholder: "mlx-community/Qwen2.5-7B-Instruct-4bit",
-                            mono: true
-                        )
-                        .frame(maxWidth: .infinity)
-                        .onSubmit(onSubmit)
-                        if searchLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(.trailing, 2)
-                        }
-                        Button {
-                            onSubmit()
-                        } label: {
-                            Label(String(localized: "downloads.button.download",
-                                         defaultValue: "Download",
-                                         comment: "Primary button that starts downloading the entered repo"),
-                                  systemImage: "icloud.and.arrow.down")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(.omlx(.primary))
-                        .disabled(repoText.isEmpty || isStarting)
-                    }
-                    if showsDropdown {
-                        SearchDropdown(
-                            results: searchResults,
-                            isLoading: searchLoading,
-                            searchError: searchError,
-                            sourceLabel: DownloadSource.ms.label,
-                            onPick: onPickResult,
-                            onDismiss: onDismissSearch,
-                            onRetry: onRetrySearch,
-                            onShowCard: onShowCard
-                        )
-                    }
-                    if isEditingMirror {
-                        mirrorEditor
-                    } else {
-                        mirrorSummary
-                    }
-                }
-            }
-        }
-    }
-
-    private var mirrorSummary: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "globe")
-                .font(.system(size: 11))
-                .foregroundStyle(theme.textTertiary)
-            Text(String(localized: "downloads.mirror.label",
-                        defaultValue: "Mirror:",
-                        comment: "Inline label preceding the mirror host on the Downloads screen"))
-                .font(.omlxText(DesignTokens.FontSize.subheadline))
-                .foregroundStyle(theme.textTertiary)
-            Text(mirrorHost)
-                .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                .foregroundStyle(theme.textSecondary)
-            if mirrorIsCustom {
-                Text(String(localized: "downloads.mirror.custom",
-                            defaultValue: "custom",
-                            comment: "Badge shown next to the mirror host when the user has configured a custom endpoint"))
-                    .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
-                    .foregroundStyle(theme.blueDot)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(theme.blueDot.opacity(0.12))
-                    .clipShape(Capsule())
-            }
-            Spacer(minLength: 8)
-            Button(String(localized: "downloads.mirror.configure",
-                          defaultValue: "Configure mirror…",
-                          comment: "Button that opens the inline mirror editor")) {
-                mirrorDraft = mirrorIsCustom ? mirrorHost : ""
-                isEditingMirror = true
-            }
-            .buttonStyle(.omlx(.plain, size: .small))
-            .disabled(mirrorBusy)
-        }
-    }
-
-    private var mirrorEditor: some View {
-        HStack(spacing: 8) {
-            TextInput(
-                text: $mirrorDraft,
-                placeholder: String(localized: "downloads.ms.mirror.placeholder",
-                                    defaultValue: "https://modelscope.cn  (empty = ModelScope default)",
-                                    comment: "Placeholder for the ModelScope mirror endpoint input"),
+                placeholder: mirrorPlaceholder,
                 mono: true
             )
             .frame(maxWidth: .infinity)
@@ -521,6 +382,7 @@ private struct SearchDropdown: View {
     let isLoading: Bool
     let searchError: String?
     let sourceLabel: String
+    let memoryFitBudget: MemoryFitBudget?
     let onPick: (HFModelInfo) -> Void
     let onDismiss: () -> Void
     let onRetry: () -> Void
@@ -646,10 +508,19 @@ private struct SearchDropdown: View {
                 }
             }
             Spacer(minLength: 6)
+            let fitAssessment = MemoryFitEvaluator.evaluate(
+                sizeBytes: m.size,
+                budget: memoryFitBudget
+            )
+            let showsDownloads = !isHovered && (m.downloads ?? 0) > 0
+            if fitAssessment.status != .unknown {
+                MemoryFitBadge(assessment: fitAssessment)
+                    .padding(.trailing, isHovered ? 4 : (showsDownloads ? 0 : 12))
+            }
             // Hide the downloads count on hover so the trailing slot is
             // free for the info button (rendered as a sibling outside
             // this row Button so its tap doesn't fall through to onPick).
-            if !isHovered, let downloads = m.downloads, downloads > 0 {
+            if showsDownloads, let downloads = m.downloads {
                 Text(CountFormat.count(downloads))
                     .font(.omlxMono(10.5))
                     .foregroundStyle(theme.textTertiary)
@@ -1162,6 +1033,7 @@ private struct SuggestedSection: View {
     /// HF repo format filter; nil hides the picker (ModelScope).
     let format: Binding<HFModelFormat>?
     let isLoading: Bool
+    let memoryFitBudget: MemoryFitBudget?
     let onGet: (String) -> Void
     let onRefresh: () -> Void
     /// Open the model-card sheet for a row. Same intent as the equivalent
@@ -1242,6 +1114,7 @@ private struct SuggestedSection: View {
                                     .truncationMode(.middle)
                             }
                             Spacer(minLength: 8)
+                            MemoryFitBadge(sizeBytes: m.size, budget: memoryFitBudget)
                             Button {
                                 onShowCard(m.repoId)
                             } label: {
@@ -1270,12 +1143,23 @@ private struct SuggestedSection: View {
     }
 
     private var hint: String? {
+        var parts: [String] = []
+        if let usable = memoryFitBudget?.displayUsableMemory {
+            parts.append(String(
+                localized: "downloads.suggested.hint.usable_memory",
+                defaultValue: "\(usable) usable",
+                comment: "Usable unified memory budget shown in the Suggested Models header subtitle. Placeholder: formatted memory size such as 24.0 GB"
+            ))
+        }
         // GGUF repos are sized by the files picked, not filtered by RAM.
-        models.isEmpty || format?.wrappedValue == .gguf
-            ? nil
-            : String(localized: "downloads.suggested.hint.filtered_by_ram",
-                     defaultValue: "Filtered by free RAM",
-                     comment: "Subtitle hint on the Suggested Models header explaining the filter")
+        if !models.isEmpty && format?.wrappedValue != .gguf {
+            parts.append(String(
+                localized: "downloads.suggested.hint.filtered_by_ram",
+                defaultValue: "Filtered by free RAM",
+                comment: "Subtitle hint on the Suggested Models header explaining the filter"
+            ))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func secondaryLine(for m: HFModelInfo) -> String {
