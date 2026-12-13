@@ -63,6 +63,7 @@ function createDashboardFixture(options = {}) {
         },
         mcp: { config_path: '', expose_tools: true },
         usage: { usage_history: true },
+        logging: { save_to_disk: true },
         huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '', token_set: false },
         network: { http_proxy: '', https_proxy: '', no_proxy: '', ca_bundle: '' },
         auth: {
