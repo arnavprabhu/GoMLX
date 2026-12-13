@@ -653,6 +653,34 @@ _TINY = dict(
 )
 
 
+def test_dense_attention_masks_fully_masked_rows_with_neg_inf(monkeypatch):
+    attn = MLAAttention(ModelConfig(**_TINY))
+    heads, nope, rope, latent = attn.heads, attn.nope, attn.rope_dim, attn.latent
+    mask = mx.array([[[[True, False]]]])
+    monkeypatch.setattr(attn, "indexer", lambda *args: (mask, None))
+    captured = {}
+
+    def spa(q, k, v, *, cache=None, scale=None, mask=None, sinks=None):
+        captured["mask"] = mask
+        return mx.zeros((1, heads, 1, latent))
+
+    monkeypatch.setattr(language, "scaled_dot_product_attention", spa)
+    attn._dense_attention(
+        mx.ones((1, 1, 8)),
+        mx.ones((1, 1, 8)),
+        mx.ones((1, heads, 1, nope)),
+        mx.ones((1, heads, 1, rope)),
+        mx.ones((1, 1, 2, latent)),
+        mx.ones((1, 1, 2, rope)),
+        mask,
+        None,
+        None,
+    )
+    scores = captured["mask"]
+    assert scores[0, 0, 0, 0].item() == pytest.approx(rope * attn.scale)
+    assert scores[0, 0, 0, 1].item() == float("-inf")
+
+
 def _release_values(rng, width=64):
     hidden, vocab, experts = 128, 64, 8
     values = {}

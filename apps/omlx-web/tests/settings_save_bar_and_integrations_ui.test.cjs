@@ -346,16 +346,26 @@ test('setMainTab and setSettingsTab prompt with omlxConfirm when dirty and respe
     assert.equal(state.activeTab, 'global');
     assert.equal(state.globalSettings.server.port, 8123);
 
-    await state.setSettingsTab('models');
+    await state.setSettingsTab('integrations');
     assert.equal(confirms.length, 2);
     assert.equal(state.activeTab, 'global');
     assert.equal(state.globalSettings.server.port, 8123);
 
     // Confirm discards edits and switches sub-tab.
     setConfirmResult(true);
-    await state.setSettingsTab('models');
+    await state.setSettingsTab('integrations');
     assert.equal(confirms.length, 3);
-    assert.equal(state.activeTab, 'models');
+    assert.equal(state.activeTab, 'integrations');
+    assert.equal(state.globalSettings.server.port, 8000);
+    assert.equal(state.globalSettingsDirty, false);
+
+    // Confirm on legacy models settings tab redirect discards edits and switches to Models -> Manager.
+    await state.setSettingsTab('global');
+    state.globalSettings.server.port = 8456;
+    await state.setSettingsTab('models');
+    assert.equal(confirms.length, 4);
+    assert.equal(state.mainTab, 'models');
+    assert.equal(state.modelsTab, 'manager');
     assert.equal(state.globalSettings.server.port, 8000);
     assert.equal(state.globalSettingsDirty, false);
 
@@ -363,7 +373,7 @@ test('setMainTab and setSettingsTab prompt with omlxConfirm when dirty and respe
     await state.setSettingsTab('global');
     state.globalSettings.server.port = 8999;
     await state.setMainTab('logs');
-    assert.equal(confirms.length, 4);
+    assert.equal(confirms.length, 5);
     assert.equal(state.mainTab, 'logs');
     assert.equal(state.globalSettings.server.port, 8000);
     assert.equal(state.globalSettingsDirty, false);

@@ -10,6 +10,8 @@ behaviour is covered in ``tests/integration/test_server_endpoints.py``
 
 from types import SimpleNamespace
 
+from fastapi import Request, Response
+
 import omlx.server as server
 from omlx.settings import GlobalSettings, MCPSettings
 
@@ -80,7 +82,12 @@ class TestAdminApiExposeTools:
 
         request = admin_routes.GlobalSettingsRequest(mcp_expose_tools=False)
         result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
         assert result["success"] is True
         assert gs.mcp.expose_tools is False
@@ -102,7 +109,12 @@ class TestAdminApiExposeTools:
 
         request = admin_routes.GlobalSettingsRequest()
         result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
         assert result["success"] is True
         assert gs.mcp.expose_tools is True

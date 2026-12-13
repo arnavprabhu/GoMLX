@@ -209,7 +209,7 @@ bundle = [
     "wsproto==1.2.0",
     # [cluster] mDNS, which finds the NVIDIA prefill helpers; the newest
     # release before the exclude-newer date in packaging/venvstacks.toml.
-    "zeroconf==0.154.0",
+    "zeroconf==0.154.1",
 ]
 
 # PEP 735 dependency groups - installed by uv sync or pip install --group <name>.
@@ -224,9 +224,10 @@ test = [
 ]
 dev = [
     {include-group = "test"},
-    "black>=23.0.0",
-    "ruff>=0.1.0",
-    "mypy>=1.0.0",
+    # Keep minimum >=23.11.0 for black --line-ranges used by scripts/check_static.py.
+    "black>=23.11.0,<27",
+    "ruff>=0.11.4,<0.18",
+    "mypy>=1.10.0,<2.5",
     "pre-commit>=3.7.0",
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
@@ -291,6 +292,7 @@ ignore = ["E501", "B905"]
 
 [tool.mypy]
 python_version = "3.11"
+explicit_package_bases = true
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
