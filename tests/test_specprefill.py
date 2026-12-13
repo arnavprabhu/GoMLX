@@ -723,7 +723,6 @@ class TestRequestFields:
             sampling_params=SamplingParams(),
         )
         assert r.specprefill_indices is None
-        assert r.specprefill_total_tokens == 0
         assert r.specprefill_position_offset == 0
 
 

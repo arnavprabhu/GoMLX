@@ -334,4 +334,62 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(active.speedText, "512 B/s")
         XCTAssertEqual(active.etaText, "2m 5s")
     }
+
+    // MARK: - SymBlock metadata
+
+    func testModelDTODecodesSymBlockMetadataAndFormatsBadges() throws {
+        let json = """
+        {
+          "models": [
+            {
+              "id": "Qwen3-32B-SymBlock-W6S",
+              "loaded": true,
+              "is_loading": false,
+              "estimated_size": 15247133900,
+              "sym_block": {
+                "preset": "w6s",
+                "hadamard": true,
+                "group_size": 128
+              }
+            },
+            {
+              "id": "Llama-3.3-70B-Instruct-4bit",
+              "loaded": false,
+              "is_loading": false,
+              "estimated_size": 41231686041
+            }
+          ]
+        }
+        """
+        let response = try Self.makeDecoder().decode(ListModelsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.models.count, 2)
+
+        let symModel = response.models[0]
+        let sym = try XCTUnwrap(symModel.symBlock)
+        XCTAssertEqual(sym.preset, "w6s")
+        XCTAssertTrue(sym.hadamard)
+        XCTAssertEqual(sym.groupSize, 128)
+        XCTAssertEqual(sym.badgeLabel, "SymBlock W6S")
+        XCTAssertEqual(sym.hadamardLabel, "FWHT-128")
+        XCTAssertEqual(sym.tooltip, "GoMLX SymBlock W6S · FWHT-128 · GS=128 · NAX prefill")
+
+        XCTAssertNil(response.models[1].symBlock)
+    }
+
+    func testSymBlockFormattingHandlesOptionalHadamardCustomGroupSizeAndMissingPreset() {
+        let noHadamard = SymBlockMetadataDTO(preset: "w4s", hadamard: false, groupSize: 64)
+        XCTAssertEqual(noHadamard.badgeLabel, "SymBlock W4S")
+        XCTAssertNil(noHadamard.hadamardLabel)
+        XCTAssertEqual(noHadamard.tooltip, "GoMLX SymBlock W4S · GS=64 · NAX prefill")
+
+        let customPreset = SymBlockMetadataDTO(preset: " dense_w6s ", hadamard: true, groupSize: 0)
+        XCTAssertEqual(customPreset.badgeLabel, "SymBlock dense_w6s")
+        XCTAssertEqual(customPreset.hadamardLabel, "FWHT-128")
+        XCTAssertEqual(customPreset.tooltip, "GoMLX SymBlock dense_w6s · FWHT-128 · GS=128 · NAX prefill")
+
+        let missingPreset = SymBlockMetadataDTO(preset: nil, hadamard: false, groupSize: 128)
+        XCTAssertEqual(missingPreset.badgeLabel, "SymBlock")
+        XCTAssertNil(missingPreset.hadamardLabel)
+        XCTAssertEqual(missingPreset.tooltip, "GoMLX SymBlock · GS=128 · NAX prefill")
+    }
 }

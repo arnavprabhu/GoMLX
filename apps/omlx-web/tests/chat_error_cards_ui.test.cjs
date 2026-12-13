@@ -18,6 +18,7 @@ function extractChatScript() {
     let script = html.slice(startIdx + '<script>'.length, endIdx);
     script = script.replace(/\{\{\s*api_key\s*(?:\|\s*default\([^)]*\)\s*)?\|\s*tojson\s*\}\}/g, '""');
     script = script.replace(/\{\{\s*(?:api_key_configured|keyless_allowed)\s*(?:\|\s*default\([^)]*\)\s*)?\|\s*tojson\s*\}\}/g, 'false');
+    assert.equal(script.includes('{{'), false, 'Unstripped Jinja expression remained in chatApp script');
     return script;
 }
 
@@ -80,6 +81,7 @@ function createChatHarness(fetchImpl = null) {
     app.currentChatId = 'chat-1';
     app.startPrefillPolling = () => {};
     app.stopPrefillPolling = () => {};
+    app.startStatsPolling = () => {};
     app.stopStatsPollingIfIdle = () => {};
     app.ensureStatsPollingForCurrentChat = () => {};
     app.scheduleEnhanceMessages = () => {};
