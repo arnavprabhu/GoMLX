@@ -126,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         if let main = mainAppViewWindow() {
             // Also apply on every show: the observer fires only on
             // didBecomeMain, which may not run if the window was just
@@ -223,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             // First run: show the wizard only. Do not create the menubar or
             // persist settings until the user clicks Start Server.
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             presentWelcome()
         }
     }
@@ -407,7 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard self?.dockIconAlwaysVisible != true else { return }
             NSApp.setActivationPolicy(.accessory)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
     }
 
