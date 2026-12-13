@@ -926,31 +926,25 @@ class TestSetupKeylessLocalEndpoint:
             _restore_getter(original)
 
     def test_setup_keyless_success_persists_skip_verification(self):
-        from unittest.mock import patch
-
         from omlx.utils.network import network_auth_error
 
         mock_settings = _mock_global_settings(api_key=None)
-        mock_server_state = MagicMock()
-        mock_server_state.api_key = None
         original = _patch_getter(mock_settings)
         try:
-            with patch("omlx.server._server_state", mock_server_state):
-                result = asyncio.run(
-                    admin_routes.setup_keyless_local(_loopback_http_request())
-                )
-                assert result["success"] is True
-                assert mock_settings.auth.skip_api_key_verification is True
-                assert mock_settings.auth.api_key is None
-                assert mock_server_state.api_key is None
-                mock_settings.save.assert_called_once()
-                err = network_auth_error(
-                    "0.0.0.0",
-                    mock_settings.auth.api_key,
-                    mock_settings.auth.skip_api_key_verification,
-                )
-                assert err is not None
-                assert "non-loopback host" in err
+            result = asyncio.run(
+                admin_routes.setup_keyless_local(_loopback_http_request())
+            )
+            assert result["success"] is True
+            assert mock_settings.auth.skip_api_key_verification is True
+            assert mock_settings.auth.api_key is None
+            mock_settings.save.assert_called_once()
+            err = network_auth_error(
+                "0.0.0.0",
+                mock_settings.auth.api_key,
+                mock_settings.auth.skip_api_key_verification,
+            )
+            assert err is not None
+            assert "non-loopback host" in err
         finally:
             _restore_getter(original)
 

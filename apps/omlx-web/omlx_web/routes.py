@@ -212,10 +212,7 @@ async def login_page(request: Request):
     Returns:
         HTML login/setup page.
     """
-    host = _host
-    if host is None:
-        raise RuntimeError("WebUIHost not configured")
-    if host.is_admin(request):
+    if _host.is_admin(request):
         return RedirectResponse(url="/admin/dashboard", status_code=302)
 
     _sync_locale()
@@ -223,8 +220,8 @@ async def login_page(request: Request):
         request,
         "login.html",
         {
-            "api_key_configured": bool(host.main_api_key()),
-            "can_setup_keyless_local": bool(host.can_setup_keyless_local(request)),
+            "api_key_configured": bool(_host.main_api_key()),
+            "can_setup_keyless_local": bool(_host.can_setup_keyless_local(request)),
         },
     )
 
