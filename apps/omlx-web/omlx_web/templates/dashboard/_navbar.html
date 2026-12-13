@@ -151,7 +151,9 @@
                     {% call ui.dropdown_panel("themeDropdown", "right-0 w-64", "dashboard-theme-menu") %}
                         {% for mode, icon, label_key in theme_modes %}
                         <button
+                            type="button"
                             @click="setTheme('{{ mode }}'); themeDropdown = false"
+                            :aria-pressed="theme === '{{ mode }}' ? 'true' : 'false'"
                             class="w-full px-4 py-2 text-left text-sm font-medium transition-colors duration-150 flex items-center gap-2 rounded-lg mx-auto"
                             :class="theme === '{{ mode }}'
                                 ? 'text-neutral-900 bg-neutral-100'
@@ -211,8 +213,9 @@
              class="lg:hidden border-t border-neutral-100 px-4 pt-3 pb-2">
             <div class="max-w-7xl mx-auto space-y-1">
                 {% for tab_id, icon, label_key, show_expr, _has_dropdown, _extra_cls in nav_tabs %}
-                <button {% if show_expr %}x-show="{{ show_expr }}" x-cloak{% endif %}
+                <button type="button" {% if show_expr %}x-show="{{ show_expr }}" x-cloak{% endif %}
                         @click="setMainTab('{{ tab_id }}'); mobileMenuOpen = false"
+                        :aria-current="mainTab === '{{ tab_id }}' ? 'page' : 'false'"
                         :class="mainTab === '{{ tab_id }}' ? 'bg-neutral-100 text-neutral-900' : 'text-neutral-600'"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2">
                     <i data-lucide="{{ icon }}" class="w-4 h-4"></i>
@@ -230,7 +233,7 @@
                     <i data-lucide="message-circle" class="w-4 h-4"></i>
                     {{ t('navbar.tab.chat') }}
                 </a>
-                <button x-show="mainTab === 'status' && !dashEditing && dashEditAvailable"
+                <button type="button" x-show="mainTab === 'status' && !dashEditing && dashEditAvailable"
                         x-cloak
                         @click="startDashboardEdit(); mobileMenuOpen = false"
                         class="w-full px-4 py-2.5 rounded-xl text-sm font-medium transition-all flex items-center gap-2 text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50">
@@ -238,7 +241,7 @@
                     {{ t('status.layout.customize') }}
                 </button>
                 <div class="border-t border-neutral-100 pt-2 mt-2 flex items-center justify-between px-2">
-                    <div class="flex items-center gap-1">
+                    <div class="flex items-center gap-1" role="group" aria-label="{{ t('chat.theme_label') }}">
                         {% for mode, icon, label_key in theme_modes %}
                         {{ ui.icon_button(
                             icon,
@@ -246,7 +249,8 @@
                             aria_label_expr="window.t('" ~ label_key ~ "')",
                             title_expr="window.t('" ~ label_key ~ "')",
                             cls='p-2 rounded-full transition-all duration-200',
-                            class_expr="theme === '" ~ mode ~ "' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'"
+                            class_expr="theme === '" ~ mode ~ "' ? 'text-amber-400 bg-neutral-100' : 'text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100'",
+                            attrs=':aria-pressed="theme === \'' ~ mode ~ '\' ? \'true\' : \'false\'"'
                         ) }}
                         {% endfor %}
                     </div>

@@ -96,6 +96,10 @@ enum ModelCardTab: Hashable, CaseIterable {
 struct ModelCardSheet: View {
     let target: ModelCardTarget
     let client: OMLXClient
+    /// Optional usable memory budget from Downloads. When present, renders
+    /// a memory fit chip in `metadataRow` and a non-blocking warning in the
+    /// HF download footer if the selected files exceed usable unified memory.
+    var memoryFitBudget: MemoryFitBudget? = nil
     /// Triggered by the in-sheet download buttons with the repo and the
     /// files to fetch (nil for the whole repo). The host wires this to
     /// `vm.startDownload(repo:files:)` so the action plays nicely with
@@ -250,11 +254,21 @@ struct ModelCardSheet: View {
 
     @ViewBuilder
     private func metadataRow(dto: ModelCardDTO) -> some View {
+        let modelSizeBytes: Int64? = {
+            if let size = dto.size, size > 0 { return size }
+            if let allSize = dto.downloadAllSize, allSize > 0 { return allSize }
+            return nil
+        }()
+        let fitAssessment = MemoryFitEvaluator.evaluate(
+            sizeBytes: modelSizeBytes,
+            budget: memoryFitBudget
+        )
         // Skip rendering the row entirely when none of the fields are
         // populated — keeps the sheet from showing a hollow strip on
         // metadata-poor repos.
         let hasAnyMetadata = dto.paramsFormatted != nil
             || dto.sizeFormatted != nil
+            || fitAssessment.status != .unknown
             || dto.pipelineTag != nil
             || (dto.downloads ?? 0) > 0
             || (dto.likes ?? 0) > 0
@@ -265,6 +279,9 @@ struct ModelCardSheet: View {
                 }
                 if let s = dto.sizeFormatted, !s.isEmpty {
                     metaChip(text: s, accent: false)
+                }
+                if fitAssessment.status != .unknown {
+                    MemoryFitBadge(assessment: fitAssessment)
                 }
                 if let tag = dto.pipelineTag, !tag.isEmpty {
                     metaChip(text: tag, accent: true)
@@ -605,12 +622,24 @@ struct ModelCardSheet: View {
             .reduce(Int64(0)) { $0 + $1.size }
         // What "Download All" still fetches: its files not downloaded yet.
         let allSize = dto.downloadAllSize ?? 0
-        if !fitsDisk(update.isEmpty ? pickedSize : updateSize, dto) {
+        let diskFits = fitsDisk(update.isEmpty ? pickedSize : updateSize, dto)
+        let memoryAssessment = MemoryFitEvaluator.evaluate(
+            sizeBytes: pickedSize > 0 ? pickedSize : nil,
+            budget: memoryFitBudget
+        )
+        if !diskFits {
             Text(String(localized: "downloads.card.not_enough_space",
                         defaultValue: "Not enough free space in the model folder",
                         comment: "Warning beside the download buttons when the selection does not fit on disk"))
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.redDot)
+        } else if memoryAssessment.status == .danger {
+            Text(String(localized: "downloads.card.memory_warning",
+                        defaultValue: "Exceeds usable memory — may fail to load",
+                        comment: "Non-blocking warning beside the download buttons when selected files exceed usable unified memory"))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                .foregroundStyle(theme.warningText)
+                .help(MemoryFitEvaluator.tooltip(for: memoryAssessment))
         }
         Button(String(localized: "downloads.card.cancel",
                       defaultValue: "Cancel",

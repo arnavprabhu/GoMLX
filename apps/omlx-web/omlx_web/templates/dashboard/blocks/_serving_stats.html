@@ -7,10 +7,9 @@
     </div>
     <div class="flex flex-wrap items-center gap-2">
         <!-- Scope toggle -->
-        {{ ui.segmented([
-            ('session', t('status.scope_session')),
-            ('alltime', t('status.scope_alltime')),
-        ], 'statsScope', "statsScope = '{value}'; showClearStatsConfirm = false; showClearAlltimeConfirm = false") }}
+        {{ ui.segmented([('session', t('status.scope_session')), ('alltime', t('status.scope_alltime'))],
+                        'statsScope', "statsScope = '{value}'; showClearStatsConfirm = false; showClearAlltimeConfirm = false",
+                        aria_label=t('status.scope_label'), size='sm') }}
         <!-- Clear button -->
         <div class="flex items-center gap-1.5">
             <button x-show="(statsScope === 'session' && !showClearStatsConfirm) || (statsScope === 'alltime' && !showClearAlltimeConfirm)"
