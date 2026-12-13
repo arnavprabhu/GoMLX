@@ -4,8 +4,8 @@
             <!-- Logo -->
             <div class="flex items-center gap-2">
                 <a href="/admin/dashboard" class="flex items-center gap-2">
-                    <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX" class="w-9 h-9">
-                    <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX" class="w-9 h-9" x-cloak>
+                    <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="{{ product_name | default('GoMLX') }}" class="w-9 h-9">
+                    <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="{{ product_name | default('GoMLX') }}" class="w-9 h-9" x-cloak>
                 </a>
                 <div class="flex items-center gap-2">
                     <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none">{{ product_name | default('GoMLX') }}</a>

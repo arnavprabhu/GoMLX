@@ -80,7 +80,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
                           comment: "Sidebar row label / navigation title for the Security section")
         case .about:
             return String(localized: "sidebar.about",
-                          defaultValue: "About oMLX",
+                          defaultValue: "About \(DistributionConfig.productName())",
                           comment: "Sidebar row label / navigation title for the About section")
         }
     }

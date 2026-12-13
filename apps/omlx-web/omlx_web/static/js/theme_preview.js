@@ -13,9 +13,12 @@
     const ROW = 22;
     const NAME_W = 176;
     const ID_W = 131;
+    const PRODUCT_NAME = (typeof window !== 'undefined' && typeof window.t === 'function')
+        ? window.t('navbar.brand')
+        : 'GoMLX';
 
     const LABELS = {
-        title: 'oMLX theme',
+        title: `${PRODUCT_NAME} theme`,
         light: 'Light',
         dark: 'Dark',
         token: 'Token',
@@ -194,7 +197,7 @@
         // Navbar
         const navMid = 3 + 18;
         pill(ctx, 11, navMid - 7, 14, 14, 4.5, c['text-primary']);
-        const brand = t('oMLX', 31, navMid, { size: 11, weight: 750, color: c['text-primary'] });
+        const brand = t(PRODUCT_NAME, 31, navMid, { size: 11, weight: 750, color: c['text-primary'] });
         hit(11, navMid - 8, 20 + brand, 16, 'text-primary');
         const version = t(`v${labels.version}`, 31 + brand + 4, navMid + 0.5, { size: 8, weight: 600, color: c['text-muted'] });
         hit(31 + brand + 3, navMid - 6, version + 2, 12, 'text-muted');
@@ -385,7 +388,7 @@
         ctx.fillRect(0, 0, WIDTH, height);
 
         text(ctx, labels.title, PAD, PAD + 12, { size: 18, weight: 700, color: light['text-primary'], font: o.sans });
-        text(ctx, `oMLX v${labels.version}`, WIDTH - PAD, PAD + 13, { size: 12, color: light['text-secondary'], font: o.sans, align: 'right' });
+        text(ctx, `${PRODUCT_NAME} v${labels.version}`, WIDTH - PAD, PAD + 13, { size: 12, color: light['text-secondary'], font: o.sans, align: 'right' });
 
         MODES.forEach((mode, i) => {
             const x = PAD + i * (CARD_W * CARD_ZOOM + GAP);

@@ -29,7 +29,7 @@ enum ScreenCaptureError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .permission: "Screen recording permission is off for oMLX."
+        case .permission: "Screen recording permission is off for \(DistributionConfig.productName())."
         case .noDisplay: "No display to capture."
         case .encoding: "The screenshot could not be encoded."
         }

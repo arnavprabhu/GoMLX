@@ -27,7 +27,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
         XCTAssertEqual(
             ModelSettingsScreenVM.candidateStats(pp: 1309.1, tg: 59.6, memoryGb: 128, quantization: "4bit", omlxVersion: "0.7.0"),
-            "PP 1309.1 tok/s · TG 59.6 tok/s · 128 GB · 4bit · oMLX 0.7.0"
+            "PP 1309.1 tok/s · TG 59.6 tok/s · 128 GB · 4bit · \(DistributionConfig.productName()) 0.7.0"
         )
         XCTAssertEqual(
             ModelSettingsScreenVM.candidateStats(pp: 12.0, tg: nil, quantization: nil, omlxVersion: ""),

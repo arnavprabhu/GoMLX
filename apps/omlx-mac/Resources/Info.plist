@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>oMLX</string>
+	<string>$(OMLX_PRODUCT_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -47,9 +47,9 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Ask AI can answer with an oMLX server on another Mac on your network, such as a Mac Studio.</string>
+	<string>Ask AI can answer with a $(OMLX_PRODUCT_NAME) server on another Mac on your network, such as a Mac Studio.</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 oMLX. All rights reserved.</string>
+	<string>Copyright © 2026 $(OMLX_PRODUCT_NAME). All rights reserved.</string>
 	<key>NSSupportsAutomaticTermination</key>
 	<true/>
 	<key>NSSupportsSuddenTermination</key>
