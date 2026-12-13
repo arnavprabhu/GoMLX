@@ -788,32 +788,43 @@ class MSDownloader(_BaseDownloader):
                         f"MS Download was cancelled during execution: {task.repo_id}. "
                         "Cleaning up downloaded files..."
                     )
-                    if target_dir.exists():
-                        try:
-                            shutil.rmtree(target_dir)
-                            logger.info(f"Cleaned up cancelled download: {target_dir}")
-                        except Exception as cleanup_err:
-                            logger.warning(f"Failed to clean up {target_dir}: {cleanup_err}")
-                    # Drop empty org folder left behind by the cancelled download.
-                    parent = target_dir.parent
-                    if (
-                        parent != self._model_dir
-                        and parent.exists()
-                        and not any(parent.iterdir())
-                    ):
-                        try:
-                            parent.rmdir()
-                        except OSError as cleanup_err:
-                            logger.debug(
-                                f"Could not remove empty org folder {parent}: "
-                                f"{cleanup_err}"
-                            )
+
+                    def _cleanup_cancelled() -> None:
+                        if target_dir.exists():
+                            try:
+                                shutil.rmtree(target_dir)
+                                logger.info(
+                                    f"Cleaned up cancelled download: {target_dir}"
+                                )
+                            except Exception as cleanup_err:
+                                logger.warning(
+                                    f"Failed to clean up {target_dir}: {cleanup_err}"
+                                )
+                        # Drop empty org folder left behind by the cancelled download.
+                        parent = target_dir.parent
+                        if (
+                            parent != self._model_dir
+                            and parent.exists()
+                            and not any(parent.iterdir())
+                        ):
+                            try:
+                                parent.rmdir()
+                            except OSError as cleanup_err:
+                                logger.debug(
+                                    f"Could not remove empty org folder {parent}: "
+                                    f"{cleanup_err}"
+                                )
+
+                    await asyncio.to_thread(_cleanup_cancelled)
                     return
 
+                downloaded = task.total_size or await asyncio.to_thread(
+                    self._get_dir_size, target_dir
+                )
                 await self._complete_download(
                     task,
                     target_dir,
-                    task.total_size or self._get_dir_size(target_dir),
+                    downloaded,
                 )
 
         except asyncio.CancelledError:
@@ -856,21 +867,28 @@ class MSDownloader(_BaseDownloader):
         last_size = 0
         last_activity_at = time.time()
         speed_meter = _SpeedMeter()
-        activity = self._get_download_activity(target_dir)
-        speed_meter.add(activity.files)
         # Rate of the reported bytes, fed from the first moving tick to skip
         # startup idle time.
         eta_meter = _WireSpeedMeter(window=_ETA_WINDOW)
         eta_started_at: float | None = None
 
         try:
+            activity = await asyncio.to_thread(self._get_download_activity, target_dir)
+            if task.status != DownloadStatus.DOWNLOADING:
+                return
+            speed_meter.add(activity.files)
+
             while task.status == DownloadStatus.DOWNLOADING:
                 await asyncio.sleep(_PROGRESS_POLL_INTERVAL)
 
                 if task.status != DownloadStatus.DOWNLOADING:
                     break
 
-                activity = self._get_download_activity(target_dir)
+                activity = await asyncio.to_thread(
+                    self._get_download_activity, target_dir
+                )
+                if task.status != DownloadStatus.DOWNLOADING:
+                    break
                 current_size = activity.logical_size
                 latest_mtime = activity.latest_mtime_ns / 1e9
                 eta_started_at = self._update_task_progress(
