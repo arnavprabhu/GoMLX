@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import cli
@@ -65,16 +66,21 @@ from omlx.model_settings import (
 from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
 from omlx.usage_history import UsageHistory
 
+from .conftest import profile_settings
 
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
-    temperature=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
-    top_p=st.floats(min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False),
+    temperature=st.floats(
+        min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+    top_p=st.floats(
+        min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
     max_tokens=st.integers(min_value=1, max_value=65536),
     prompt_tokens=st.integers(min_value=0, max_value=10000),
     completion_tokens=st.integers(min_value=0, max_value=10000),
@@ -131,7 +137,6 @@ def test_admin_profile_normalization_idempotence_and_usage_history_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     port=st.integers(min_value=1, max_value=65535),
     host=st.sampled_from(["127.0.0.1", "0.0.0.0", "127.0.0.1, 10.0.0.2"]),
@@ -280,7 +285,7 @@ TestDownloadMeterStateMachine = DownloadMeterStateMachine.TestCase
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     prompt_lengths=st.lists(
         st.sampled_from(list(VALID_PROMPT_LENGTHS)), min_size=1, max_size=4
@@ -341,10 +346,12 @@ def test_benchmark_request_validation_queue_and_cleanup_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     model_type=st.sampled_from(["llama", "qwen3_5", "gemma4", "ernie5_5_moe"]),
-    shard_sizes=st.lists(st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4),
+    shard_sizes=st.lists(
+        st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4
+    ),
     bad_ref_bytes=st.binary(min_size=1, max_size=32),
     thinking_default=st.booleans(),
 )
@@ -405,7 +412,7 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=15)
+@profile_settings(ci_max_examples=15)
 @given(
     port=st.integers(min_value=1024, max_value=65535),
     host=st.sampled_from(["127.0.0.1", "0.0.0.0"]),
@@ -456,7 +463,6 @@ def test_cli_serve_flags_propagate_without_noops(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     api_key=st.text(min_size=0, max_size=24),
     sub_key=st.text(
@@ -579,7 +585,6 @@ def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) 
     assert has_sparse_error is (sparse_kv_gb is not None and sparse_kv_gb <= 0)
 
 
-@settings(max_examples=25)
 @given(
     num_layers=st.integers(min_value=4, max_value=24),
     num_experts=st.sampled_from([8, 16, 32, 64]),
@@ -693,7 +698,6 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
     assert model_recommender.dense_equivalent_params(fam_looped) >= model_recommender.dense_equivalent_params(fam_plain)
 
 
-@settings(max_examples=25)
 @given(
     status_code=st.sampled_from([403, 503]),
     trigger=st.sampled_from(["header", "just_a_moment", "cf_chl"]),
@@ -730,7 +734,7 @@ def test_benchmark_cloudflare_challenge_network_notice_and_ray_id(
         assert "Ray ID" not in msg
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     drafter_attr=st.sampled_from(["dflash_drafter", "vlm_mtp_drafter"]),
     draft_name=st.text(

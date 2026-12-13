@@ -73,6 +73,7 @@ class _InviteRateLimiter:
 
 
 class Discovery:
+
     def __init__(
         self,
         state: State,
@@ -80,13 +81,15 @@ class Discovery:
         caps: Callable[[], dict[str, Any]],
         addresses: Callable[[], list[str]],
         control_port: Callable[[], int],
-        on_invite: Invite,
+        on_invite: Invite | None = None,
+        allow_invites: bool | Callable[[], bool] = False,
         cluster_name: str = "omlx",
         bind: str = "",
         http_port: int = 0,
     ):
         self.state, self.caps, self.addresses = state, caps, addresses
         self.control_port, self.on_invite = control_port, on_invite
+        self._allow_invites = allow_invites
         self.cluster_name = cluster_name
         self._invite_limiter = _InviteRateLimiter()
         self._invite_lock = threading.Lock()
@@ -94,6 +97,13 @@ class Discovery:
         self._server.daemon_threads = True
         self.http_port: int = self._server.server_address[1]
         self._zeroconf: Any = None
+
+    def _invites_allowed(self) -> bool:
+        if self.on_invite is None:
+            return False
+        if callable(self._allow_invites):
+            return bool(self._allow_invites())
+        return bool(self._allow_invites)
 
     def identity(self) -> dict[str, Any]:
         return {
@@ -135,6 +145,24 @@ class Discovery:
                 if self.path != "/api/cluster/pair/invited":
                     self._reply(404, {"detail": "not found"})
                     return
+                source = self.client_address[0] or "unknown"
+                if not discovery._invites_allowed():
+                    if discovery._invite_limiter.allow(source):
+                        logger.warning(
+                            "PAIRING invite from %s rejected (pairing mode is closed; "
+                            "start with --allow-pair or --pair HOST:PORT)",
+                            source,
+                        )
+                    self._reply(
+                        403,
+                        {
+                            "detail": (
+                                "pairing invites are disabled; start the helper "
+                                "with --allow-pair or --pair HOST:PORT"
+                            )
+                        },
+                    )
+                    return
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if not 0 < length <= _MAX_BODY:
@@ -159,7 +187,6 @@ class Discovery:
                 except (KeyError, TypeError, ValueError):
                     self._reply(422, {"detail": "malformed invite"})
                     return
-                source = self.client_address[0] or "unknown"
                 if not discovery._invite_limiter.allow(source):
                     self._reply(
                         429,
@@ -171,9 +198,15 @@ class Discovery:
                     self._reply(409, {"detail": "invite already in progress"})
                     return
 
+                callback = discovery.on_invite
+                if callback is None:
+                    discovery._invite_lock.release()
+                    self._reply(403, {"detail": "pairing invites are disabled"})
+                    return
+
                 def run_invite() -> None:
                     try:
-                        discovery.on_invite(node_id, source, port)
+                        callback(node_id, source, port)
                     finally:
                         discovery._invite_lock.release()
 

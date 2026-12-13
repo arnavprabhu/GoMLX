@@ -28,6 +28,7 @@ from omlx.api.shared_models import (
     generate_id,
     get_unix_timestamp,
 )
+from omlx.model_settings import validate_chat_template_kwargs
 
 # =============================================================================
 # Content Types
@@ -404,6 +405,13 @@ class ChatCompletionRequest(BaseModel):
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
 
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def check_chat_template_kwargs(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(v)
+
     @field_validator("stop", mode="before")
     @classmethod
     def coerce_stop(cls, v):
@@ -629,6 +637,13 @@ class TokenizeChatRequest(BaseModel):
     chat_template_kwargs: dict[str, Any] | None = None
     # Accepted for vLLM schema compatibility; rejected when set.
     chat_template: str | None = None
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def check_chat_template_kwargs(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(v)
 
     @model_validator(mode="before")
     @classmethod

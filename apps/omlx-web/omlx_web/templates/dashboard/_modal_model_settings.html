@@ -13,7 +13,7 @@
                         <h4 id="model-settings-modal-title" tabindex="-1" autofocus class="text-xl font-bold tracking-tight text-neutral-900 break-words focus:outline-none" x-text="selectedModel?.display_name || selectedModel?.name || selectedModel?.id"></h4>
                     </div>
                     <div class="flex items-center gap-2 flex-shrink-0 max-sm:flex-shrink max-sm:min-w-0 max-sm:max-w-full max-sm:justify-end max-sm:ml-auto max-sm:pr-9">
-                        <button type="button" @click="togglePresetsDrawer()"
+                        <button type="button" x-ref="presetsDrawerToggle" @click="togglePresetsDrawer()"
                                 :aria-expanded="presetsDrawerOpen ? 'true' : 'false'"
                                 aria-controls="ms-presets-drawer"
                                 :class="presetsDrawerOpen
@@ -93,6 +93,7 @@
                 <div class="flex flex-1 min-h-0 relative">
                 <div class="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5"
                      x-ref="modelSettingsBody"
+                     :inert="presetsDrawerOpen && presetsDrawerOverlay"
                      @input="clearModelSettingsValidation()"
                      @change="clearModelSettingsValidation()">
 
@@ -390,10 +391,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div x-show="modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'" x-cloak
-                                     role="alert"
-                                     class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                     x-text="modelSettingsValidation.message"></div>
+                                {% call ui.status_banner("modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             </div>
                         </template>
 
@@ -675,10 +673,7 @@
                                        class="w-32 px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                 <span class="text-sm text-neutral-500">W</span>
                             </div>
-                            <div x-show="modelSettingsValidation.field === 'gpu_power_limit_w'" x-cloak
-                                 role="alert"
-                                 class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                 x-text="modelSettingsValidation.message"></div>
+                            {% call ui.status_banner("modelSettingsValidation.field === 'gpu_power_limit_w'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             <details class="rounded-lg border border-neutral-200 bg-white px-3 py-2">
                                 <summary class="cursor-pointer select-none text-xs font-medium text-neutral-700">
                                     {{ t('modal.model_settings.gpu_power_limit_guide_title') }}
@@ -972,10 +967,7 @@
                             <div class="px-4 py-3.5 space-y-4">
                                 {{ ui.modal_switch("modal.model_settings.qwen_ane", "modal.model_settings.qwen_ane_hint", "modelSettings.qwen35_ane_prefill_enabled") }}
 
-                                <div x-show="modelSettingsValidation.tab === 'experimental'" x-cloak
-                                     role="alert"
-                                     class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                     x-text="modelSettingsValidation.message"></div>
+                                {% call ui.status_banner("modelSettingsValidation.tab === 'experimental'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
 
                                 <div x-show="modelSettings.qwen35_ane_prefill_enabled" x-transition class="space-y-4 pt-1">
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1291,8 +1283,13 @@
 
                 <!-- Right Inline Slide-Over Drawer: Presets & Snapshots -->
                 <aside id="ms-presets-drawer"
+                       x-init="initPresetsDrawerOverlay()"
                        x-show="presetsDrawerOpen" x-cloak
+                       :role="presetsDrawerOverlay ? 'dialog' : null"
+                       :aria-modal="presetsDrawerOverlay ? 'true' : null"
+                       :tabindex="presetsDrawerOverlay ? -1 : null"
                        aria-label="{{ t('modal.model_settings.presets_drawer_title') }}"
+                       @keydown.tab="if (presetsDrawerOverlay) { $event.stopPropagation(); trapDialogFocus($event); }"
                        class="ms-drawer p-5 flex flex-col gap-5">
                     <!-- Drawer Header -->
                     <div class="flex items-center justify-between gap-2">
@@ -1311,29 +1308,18 @@
                          @input.stop="computeDrift()"
                          @change.stop="computeDrift()">
                         <div class="flex items-center justify-between gap-2">
-                            <div class="segmented segmented--sm flex-1 grid grid-cols-3">
-                                <button type="button" @click="setScope('preset')"
-                                        :class="profileScope === 'preset' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_preset') }}
-                                </button>
-                                <button type="button" @click="setScope('global')"
-                                        :class="profileScope === 'global' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_global') }}
-                                </button>
-                                <button type="button" @click="setScope('model')"
-                                        :class="profileScope === 'model' ? 'segmented__item--active' : ''"
-                                        class="segmented__item text-center">
-                                    {{ t('modal.model_settings.profiles.scope_model') }}
-                                </button>
-                            </div>
+                            {{ ui.segmented([('preset', t('modal.model_settings.profiles.scope_preset')), ('global', t('modal.model_settings.profiles.scope_global')), ('model', t('modal.model_settings.profiles.scope_model'))],
+                                            'profileScope', "setScope('{value}')",
+                                            aria_label=t('modal.model_settings.profiles.scope_label'),
+                                            size='sm', extra_cls='flex-1 grid grid-cols-3', item_cls='text-center') }}
                             <button type="button" x-show="profileScope === 'preset'"
                                     @click="refreshPresets()"
                                     :aria-label="window.t('modal.model_settings.profiles.refresh_tooltip')"
                                     :disabled="refreshingPresets"
                                     @mouseenter="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
                                     @mouseleave="hideTip()"
+                                    @focus="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
+                                    @blur="hideTip(true)"
                                     class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-all disabled:opacity-50 flex-shrink-0">
                                 <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
                                      :class="refreshingPresets ? 'animate-spin' : ''" class="w-3.5 h-3.5">
@@ -1359,6 +1345,8 @@
                                     <button type="button" @click="applyPresetToForm(p)"
                                             @mouseenter="showTip($event.currentTarget, p.description)"
                                             @mouseleave="hideTip()"
+                                            @focus="showTip($event.currentTarget, p.description)"
+                                            @blur="hideTip(true)"
                                             class="px-3 py-1 text-xs font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-all"
                                             x-text="p.display_name || p.name"></button>
                                 </template>
@@ -1450,6 +1438,8 @@
                                         <button type="button" @click="applyProfileToForm(p)"
                                                 @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                                 @mouseleave="hideTip()"
+                                                @focus="showTip($event.currentTarget, profileTooltip(p))"
+                                                @blur="hideTip(true)"
                                                 :class="activeProfileName === p.name
                                                     ? 'bg-emerald-500 text-white border border-emerald-500'
                                                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'"
@@ -1458,9 +1448,14 @@
                                                   class="badge bg-white/70"
                                                   :class="p.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                             <span x-text="p.display_name || p.name"></span>
-                                            <span x-show="activeProfileName === p.name && profilesDrift"
-                                                  class="w-1.5 h-1.5 rounded-full bg-white"
-                                                  :title="t('modal.model_settings.profiles.drift_hint')"></span>
+                                            {{ ui.status_indicator(
+                                                label=t('modal.model_settings.profiles.drift_badge'),
+                                                icon='pencil',
+                                                show_expr='activeProfileName === p.name && profilesDrift',
+                                                cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-white/20 text-white border border-white/30 whitespace-nowrap',
+                                                icon_cls='w-3 h-3 flex-shrink-0',
+                                                title_expr="t('modal.model_settings.profiles.drift_hint')"
+                                            ) }}
                                         </button>
                                         <button type="button"
                                                 @click="editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''"
@@ -1756,18 +1751,16 @@
                 <div class="flex-shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 bg-neutral-50 border-t border-neutral-200">
                     <div class="min-w-0 flex-1">
                         <!-- Inline validation or save error pill -->
-                        <button type="button"
-                                x-show="modelSettingsValidation.message || modelSettingsSaveError" x-cloak
-                                @click="if (modelSettingsValidation.tab) { setModelSettingsTab(modelSettingsValidation.tab); focusModelSettingsValidationField(); }"
-                                role="alert"
-                                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 border border-red-200 text-red-700 text-xs font-medium max-w-full text-left">
-                            <span class="w-1.5 h-1.5 rounded-full bg-red-500 flex-shrink-0"></span>
-                            <span class="truncate" x-text="modelSettingsValidation.message || modelSettingsSaveError"></span>
-                        </button>
+                        {% call ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError', kind='alert', cls='inline-block max-w-full') %}
+                            <button type="button"
+                                    @click="if (modelSettingsValidation.tab) { setModelSettingsTab(modelSettingsValidation.tab); focusModelSettingsValidationField(); }"
+                                    class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 border border-red-200 text-red-700 text-xs font-medium max-w-full text-left">
+                                <span class="w-1.5 h-1.5 rounded-full bg-red-500 flex-shrink-0"></span>
+                                <span class="truncate" x-text="modelSettingsValidation.message || modelSettingsSaveError"></span>
+                            </button>
+                        {% endcall %}
                         <!-- Dismissible reload status banner inside footer -->
-                        <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && modelSettingsStatusBanner.visible" x-cloak
-                             role="status" aria-live="polite"
-                             class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium max-w-full">
+                        {% call ui.status_banner('!(modelSettingsValidation.message || modelSettingsSaveError) && modelSettingsStatusBanner.visible', kind='status', cls='inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium max-w-full') %}
                             <span class="w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0"></span>
                             <span class="truncate" x-text="modelSettingsStatusBanner.message"></span>
                             <button type="button" @click="dismissModelSettingsStatusBanner()"
@@ -1775,7 +1768,7 @@
                                     class="text-amber-700 hover:text-amber-900 flex-shrink-0">
                                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                             </button>
-                        </div>
+                        {% endcall %}
                         <!-- Validated pill -->
                         <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible"
                              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-medium">
