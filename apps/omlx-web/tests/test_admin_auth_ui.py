@@ -55,9 +55,11 @@ class TestLoginPage:
         finally:
             _restore_getter(original)
 
-    def test_login_page_enables_keyless_setup_on_fresh_loopback(self):
+    def _assert_fresh_login_keyless_flag(
+        self, bind_host: str, expected_can_setup: bool
+    ):
         mock_settings = _mock_global_settings(api_key=None)
-        mock_settings.server.host = "127.0.0.1"
+        mock_settings.server.host = bind_host
         original = _patch_getter(mock_settings)
         try:
             mock_request = MagicMock()
@@ -75,37 +77,17 @@ class TestLoginPage:
                     "login.html",
                     {
                         "api_key_configured": False,
-                        "can_setup_keyless_local": True,
+                        "can_setup_keyless_local": expected_can_setup,
                     },
                 )
         finally:
             _restore_getter(original)
 
+    def test_login_page_enables_keyless_setup_on_fresh_loopback(self):
+        self._assert_fresh_login_keyless_flag("127.0.0.1", True)
+
     def test_login_page_disables_keyless_setup_on_network_bind(self):
-        mock_settings = _mock_global_settings(api_key=None)
-        mock_settings.server.host = "0.0.0.0"
-        original = _patch_getter(mock_settings)
-        try:
-            mock_request = MagicMock()
-            mock_request.client.host = "127.0.0.1"
-            mock_request.url.hostname = "127.0.0.1"
-            mock_request.headers = {}
-            with (
-                patch("omlx.admin.routes.verify_session", return_value=False),
-                patch.object(webui, "templates") as mock_templates,
-            ):
-                mock_templates.TemplateResponse.return_value = MagicMock()
-                asyncio.run(webui.login_page(request=mock_request))
-                mock_templates.TemplateResponse.assert_called_once_with(
-                    mock_request,
-                    "login.html",
-                    {
-                        "api_key_configured": False,
-                        "can_setup_keyless_local": False,
-                    },
-                )
-        finally:
-            _restore_getter(original)
+        self._assert_fresh_login_keyless_flag("0.0.0.0", False)
 
 
 class TestDashboardPage:
