@@ -122,7 +122,9 @@ jobs:
 
   test:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: >-
+      ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && matrix.python-version == '3.11' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -157,6 +159,11 @@ jobs:
         run: python -m pytest tests/property/test_catalog_coverage.py
 
       - name: Run unit tests
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && matrix.python-version == '3.11'
+            && 'deep' || 'ci' }}
         run: >-
           python -m pytest
           -m "not slow and not integration"
