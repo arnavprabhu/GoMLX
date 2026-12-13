@@ -1164,6 +1164,12 @@ def _extract_message_content(
         if role == "developer":
             role = "system"
 
+        # Dict messages are already in template shape (the Responses converter
+        # builds them), so their tool entries stay structured.
+        supports_tool_role = isinstance(msg, dict) or _chat_template_supports_tool_role(
+            tokenizer
+        )
+
         if role == "tool":
             tool_call_id = tool_call_id_raw or ""
             tool_content = (
@@ -1177,7 +1183,7 @@ def _extract_message_content(
                 tool_content = truncate_tool_result(
                     tool_content, max_tool_result_tokens, tokenizer
                 )
-            if _chat_template_supports_tool_role(tokenizer):
+            if supports_tool_role:
                 processed_messages.append(
                     {
                         "role": "tool",
@@ -1209,7 +1215,7 @@ def _extract_message_content(
             if partial:
                 msg_dict["partial"] = True
 
-            if _chat_template_supports_tool_role(tokenizer):
+            if supports_tool_role:
                 msg_dict["tool_calls"] = _normalize_tool_calls(tool_calls)
             else:
                 tool_calls_text = []
