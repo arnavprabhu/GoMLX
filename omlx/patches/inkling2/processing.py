@@ -14,6 +14,7 @@ import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image
@@ -212,10 +213,15 @@ def _replace_token_in_value(value: object, old: str, new: str) -> object:
 _VOCAB_CACHE_ATTR = "_omlx_inkling_vocab_cache"
 
 
+class _CachedVocab(NamedTuple):
+    vocab: dict[str, int]
+    unused_candidates: list[str]
+
+
 def _extract_vocab(tokenizer: object) -> tuple[dict[str, int], list[str]]:
     """Return the vocab and its sorted unused-token names, computed once per tokenizer."""
     cached = getattr(tokenizer, _VOCAB_CACHE_ATTR, None)
-    if cached is not None:
+    if isinstance(cached, _CachedVocab):
         return cached
     get_vocab = getattr(tokenizer, "get_vocab", None)
     vocab: dict[str, int] | None = None
@@ -237,12 +243,12 @@ def _extract_vocab(tokenizer: object) -> tuple[dict[str, int], list[str]]:
             }
     if vocab is None:
         vocab = {}
-    cached = (
+    entry = _CachedVocab(
         vocab,
         sorted(k for k in vocab if k.startswith(_UNUSED_TOKEN_PREFIX)),
     )
-    setattr(tokenizer, _VOCAB_CACHE_ATTR, cached)
-    return cached
+    setattr(tokenizer, _VOCAB_CACHE_ATTR, entry)
+    return entry
 
 
 class Inkling2LiteralImageTokenGuard:
