@@ -7,6 +7,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2424,3 +2425,92 @@ def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
     record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
     launcher.release_host(target, "studio-node", runner=run_there)
     assert not record.exists()
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [-1]}],
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [True]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [False]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.0]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.5]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": 4}],
+        {"not": "a list"},
+    ],
+)
+def test_prefill_wire_rejects_malformed_shapes(arrays):
+    client, server = socket.socketpair()
+    try:
+        header = json.dumps(
+            {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+        ).encode()
+        client.sendall(struct.pack("<I", len(header)) + header)
+        with pytest.raises(wire.ProtocolError, match="malformed frame header"):
+            wire.recv(server, max_bytes=0)
+        with pytest.raises(wire.ProtocolError, match="malformed frame header"):
+            wire.recv_arrays(server, arrays, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        [1 << 32, 1 << 32],
+        [],
+    ],
+)
+def test_prefill_wire_enforces_max_bytes_for_overflow_and_scalar_shapes(shape):
+    specs = [{"name": "a", "dtype": "u8", "np": "u1", "shape": shape}]
+    client, server = socket.socketpair()
+    try:
+        header = json.dumps(
+            {"meta": {"op": "control", "v": 1}, "arrays": specs}
+        ).encode()
+        client.sendall(struct.pack("<I", len(header)) + header)
+        with pytest.raises(wire.ProtocolError, match="frame payload too large"):
+            wire.recv(server, max_bytes=0)
+        with pytest.raises(wire.ProtocolError, match="frame payload too large"):
+            wire.recv_arrays(server, specs, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_prefill_wire_accepts_valid_empty_zero_scalar_and_positive_shapes():
+    client, server = socket.socketpair()
+    try:
+        wire.send(client, {"op": "empty"}, {})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "empty"} and arrays == {}
+
+        zero = np.empty((0,), dtype=np.uint8)
+        wire.send(client, {"op": "zero"}, {"z": (zero, "uint8")})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "zero"} and arrays["z"][0].shape == (0,)
+
+        scalar_header = json.dumps(
+            {
+                "meta": {"op": "scalar"},
+                "arrays": [{"name": "s", "dtype": "uint8", "np": "|u1", "shape": []}],
+            }
+        ).encode()
+        client.sendall(struct.pack("<I", len(scalar_header)) + scalar_header + b"\x07")
+        meta, arrays = wire.recv(server, max_bytes=1)
+        assert meta == {"op": "scalar"}
+        assert arrays["s"][0].shape == () and int(arrays["s"][0]) == 7
+
+        positive = np.arange(6, dtype=np.int32).reshape(2, 3)
+        wire.send(client, {"op": "pos"}, {"p": (positive, "int32")})
+        meta, arrays = wire.recv(server, max_bytes=positive.nbytes)
+        assert meta == {"op": "pos"}
+        np.testing.assert_array_equal(arrays["p"][0], positive)
+    finally:
+        client.close()
+        server.close()

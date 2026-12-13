@@ -7,7 +7,7 @@
 //   Module A/B:
 //     GET    /api/cluster/devices               — {paired, discovered, self}, polled at 1 Hz
 //     POST   /api/cluster/pair/approve          — {node_id, code}
-//     POST   /api/cluster/pair/deny             — {node_id}
+//     POST   /api/cluster/pair/deny             — {node_id, source_ip}
 //     POST   /api/cluster/pair/join             — {coordinator_addr} — joiner: mint + show the code
 //     GET    /api/cluster/pair/join             — local join snapshot, polled at 1 Hz (drives approval)
 //     POST   /api/cluster/pair/join/cancel      — abandon the join in progress
@@ -520,6 +520,11 @@ function clusterWizard() {
             for (const device of this.discoveredDevices()) devices.push(device);
             for (const device of this.pendingApprovals()) devices.push(device);
             return devices;
+        },
+
+        deviceRowKey(device) {
+            // Two pending joins can share a node_id; the source IP tells them apart.
+            return `${device?.node_id || ''}:${device?.source_ip || ''}`;
         },
 
         configuredDeployment() {
@@ -1441,7 +1446,10 @@ function clusterWizard() {
             try {
                 await this.apiFetch(CLUSTER_API.pairDeny, {
                     method: 'POST',
-                    body: JSON.stringify({ node_id: device.node_id }),
+                    body: JSON.stringify({
+                        node_id: device.node_id,
+                        source_ip: device.source_ip,
+                    }),
                 });
                 this.notify(
                     'info',
