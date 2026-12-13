@@ -434,14 +434,18 @@ final class WelcomeViewModel: ObservableObject {
     @discardableResult
     func openWebDashboard() -> Bool {
         guard let services else { return false }
-        guard let url = MenubarController.webAdminURL(
-            host: services.config.host,
-            port: services.config.port,
-            apiKey: services.config.apiKey
-        ) else {
+        let host = services.config.host
+        let port = services.config.port
+        let apiKey = services.config.apiKey
+        guard MenubarController.webAdminURL(host: host, port: port) != nil else {
             return false
         }
-        NSWorkspace.shared.open(url)
+        Task { @MainActor in
+            guard let url = await MenubarController.webAdminURL(
+                host: host, port: port, apiKey: apiKey
+            ) else { return }
+            NSWorkspace.shared.open(url)
+        }
         onOpenDashboard?()
         return true
     }
