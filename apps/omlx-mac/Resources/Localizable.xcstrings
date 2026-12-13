@@ -20285,6 +20285,30 @@
         }
       }
     },
+    "models.error.dismiss" : {
+      "comment" : "Button label to dismiss an inline model load or unload error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        }
+      }
+    },
+    "models.error.retry" : {
+      "comment" : "Button label to retry a failed model load or unload",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        }
+      }
+    },
     "models.library.copy_alias" : {
       "comment" : "Tooltip and context menu item that copies a model's alias",
       "extractionState" : "manual",
@@ -62776,6 +62800,54 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The server started, but applying the API key failed. You can verify or update it in Security settings."
+          }
+        }
+      }
+    },
+    "askai.error.copied" : {
+      "comment" : "Short confirmation label shown briefly after copying an error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        }
+      }
+    },
+    "askai.error.copy" : {
+      "comment" : "Button that copies the full error message of a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error"
+          }
+        }
+      }
+    },
+    "askai.error.hide_details" : {
+      "comment" : "Button that collapses an expanded error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide details"
+          }
+        }
+      }
+    },
+    "askai.error.show_details" : {
+      "comment" : "Button that expands a long error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show details"
           }
         }
       }
