@@ -2255,6 +2255,24 @@ Example directory structure:
         default="auto",
         help="Control model reasoning output (default: auto)",
     )
+    run_parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature",
+    )
+    run_parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum number of tokens to generate",
+    )
+    run_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Print token usage and generation speed statistics to stderr",
+    )
     _add_connection_args(run_parser)
 
     # Split launch's forwarding separator before argparse. parse_known_args()

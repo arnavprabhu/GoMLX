@@ -45,6 +45,51 @@ class CLIError(Exception):
         self.exit_code = exit_code
 
 
+def _format_usage_stats(usage: dict, elapsed: float) -> str:
+    lines: list[str] = []
+    total_time = usage.get("total_time")
+    if not isinstance(total_time, (int, float)):
+        total_time = elapsed
+    lines.append(f"total time:        {total_time:.2f}s")
+
+    load_dur = usage.get("model_load_duration")
+    if isinstance(load_dur, (int, float)) and load_dur > 0:
+        lines.append(f"load duration:     {load_dur:.2f}s")
+
+    prompt_tokens = usage.get("prompt_tokens")
+    if isinstance(prompt_tokens, int):
+        prompt_tps = usage.get("prompt_tokens_per_second")
+        if isinstance(prompt_tps, (int, float)):
+            lines.append(
+                f"prompt tokens:     {prompt_tokens} ({prompt_tps:.2f} tokens/s)"
+            )
+        else:
+            lines.append(f"prompt tokens:     {prompt_tokens}")
+
+    completion_tokens = usage.get("completion_tokens")
+    if isinstance(completion_tokens, int):
+        gen_tps = usage.get("generation_tokens_per_second")
+        if not isinstance(gen_tps, (int, float)):
+            gen_dur = usage.get("generation_duration")
+            if isinstance(gen_dur, (int, float)) and gen_dur > 0:
+                gen_tps = completion_tokens / gen_dur
+            elif elapsed > 0 and completion_tokens > 0:
+                gen_tps = completion_tokens / elapsed
+        details = usage.get("completion_tokens_details")
+        reasoning_tokens = (
+            details.get("reasoning_tokens") if isinstance(details, dict) else None
+        )
+        parts: list[str] = []
+        if isinstance(reasoning_tokens, int) and reasoning_tokens > 0:
+            parts.append(f"{reasoning_tokens} reasoning")
+        if isinstance(gen_tps, (int, float)):
+            parts.append(f"{gen_tps:.2f} tokens/s")
+        suffix = f" ({', '.join(parts)})" if parts else ""
+        lines.append(f"completion tokens: {completion_tokens}{suffix}")
+
+    return "\n".join(lines)
+
+
 def _format_bytes(size_bytes: int | float) -> str:
     size = float(size_bytes)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -266,6 +311,9 @@ class CLIModelClient:
         messages: list[dict[str, str]],
         *,
         thinking: str = "auto",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        verbose: bool = False,
     ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
         url = f"{self.base_url}/v1/chat/completions"
@@ -276,6 +324,14 @@ class CLIModelClient:
         }
         if thinking == "off":
             payload["enable_thinking"] = False
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if verbose:
+            payload["stream_options"] = {"include_usage": True}
+
+        start_time = time.monotonic()
         try:
             resp = requests.post(
                 url,
@@ -292,6 +348,7 @@ class CLIModelClient:
         dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
 
         chunks: list[str] = []
+        usage_data: dict | None = None
         reasoning_active = False
         reasoning_ended_newline = True
         thinking_status_shown = False
@@ -338,6 +395,9 @@ class CLIModelClient:
                         continue
                     if not isinstance(event, dict):
                         continue
+                    event_usage = event.get("usage")
+                    if isinstance(event_usage, dict):
+                        usage_data = event_usage
                     err = event.get("error")
                     if err:
                         _finish_partial_output()
@@ -388,6 +448,11 @@ class CLIModelClient:
         if full_text and not full_text.endswith("\n"):
             sys.stdout.write("\n")
             sys.stdout.flush()
+
+        if verbose and usage_data is not None:
+            elapsed = time.monotonic() - start_time
+            print(_format_usage_stats(usage_data, elapsed), file=sys.stderr)
+
         return full_text
 
 
@@ -561,15 +626,15 @@ def ps_command(args) -> int:
     return _run_with_error_handling(_ps_impl, args)
 
 
-def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
-    client = CLIModelClient.from_args(args)
-    client.check_health()
-
-    source = getattr(args, "source", "hf") or "hf"
+def _pull_model(
+    client: CLIModelClient,
+    repo_id: str,
+    *,
+    source: str = "hf",
+    token: str = "",
+    poll_interval: float = 0.5,
+) -> int:
     prefix = "ms" if source == "ms" else "hf"
-    token = getattr(args, "token", "") or ""
-    repo_id = args.repo_id
-
     if prefix == "ms":
         body = {"model_id": repo_id}
         if token:
@@ -642,8 +707,24 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
         print("\nDownload cancelled.", file=sys.stderr)
         return 130
 
-    print(f"Successfully pulled {repo_id}")
+    out_stream = sys.stdout
+    print(f"Successfully pulled {repo_id}", file=out_stream)
     return 0
+
+
+def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    return _pull_model(
+        client,
+        args.repo_id,
+        source=source,
+        token=token,
+        poll_interval=poll_interval,
+    )
 
 
 def pull_command(args, *, poll_interval: float = 0.5) -> int:
@@ -764,7 +845,18 @@ def rm_command(args) -> int:
     return _run_with_error_handling(_rm_impl, args)
 
 
+_REPL_HELP_TEXT = """Available commands:
+  /set verbose   Toggle token usage and speed stats
+  /clear         Reset conversation history
+  /help          Show this help message
+  /exit, /quit   Exit interactive chat"""
+
+
 def _run_impl(args) -> int:
+    max_tokens = getattr(args, "max_tokens", None)
+    if max_tokens is not None and max_tokens <= 0:
+        raise CLIError("--max-tokens must be a positive integer.")
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
@@ -772,6 +864,8 @@ def _run_impl(args) -> int:
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
+    temperature = getattr(args, "temperature", None)
+    verbose = bool(getattr(args, "verbose", False))
 
     stdin_text = ""
     if not sys.stdin.isatty():
@@ -786,7 +880,14 @@ def _run_impl(args) -> int:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_content})
-        client.stream_chat(model_id, messages, thinking=thinking)
+        client.stream_chat(
+            model_id,
+            messages,
+            thinking=thinking,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            verbose=verbose,
+        )
         return 0
 
     def _base_messages() -> list[dict[str, str]]:
@@ -795,7 +896,7 @@ def _run_impl(args) -> int:
         )
 
     messages = _base_messages()
-    print(f"Interactive chat with {model_id}. Type /exit to quit, /clear to reset history.")
+    print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
     while True:
         try:
@@ -812,10 +913,43 @@ def _run_impl(args) -> int:
             messages = _base_messages()
             print("Conversation cleared.")
             continue
+        if user_input == "/help":
+            print(_REPL_HELP_TEXT)
+            continue
+        if user_input == "/set" or user_input.startswith("/set "):
+            parts = user_input.split()
+            option = parts[1].lower() if len(parts) >= 2 else ""
+            if option == "verbose" and len(parts) in (2, 3):
+                if len(parts) == 2:
+                    verbose = not verbose
+                elif parts[2].lower() in ("on", "true", "1"):
+                    verbose = True
+                elif parts[2].lower() in ("off", "false", "0"):
+                    verbose = False
+                else:
+                    print(
+                        f"Unknown /set option: {user_input}. Type /help for available commands."
+                    )
+                    continue
+                print(
+                    "Verbose stats enabled." if verbose else "Verbose stats disabled."
+                )
+            else:
+                print(
+                    f"Unknown /set option: {user_input}. Type /help for available commands."
+                )
+            continue
 
         messages.append({"role": "user", "content": user_input})
         try:
-            assistant_reply = client.stream_chat(model_id, messages, thinking=thinking)
+            assistant_reply = client.stream_chat(
+                model_id,
+                messages,
+                thinking=thinking,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                verbose=verbose,
+            )
         except KeyboardInterrupt:
             print()
             messages.pop()
