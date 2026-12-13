@@ -741,6 +741,7 @@ class TestUnauthenticatedInference:
             ("GET", "/admin/api/global-settings"),
             ("POST", "/admin/api/models/nonexistent-marker/load"),
             ("POST", "/admin/api/models/nonexistent-marker/import-mtplx"),
+            ("POST", "/admin/api/models/unload-all"),
         ],
     )
     def test_admin_api_rejects_other_bearer_keys(
@@ -780,6 +781,13 @@ class TestUnauthenticatedInference:
 
         assert sub_resp.status_code == 401
         assert main_resp.status_code == 404
+
+    def test_bulk_unload_requires_admin_auth(self, configured_server):
+        server, _ = configured_server
+        response = TestClient(server.app, follow_redirects=False).post(
+            "/admin/api/models/unload-all"
+        )
+        assert response.status_code == 401
 
     def test_tool_routes_execute_without_key(self, configured_server, monkeypatch):
         from types import SimpleNamespace
