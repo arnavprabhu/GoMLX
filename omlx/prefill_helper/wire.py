@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import socket
 import struct
@@ -116,6 +117,26 @@ def send(
             sock.sendall(memoryview(data).cast("B"))
 
 
+def _parse_specs(
+    specs: Any,
+) -> list[tuple[Any, Any, np.dtype[Any], tuple[int, ...]]]:
+    if not isinstance(specs, list):
+        raise ProtocolError("malformed frame header")
+    shapes: list[tuple[Any, Any, np.dtype[Any], tuple[int, ...]]] = []
+    try:
+        for s in specs:
+            raw_shape = s["shape"]
+            if not isinstance(raw_shape, list) or any(
+                isinstance(d, bool) or not isinstance(d, int) or d < 0
+                for d in raw_shape
+            ):
+                raise ProtocolError("malformed frame header")
+            shapes.append((s["name"], s["dtype"], np.dtype(s["np"]), tuple(raw_shape)))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ProtocolError("malformed frame header") from error
+    return shapes
+
+
 def recv_header(
     sock: socket.socket, *, max_header: int = _MAX_HEADER
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -130,12 +151,11 @@ def recv_header(
     try:
         parsed = json.loads(header)
         meta, specs = parsed["meta"], parsed["arrays"]
-        for s in specs:
-            s["name"], s["dtype"], np.dtype(s["np"]), tuple(s["shape"])
     except (KeyError, TypeError, ValueError) as error:
         raise ProtocolError("malformed frame header") from error
     if not isinstance(meta, dict):
         raise ProtocolError("malformed frame header")
+    _parse_specs(specs)
     return meta, specs
 
 
@@ -145,16 +165,9 @@ def recv_arrays(
     *,
     max_bytes: int | None = None,
 ) -> dict[str, tuple[np.ndarray, str]]:
-    try:
-        shapes = [
-            (s["name"], s["dtype"], np.dtype(s["np"]), tuple(s["shape"])) for s in specs
-        ]
-    except (KeyError, TypeError, ValueError) as error:
-        raise ProtocolError("malformed frame header") from error
+    shapes = _parse_specs(specs)
     if max_bytes is not None:
-        total = sum(
-            dtype.itemsize * int(np.prod(shape)) for _, _, dtype, shape in shapes
-        )
+        total = sum(dtype.itemsize * math.prod(shape) for _, _, dtype, shape in shapes)
         if total > max_bytes:
             raise ProtocolError("frame payload too large")
     arrays = {}
