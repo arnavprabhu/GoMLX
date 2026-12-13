@@ -62695,6 +62695,126 @@
           }
         }
       }
+    },
+    "quant.estimate.failed" : {
+      "comment" : "Warning shown when fetching a quantization estimate fails. Placeholder is the error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimate failed: %@"
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_alert" : {
+      "comment" : "Hard blocking alert when free disk space is insufficient for quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not enough free disk space on output volume: need %1$@ (includes 5%% safety buffer), only %2$@ free."
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_low" : {
+      "comment" : "Inline hardware fit pill when free disk space is insufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Low Disk · %1$@ free / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_ok" : {
+      "comment" : "Inline hardware fit pill when free disk space is sufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disk OK · %1$@ free / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.memory_mode.full" : {
+      "comment" : "Memory mode label when full-model RAM is required",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full-model"
+          }
+        }
+      }
+    },
+    "quant.preflight.memory_mode.streaming" : {
+      "comment" : "Memory mode label when streaming RAM is used",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streaming"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_alert" : {
+      "comment" : "Soft warning when estimated quantization memory exceeds available RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimated %1$@ memory (%2$@) exceeds available RAM (%3$@). Quantization may swap heavily or fail."
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_low" : {
+      "comment" : "Inline hardware fit pill when available RAM is tight",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Low RAM · %1$@ available / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_ok" : {
+      "comment" : "Inline hardware fit pill when available RAM is sufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM OK · %1$@ available / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_override" : {
+      "comment" : "Checkbox label allowing quantization to start despite tight RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I understand and want to start anyway"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
