@@ -1888,7 +1888,7 @@ def test_foldable_rmsnorm_scaling_ignores_non_consuming_attention_params():
             self.linear_attn = nn.Module()
             self.linear_attn.in_proj_qkv = nn.Linear(k_dim, 128, bias=False)
             self.linear_attn.in_proj_z = nn.Linear(k_dim, 128, bias=False)
-            self.linear_attn.conv1d = nn.Conv1d(128, 128, kernel_size=4, padding=1)
+            self.linear_attn.conv1d = nn.Conv1d(128, 128, kernel_size=3, padding=1)
             self.linear_attn.norm = nn.RMSNorm(128)
             self.linear_attn.A_log = mx.zeros((128,))
             self.linear_attn.dt_bias = mx.zeros((128,))
@@ -1927,7 +1927,9 @@ def test_foldable_rmsnorm_scaling_ignores_non_consuming_attention_params():
     assert folded == 1
     assert not bool(mx.array_equal(blk.input_layernorm.weight, norm_before).item())
     rel_err = float(
-        mx.sqrt(mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2))
+        mx.sqrt(
+            mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2)
+        )
         / mx.maximum(mx.sqrt(mx.mean(y_before.astype(mx.float32) ** 2)), mx.array(1e-6))
     )
     assert rel_err < 0.015
