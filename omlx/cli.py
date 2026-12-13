@@ -2231,12 +2231,6 @@ Example directory structure:
         default=False,
         help="Print token usage and generation speed statistics to stderr",
     )
-    run_parser.add_argument(
-        "--no-pull",
-        action="store_true",
-        default=False,
-        help="Do not automatically pull missing org/repo models",
-    )
     _add_connection_args(run_parser)
 
     # Split launch's forwarding separator before argparse. parse_known_args()

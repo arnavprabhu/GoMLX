@@ -2784,7 +2784,6 @@ class TestCLIModelCommands:
         assert captured["args"].temperature is None
         assert captured["args"].max_tokens is None
         assert captured["args"].verbose is False
-        assert captured["args"].no_pull is False
 
         with (
             patch.object(
@@ -2800,7 +2799,6 @@ class TestCLIModelCommands:
                     "--max-tokens",
                     "128",
                     "--verbose",
-                    "--no-pull",
                 ],
             ),
             patch("omlx.cli_models.run_command", _capture),
@@ -2811,7 +2809,6 @@ class TestCLIModelCommands:
         assert captured["args"].temperature == pytest.approx(0.2)
         assert captured["args"].max_tokens == 128
         assert captured["args"].verbose is True
-        assert captured["args"].no_pull is True
 
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
@@ -2921,8 +2918,6 @@ class TestCLIModelCommandsEndToEnd:
             "chat_chunks": ["Hello", " world!"],
             "chat_events": None,
             "chat_usage": None,
-            "chat_404_models": set(),
-            "auto_add_model_on_pull": None,
             "models": [
                 {
                     "id": "Qwen3-8B-4bit",
@@ -3018,13 +3013,6 @@ class TestCLIModelCommandsEndToEnd:
                     idx = min(state["pull_polls"], len(seq) - 1)
                     state["pull_polls"] += 1
                     task = seq[idx]
-                    if (
-                        task.get("status") == "completed"
-                        and state["auto_add_model_on_pull"]
-                    ):
-                        added = state["auto_add_model_on_pull"]
-                        if all(m.get("id") != added.get("id") for m in state["models"]):
-                            state["models"].append(added)
                     self._send_json(200, {"tasks": [task]})
                     return
                 self._send_json(404, {"detail": "Not found"})
@@ -3060,11 +3048,6 @@ class TestCLIModelCommandsEndToEnd:
                     self._send_json(200, {"status": "ok", "message": "Unloaded model"})
                     return
                 if self.path == "/v1/chat/completions":
-                    if body.get("model") in state["chat_404_models"]:
-                        self._send_json(
-                            404, {"detail": f"Model '{body.get('model')}' not found"}
-                        )
-                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
@@ -3623,7 +3606,6 @@ class TestCLIModelCommandsEndToEnd:
             temperature=0.2,
             max_tokens=128,
             verbose=True,
-            no_pull=False,
         )
         with (
             patch.object(sys.stdin, "isatty", return_value=True),
@@ -3676,7 +3658,6 @@ class TestCLIModelCommandsEndToEnd:
             temperature=None,
             max_tokens=None,
             verbose=False,
-            no_pull=False,
         )
         inputs = iter(
             [
@@ -3724,108 +3705,6 @@ class TestCLIModelCommandsEndToEnd:
             "secret chain of thought" not in msg["content"]
             for msg in chat_posts[2]["messages"]
         )
-
-    def test_run_auto_pull_org_repo_and_no_pull_404(self, mock_server, capsys):
-        from omlx.cli_models import run_command
-
-        port, state = mock_server
-        repo_id = "mlx-community/New-Model-4bit"
-        state["pull_status_sequence"] = [
-            {
-                "task_id": "t-auto",
-                "repo_id": repo_id,
-                "status": "downloading",
-                "progress": 50.0,
-                "total_size": 1000,
-                "downloaded_size": 500,
-            },
-            {
-                "task_id": "t-auto",
-                "repo_id": repo_id,
-                "status": "completed",
-                "progress": 100.0,
-                "total_size": 1000,
-                "downloaded_size": 1000,
-            },
-        ]
-        state["auto_add_model_on_pull"] = {
-            "id": "New-Model-4bit",
-            "source_repo_id": repo_id,
-            "model_format": "mlx",
-            "loaded": False,
-        }
-
-        # 1. Missing org/repo triggers auto-pull, resolves local ID, and keeps piped stdout clean
-        args = SimpleNamespace(
-            host="127.0.0.1",
-            port=port,
-            api_key="test-secret-key",
-            model_id=repo_id,
-            prompt="Hello!",
-            system=None,
-            no_pull=False,
-        )
-        with (
-            patch.object(sys.stdin, "isatty", return_value=True),
-            patch.object(sys.stdout, "isatty", return_value=False),
-            patch.object(sys.stderr, "isatty", return_value=False),
-        ):
-            assert run_command(args, poll_interval=0.0) == 0
-
-        captured = capsys.readouterr()
-        assert captured.out == "Hello world!\n"
-        assert f"Successfully pulled {repo_id}" in captured.err
-        assert ("POST", "/admin/api/hf/download", {"repo_id": repo_id}) in state[
-            "requests"
-        ]
-        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
-        assert chat_posts[-1]["model"] == "New-Model-4bit"
-
-        # 2. Running the same org/repo again does not trigger another download
-        state["requests"].clear()
-        with (
-            patch.object(sys.stdin, "isatty", return_value=True),
-            patch.object(sys.stdout, "isatty", return_value=False),
-        ):
-            assert run_command(args, poll_interval=0.0) == 0
-        assert not any(r[1] == "/admin/api/hf/download" for r in state["requests"])
-        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
-        assert chat_posts[-1]["model"] == "New-Model-4bit"
-
-        # 3. --no-pull fails fast with HTTP 404 without downloading
-        state["requests"].clear()
-        missing_repo = "mlx-community/Missing-Model"
-        state["chat_404_models"].add(missing_repo)
-        no_pull_args = SimpleNamespace(
-            host="127.0.0.1",
-            port=port,
-            api_key="test-secret-key",
-            model_id=missing_repo,
-            prompt="Hello!",
-            system=None,
-            no_pull=True,
-        )
-        with patch.object(sys.stdin, "isatty", return_value=True):
-            assert run_command(no_pull_args, poll_interval=0.0) == 1
-        assert "404" in capsys.readouterr().err
-        assert not any(r[1] == "/admin/api/hf/download" for r in state["requests"])
-
-        # 4. Bare local name never triggers auto-pull and fails fast with 404
-        state["requests"].clear()
-        state["chat_404_models"].add("Missing-Local-Model")
-        bare_args = SimpleNamespace(
-            host="127.0.0.1",
-            port=port,
-            api_key="test-secret-key",
-            model_id="Missing-Local-Model",
-            prompt="Hello!",
-            system=None,
-            no_pull=False,
-        )
-        with patch.object(sys.stdin, "isatty", return_value=True):
-            assert run_command(bare_args, poll_interval=0.0) == 1
-        assert "404" in capsys.readouterr().err
-        assert not any(r[1] == "/admin/api/hf/download" for r in state["requests"])
 
 
 class TestCLIQuantizeAndHelpOverhaul:

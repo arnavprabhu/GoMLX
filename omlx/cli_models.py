@@ -10,7 +10,6 @@ from typing import TypeGuard
 from urllib.parse import quote
 
 import requests
-from rich.console import Console
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -43,41 +42,6 @@ class CLIError(Exception):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
-
-
-def _is_repo_id(model_id: str) -> bool:
-    parts = model_id.split("/")
-    return len(parts) == 2 and all(
-        part and part not in (".", "..") and not any(ch.isspace() for ch in part)
-        for part in parts
-    )
-
-
-def _find_local_model_id(models: list[dict], requested: str) -> str | None:
-    for m in models:
-        if m.get("id") == requested:
-            return str(m["id"])
-    for m in models:
-        if m.get("model_alias") == requested and m.get("id"):
-            return str(m["id"])
-    for m in models:
-        if m.get("source_repo_id") == requested and m.get("id"):
-            return str(m["id"])
-    if _is_repo_id(requested):
-        suffix = f"/{requested}"
-        for m in models:
-            path = m.get("model_path")
-            if (
-                isinstance(path, str)
-                and path.rstrip("/").endswith(suffix)
-                and m.get("id")
-            ):
-                return str(m["id"])
-        repo_name = requested.split("/", 1)[1]
-        for m in models:
-            if m.get("id") == repo_name:
-                return str(m["id"])
-    return None
 
 
 def _format_usage_stats(usage: dict, elapsed: float) -> str:
@@ -612,7 +576,6 @@ def _pull_model(
     source: str = "hf",
     token: str = "",
     poll_interval: float = 0.5,
-    to_stderr: bool = False,
 ) -> int:
     prefix = "ms" if source == "ms" else "hf"
     if prefix == "ms":
@@ -639,7 +602,6 @@ def _pull_model(
         DownloadColumn(),
         TransferSpeedColumn(),
         TimeRemainingColumn(),
-        console=Console(stderr=True) if to_stderr else None,
     )
 
     try:
@@ -688,7 +650,7 @@ def _pull_model(
         print("\nDownload cancelled.", file=sys.stderr)
         return 130
 
-    out_stream = sys.stderr if to_stderr else sys.stdout
+    out_stream = sys.stdout
     print(f"Successfully pulled {repo_id}", file=out_stream)
     return 0
 
@@ -705,7 +667,6 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
         source=source,
         token=token,
         poll_interval=poll_interval,
-        to_stderr=False,
     )
 
 
@@ -783,42 +744,7 @@ _REPL_HELP_TEXT = """Available commands:
   /exit, /quit   Exit interactive chat"""
 
 
-def _resolve_or_pull_model(
-    client: CLIModelClient,
-    model_id: str,
-    *,
-    no_pull: bool,
-    poll_interval: float,
-) -> tuple[int, str]:
-    if no_pull or not _is_repo_id(model_id):
-        return 0, model_id
-
-    _, data = client.request_json("GET", "/admin/api/models")
-    models = data.get("models", [])
-    if isinstance(models, list):
-        local_id = _find_local_model_id(models, model_id)
-        if local_id is not None:
-            return 0, local_id
-
-    rc = _pull_model(
-        client,
-        model_id,
-        poll_interval=poll_interval,
-        to_stderr=True,
-    )
-    if rc != 0:
-        return rc, model_id
-
-    _, refreshed = client.request_json("GET", "/admin/api/models")
-    refreshed_models = refreshed.get("models", [])
-    if isinstance(refreshed_models, list):
-        resolved = _find_local_model_id(refreshed_models, model_id)
-        if resolved is not None:
-            return 0, resolved
-    return 0, model_id
-
-
-def _run_impl(args, *, poll_interval: float = 0.5) -> int:
+def _run_impl(args) -> int:
     max_tokens = getattr(args, "max_tokens", None)
     if max_tokens is not None and max_tokens <= 0:
         raise CLIError("--max-tokens must be a positive integer.")
@@ -832,16 +758,6 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     thinking = getattr(args, "thinking", "auto") or "auto"
     temperature = getattr(args, "temperature", None)
     verbose = bool(getattr(args, "verbose", False))
-    no_pull = bool(getattr(args, "no_pull", False))
-
-    rc, model_id = _resolve_or_pull_model(
-        client,
-        model_id,
-        no_pull=no_pull,
-        poll_interval=poll_interval,
-    )
-    if rc != 0:
-        return rc
 
     stdin_text = ""
     if not sys.stdin.isatty():
@@ -938,8 +854,6 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         messages.append({"role": "assistant", "content": assistant_reply})
 
 
-def run_command(args, *, poll_interval: float = 0.5) -> int:
+def run_command(args) -> int:
     """Run one-shot or interactive streaming chat against a model."""
-    return _run_with_error_handling(
-        lambda a: _run_impl(a, poll_interval=poll_interval), args
-    )
+    return _run_with_error_handling(_run_impl, args)
