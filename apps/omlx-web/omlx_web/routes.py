@@ -212,6 +212,7 @@ async def login_page(request: Request):
     Returns:
         HTML login/setup page.
     """
+    assert _host is not None
     if _host.is_admin(request):
         return RedirectResponse(url="/admin/dashboard", status_code=302)
 
