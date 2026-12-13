@@ -285,7 +285,8 @@ MARKDOWN_AND_SHORTCUT_METHODS = [
 
 
 def test_format_chat_as_markdown_strips_thinking_and_formats_roles():
-    result = _run("""
+    result = _run(
+        """
 const chat = {
     id: 'chat_1',
     title: 'MLX Quantization Notes',
@@ -304,7 +305,9 @@ console.log(JSON.stringify({
     formatted: app.formatChatAsMarkdown(chat),
     untitled: app.formatChatAsMarkdown(untitled),
 }));
-""", MARKDOWN_AND_SHORTCUT_METHODS)
+""",
+        MARKDOWN_AND_SHORTCUT_METHODS,
+    )
     assert result["formatted"] == (
         "# MLX Quantization Notes\n\n"
         "## User\n\n"
@@ -316,14 +319,17 @@ console.log(JSON.stringify({
 
 
 def test_sanitize_markdown_filename_strips_unsafe_characters():
-    result = _run("""
+    result = _run(
+        """
 console.log(JSON.stringify({
     normal: app.sanitizeMarkdownFilename('MLX Quantization Notes'),
     unsafe: app.sanitizeMarkdownFilename('../Fix: foo/bar? *baz* <script>|"test"'),
     empty: app.sanitizeMarkdownFilename('??? / :::'),
     unicode: app.sanitizeMarkdownFilename('量化 笔记: v2'),
 }));
-""", MARKDOWN_AND_SHORTCUT_METHODS)
+""",
+        MARKDOWN_AND_SHORTCUT_METHODS,
+    )
     assert result == {
         "normal": "mlx-quantization-notes.md",
         "unsafe": "fix-foobar-baz-scripttest.md",
@@ -333,7 +339,8 @@ console.log(JSON.stringify({
 
 
 def test_export_chat_as_markdown_downloads_file_and_handles_empty_chat():
-    result = _run("""
+    result = _run(
+        """
 app.exportChatAsMarkdown({id: 'empty', title: 'Empty', messages: []});
 app.exportChatAsMarkdown(null);
 app.exportChatAsMarkdown({
@@ -353,7 +360,9 @@ console.log(JSON.stringify({
     mimeType: downloadedType,
     text: downloadedText,
 }));
-""", MARKDOWN_AND_SHORTCUT_METHODS)
+""",
+        MARKDOWN_AND_SHORTCUT_METHODS,
+    )
     assert result["toasts"] == [
         {"level": "info", "message": "No messages to export."},
         {"level": "info", "message": "No messages to export."},
@@ -367,7 +376,8 @@ console.log(JSON.stringify({
 
 
 def test_handle_global_keydown_dispatches_modifier_shortcuts_and_guards_ime():
-    result = _run("""
+    result = _run(
+        """
 const makeEvent = (overrides) => {
     const ev = {
         key: '',
@@ -439,7 +449,9 @@ console.log(JSON.stringify({
     helpOpened,
     helpClosed,
 }));
-""", MARKDOWN_AND_SHORTCUT_METHODS)
+""",
+        MARKDOWN_AND_SHORTCUT_METHODS,
+    )
     assert result == {
         "composingPrevented": False,
         "afterCmdK": {
