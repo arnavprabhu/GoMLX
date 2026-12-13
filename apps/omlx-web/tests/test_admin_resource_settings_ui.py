@@ -89,18 +89,20 @@ const context = {
 const state = vm.runInNewContext(source + '\n dashboard;', context)();
 state.globalSettings.server.distributed_inference_active = false;
 
+(async () => {
 setUrl('/admin/dashboard#settings-cache');
 state.applyTabStateFromUrl();
 assert.equal(state.mainTab, 'settings');
 assert.equal(state.activeTab, 'global');
 assert.equal(state.settingsActiveSection, 'settings-cache');
 
-state.setMainTab('status');
+await state.setMainTab('status');
 assert.equal(location.hash, '');
 
 setUrl('/admin/dashboard?tab=status#settings-cache');
 state.applyTabStateFromUrl();
 assert.equal(state.mainTab, 'status');
+})();
 """
     result = subprocess.run(
         [node, "-e", script], cwd=ROOT, capture_output=True, text=True

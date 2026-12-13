@@ -11,8 +11,14 @@ their chain-of-thought reasoning in <think>...</think> tags.
 
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+from ..model_settings import (
+    ModelSettings,
+    forced_ct_keys,
+    merge_chat_template_request_kwargs,
+)
 from ..utils.tokenizer import is_qwen3_model
 
 # Tags used for thinking blocks
@@ -814,3 +820,160 @@ class ThinkingBudgetProcessor:
             # Entering or re-entering thinking restarts the count at zero.
             return positions < self._budget
         return self._thinking_tokens + positions < self._budget
+
+
+_THINKING_OFF_EFFORTS = frozenset({"none", "off"})
+
+
+def is_thinking_off_effort(value: object) -> bool:
+    """Return whether a reasoning effort value explicitly disables thinking."""
+    return isinstance(value, str) and value.strip().lower() in _THINKING_OFF_EFFORTS
+
+
+def merge_reasoning_effort_chat_template_kwargs(
+    chat_template_kwargs: dict[str, object] | None,
+    reasoning_effort: object | None,
+) -> dict[str, object] | None:
+    """Forward an API reasoning effort without overriding explicit template kwargs.
+
+    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
+    the template's off switch (``enable_thinking=False``). The effort is still
+    forwarded for templates that read it directly and ignore ``enable_thinking``.
+    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
+    kwargs still wins.
+    """
+    merged = dict(chat_template_kwargs or {})
+    if reasoning_effort is not None:
+        if (
+            is_thinking_off_effort(reasoning_effort)
+            and "reasoning_effort" not in merged
+        ):
+            merged.setdefault("enable_thinking", False)
+        merged.setdefault("reasoning_effort", reasoning_effort)
+    return merged or None
+
+
+@dataclass(frozen=True)
+class ThinkingResolution:
+    """Resolved chat-template kwargs and thinking budget for a request."""
+
+    chat_template_kwargs: dict[str, object]
+    thinking_budget: int | None
+
+
+def _extract_request_effort(request: object, effort: object | None) -> object | None:
+    if effort is not None:
+        return effort
+    req_effort: object = getattr(request, "reasoning_effort", None)
+    if req_effort is not None:
+        return req_effort
+    reasoning: object = getattr(request, "reasoning", None)
+    if isinstance(reasoning, dict):
+        resp_effort: object = reasoning.get("effort")
+        if resp_effort is not None:
+            return resp_effort
+    output_config: object = getattr(request, "output_config", None)
+    out_effort: object = getattr(output_config, "effort", None)
+    return out_effort
+
+
+def resolve_thinking_intent_and_budget(
+    request: object,
+    settings: ModelSettings | None,
+    *,
+    effort: object | None = None,
+) -> ThinkingResolution:
+    """Resolve effective chat-template kwargs and thinking budget for any protocol.
+
+    Precedence, highest to lowest:
+      1. Operator locks in ``forced_ct_keys(settings)``
+      2. Explicit request thinking opt-out / opt-in flags and budgets
+      3. Non-forced ``ModelSettings`` defaults
+    """
+    forced_keys = forced_ct_keys(settings)
+    raw_ct_kwargs = getattr(request, "chat_template_kwargs", None)
+    req_ct_kwargs: dict[str, object] = dict(raw_ct_kwargs) if raw_ct_kwargs else {}
+    explicit_req_enable = "enable_thinking" in req_ct_kwargs
+
+    req_enable_thinking = getattr(request, "enable_thinking", None)
+    if req_enable_thinking is not None and not explicit_req_enable:
+        req_ct_kwargs["enable_thinking"] = req_enable_thinking
+        explicit_req_enable = True
+
+    thinking = getattr(request, "thinking", None)
+    thinking_type = getattr(thinking, "type", None)
+
+    effective_effort = _extract_request_effort(request, effort)
+    if thinking_type == "disabled":
+        effective_effort = None
+
+    req_ct_kwargs = (
+        merge_reasoning_effort_chat_template_kwargs(req_ct_kwargs, effective_effort)
+        or {}
+    )
+
+    merged_ct_kwargs = merge_chat_template_request_kwargs(
+        settings, req_ct_kwargs or None
+    )
+
+    if thinking is not None and "enable_thinking" not in forced_keys:
+        if thinking_type in ("enabled", "adaptive"):
+            merged_ct_kwargs["enable_thinking"] = True
+            explicit_req_enable = True
+        elif thinking_type == "disabled":
+            merged_ct_kwargs["enable_thinking"] = False
+
+    thinking_disabled = merged_ct_kwargs.get(
+        "enable_thinking"
+    ) is False or is_thinking_off_effort(merged_ct_kwargs.get("reasoning_effort"))
+
+    if thinking_type == "disabled":
+        thinking_budget = None
+    else:
+        req_budget = getattr(request, "thinking_budget", None)
+        if req_budget is None and thinking is not None:
+            req_budget = getattr(thinking, "budget_tokens", None)
+        if req_budget is not None:
+            thinking_budget = req_budget
+        elif thinking_disabled:
+            thinking_budget = None
+        elif (
+            settings is not None
+            and settings.thinking_budget_enabled
+            and settings.thinking_budget_tokens
+        ):
+            thinking_budget = settings.thinking_budget_tokens
+        else:
+            thinking_budget = None
+
+    if thinking_budget is not None and "enable_thinking" not in forced_keys:
+        if thinking_budget == 0 and not explicit_req_enable:
+            merged_ct_kwargs["enable_thinking"] = False
+            thinking_disabled = True
+        elif thinking_budget > 0 and "enable_thinking" not in merged_ct_kwargs:
+            merged_ct_kwargs["enable_thinking"] = True
+
+    if (
+        thinking_disabled
+        and "reasoning_effort" not in forced_keys
+        and "reasoning_effort" in merged_ct_kwargs
+        and not is_thinking_off_effort(merged_ct_kwargs["reasoning_effort"])
+    ):
+        merged_ct_kwargs.pop("reasoning_effort", None)
+
+    return ThinkingResolution(
+        chat_template_kwargs=merged_ct_kwargs,
+        thinking_budget=thinking_budget,
+    )
+
+
+def resolve_thinking_budget(
+    request: object,
+    settings: ModelSettings | None,
+    *,
+    effort: object | None = None,
+) -> int | None:
+    """Resolve the effective thinking budget for a request."""
+    return resolve_thinking_intent_and_budget(
+        request, settings, effort=effort
+    ).thinking_budget

@@ -25,8 +25,8 @@ from .model_profiles import (
     normalize_turboquant_kv_bits,
     rename_legacy_fields,
     slugify_profile_api_name,
-    validate_profile_name,
     utcnow,
+    validate_profile_name,
 )
 
 logger = logging.getLogger(__name__)
