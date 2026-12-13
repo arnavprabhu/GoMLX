@@ -747,9 +747,7 @@ def test_agent_controlled_peer_pairs_without_ssh_enrollment(tmp_path):
     # A verified poll keeps delivering cluster_key_package until the TTL.
     assert "cluster_key_package" in first_poll
     second_poll = coordinator.join_status("helper-node", status_token=agent_token)
-    assert (
-        second_poll["state"] == "approved" and "cluster_key_package" in second_poll
-    )
+    assert second_poll["state"] == "approved" and "cluster_key_package" in second_poll
 
     coordinator._clock.now += pairing.AGENT_KEY_PACKAGE_SECONDS + 1
     late = coordinator.join_status("helper-node", status_token=agent_token)
@@ -1661,4 +1659,3 @@ def test_single_ip_cannot_exceed_per_ip_cap_or_exhaust_global_queue(
     legit_payload = legit.build_join_request(legit.start_join()["code"])
     resp_legit = legit_client.post("/api/cluster/pair/request", json=legit_payload)
     assert resp_legit.status_code == 202
-

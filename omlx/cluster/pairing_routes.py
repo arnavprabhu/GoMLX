@@ -354,5 +354,3 @@ async def cluster_pair_deny(body: PairDenyBody):
         "source_ip": body.source_ip,
         "state": "denied",
     }
-
-

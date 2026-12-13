@@ -1024,9 +1024,7 @@ class PairingManager:
             del self._pending[key]
             self._record_audit("join_request_expired", node_id=key[0])
         for node_id in list(self._denied):
-            live = [
-                entry for entry in self._denied[node_id] if entry[0] + 3600 > now
-            ]
+            live = [entry for entry in self._denied[node_id] if entry[0] + 3600 > now]
             if live:
                 self._denied[node_id] = live
             else:
