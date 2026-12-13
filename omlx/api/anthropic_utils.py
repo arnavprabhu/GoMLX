@@ -531,12 +531,9 @@ def convert_anthropic_to_internal_harmony(
             }
             if tool_calls:
                 msg_dict["tool_calls"] = tool_calls
+                msg_dict[_PRESERVE_ROLE_BOUNDARY] = True
             processed_messages.append(msg_dict)
         elif role == "user":
-            if text_parts:
-                processed_messages.append(
-                    {"role": "user", "content": "\n".join(text_parts)}
-                )
             for tr in tool_results:
                 processed_messages.append(
                     {
@@ -544,6 +541,10 @@ def convert_anthropic_to_internal_harmony(
                         "tool_call_id": tr["tool_use_id"],
                         "content": tr["content"],
                     }
+                )
+            if text_parts:
+                processed_messages.append(
+                    {"role": "user", "content": "\n".join(text_parts)}
                 )
         else:
             processed_messages.append(
