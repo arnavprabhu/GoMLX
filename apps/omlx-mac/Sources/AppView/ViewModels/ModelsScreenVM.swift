@@ -111,8 +111,8 @@ final class ModelsScreenVM {
     }
 
     func retryAction(for id: String, client: OMLXClient) {
-        let failedAction = actionErrors.removeValue(forKey: id)?.action ?? .load
-        switch failedAction {
+        guard let failed = actionErrors.removeValue(forKey: id) else { return }
+        switch failed.action {
         case .load:
             load(id: id, client: client)
         case .unload:
