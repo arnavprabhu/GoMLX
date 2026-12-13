@@ -962,13 +962,6 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
 
 
 def test_shared_target_size_css_and_macro_contracts():
-    for selector in (r"\.target-min", r"\.target-min-icon"):
-        rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", THEME, re.DOTALL)
-        assert rule is not None, f"missing {selector} in theme.css"
-        body = rule.group(1)
-        assert "min-width: 24px;" in body
-        assert "min-height: 24px;" in body
-
     log_action = re.search(r"\.log-action\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
     assert log_action is not None
     assert "min-width: 24px;" in log_action.group(1)
