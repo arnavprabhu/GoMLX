@@ -960,13 +960,11 @@ class TestSpaceKeepaliveReliabilityMetrics:
         async def _receive():
             return {"type": "http.disconnect" if disconnected else "http.request"}
 
-        req = Request(scope, receive=_receive)
+        class _DisconnectRequest(Request):
+            async def is_disconnected(self) -> bool:
+                return disconnected
 
-        async def _is_disconnected():
-            return disconnected
-
-        req.is_disconnected = _is_disconnected
-        return req
+        return _DisconnectRequest(scope, receive=_receive)
 
     @staticmethod
     def _enable_space_mode(monkeypatch):
