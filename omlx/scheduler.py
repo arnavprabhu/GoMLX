@@ -388,6 +388,7 @@ class _StopOutputState:
     visible_start: int = 0  # Parser visible text.
     answer_token_start: int = 0  # Output token ids.
     answer_token_prefix_chars: int = 0  # Chars before answer inside closing token.
+    pending_floor: int = 0  # Leading reasoning/close chars held in pending.
 
 
 def _safe_sync_stream(stream=None):
@@ -9166,6 +9167,7 @@ class Scheduler:
             # string, so no prefix is held back and a held one is released.
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             ready.append(output)
             return ready
         if stop_prefix_chars is not None:
@@ -9179,6 +9181,7 @@ class Scheduler:
             if prefix and pending:
                 output.generated_at = pending[0][1].generated_at
             pending.clear()
+            state.pending_floor = 0
             return [output]
 
         pending.append((int(response.token), output))
@@ -9246,11 +9249,13 @@ class Scheduler:
             pending.append((int(response.token), terminal_output))
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             return ready
 
         if output.finished:
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             return ready
 
         keep = 0
@@ -9279,6 +9284,9 @@ class Scheduler:
         ready = []
         while len(pending) > keep:
             _, pending_output = pending.popleft()
+            state.pending_floor = max(
+                0, state.pending_floor - len(pending_output.new_text)
+            )
             ready.append(pending_output)
         return ready
 
@@ -15228,7 +15236,7 @@ class Scheduler:
             # Stop strings skip the leading think block, including the token
             # that closes it (#3943).
             in_reasoning = False
-            if think is not None:
+            if stop_state is not None and think is not None:
                 if not is_stop:
                     closed_by_token = think.advance(response.token)
                     end_marker = (
@@ -15272,6 +15280,11 @@ class Scheduler:
                         else:
                             suffix_offset = len(new_text)
                         answer_chars = max(0, len(new_text) - suffix_offset)
+                        pending_len = sum(
+                            (len(chunk.new_text) for _, chunk in stop_state.pending),
+                            0,
+                        )
+                        stop_state.pending_floor = pending_len + suffix_offset
                         if answer_chars > 0:
                             in_reasoning = False
                             stop_state.answer_token_start = max(
@@ -15307,7 +15320,7 @@ class Scheduler:
                         else ""
                     )
                     full_text = pending_text + new_text
-                    floor = 0
+                    floor = state.pending_floor if state is not None else 0
                 else:
                     full_text = (
                         detokenizer.text if detokenizer is not None else new_text
@@ -15346,6 +15359,10 @@ class Scheduler:
                         new_text = prefix_text + new_text
                         if parser_session is not None:
                             request.output_text = prefix_text + request.output_text
+                            if stop_state is not None and stop_state.think is not None:
+                                stop_state.visible_start += len(prefix_text)
+                        if stop_state is not None and stop_state.pending_floor > 0:
+                            stop_state.pending_floor += len(prefix_text)
                     request.think_prefix_sent = True
 
             # Reduce the vocab-sized row to what the request asked for, then
@@ -15476,10 +15493,11 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
+                    final_floor = state.pending_floor if state is not None else 0
                     matches = [
                         (pos, ss)
                         for ss in stop_strs
-                        if ss and (pos := final_text.find(ss)) >= 0
+                        if ss and (pos := final_text.find(ss, final_floor)) >= 0
                     ]
                     earliest = min(matches, key=lambda item: item[0], default=None)
                     if earliest is not None:
