@@ -456,6 +456,50 @@ class TestThinkingParser:
         )
         assert parser.finish() == ("", "")
 
+    def test_recovery_single_chunk_leading_whitespace_before_unclosed_think(self):
+        parser = ThinkingParser()
+        assert parser.feed("\n<think>recovered answer") == ("recovered answer", "\n")
+        assert parser.finish() == ("", "recovered answer")
+        assert parser.finish() == ("", "")
+
+    def test_recovery_multi_chunk_leading_whitespace_before_unclosed_think(self):
+        parser = ThinkingParser()
+        assert parser.feed("   ") == ("", "   ")
+        assert parser.feed("\n\t") == ("", "\n\t")
+        assert parser.feed("<think>first ") == ("first ", "")
+        assert parser.feed("second") == ("second", "")
+        assert parser.finish() == ("", "first second")
+
+    def test_recovery_leading_only_whitespace_before_unclosed_think(self):
+        parser = ThinkingParser(leading_only=True)
+        assert parser.feed("  \n") == ("", "  \n")
+        assert parser.feed("<think>recovered") == ("recovered", "")
+        assert parser.finish() == ("", "recovered")
+
+        single = ThinkingParser(leading_only=True)
+        assert single.feed("\n  <think>single chunk") == ("single chunk", "\n  ")
+        assert single.finish() == ("", "single chunk")
+
+    def test_no_recovery_when_non_whitespace_precedes_unclosed_think(self):
+        parser = ThinkingParser()
+        assert parser.feed("prefix ") == ("", "prefix ")
+        assert parser.feed("<think>unclosed") == ("unclosed", "")
+        assert parser.finish() == ("", "")
+
+        single = ThinkingParser()
+        assert single.feed("prefix <think>unclosed") == ("unclosed", "prefix ")
+        assert single.finish() == ("", "")
+
+    def test_no_recovery_with_leading_whitespace_when_truncated_or_tool_calls(self):
+        p_trunc = ThinkingParser()
+        assert p_trunc.feed("\n<think>cut off") == ("cut off", "\n")
+        assert p_trunc.finish(truncated=True) == ("", "")
+
+        p_tools = ThinkingParser()
+        assert p_tools.feed(" \n") == ("", " \n")
+        assert p_tools.feed("<think>planning tool call") == ("planning tool call", "")
+        assert p_tools.finish(has_tool_calls=True) == ("", "")
+
 
 class TestCleanSpecialTokens:
     """Tests for clean_special_tokens (preserves think tags)."""
