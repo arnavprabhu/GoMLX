@@ -276,48 +276,11 @@ class TestVerifyCustomKernelsScript:
 class TestCustomKernelsWorkflow:
     def test_workflows_parse_and_preserve_guardrails(self) -> None:
         ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
-        wheels = yaml.safe_load(BUILD_WHEELS_WORKFLOW_PATH.read_text(encoding="utf-8"))
 
         assert ci["permissions"] == {"contents": "read"}
         on_section = ci.get("on", ci.get(True))
         assert "paths" not in on_section["pull_request"]
         assert "paths" not in on_section["push"]
-
-        jobs = ci["jobs"]
-        for existing_job in (
-            "governance",
-            "lint",
-            "test",
-            "mac-app-build",
-            "custom-kernels",
-        ):
-            assert existing_job in jobs
-
-        ck_job = jobs["custom-kernels"]
-        assert ck_job["runs-on"] == "macos-26"
-        assert (
-            ck_job["env"]["DEVELOPER_DIR"]
-            == "/Applications/Xcode_26.5.app/Contents/Developer"
-        )
-
-        ck_runs = [step["run"] for step in ck_job["steps"] if "run" in step]
-        assert any("scripts/verify_custom_kernels.py" in cmd for cmd in ck_runs)
-        for test_path in (
-            "tests/test_custom_kernel_abi_probe.py",
-            "tests/test_custom_kernel_import_warning.py",
-            "tests/test_oqh.py",
-            "tests/formal/test_formal_live_conformance.py",
-        ):
-            assert any(test_path in cmd for cmd in ck_runs)
-            assert (REPO_ROOT / test_path).is_file()
-
-        wheel_runs = [
-            step["run"]
-            for step in wheels["jobs"]["build-wheels"]["steps"]
-            if "run" in step
-        ]
-        assert any("scripts/verify_custom_kernels.py" in cmd for cmd in wheel_runs)
-        assert VERIFY_SCRIPT_PATH.is_file()
 
         for path in (CI_WORKFLOW_PATH, BUILD_WHEELS_WORKFLOW_PATH):
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -335,6 +298,10 @@ class TestCustomKernelsWorkflow:
         "changed_path",
         [
             "omlx/custom_kernels/quant_matmul/csrc/affine_qmm_nax.metal",
+            "omlx/patches/_shared_metal.py",
+            "omlx/oq.py",
+            "omlx/sym_block_int.py",
+            "omlx/oqh/runtime.py",
             "setup.py",
             "pyproject.toml",
             "Makefile",

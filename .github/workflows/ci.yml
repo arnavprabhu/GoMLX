@@ -251,7 +251,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              omlx/custom_kernels/*|setup.py|pyproject.toml|Makefile|.github/workflows/ci.yml|.github/workflows/build-wheels.yml|scripts/verify_custom_kernels.py|tests/test_custom_kernel_*.py|tests/test_oqh.py|tests/formal/test_formal_live_conformance.py)
+              omlx/custom_kernels/*|omlx/patches/*|omlx/oq.py|omlx/sym_block_int.py|omlx/oqh/*|setup.py|pyproject.toml|Makefile|.github/workflows/ci.yml|.github/workflows/build-wheels.yml|scripts/verify_custom_kernels.py|tests/test_custom_kernel_*.py|tests/test_oqh.py|tests/formal/test_formal_live_conformance.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
