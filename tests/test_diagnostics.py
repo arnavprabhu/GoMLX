@@ -234,6 +234,25 @@ class TestDiagnosticBundle:
         assert capped_bytes is not None
         assert capped_manifest["truncated"] is True
 
+    def test_bundle_replaces_home_prefix_in_every_payload(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        home = Path("/Users/exampleuser")
+        monkeypatch.setenv("HOME", str(home))
+        settings = GlobalSettings(base_path=home / "omlx-data")
+
+        zip_bytes, _ = build_diagnostic_bundle(settings=settings, include_logs=False)
+
+        assert zip_bytes is not None
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            all_text = "\n".join(
+                zf.read(name).decode("utf-8", errors="replace")
+                for name in zf.namelist()
+            )
+            settings_json = json.loads(zf.read("settings.redacted.json"))
+        assert "exampleuser" not in all_text
+        assert settings_json["base_path"] == "~/omlx-data"
+
 
 class TestCliDiagnoseBundle:
     def test_cli_diagnose_bundle_parses_flags_and_writes_zip(

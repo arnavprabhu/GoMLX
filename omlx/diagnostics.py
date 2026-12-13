@@ -187,6 +187,16 @@ def collect_known_secrets(
     return sorted(found, key=len, reverse=True)
 
 
+def _redact_home_prefix(text: str) -> str:
+    home = os.path.expanduser("~").rstrip("/")
+    if not home or home in {"~", "/"}:
+        return text
+    # Only a real path boundary counts, so /Users/alice is not rewritten
+    # inside /Users/alice2.
+    pattern = re.compile(re.escape(home) + r"(?=$|[/\\\s\"':,;)\]])")
+    return pattern.sub("~", text)
+
+
 def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """Redact known secrets, auth headers, bearer tokens, and URL credentials."""
     if not text:
@@ -215,7 +225,7 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     )
     result = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}\3", result)
     result = _KNOWN_TOKEN_PREFIX_RE.sub(REDACTED, result)
-    return result
+    return _redact_home_prefix(result)
 
 
 def _redact_mapping(mapping: Mapping[str, Any], parent_key: str = "") -> dict[str, Any]:
