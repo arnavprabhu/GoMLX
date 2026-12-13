@@ -3905,7 +3905,7 @@ function clusterWizard() {
                     },
                     {
                         text: 'cluster.cuda_guide.windows_firewall',
-                        command: 'New-NetFirewallRule -DisplayName "oMLX helper" -Direction Inbound '
+                        command: 'New-NetFirewallRule -DisplayName "' + t('navbar.brand') + ' helper" -Direction Inbound '
                             + '-Protocol TCP -LocalPort 8850-8852 -Action Allow',
                     },
                     {

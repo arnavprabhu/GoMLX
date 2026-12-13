@@ -4241,7 +4241,7 @@
                 if (item.tg_tps != null) parts.push(`TG ${Number(item.tg_tps).toFixed(1)} tok/s`);
                 if (item.memory_gb != null) parts.push(`${item.memory_gb} GB`);
                 if (item.quantization) parts.push(item.quantization);
-                if (item.omlx_version) parts.push(`oMLX ${item.omlx_version}`);
+                if (item.omlx_version) parts.push(`${window.t('navbar.brand')} ${item.omlx_version}`);
                 if (item.created_at) parts.push(String(item.created_at).slice(0, 10));
                 return parts.join(' · ');
             },

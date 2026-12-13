@@ -251,13 +251,16 @@ private struct UpdateConfirmationSheet: View {
                             comment: "Update confirmation sheet title; placeholder is the version"))
                     .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Text(isStaged
-                     ? String(localized: "update.confirm.subtitle_ready",
-                              defaultValue: "The update is downloaded. Review the release notes before relaunching.",
-                              comment: "Subtitle for the update confirmation sheet when the update is already downloaded")
-                     : String(localized: "update.confirm.subtitle",
-                              defaultValue: "Review the release notes before downloading and relaunching.",
-                              comment: "Subtitle for the update confirmation sheet"))
+                Text(String(format: String(localized: isStaged
+                                           ? "update.confirm.subtitle_ready"
+                                           : "update.confirm.subtitle",
+                                           defaultValue: isStaged
+                                           ? "The update is downloaded. Review the release notes before relaunching."
+                                           : "Review the release notes before downloading and relaunching.",
+                                           comment: isStaged
+                                           ? "Subtitle for the update confirmation sheet when the update is already downloaded"
+                                           : "Subtitle for the update confirmation sheet"),
+                            DistributionConfig.productName()))
                     .font(.omlxText(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.textSecondary)
             }

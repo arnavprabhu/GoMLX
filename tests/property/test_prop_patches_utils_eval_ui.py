@@ -632,13 +632,22 @@ def test_web_i18n_locale_key_parity_and_placeholders(
 
     raw_data = json.loads(locale_path.read_text(encoding="utf-8"))
     assert set(raw_data.keys()) <= set(_EN_I18N.keys())
-    en_loaded = webui._load_locale("en")
     locale_data = webui._load_locale(locale_path.stem)
     assert set(locale_data.keys()) == set(_EN_I18N.keys())
     for key in sample_keys:
-        expected_ph = set(_PLACEHOLDER_RE.findall(str(en_loaded[key])))
-        actual_ph = set(_PLACEHOLDER_RE.findall(str(locale_data[key])))
-        assert actual_ph == expected_ph
+        # Compare the raw catalogs: _load_locale() interpolates
+        # {product_name}, which would hide a translation that drops it.
+        expected_ph = set(_PLACEHOLDER_RE.findall(str(_EN_I18N[key])))
+        actual_ph = set(_PLACEHOLDER_RE.findall(str(raw_data.get(key, _EN_I18N[key]))))
+        assert (
+            expected_ph <= actual_ph
+        ), f"{locale_path.name}:{key} drops {sorted(expected_ph - actual_ph)}"
+        # A translation may name the product where English does not; every
+        # other token must still match English.
+        assert actual_ph - expected_ph <= {"{product_name}"}, (
+            f"{locale_path.name}:{key} invents "
+            f"{sorted(actual_ph - expected_ph - {'{product_name}'})}"
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -21070,25 +21070,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX"
+            "value" : "%@"
           }
         }
       }
@@ -28608,31 +28608,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ein Modell mit voller Präzision und eine oQ-Stufe auswählen, dann erstellt oMLX einen Plan mit gemischter Präzision, abgestimmt auf die Schichtempfindlichkeit des Modells. Die Ausgabe besteht aus standardmäßigen mlx-lm-safetensors und läuft in jeder MLX-Laufzeit."
+            "value" : "Ein Modell mit voller Präzision und eine oQ-Stufe auswählen, dann erstellt %@ einen Plan mit gemischter Präzision, abgestimmt auf die Schichtempfindlichkeit des Modells. Die Ausgabe besteht aus standardmäßigen mlx-lm-safetensors und läuft in jeder MLX-Laufzeit."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pick a full-precision model, choose an oQ level, and oMLX builds a mixed-precision plan tuned to that model's per-layer sensitivity. Output is standard mlx-lm safetensors — usable in any MLX runtime."
+            "value" : "Pick a full-precision model, choose an oQ level, and %@ builds a mixed-precision plan tuned to that model's per-layer sensitivity. Output is standard mlx-lm safetensors — usable in any MLX runtime."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Scegli un modello a precisione piena e un livello oQ: oMLX crea un piano a precisione mista calibrato sulla sensibilità dei singoli layer del modello. L'output è in formato safetensors mlx-lm standard — utilizzabile in qualsiasi runtime MLX."
+            "value" : "Scegli un modello a precisione piena e un livello oQ: %@ crea un piano a precisione mista calibrato sulla sensibilità dei singoli layer del modello. L'output è in formato safetensors mlx-lm standard — utilizzabile in qualsiasi runtime MLX."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Выберите full-precision модель и уровень oQ, а oMLX построит mixed-precision план, настроенный под послойную чувствительность этой модели. Результат — стандартные safetensors mlx-lm, пригодные для любого MLX runtime."
+            "value" : "Выберите full-precision модель и уровень oQ, а %@ построит mixed-precision план, настроенный под послойную чувствительность этой модели. Результат — стандартные safetensors mlx-lm, пригодные для любого MLX runtime."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择一个全精度模型，选择 oQ 级别，oMLX 会构建一个针对该模型每层敏感度调整的混合精度计划。输出是标准 mlx-lm safetensors — 可在任何 MLX 运行时中使用。"
+            "value" : "选择一个全精度模型，选择 oQ 级别，%@ 会构建一个针对该模型每层敏感度调整的混合精度计划。输出是标准 mlx-lm safetensors — 可在任何 MLX 运行时中使用。"
           }
         }
       }
@@ -33629,31 +33629,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX-Server"
+            "value" : "%@-Server"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX Server"
+            "value" : "%@ Server"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Server oMLX"
+            "value" : "Server %@"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Сервер oMLX"
+            "value" : "Сервер %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 服务器"
+            "value" : "%@ 服务器"
           }
         }
       }
@@ -51544,7 +51544,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prüfen Sie die Versionshinweise, bevor Sie herunterladen und oMLX neu starten."
+            "value" : "Prüfen Sie die Versionshinweise, bevor Sie herunterladen und %@ neu starten."
           }
         },
         "en" : {
@@ -62404,7 +62404,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Das Update ist heruntergeladen. Prüfen Sie die Versionshinweise, bevor Sie oMLX neu starten."
+            "value" : "Das Update ist heruntergeladen. Prüfen Sie die Versionshinweise, bevor Sie %@ neu starten."
           }
         },
         "en" : {

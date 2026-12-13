@@ -723,7 +723,7 @@
   "cluster.phase.queued": "Queued",
   "settings.advanced.burst_decode_light": "Light",
   "settings.advanced.gpu_keep_warm_idle_window": "요청 후 GPU 깨워 두기",
-  "settings.advanced.gpu_keep_warm_idle_window_hint": "마지막 요청 후 이 시간 동안 GPU가 쉬지 않게 해서, 다음 요청이 GPU가 깨어나는 지연 없이 바로 시작합니다. 길게 잡을수록 쉬는 동안 전력을 조금 더 씁니다. 재시작 없이 바로 적용됩니다.",
+  "settings.advanced.gpu_keep_warm_idle_window_hint": "마지막 요청 후 {product_name}는 이 시간 동안 GPU가 쉬지 않게 해서, 다음 요청이 GPU가 깨어나는 지연 없이 바로 시작합니다. 길게 잡을수록 쉬는 동안 전력을 조금 더 씁니다. 재시작 없이 바로 적용됩니다.",
   "settings.advanced.gpu_keep_warm_idle_window_off": "끔",
   "settings.advanced.gpu_keep_warm_idle_window_default": "5분 (기본)",
   "settings.advanced.gpu_keep_warm_idle_window_custom": "직접 지정 ({seconds}초)",

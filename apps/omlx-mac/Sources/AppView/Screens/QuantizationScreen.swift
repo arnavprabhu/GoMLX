@@ -51,9 +51,10 @@ struct QuantizationScreen: View {
                 title: String(localized: "quant.header.title",
                               defaultValue: "Quantize on device",
                               comment: "Main title for the Quantization screen header"),
-                subtitle: String(localized: "quant.header.subtitle",
-                                 defaultValue: "Choose oQ mixed-precision or GoMLX SymBlock quantization for Apple Silicon.",
-                                 comment: "Subtitle paragraph describing what the Quantization screen does")
+                subtitle: String(format: String(localized: "quant.header.subtitle",
+                                                defaultValue: "Choose oQ mixed-precision or GoMLX SymBlock quantization for Apple Silicon.",
+                                                comment: "Subtitle paragraph describing what the Quantization screen does"),
+                                  DistributionConfig.productName())
             )
 
             SourceModelSection(

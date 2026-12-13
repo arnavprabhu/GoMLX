@@ -38,6 +38,8 @@ HARDCODED_OMLX_RE = re.compile(r"(?<![A-Za-z])oMLX")
 HARDCODED_BREW_UPGRADE_RE = re.compile(r"\bbrew\s+upgrade\s+omlx\b")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
+JS_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+JS_LINE_COMMENT_RE = re.compile(r"(?<!:)//.*$")
 
 INFO_PLIST_PRODUCT_KEYS = (
     "CFBundleDisplayName",
@@ -170,6 +172,49 @@ def find_hardcoded_omlx_in_i18n(rel_path: str, data: dict[str, object]) -> list[
             violations.append(
                 f"{rel_path}:{key}: hardcoded oMLX in i18n value -> {value!r}"
             )
+    return violations
+
+
+def find_hardcoded_omlx_in_js(rel_path: str, text: str) -> list[str]:
+    """Return hardcoded oMLX or brew upgrade omlx matches in web JavaScript."""
+    scannable = JS_BLOCK_COMMENT_RE.sub("", text)
+    violations: list[str] = []
+    for line_no, line in enumerate(scannable.splitlines(), start=1):
+        code = JS_LINE_COMMENT_RE.sub("", line)
+        if HARDCODED_OMLX_RE.search(code):
+            violations.append(
+                f"{rel_path}:{line_no}: hardcoded oMLX in JS -> {line.strip()}"
+            )
+        if HARDCODED_BREW_UPGRADE_RE.search(code):
+            violations.append(
+                f"{rel_path}:{line_no}: hardcoded brew upgrade omlx -> {line.strip()}"
+            )
+    return violations
+
+
+def find_hardcoded_omlx_in_xcstrings(
+    rel_path: str, catalog: dict[str, object]
+) -> list[str]:
+    """Return hardcoded oMLX matches in macOS String Catalog values."""
+    strings = catalog.get("strings")
+    if not isinstance(strings, dict):
+        return [f"{rel_path}: missing strings table"]
+    violations: list[str] = []
+    for key, entry in strings.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        localizations = entry.get("localizations")
+        if not isinstance(localizations, dict):
+            continue
+        for lang, unit in localizations.items():
+            if not isinstance(lang, str) or not isinstance(unit, dict):
+                continue
+            string_unit = unit.get("stringUnit")
+            value = string_unit.get("value") if isinstance(string_unit, dict) else None
+            if isinstance(value, str) and HARDCODED_OMLX_RE.search(value):
+                violations.append(
+                    f"{rel_path}:{key}:{lang}: hardcoded oMLX in catalog value -> {value!r}"
+                )
     return violations
 
 
@@ -376,6 +421,26 @@ class TestProductBrandingGuardrails:
             violations
         )
 
+    def test_no_hardcoded_omlx_in_web_static_js(self):
+        violations: list[str] = []
+        js_dir = REPO_ROOT / "apps" / "omlx-web" / "omlx_web" / "static" / "js"
+        for path in sorted(js_dir.rglob("*.js")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                find_hardcoded_omlx_in_js(rel, path.read_text(encoding="utf-8"))
+            )
+        assert not violations, "Hardcoded oMLX in web JavaScript:\n" + "\n".join(
+            violations
+        )
+
+    def test_no_hardcoded_omlx_in_macos_string_catalog(self):
+        rel = "apps/omlx-mac/Resources/Localizable.xcstrings"
+        catalog = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        violations = find_hardcoded_omlx_in_xcstrings(rel, catalog)
+        assert not violations, "Hardcoded oMLX in macOS String Catalog:\n" + "\n".join(
+            violations
+        )
+
     def test_no_hardcoded_omlx_in_swift_ui_strings(self):
         violations: list[str] = []
         for path in sorted(
@@ -410,6 +475,54 @@ class TestProductBrandingGuardrails:
         assert not find_hardcoded_omlx_in_i18n(
             "apps/omlx-web/omlx_web/i18n/en.json",
             {"app.title": "{product_name} Admin", "badge": "GoMLX NAX"},
+        )
+
+        assert find_hardcoded_omlx_in_js(
+            "apps/omlx-web/omlx_web/static/js/theme_preview.js",
+            "const LABELS = { title: 'oMLX theme' };",
+        )
+        assert find_hardcoded_omlx_in_js(
+            "apps/omlx-web/omlx_web/static/js/cluster.js",
+            "const command = 'brew upgrade omlx';",
+        )
+        assert not find_hardcoded_omlx_in_js(
+            "apps/omlx-web/omlx_web/static/js/dashboard.js",
+            "// oMLX keeps the GPU warm\nconst label = window.t('navbar.brand');",
+        )
+
+        assert find_hardcoded_omlx_in_xcstrings(
+            "apps/omlx-mac/Resources/Localizable.xcstrings",
+            {
+                "strings": {
+                    "server.hero.title": {
+                        "localizations": {
+                            "en": {
+                                "stringUnit": {
+                                    "state": "translated",
+                                    "value": "oMLX Server",
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        assert not find_hardcoded_omlx_in_xcstrings(
+            "apps/omlx-mac/Resources/Localizable.xcstrings",
+            {
+                "strings": {
+                    "server.hero.title": {
+                        "localizations": {
+                            "en": {
+                                "stringUnit": {
+                                    "state": "translated",
+                                    "value": "%@ Server",
+                                }
+                            }
+                        }
+                    }
+                }
+            },
         )
 
         assert find_hardcoded_omlx_in_info_plist(
