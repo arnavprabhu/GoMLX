@@ -42,6 +42,15 @@
 
     const activeToasts = [];
     let toastSeq = 0;
+    let escapeDismissBound = false;
+
+    const pendingAnnounceFrames = { polite: null, assertive: null };
+    const scheduleFrame = typeof window.requestAnimationFrame === 'function'
+        ? (cb) => window.requestAnimationFrame(cb)
+        : (cb) => window.setTimeout(cb, 0);
+    const cancelFrame = typeof window.cancelAnimationFrame === 'function'
+        ? (id) => window.cancelAnimationFrame(id)
+        : (id) => window.clearTimeout(id);
 
     function translate(key, fallback) {
         if (typeof window.t === 'function') {
@@ -57,6 +66,50 @@
         }
     }
 
+    function getLiveRegion(mode) {
+        const id = mode === 'assertive' ? 'omlx-sr-assertive' : 'omlx-sr-polite';
+        let el = document.getElementById(id);
+        if (!el && document.body) {
+            el = document.createElement('div');
+            el.id = id;
+            el.className = 'sr-only';
+            el.setAttribute('role', mode === 'assertive' ? 'alert' : 'status');
+            el.setAttribute('aria-live', mode);
+            el.setAttribute('aria-atomic', 'true');
+            document.body.appendChild(el);
+        }
+        return el;
+    }
+
+    function resolvePoliteness(options) {
+        if (typeof options === 'string') {
+            return options === 'assertive' ? 'assertive' : 'polite';
+        }
+        if (options && typeof options === 'object') {
+            if (options.assertive === true) return 'assertive';
+            const value = options.politeness || options.priority || options.live;
+            if (value === 'assertive') return 'assertive';
+        }
+        return 'polite';
+    }
+
+    function omlxAnnounce(message, options) {
+        const text = message == null ? '' : String(message).trim();
+        if (!text) return;
+        const mode = resolvePoliteness(options);
+        const region = getLiveRegion(mode);
+        if (!region) return;
+        if (pendingAnnounceFrames[mode] !== null) {
+            cancelFrame(pendingAnnounceFrames[mode]);
+            pendingAnnounceFrames[mode] = null;
+        }
+        region.textContent = '';
+        pendingAnnounceFrames[mode] = scheduleFrame(() => {
+            pendingAnnounceFrames[mode] = null;
+            region.textContent = text;
+        });
+    }
+
     function getToastContainer() {
         let el = document.getElementById('omlx-toast-stack');
         if (!el && document.body) {
@@ -69,6 +122,17 @@
         return el;
     }
 
+    function bindEscapeDismiss() {
+        if (escapeDismissBound || typeof document === 'undefined') return;
+        escapeDismissBound = true;
+        document.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            if (activeToasts.length === 0) return;
+            if (document.querySelector('dialog[open]')) return;
+            dismissToastEntry(activeToasts[activeToasts.length - 1]);
+        });
+    }
+
     function dismissToastEntry(entry) {
         if (!entry || entry.dismissed) return;
         entry.dismissed = true;
@@ -76,10 +140,36 @@
             clearTimeout(entry.timer);
             entry.timer = null;
         }
+        entry.startedAt = null;
         const idx = activeToasts.indexOf(entry);
         if (idx >= 0) activeToasts.splice(idx, 1);
         if (entry.el && entry.el.parentNode) {
             entry.el.parentNode.removeChild(entry.el);
+        }
+    }
+
+    function startToastTimer(entry) {
+        if (!entry || entry.dismissed || entry.hovered || entry.focused) return;
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+        }
+        if (entry.remaining > 0) {
+            entry.startedAt = Date.now();
+            entry.timer = setTimeout(() => dismissToastEntry(entry), entry.remaining);
+        }
+    }
+
+    function pauseToastTimer(entry) {
+        if (!entry || entry.dismissed) return;
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+        }
+        if (entry.startedAt != null) {
+            const elapsed = Date.now() - entry.startedAt;
+            entry.remaining = Math.max(0, entry.remaining - elapsed);
+            entry.startedAt = null;
         }
     }
 
@@ -88,8 +178,11 @@
             clearTimeout(entry.timer);
             entry.timer = null;
         }
-        if (duration > 0) {
-            entry.timer = setTimeout(() => dismissToastEntry(entry), duration);
+        entry.duration = duration;
+        entry.remaining = duration;
+        entry.startedAt = null;
+        if (duration > 0 && !entry.hovered && !entry.focused) {
+            startToastTimer(entry);
         }
     }
 
@@ -109,6 +202,9 @@
         if (existing) {
             if (existing.textEl) existing.textEl.textContent = text;
             scheduleDismiss(existing, duration);
+            if (options.announce !== false) {
+                omlxAnnounce(text, { politeness: style.live });
+            }
             return existing.id;
         }
 
@@ -124,9 +220,6 @@
         wrapper.className = 'pointer-events-auto rounded-xl bg-surface shadow-lg transition-all duration-150';
         wrapper.setAttribute('data-omlx-toast', normalizedType);
         wrapper.setAttribute('data-toast-id', String(id));
-        wrapper.setAttribute('role', style.role);
-        wrapper.setAttribute('aria-live', style.live);
-        wrapper.setAttribute('aria-atomic', 'true');
 
         const inner = document.createElement('div');
         inner.className = `flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-sm leading-snug ${style.tone}`;
@@ -162,15 +255,47 @@
             el: wrapper,
             textEl,
             timer: null,
+            duration: 0,
+            remaining: 0,
+            startedAt: null,
+            hovered: false,
+            focused: false,
             dismissed: false,
         };
 
         dismissBtn.addEventListener('click', () => dismissToastEntry(entry));
+        wrapper.addEventListener('mouseenter', () => {
+            entry.hovered = true;
+            pauseToastTimer(entry);
+        });
+        wrapper.addEventListener('mouseleave', () => {
+            entry.hovered = false;
+            if (!entry.focused) startToastTimer(entry);
+        });
+        wrapper.addEventListener('focusin', () => {
+            entry.focused = true;
+            pauseToastTimer(entry);
+        });
+        wrapper.addEventListener('focusout', (event) => {
+            if (event.relatedTarget && wrapper.contains(event.relatedTarget)) return;
+            entry.focused = false;
+            if (!entry.hovered) startToastTimer(entry);
+        });
+        wrapper.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            dismissToastEntry(entry);
+        });
 
+        bindEscapeDismiss();
         container.appendChild(wrapper);
         processIcons(wrapper);
         activeToasts.push(entry);
         scheduleDismiss(entry, duration);
+        if (options.announce !== false) {
+            omlxAnnounce(text, { politeness: style.live });
+        }
 
         return id;
     }
@@ -281,6 +406,7 @@
         });
     }
 
+    window.omlxAnnounce = omlxAnnounce;
     window.omlxToast = omlxToast;
     window.omlxConfirm = omlxConfirm;
 })();

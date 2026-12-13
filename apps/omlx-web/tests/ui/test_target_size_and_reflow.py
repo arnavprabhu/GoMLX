@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Playwright geometry guards for WCAG 2.2 SC 2.5.8 (24px targets) and SC 1.4.10 (320px reflow)."""
+"""Playwright geometry guards for WCAG 2.2 SC 2.5.8 (24px targets) and SC 1.4.10 (320px reflow).
+
+Requires the optional ``playwright`` package with a Chromium browser; the module
+skips when Playwright is not installed. Both tests are marked ``integration``
+because they start the web UI server and drive a real browser.
+"""
 
 from __future__ import annotations
 
@@ -62,6 +67,8 @@ AUDIT_TARGETS_JS = """() => {
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
       continue;
     }
+    // SC 2.5.8 exempts targets that sit inline in a sentence or block of text.
+    if (el.tagName === 'A' && style.display === 'inline') continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) continue;
     if (rect.width < 23.5 || rect.height < 23.5) {
@@ -265,6 +272,7 @@ def browser():
         b.close()
 
 
+@pytest.mark.integration
 def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str):
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     try:
@@ -396,6 +404,7 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
         page.close()
 
 
+@pytest.mark.integration
 def test_narrow_320px_viewport_has_zero_horizontal_overflow(
     browser, webui_server_url: str
 ):
