@@ -1619,5 +1619,12 @@
   "chat.recovery.enter_api_key": "API 키 입력",
   "chat.recovery.refresh_failed_title": "모델을 새로고침하지 못했습니다",
   "chat.recovery.dismiss": "닫기",
-  "chat.composer.retry_models": "모델 다시 시도"
+  "chat.composer.retry_models": "모델 다시 시도",
+  "models.downloader.source_label": "모델 다운로드 소스",
+  "models.detail.tabs_label": "모델 세부 정보 섹션",
+  "cluster.plan.node_role_label": "노드 역할",
+  "status.scope_label": "서빙 통계 범위",
+  "modal.model_settings.profiles.scope_label": "프로필 범위",
+  "chat.response_variants_label": "응답 변형",
+  "chat.settings_tabs_label": "설정 패널 탭"
 }

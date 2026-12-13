@@ -1389,5 +1389,12 @@
   "chat.recovery.enter_api_key": "Saisir la clé API",
   "chat.recovery.refresh_failed_title": "Impossible d'actualiser les modèles",
   "chat.recovery.dismiss": "Ignorer",
-  "chat.composer.retry_models": "Réessayer les modèles"
+  "chat.composer.retry_models": "Réessayer les modèles",
+  "models.downloader.source_label": "Source de téléchargement des modèles",
+  "models.detail.tabs_label": "Sections des détails du modèle",
+  "cluster.plan.node_role_label": "Rôle du nœud",
+  "status.scope_label": "Portée des statistiques de service",
+  "modal.model_settings.profiles.scope_label": "Portée du profil",
+  "chat.response_variants_label": "Variantes de réponse",
+  "chat.settings_tabs_label": "Onglets du panneau de paramètres"
 }
