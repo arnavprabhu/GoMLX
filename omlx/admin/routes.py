@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -89,22 +90,23 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    MOE_OFFLOAD_MTP_MODEL_TYPES,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     lora_adapter_conflict,
+    merge_chat_template_kwargs,
+    oq_a8_model_supported,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
-    validate_moe_expert_offload,
-    MOE_OFFLOAD_MTP_MODEL_TYPES,
-    is_qwen4_exp_model_type,
-    merge_chat_template_kwargs,
-    oq_a8_model_supported,
+    validate_chat_template_kwargs,
     validate_kv_compression_settings,
+    validate_moe_expert_offload,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -112,11 +114,10 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
-from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
+from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
-from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -127,8 +128,8 @@ from ..settings import (
     SubKeyEntry,
     burst_decode_env,
 )
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
-from ._path_confinement import resolve_confined_model_path
 from ..utils.fatal import is_command_buffer_error
 from ..utils.hardware import (
     compute_owner_hash,
@@ -153,13 +154,17 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
+from ._path_confinement import resolve_confined_model_path
 from .auth import (
     REMEMBER_ME_MAX_AGE,
+    SESSION_COOKIE_NAME,
     SESSION_MAX_AGE,
     KeyLockout,
     check_api_key,
     compare_keys,
     create_session_token,
+    get_session_remember,
+    init_auth,
     is_local_origin,
     require_admin,
     validate_api_key,
@@ -598,6 +603,11 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def validate_ct_kwargs(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(value)
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -2476,7 +2486,7 @@ async def login(request: LoginRequest, response: Response, http_request: Request
         )
 
     # Create session token and set cookie
-    token = create_session_token(remember=request.remember)
+    token = create_session_token(remember=request.remember, api_key=server_api_key)
     cookie_max_age = REMEMBER_ME_MAX_AGE if request.remember else SESSION_MAX_AGE
     response.set_cookie(
         key="omlx_admin_session",
@@ -2554,7 +2564,7 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    token = create_session_token()
+    token = create_session_token(api_key=request.api_key)
     response.set_cookie(
         key="omlx_admin_session",
         value=token,
@@ -2628,7 +2638,7 @@ async def auto_login(
     if not key_ok:
         return RedirectResponse(url="/admin", status_code=302)
 
-    token = create_session_token()
+    token = create_session_token(api_key=server_api_key)
     response = RedirectResponse(url=redirect, status_code=302)
     response.set_cookie(
         key="omlx_admin_session",
@@ -3287,9 +3297,72 @@ async def abort_model_request(
     return {"status": "ok", "model_id": model_id, "request_id": request_id}
 
 
+class LoadModelRequest(BaseModel):
+    """Optional ephemeral runtime overrides for POST /api/models/{model_id}/load."""
+
+    max_context_window: int | None = None
+    ttl_seconds: int | None = None
+    turboquant_kv_bits: float | None = None
+    is_pinned: bool | None = None
+
+
+@router.post("/api/models/unload-all")
+async def unload_all_models(
+    is_admin: bool = Depends(require_admin),
+):
+    """Unload all currently loaded models from memory."""
+    assert _get_engine_pool is not None
+    engine_pool = _get_engine_pool()
+    if engine_pool is None:
+        raise HTTPException(status_code=503, detail="Engine pool not initialized")
+
+    unloaded: list[str] = []
+    queued: list[str] = []
+    skipped: list[str] = []
+
+    for model_id in sorted(list(engine_pool._entries.keys())):
+        entry = engine_pool.get_entry(model_id)
+        if entry is None:
+            continue
+        if entry.is_loading:
+            skipped.append(model_id)
+            continue
+        if entry.engine is None:
+            continue
+        try:
+            unloaded_now = await engine_pool.request_unload(
+                model_id, reason="manual admin unload-all"
+            )
+        except ModelLoadingError:
+            skipped.append(model_id)
+            continue
+        if unloaded_now:
+            unloaded.append(model_id)
+        else:
+            queued.append(model_id)
+
+    parts: list[str] = []
+    if unloaded:
+        parts.append(f"Unloaded {len(unloaded)}: {', '.join(unloaded)}")
+    if queued:
+        parts.append(f"Queued {len(queued)}: {', '.join(queued)}")
+    if skipped:
+        parts.append(f"Skipped {len(skipped)}: {', '.join(skipped)}")
+    message = "; ".join(parts) if parts else "No models currently loaded."
+    logger.info("Bulk unload result: %s", message)
+    return {
+        "status": "ok",
+        "unloaded": unloaded,
+        "queued": queued,
+        "skipped": skipped,
+        "message": message,
+    }
+
+
 @router.post("/api/models/{model_id}/load")
 async def load_model(
     model_id: str,
+    request: LoadModelRequest | None = None,
     is_admin: bool = Depends(require_admin),
 ):
     """Manually load a model into memory."""
@@ -3300,7 +3373,19 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None and not entry.pending_unload_reason:
+
+    has_overrides = request is not None and (
+        request.max_context_window is not None
+        or request.ttl_seconds is not None
+        or request.turboquant_kv_bits is not None
+        or request.is_pinned is not None
+    )
+
+    if (
+        not has_overrides
+        and entry.engine is not None
+        and not entry.pending_unload_reason
+    ):
         return {
             "status": "ok",
             "model_id": model_id,
@@ -3311,8 +3396,49 @@ async def load_model(
             status_code=409, detail=f"Model is already loading: {model_id}"
         )
 
+    runtime_settings: ModelSettings | None = None
+    if has_overrides and request is not None:
+        if request.max_context_window is not None and request.max_context_window <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="max_context_window must be a positive integer",
+            )
+        if request.ttl_seconds is not None and request.ttl_seconds < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="ttl_seconds must be a non-negative integer",
+            )
+        settings_manager = _get_settings_manager() if _get_settings_manager else None
+        base_settings = (
+            settings_manager.get_settings(model_id)
+            if settings_manager is not None
+            else ModelSettings()
+        )
+        override_data = base_settings.to_dict()
+        if request.turboquant_kv_bits is not None:
+            kv_scheme = override_data.get("turboquant_kv_scheme", "turboquant")
+            try:
+                validate_kv_compression_settings(kv_scheme, request.turboquant_kv_bits)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            override_data["turboquant_kv_enabled"] = True
+            override_data["turboquant_kv_bits"] = request.turboquant_kv_bits
+        if request.max_context_window is not None:
+            override_data["max_context_window"] = request.max_context_window
+        if request.ttl_seconds is not None:
+            override_data["ttl_seconds"] = request.ttl_seconds
+        if request.is_pinned is not None:
+            override_data["is_pinned"] = request.is_pinned
+        try:
+            runtime_settings = ModelSettings.from_dict(override_data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     try:
-        await engine_pool.get_engine(model_id)
+        if runtime_settings is not None:
+            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+        else:
+            await engine_pool.get_engine(model_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3324,6 +3450,15 @@ async def load_model(
     except Exception as e:
         # Some load failures are not EnginePoolError; keep their reason.
         raise HTTPException(status_code=500, detail=str(e))
+
+    if has_overrides and request is not None:
+        loaded_entry = engine_pool.get_entry(model_id) or entry
+        if request.ttl_seconds is not None:
+            loaded_entry.runtime_ttl_seconds = request.ttl_seconds
+        if request.is_pinned is not None:
+            loaded_entry.runtime_pin_override = request.is_pinned
+        if request.max_context_window is not None:
+            loaded_entry.runtime_max_context_window = request.max_context_window
 
     logger.info(f"Manually loaded model: {model_id}")
     return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
@@ -5713,6 +5848,8 @@ _GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
 @router.post("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
+    response: Response,
+    http_request: Request,
     is_admin: bool = Depends(require_admin),
 ):
     """Update global server settings."""
@@ -6348,7 +6485,20 @@ async def update_global_settings(
     if "idle_timeout_seconds" in sent:
         global_settings.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
         runtime_applied.append("idle_timeout_seconds")
+    previous_api_key = global_settings.auth.api_key
+    previous_server_api_key = getattr(_server_state, "api_key", None)
+    previous_secret_key = global_settings.auth.secret_key
+    new_secret_key: str | None = None
+    caller_session_remember: bool | None = None
+    api_key_changed = False
     if request.api_key is not None:
+        api_key_changed = previous_api_key is None or not compare_keys(
+            request.api_key, previous_api_key
+        )
+        if api_key_changed:
+            caller_session_remember = get_session_remember(http_request)
+            new_secret_key = secrets.token_hex(32)
+            global_settings.auth.secret_key = new_secret_key
         global_settings.auth.api_key = request.api_key
         _server_state.api_key = request.api_key
         runtime_applied.append("api_key")
@@ -6375,6 +6525,10 @@ async def update_global_settings(
             global_settings.scheduler.max_concurrent_requests = (
                 previous_max_concurrent_requests
             )
+        if api_key_changed:
+            global_settings.auth.api_key = previous_api_key
+            _server_state.api_key = previous_server_api_key
+            global_settings.auth.secret_key = previous_secret_key
 
     errors = global_settings.validate()
     if errors:
@@ -6385,6 +6539,24 @@ async def update_global_settings(
     except Exception as e:
         _rollback_pending()
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
+
+    if api_key_changed and new_secret_key is not None:
+        init_auth(new_secret_key)
+        if caller_session_remember is not None:
+            refreshed_token = create_session_token(
+                remember=caller_session_remember,
+                api_key=request.api_key,
+            )
+            cookie_max_age = (
+                REMEMBER_ME_MAX_AGE if caller_session_remember else SESSION_MAX_AGE
+            )
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=refreshed_token,
+                httponly=True,
+                samesite="lax",
+                max_age=cookie_max_age,
+            )
 
     if pending_max_concurrent_requests is not None:
         if pool is not None:
@@ -7596,10 +7768,16 @@ def _build_active_models_data() -> dict:
             elif last_access is not None and last_access > 0:
                 idle_seconds = max(0.0, time.time() - last_access)
 
-        # Determine effective TTL: per-model ttl_seconds first, then global idle_timeout.
+        # Determine effective TTL: transient override, then per-model ttl_seconds, then global idle_timeout.
         effective_ttl: int | None = None
+        if (
+            is_loaded
+            and entry is not None
+            and getattr(entry, "runtime_ttl_seconds", None) is not None
+        ):
+            effective_ttl = entry.runtime_ttl_seconds
         settings_manager = _get_settings_manager()
-        if is_loaded and settings_manager is not None:
+        if effective_ttl is None and is_loaded and settings_manager is not None:
             model_settings = settings_manager.get_settings(model_id)
             if (
                 model_settings is not None

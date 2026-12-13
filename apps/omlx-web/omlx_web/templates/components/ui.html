@@ -149,10 +149,13 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='') -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='') -%}
 <div
     {% if id_attr %}id="{{ id_attr }}"{% endif %}
+    role="menu"
+    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
     x-show="{{ show_expr }}"
+    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ ("'" ~ trigger_id ~ "'") if trigger_id else 'null' }})"
     x-transition:enter="transition ease-out duration-150"
     x-transition:enter-start="opacity-0 translate-y-1"
     x-transition:enter-end="opacity-100 translate-y-0"
@@ -160,8 +163,25 @@
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
     class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
-    x-cloak
+    x-cloak{% if attrs %} {{ attrs | safe }}{% endif %}
 >{{ caller() }}</div>
+{%- endmacro %}
+
+{% macro tooltip(tip_id='', text_expr='', text='', panel_cls='left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50', panel_style='', wrapper_cls='relative inline-flex items-center') -%}
+<span class="{{ wrapper_cls }}"
+      x-data="omlxTooltip({{ ("'" ~ tip_id ~ "'") if tip_id else "''" }})"
+      @mouseenter="show()"
+      @mouseleave="scheduleHide()">
+    {{ caller() }}
+    <span {% if tip_id %}id="{{ tip_id }}"{% else %}:id="tipId"{% endif %}
+          role="tooltip"
+          x-show="open"
+          x-cloak
+          @mouseenter="cancelHide()"
+          @mouseleave="scheduleHide()"
+          class="absolute {{ panel_cls }}"{% if panel_style %} style="{{ panel_style }}"{% endif %}{% if text_expr %}
+          x-text="{{ text_expr }}"{% endif %}>{% if text %}{{ text }}{% endif %}</span>
+</span>
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
@@ -246,17 +266,21 @@
 {% macro sym_block_badge(sym_expr) -%}
 <template x-if="{{ sym_expr }}">
     <span class="inline-flex items-center gap-1 flex-shrink-0">
-        <span class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
+        <span tabindex="0"
+              class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
               @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
-              @blur="hideTip()"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockBadgeLabel({{ sym_expr }})"></span>
         <span x-show="symBlockHadamardLabel({{ sym_expr }})" x-cloak
+              tabindex="0"
               class="hidden md:inline-flex badge bg-neutral-100 text-neutral-600 border-neutral-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
+              @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockHadamardLabel({{ sym_expr }})"></span>
     </span>
@@ -298,6 +322,66 @@
 {% macro progress_bar(width_expr, aria_label='', aria_label_expr='', valuenow_expr='', track_cls='w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden', fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500', fill_class_expr='', track_attrs='', show_expr='') -%}
 <div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %} class="{{ track_cls }}" role="progressbar" aria-valuemin="0" aria-valuemax="100"{% if valuenow_expr %} :aria-valuenow="{{ valuenow_expr }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% elif aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
     <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+</div>
+{%- endmacro %}
+
+{#- Accessible status indicator with required text label and non-color visual cue (icon and/or visible text).
+    Fails fast if no label/label_expr is given, or if show_text=False without an icon/state_icons cue. -#}
+{% macro status_indicator(label='', label_expr='', icon='', state_expr='', state_icons=None, show_expr='', cls='inline-flex items-center gap-1 text-caption font-medium whitespace-nowrap', cls_expr='', icon_cls='w-3 h-3 flex-shrink-0', show_text=True, title='', title_expr='', attrs='') -%}
+{%- if not (label | trim) and not (label_expr | trim) -%}
+    {{ missing_label_on_status_indicator() }}
+{%- endif -%}
+{%- if not show_text and not (icon | trim) and not (state_icons and state_expr) -%}
+    {{ missing_visual_cue_on_status_indicator() }}
+{%- endif -%}
+<span{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %}
+      class="{{ cls }}"
+      {% if cls_expr %}:class="{{ cls_expr }}"{% endif %}
+      {% if title %}title="{{ title }}"{% endif %}
+      {% if title_expr %}:title="{{ title_expr }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if state_icons and state_expr -%}
+        {%- for state_val, state_icon in state_icons %}
+    <i x-show="{{ state_expr }} === '{{ state_val }}'" data-lucide="{{ state_icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+        {%- endfor -%}
+    {%- elif icon -%}
+    <i data-lucide="{{ icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+    {%- endif -%}
+    {%- if show_text -%}
+        {%- if label_expr -%}
+    <span x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span>{{ label }}</span>
+        {%- endif -%}
+    {%- else -%}
+        {%- if label_expr -%}
+    <span class="sr-only" x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span class="sr-only">{{ label }}</span>
+        {%- endif -%}
+    {%- endif -%}
+</span>
+{%- endmacro %}
+
+{#- Accessible 0-to-max dot rating meter. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
+{% macro rating_meter(value_expr, dots_expr, aria_label='', aria_label_expr='', valuetext_expr='', max_value=5, min_value=0, allow_half=True, readout_expr='', cls='flex items-center gap-1.5', dots_cls='flex items-center gap-1', readout_cls='text-xs text-neutral-500 tabular-nums', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_rating_meter() }}
+{%- endif -%}
+<div role="meter"
+     aria-valuemin="{{ min_value }}"
+     aria-valuemax="{{ max_value }}"
+     :aria-valuenow="{{ value_expr }}"
+     {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+     {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+     :aria-valuetext="{{ valuetext_expr or ('String(' ~ value_expr ~ ') + \" / ' ~ max_value ~ '\"') }}"
+     class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <span class="{{ dots_cls }}" aria-hidden="true">
+        <template x-for="dot in {{ dots_expr }}">
+            <span class="w-2 h-2 rounded-full"
+                  :class="{% if allow_half %}dot === 'full' ? 'bg-neutral-500' : (dot === 'half' ? 'rec-dot-half' : 'bg-neutral-200'){% else %}dot === 'full' ? 'bg-neutral-500' : 'bg-neutral-200'{% endif %}"></span>
+        </template>
+    </span>
+    <span class="{{ readout_cls }}" aria-hidden="true" x-text="{{ readout_expr or ('String(' ~ value_expr ~ ') + \"/' ~ max_value ~ '\"') }}"></span>
 </div>
 {%- endmacro %}
 

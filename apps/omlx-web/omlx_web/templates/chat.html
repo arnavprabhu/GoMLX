@@ -66,14 +66,16 @@
         min-width: 260px;
     }
 
+    .sidebar-transition {
+        transition: all 0.25s ease;
+    }
+
     .sidebar-hidden {
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
-    }
-
-    .sidebar-transition {
-        transition: all 0.25s ease;
+        visibility: hidden;
+        transition: all 0.25s ease, visibility 0s 260ms;
     }
 
     /* Messages */
@@ -623,7 +625,8 @@
         z-index: 1;
     }
 
-    .code-block-wrapper:hover .code-btn-row {
+    .code-block-wrapper:hover .code-btn-row,
+    .code-block-wrapper:focus-within .code-btn-row {
         opacity: 1;
     }
 
@@ -736,6 +739,7 @@
     }
 
     .user-message:hover .user-message-actions,
+    .user-message:focus-within .user-message-actions,
     .user-message-actions.user-message-actions--visible {
         opacity: 1;
     }
@@ -1206,6 +1210,7 @@
 
         .sidebar-hidden {
             transform: translateX(-100%);
+            visibility: hidden;
         }
 
         .sidebar-overlay {
@@ -1302,15 +1307,17 @@
         min-width: 320px;
     }
 
+    .right-sidebar-transition {
+        transition: all 0.25s ease;
+    }
+
     .right-sidebar-hidden {
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
+        visibility: hidden;
         border-left: none !important;
-    }
-
-    .right-sidebar-transition {
-        transition: all 0.25s ease;
+        transition: all 0.25s ease, visibility 0s 260ms;
     }
 
     /* Mobile/tablet responsive for right sidebar */
@@ -1324,6 +1331,7 @@
 
         .right-sidebar-hidden {
             transform: translateX(100%);
+            visibility: hidden;
             border-left: none !important;
         }
 
@@ -1431,9 +1439,14 @@
     <div class="sidebar-overlay" :class="{ 'hidden': !sidebarOpen }" @click="sidebarOpen = false" x-cloak></div>
 
     <!-- Sidebar -->
-    <nav aria-label="{{ t('chat.sidebar_nav_label') }}"
+    <nav x-ref="leftDrawer" aria-label="{{ t('chat.sidebar_nav_label') }}"
         class="sidebar-width h-full bg-surface border-r border-line flex flex-col sidebar-transition"
-        :class="{ 'sidebar-hidden': !sidebarOpen }">
+        :class="{ 'sidebar-hidden': !sidebarOpen }"
+        :inert="!sidebarOpen"
+        :role="leftDrawerOverlay ? 'dialog' : null"
+        :aria-modal="leftDrawerOverlay ? 'true' : null"
+        :tabindex="leftDrawerOverlay ? -1 : null"
+        @keydown.tab="leftDrawerOverlay && trapDialogFocus($event)">
         <!-- Sidebar Header -->
         <div class="p-4 border-b border-line flex-shrink-0">
             <div class="flex items-center justify-between">
@@ -1446,19 +1459,21 @@
                     </a>
                     <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <a href="/admin/dashboard" class="inline-flex items-center min-h-6 min-w-6 font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
+                        {% call ui.tooltip(
+                            tip_id='chat-version-tooltip',
+                            text_expr="updateAvailable && latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.go_to_github')"
+                        ) %}
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url | default('https://github.com/arnavprabhu/GoMLX') }}'" target="_blank"
                            class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
-                           @mouseenter="versionHover = true" @mouseleave="versionHover = false">
+                           aria-describedby="chat-version-tooltip"
+                           @focus="show()"
+                           @blur="hide()">
                             v{{ version }}
                             <span x-show="updateAvailable" x-cloak
                                   class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
-                            <span x-show="versionHover" x-cloak
-                                  class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
-                                  x-text="updateAvailable && latestVersion
-                                      ? window.t('navbar.update_available').replace('{version}', latestVersion)
-                                      : window.t('navbar.go_to_github')"></span>
                         </a>
+                        {% endcall %}
                     </div>
                 </div>
                 {{ ui.icon_button('panel-left-close', 'sidebarOpen = false', aria_label_expr="window.t('chat.close_sidebar')", title_expr="window.t('chat.close_sidebar')", cls='p-1 hover:bg-surface-alt rounded-lg transition-colors', icon_cls='w-4 h-4', icon_style='color: var(--text-tertiary);') }}
@@ -1591,7 +1606,7 @@
     <main id="main-content" tabindex="-1" class="flex-1 flex flex-col bg-surface overflow-hidden min-w-0 relative focus:outline-none">
         <h1 class="sr-only" x-text="activeChatHeading()">{{ t('chat.welcome_heading') }}</h1>
         <!-- Floating Sidebar Toggles -->
-        <button type="button" @click="sidebarOpen = true"
+        <button type="button" @click="openLeftDrawer()"
             class="absolute p-1.5 bg-surface hover:bg-surface-muted rounded-lg border border-line z-[100] shadow-sm"
             style="top: 1rem; left: 1rem; color: var(--text-primary);"
             aria-label="{{ t('chat.open_sidebar') }}"
@@ -2244,7 +2259,7 @@
                     @mouseenter="showDotTooltip($event, messages[dot.index], dot.index)"
                     @mouseleave="hideDotTooltip()"
                     @focus="showDotTooltip($event, messages[dot.index], dot.index)"
-                    @blur="hideDotTooltip()"
+                    @blur="hideDotTooltip(true)"
                     @click="scrollToMessage(dot.index)">
                     <span class="timeline-dot"
                         :class="timelineActive === dot.index ? 'timeline-dot-active' : ''"></span>
@@ -2254,8 +2269,11 @@
     </div>
 
         <!-- Timeline tooltip -->
-        <div x-show="timelineTooltip.show" x-transition
-            class="fixed pointer-events-none z-50"
+        <div id="chat-timeline-tooltip" role="tooltip"
+            x-show="timelineTooltip.show" x-transition x-cloak
+            @mouseenter="cancelHideDotTooltip()"
+            @mouseleave="hideDotTooltip()"
+            class="fixed z-50"
             :style="'left:' + timelineTooltip.x + 'px;top:' + timelineTooltip.y + 'px;'">
             <div class="timeline-tooltip-content" x-html="timelineTooltip.content"></div>
         </div>
@@ -2360,6 +2378,7 @@
                                 <div x-show="!img.base64"
                                     class="h-16 w-16 rounded-lg border border-line bg-surface-muted animate-pulse"></div>
                                 <img x-show="img.base64" :src="img.base64"
+                                    :alt="imagePreviewAlt(img, idx)"
                                     class="h-16 w-16 object-cover rounded-lg border border-line">
                                 <button type="button" @click="removeImage(idx)"
                                     class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
@@ -2707,9 +2726,12 @@
                 <div x-show="currentModel && contextTokensUsed() > 0" x-cloak
                     class="flex items-center justify-end gap-3 mt-1.5 px-1">
                     <!-- Context capsule -->
-                    <div class="relative flex-shrink-0" x-data="{ ctxHover: false }"
-                        @mouseenter="ctxHover = true" @mouseleave="ctxHover = false">
-                        <span class="flex items-center gap-2 rounded-full border border-line bg-surface-muted"
+                    <div class="relative flex-shrink-0" x-data="omlxTooltip('chat-context-tooltip')"
+                        @mouseenter="show()" @mouseleave="scheduleHide()">
+                        <span tabindex="0"
+                            aria-describedby="chat-context-tooltip"
+                            @focus="show()" @blur="hide()"
+                            class="flex items-center gap-2 rounded-full border border-line bg-surface-muted"
                             style="padding: 4px 6px 4px 11px;">
                             <span class="tabular-nums" style="font-size: 11px; color: var(--text-secondary);"
                                 x-text="contextTokensUsed().toLocaleString() + ' ' + window.t('chat.tokens_unit')"></span>
@@ -2728,8 +2750,10 @@
                             </svg>
                         </span>
                         <!-- Hover tooltip with exact usage -->
-                        <div x-show="ctxHover" x-transition.opacity x-cloak
-                            class="absolute right-0 mb-1.5 whitespace-nowrap px-2 py-1 rounded-lg text-caption tabular-nums shadow-lg border border-line bg-surface pointer-events-none"
+                        <div id="chat-context-tooltip" role="tooltip"
+                            x-show="open" x-transition.opacity x-cloak
+                            @mouseenter="cancelHide()" @mouseleave="scheduleHide()"
+                            class="absolute right-0 mb-1.5 whitespace-nowrap px-2 py-1 rounded-lg text-caption tabular-nums shadow-lg border border-line bg-surface"
                             style="bottom: 100%; z-index: 40; color: var(--text-primary);"
                             x-text="contextTokensUsed().toLocaleString() + ' / ' + contextWindowForCurrentModel().toLocaleString() + ' ' + window.t('chat.context_abbr') + ' (' + contextUsagePercent() + '%)'"></div>
                     </div>
@@ -2749,6 +2773,7 @@
     <!-- Right Sidebar -->
     <div x-ref="rightDrawer" class="right-sidebar-width h-full bg-surface border-l border-line flex flex-col right-sidebar-transition"
         :class="{ 'right-sidebar-hidden': !rightSidebarOpen }"
+        :inert="!rightSidebarOpen"
         :role="drawerOverlay ? 'dialog' : null"
         :aria-modal="drawerOverlay ? 'true' : null"
         :tabindex="drawerOverlay ? -1 : null"
@@ -3201,8 +3226,9 @@
     const PROMPT_PROFILES_STORAGE_KEY = 'omlx_chat_prompt_profiles';
     const CUSTOM_PROFILE_OPTION = '__custom__';
 
-    // Opener of the right drawer. A DOM node, so kept out of reactive Alpine state.
+    // Openers of the drawers. DOM nodes, so kept out of reactive Alpine state.
     let drawerReturnFocus = null;
+    let leftDrawerReturnFocus = null;
 
     function resolveChatUntitledLabel() {
         if (typeof window.t === 'function') {
@@ -3362,7 +3388,8 @@
             // Right Sidebar State
             rightSidebarOpen: false,
             showRightToggle: true,
-            // Same breakpoint as the max-width: 1024px block that floats the panel.
+            // Same breakpoints as the responsive rules that float the sidebars.
+            leftDrawerOverlay: window.innerWidth < 768,
             drawerOverlay: window.innerWidth <= 1024,
             modelSettingsDirty: false,
             speculativeEngine: 'none',
@@ -4870,7 +4897,10 @@
             if (val) {
                 this.showLeftToggle = false;
             } else {
-                this._sidebarShowTimer = setTimeout(() => { this.showLeftToggle = true; }, 260);
+                this._sidebarShowTimer = setTimeout(() => {
+                    this.showLeftToggle = true;
+                    this.$nextTick(() => requestAnimationFrame(() => this.restoreLeftDrawerFocus()));
+                }, 260);
             }
         });
 
@@ -4891,6 +4921,7 @@
             clearTimeout(this._timelineResizeTimer);
             this._timelineResizeTimer = setTimeout(() => {
                 this.computeTimelineDots();
+                this.leftDrawerOverlay = window.innerWidth < 768;
                 this.drawerOverlay = window.innerWidth <= 1024;
             }, 200);
         });
@@ -5323,7 +5354,8 @@
         if (this.imageLimitReached()) return;
 
         const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        this.uploadImages.push({ id, base64: null, _pending: true });
+        const name = typeof file.name === 'string' ? file.name.trim() : '';
+        this.uploadImages.push({ id, name, base64: null, _pending: true });
 
         const reader = new FileReader();
         reader.onload = (e) => {
@@ -5338,6 +5370,14 @@
             window.omlxToast?.('error', window.t('chat.error.image_load_failed'));
         };
         reader.readAsDataURL(file);
+    },
+
+    imagePreviewAlt(img, idx) {
+        const name = typeof img?.name === 'string' ? img.name.trim() : '';
+        if (name) {
+            return window.t('chat.image_preview_named').replace('{name}', name);
+        }
+        return window.t('chat.image_preview_numbered').replace('{index}', String((idx ?? 0) + 1));
     },
 
     removeImage(index) {
@@ -8241,19 +8281,59 @@
     },
 
     showDotTooltip(event, msg, index) {
+        this.cancelHideDotTooltip();
+        const ctrl = typeof window !== 'undefined' ? window.omlxMenuTooltip : null;
+        if (!this._dotTooltipEscapeRegistered && ctrl) {
+            this._dotTooltipEscapeRegistered = true;
+            ctrl.registerDismissible(() => {
+                if (!this.timelineTooltip.show) return false;
+                this.hideDotTooltip(true);
+                return true;
+            });
+        }
+        const trigger = event.currentTarget;
+        if (this._dotTooltipTriggerEl && this._dotTooltipTriggerEl !== trigger) {
+            ctrl?.unlinkDescribedBy(this._dotTooltipTriggerEl, 'chat-timeline-tooltip');
+        }
+        this._dotTooltipTriggerEl = trigger;
+        ctrl?.linkDescribedBy(trigger, 'chat-timeline-tooltip');
         const excerpt = this.getTextContent(msg.content)?.slice(0, 120) || '';
         const userIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
         const botIcon = '<svg aria-hidden="true" focusable="false" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:4px;"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M15 2v2"/><path d="M9 2v2"/><path d="M15 20v2"/><path d="M9 20v2"/></svg>';
         const icon = msg.role === 'user' ? userIcon : botIcon;
         this.timelineTooltip.content = `<span style="font-size:11px;">${icon}${this.escapeHtml(excerpt)}${excerpt.length >= 120 ? '...' : ''}</span>`;
-        const rect = event.currentTarget.getBoundingClientRect();
+        const rect = trigger.getBoundingClientRect();
         this.timelineTooltip.x = rect.right + 8;
         this.timelineTooltip.y = rect.top + rect.height / 2 - 16;
         this.timelineTooltip.show = true;
     },
 
-    hideDotTooltip() {
-        this.timelineTooltip.show = false;
+    cancelHideDotTooltip() {
+        if (this._dotTooltipHideTimer) {
+            clearTimeout(this._dotTooltipHideTimer);
+            this._dotTooltipHideTimer = null;
+        }
+    },
+
+    hideDotTooltip(immediate = false) {
+        this.cancelHideDotTooltip();
+        const ctrl = typeof window !== 'undefined' ? window.omlxMenuTooltip : null;
+        const close = () => {
+            this.timelineTooltip.show = false;
+            if (this._dotTooltipTriggerEl) {
+                ctrl?.unlinkDescribedBy(this._dotTooltipTriggerEl, 'chat-timeline-tooltip');
+                this._dotTooltipTriggerEl = null;
+            }
+        };
+        if (immediate) {
+            close();
+            return;
+        }
+        const delay = ctrl?.DEFAULT_CLOSE_DELAY_MS ?? 150;
+        this._dotTooltipHideTimer = setTimeout(() => {
+            this._dotTooltipHideTimer = null;
+            close();
+        }, delay);
     },
 
     scrollToMessage(index) {
@@ -8834,6 +8914,10 @@
                 this.rightSidebarOpen = false;
                 return;
             }
+            if (this.sidebarOpen && this.leftDrawerOverlay && !e.defaultPrevented) {
+                this.sidebarOpen = false;
+                return;
+            }
             if (!this._isTypingTarget(e) && this.isCurrentChatStreaming()) {
                 this.stopStreaming();
             }
@@ -8846,7 +8930,27 @@
         }
     },
 
-    // ===== Right drawer =====
+    // ===== Side drawers =====
+
+    openLeftDrawer() {
+        leftDrawerReturnFocus = document.activeElement;
+        this.sidebarOpen = true;
+        this.$nextTick(() => {
+            const panel = this.$refs.leftDrawer;
+            if (panel && this.leftDrawerOverlay) panel.focus();
+        });
+    },
+
+    restoreLeftDrawerFocus() {
+        const opener = leftDrawerReturnFocus;
+        leftDrawerReturnFocus = null;
+        const active = document.activeElement;
+        const panel = this.$refs.leftDrawer;
+        if (opener && opener.isConnected
+            && (!active || active === document.body || (panel && panel.contains(active)))) {
+            opener.focus();
+        }
+    },
 
     openRightDrawer() {
         drawerReturnFocus = document.activeElement;

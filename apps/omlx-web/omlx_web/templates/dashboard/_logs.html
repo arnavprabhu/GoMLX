@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'logs'" x-cloak role="tabpanel" id="panel-logs" aria-labelledby="tab-logs">
+            <div x-show="mainTab === 'logs'" x-cloak id="panel-logs">
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">
@@ -69,11 +69,22 @@
                             <div class="flex items-center gap-2">
                                 <div class="flex items-center gap-1.5">
                                     <span class="text-sm text-neutral-600">{{ t('logs.level_label') }}</span>
-                                    <span class="text-neutral-400 cursor-help" :title="window.t('logs.level_tooltip')">
+                                    {% call ui.tooltip(
+                                        tip_id='logs-level-tooltip',
+                                        text_expr="window.t('logs.level_tooltip')",
+                                        panel_cls='left-1/2 -translate-x-1/2 top-full mt-1.5 px-2.5 py-1.5 text-caption text-white bg-neutral-800 rounded-md whitespace-nowrap z-50'
+                                    ) %}
+                                    <button type="button"
+                                            class="inline-flex items-center text-neutral-400 hover:text-neutral-600 cursor-help rounded"
+                                            aria-label="{{ t('logs.level_label') }}"
+                                            aria-describedby="logs-level-tooltip"
+                                            @focus="show()"
+                                            @blur="hide()">
                                         <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 inline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                             <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
                                         </svg>
-                                    </span>
+                                    </button>
+                                    {% endcall %}
                                 </div>
                                 {{ ui.segmented([('TRACE', 'TRACE'), ('DEBUG', 'DEBUG'), ('INFO', 'INFO'), ('WARNING', 'WARNING'), ('ERROR', 'ERROR'), ('CRITICAL', 'CRITICAL')],
                                                 'logMinLevel', "setLogMinLevel('{value}')", aria_label=t('logs.level_label')) }}
