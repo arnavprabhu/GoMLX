@@ -3,15 +3,32 @@
 
 {#- Segmented control. `items` is a list of (value, label) pairs, `active` the
     Alpine expression holding the current value, and `setter` the expression
-    that selects a value ({value} is substituted). -#}
-{% macro segmented(items, active, setter, aria_label=None, attrs='') -%}
-<div class="segmented" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %} {{ attrs | safe }}>
+    that selects a value ({value} is substituted). Requires `aria_label` or
+    `aria_labelledby`. -#}
+{% macro segmented(items, active, setter, aria_label='', aria_labelledby='', size='', extra_cls='', item_cls='', disabled_expr='', active_expr='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) -%}
+    {{ missing_aria_label_on_segmented() }}
+{%- endif -%}
+<div class="segmented{% if size == 'sm' %} segmented--sm{% elif size %} {{ size }}{% endif %}{% if extra_cls %} {{ extra_cls }}{% endif %}" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
     {%- for value, label in items %}
-    <button type="button" class="segmented__item"
-            :class="{{ active }} === '{{ value }}' ? 'segmented__item--active' : ''"
-            :aria-pressed="{{ active }} === '{{ value }}' ? 'true' : 'false'"
+    {%- set is_active = (active_expr | replace('{value}', value)) if active_expr else (active ~ " === '" ~ value ~ "'") %}
+    <button type="button" class="segmented__item{% if item_cls %} {{ item_cls }}{% endif %}"
+            {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+            :class="{{ is_active }} ? 'segmented__item--active' : ''"
+            :aria-pressed="{{ is_active }} ? 'true' : 'false'"
             @click="{{ setter | replace('{value}', value) }}">{{ label }}</button>
     {%- endfor %}
+</div>
+{%- endmacro %}
+
+{#- Call-block segmented control wrapper for dynamic x-for lists or options with
+    icons/badges. Requires `aria_label`, `aria_labelledby`, or `aria_label_expr`. -#}
+{% macro segmented_group(aria_label='', aria_labelledby='', aria_label_expr='', size='', extra_cls='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) -%}
+    {{ missing_aria_label_on_segmented_group() }}
+{%- endif -%}
+<div class="segmented{% if size == 'sm' %} segmented--sm{% elif size %} {{ size }}{% endif %}{% if extra_cls %} {{ extra_cls }}{% endif %}" role="group"{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {{ caller() }}
 </div>
 {%- endmacro %}
 
@@ -58,6 +75,44 @@
     <span :class="({{ expr }}) ? 'translate-x-5' : 'translate-x-0'"
           class="block w-5 h-5 rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
 </button>
+{%- endmacro %}
+
+{#- Inline button row with a decorative .composer-switch track. Exposes
+    role="switch" and :aria-checked on the interactive button. -#}
+{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='') -%}
+<button type="button"
+        role="switch"
+        :aria-checked="({{ expr }}) ? 'true' : 'false'"
+        @click="{{ click_expr }}"
+        {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        {% if title %}title="{{ title }}"{% endif %}
+        {% if title_expr %}:title="{{ title_expr }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if style %}style="{{ style }}"{% endif %}
+        {% if cls %}class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {{ caller() }}
+    <span class="composer-switch" :class="{ 'is-on': {{ expr }} }" aria-hidden="true"></span>
+</button>
+{%- endmacro %}
+
+{#- Disclosure toggle button exposing :aria-expanded and optional aria-controls. -#}
+{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
+<button type="button"
+        @click="{{ click_expr }}"
+        :aria-expanded="({{ expanded_expr }}) ? 'true' : 'false'"
+        {% if controls %}aria-controls="{{ controls }}"{% endif %}
+        {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        {% if cls %}class="{{ cls }}"{% endif %}
+        {% if style %}style="{{ style }}"{% endif %}
+        {% if style_expr %}:style="{{ style_expr }}"{% endif %}
+        {% if title %}title="{{ title }}"{% endif %}
+        {% if title_expr %}:title="{{ title_expr }}"{% endif %}
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if x_text %}x-text="{{ x_text }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</button>
 {%- endmacro %}
 
 {% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='bg-black/50', backdrop_style='', attrs='') -%}
@@ -244,4 +299,85 @@
 <div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %} class="{{ track_cls }}" role="progressbar" aria-valuemin="0" aria-valuemax="100"{% if valuenow_expr %} :aria-valuenow="{{ valuenow_expr }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% elif aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
     <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
 </div>
+{%- endmacro %}
+
+{#- Accessible status indicator with required text label and non-color visual cue (icon and/or visible text).
+    Fails fast if no label/label_expr is given, or if show_text=False without an icon/state_icons cue. -#}
+{% macro status_indicator(label='', label_expr='', icon='', state_expr='', state_icons=None, show_expr='', cls='inline-flex items-center gap-1 text-caption font-medium whitespace-nowrap', cls_expr='', icon_cls='w-3 h-3 flex-shrink-0', show_text=True, title='', title_expr='', attrs='') -%}
+{%- if not (label | trim) and not (label_expr | trim) -%}
+    {{ missing_label_on_status_indicator() }}
+{%- endif -%}
+{%- if not show_text and not (icon | trim) and not (state_icons and state_expr) -%}
+    {{ missing_visual_cue_on_status_indicator() }}
+{%- endif -%}
+<span{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %}
+      class="{{ cls }}"
+      {% if cls_expr %}:class="{{ cls_expr }}"{% endif %}
+      {% if title %}title="{{ title }}"{% endif %}
+      {% if title_expr %}:title="{{ title_expr }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if state_icons and state_expr -%}
+        {%- for state_val, state_icon in state_icons %}
+    <i x-show="{{ state_expr }} === '{{ state_val }}'" data-lucide="{{ state_icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+        {%- endfor -%}
+    {%- elif icon -%}
+    <i data-lucide="{{ icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+    {%- endif -%}
+    {%- if show_text -%}
+        {%- if label_expr -%}
+    <span x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span>{{ label }}</span>
+        {%- endif -%}
+    {%- else -%}
+        {%- if label_expr -%}
+    <span class="sr-only" x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span class="sr-only">{{ label }}</span>
+        {%- endif -%}
+    {%- endif -%}
+</span>
+{%- endmacro %}
+
+{#- Accessible 0-to-max dot rating meter. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
+{% macro rating_meter(value_expr, dots_expr, aria_label='', aria_label_expr='', valuetext_expr='', max_value=5, min_value=0, allow_half=True, readout_expr='', cls='flex items-center gap-1.5', dots_cls='flex items-center gap-1', readout_cls='text-xs text-neutral-500 tabular-nums', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_rating_meter() }}
+{%- endif -%}
+<div role="meter"
+     aria-valuemin="{{ min_value }}"
+     aria-valuemax="{{ max_value }}"
+     :aria-valuenow="{{ value_expr }}"
+     {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+     {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+     :aria-valuetext="{{ valuetext_expr or ('String(' ~ value_expr ~ ') + \" / ' ~ max_value ~ '\"') }}"
+     class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <span class="{{ dots_cls }}" aria-hidden="true">
+        <template x-for="dot in {{ dots_expr }}">
+            <span class="w-2 h-2 rounded-full"
+                  :class="{% if allow_half %}dot === 'full' ? 'bg-neutral-500' : (dot === 'half' ? 'rec-dot-half' : 'bg-neutral-200'){% else %}dot === 'full' ? 'bg-neutral-500' : 'bg-neutral-200'{% endif %}"></span>
+        </template>
+    </span>
+    <span class="{{ readout_cls }}" aria-hidden="true" x-text="{{ readout_expr or ('String(' ~ value_expr ~ ') + \"/' ~ max_value ~ '\"') }}"></span>
+</div>
+{%- endmacro %}
+
+{#- Semantic form group using native <fieldset> and <legend> with optional hint text. -#}
+{% macro fieldset_group(legend_key, hint_key='', cls='', legend_cls='block text-sm font-medium text-neutral-700 mb-2', hint_cls='text-xs text-neutral-400 mt-1.5', hint_position='below', attrs='') -%}
+<fieldset{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <legend class="{{ legend_cls }}">{{ t(legend_key) }}</legend>
+    {% if hint_key and hint_position == 'above' %}<p class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% endif %}
+    {{ caller() }}
+    {% if hint_key and hint_position != 'above' %}<p class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% endif %}
+</fieldset>
+{%- endmacro %}
+
+{#- Visually hidden checkbox wrapped in a chip <label> with visible keyboard focus styling. -#}
+{% macro checkbox_chip(checked_expr, change_expr, text_expr='', label_text='', active_cls='border-neutral-900 bg-neutral-100 text-neutral-900', inactive_cls='border-neutral-200 text-neutral-500 hover:bg-neutral-50', cls='') -%}
+<label class="checkbox-chip flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors{% if cls %} {{ cls }}{% endif %}"
+       :class="({{ checked_expr }}) ? '{{ active_cls }}' : '{{ inactive_cls }}'">
+    <input type="checkbox" class="sr-only"
+           :checked="{{ checked_expr }}"
+           @change="{{ change_expr }}">
+    {% if text_expr %}<span x-text="{{ text_expr }}"></span>{% else %}<span>{{ label_text }}</span>{% endif %}
+</label>
 {%- endmacro %}
