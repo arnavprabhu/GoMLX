@@ -633,6 +633,20 @@ def _naked_function_end(text: str, start: int) -> int | None:
 _QWEN_OPEN_RE = re.compile(r"<tool_call>|<function=[^\s>]+>")
 
 
+def _tokenizer_supports_xml_function(tokenizer: object) -> bool:
+    marker = getattr(tokenizer, "tool_call_start", None)
+    tool_parser = getattr(tokenizer, "tool_parser", None)
+    tool_parser_module = getattr(tool_parser, "__module__", "")
+    chat_template = getattr(tokenizer, "chat_template", None)
+    return bool(
+        (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
+        or (isinstance(tool_parser_module, str) and "qwen3_coder" in tool_parser_module)
+        or (isinstance(chat_template, str) and _XML_FUNCTION_OPEN in chat_template)
+        or not marker
+        or marker == "<tool_call>"
+    )
+
+
 def _wrap_naked_function_calls(text: str) -> str | None:
     """Restore missing wrappers, leaving existing envelopes and prose intact."""
     parts = []
@@ -2192,9 +2206,10 @@ def _parse_tool_calls_impl(
             return "".join(prose).strip(), attr_calls + (calls or [])
 
     # Recover missing outer wrappers through the same schema-aware XML path.
-    normalized = _wrap_naked_function_calls(cleaned_text)
-    if normalized is not None:
-        return _parse_xml_tool_calls(normalized, tools)
+    if _tokenizer_supports_xml_function(tokenizer):
+        normalized = _wrap_naked_function_calls(cleaned_text)
+        if normalized is not None:
+            return _parse_xml_tool_calls(normalized, tools)
 
     # Try mlx-lm's native tool parser first
     if getattr(tokenizer, "has_tool_calling", False):
@@ -2836,28 +2851,13 @@ class ToolCallStreamFilter:
             marker = ""
         if marker_end is None:
             marker_end = ""
-        tool_parser = getattr(tokenizer, "tool_parser", None)
-        tool_parser_module = getattr(tool_parser, "__module__", "")
         chat_template = getattr(tokenizer, "chat_template", None)
-        supports_xml_function = (
-            (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
-            or (
-                isinstance(tool_parser_module, str)
-                and "qwen3_coder" in tool_parser_module
-            )
-            or (
-                isinstance(chat_template, str)
-                and _XML_FUNCTION_OPEN in chat_template
-            )
-            or not marker
-            or marker == "<tool_call>"
-        )
         self._marker_pairs: List[Tuple[str, str]] = [
             ("]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>"),
             ("<|tool_call_start|>", "<|tool_call_end|>"),
             ("<tool_call>", "</tool_call>"),
         ]
-        if supports_xml_function:
+        if _tokenizer_supports_xml_function(tokenizer):
             self._marker_pairs.append((_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE))
         self._suppress_after_markers: List[str] = []
         if tools:
