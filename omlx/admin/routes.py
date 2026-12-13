@@ -5744,24 +5744,12 @@ _GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
 )
 
 
-def _inject_response(response: Response) -> Response:
-    return response
-
-
-def _inject_request(http_request: Request) -> Request:
-    return http_request
-
-
-_RESPONSE_DEP = Depends(_inject_response)
-_REQUEST_DEP = Depends(_inject_request)
-
-
 @router.post("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
+    response: Response,
+    http_request: Request,
     is_admin: bool = Depends(require_admin),
-    response: Response | None = _RESPONSE_DEP,
-    http_request: Request | None = _REQUEST_DEP,
 ):
     """Update global server settings."""
     global_settings = _get_global_settings()
@@ -6407,8 +6395,7 @@ async def update_global_settings(
             request.api_key, previous_api_key
         )
         if api_key_changed:
-            if http_request is not None and hasattr(http_request, "cookies"):
-                caller_session_remember = get_session_remember(http_request)
+            caller_session_remember = get_session_remember(http_request)
             new_secret_key = secrets.token_hex(32)
             global_settings.auth.secret_key = new_secret_key
         global_settings.auth.api_key = request.api_key
@@ -6454,11 +6441,7 @@ async def update_global_settings(
 
     if api_key_changed and new_secret_key is not None:
         init_auth(new_secret_key)
-        if (
-            caller_session_remember is not None
-            and response is not None
-            and hasattr(response, "set_cookie")
-        ):
+        if caller_session_remember is not None:
             refreshed_token = create_session_token(
                 remember=caller_session_remember,
                 api_key=request.api_key,
