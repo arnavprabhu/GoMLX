@@ -363,7 +363,7 @@ class MCPClient:
                 ),
             )
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return MCPToolResult(
                 tool_name=tool_name,
                 content=None,
