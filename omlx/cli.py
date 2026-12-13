@@ -22,6 +22,7 @@ import faulthandler
 import math
 import os
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -1416,8 +1417,6 @@ def quantize_command(args: argparse.Namespace) -> int:
         else:
             print(text, flush=True)
 
-    import struct
-
     from .quant_preflight import PreflightError, format_size, validate_quant_preflight
 
     target_bpw = getattr(args, "target_bpw", None)
@@ -1426,8 +1425,8 @@ def quantize_command(args: argparse.Namespace) -> int:
 
     try:
         from .sym_block_int import (
-            _AUTO_BUDGET_BPW,
             estimate_sym_block_int,
+            preset_uses_auto_budget,
             quantize_checkpoint,
         )
 
@@ -1435,7 +1434,7 @@ def quantize_command(args: argparse.Namespace) -> int:
             not args.streaming
             and not args.hessian_refine
             and target_bpw is None
-            and args.preset not in _AUTO_BUDGET_BPW
+            and not preset_uses_auto_budget(args.preset)
         )
 
         est = None
@@ -2073,12 +2072,12 @@ Example directory structure:
     quantize_parser.add_argument(
         "--no-hadamard",
         action="store_true",
-        help="Skip outlier smoothing before quantization (faster, but may reduce accuracy)",
+        help="Disable block-Hadamard outlier smoothing before quantization",
     )
     quantize_parser.add_argument(
         "--no-mse-clip",
         action="store_true",
-        help="Skip range clipping for 4-bit and 6-bit weights (faster, but slightly lower accuracy)",
+        help="Disable per-block optimal clipping for 4-bit and 6-bit weights",
     )
     quantize_parser.add_argument(
         "--include-quantized",
@@ -2099,7 +2098,7 @@ Example directory structure:
         "--target-bpw",
         type=float,
         default=None,
-        help="Target average size in bits per weight using adaptive per-layer allocation (e.g. 4.5, 4.71, 5.2)",
+        help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
     quantize_parser.add_argument(
         "--streaming",
@@ -2109,7 +2108,7 @@ Example directory structure:
     quantize_parser.add_argument(
         "--no-preserve-mtp",
         action="store_true",
-        help="Drop extra speculative multi-token prediction weights instead of keeping them",
+        help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
     quantize_parser.add_argument(
         "--allow-low-memory",

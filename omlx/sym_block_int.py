@@ -114,6 +114,11 @@ _AUTO_BUDGET_BPW: dict[str, float] = {
     "v4_2bpw": 2.45,
     "v4_4bpw": 4.125,
 }
+
+
+def preset_uses_auto_budget(preset: str) -> bool:
+    """Return whether preset derives its bit allocation from the automatic YAQA budget."""
+    return preset in _AUTO_BUDGET_BPW
 _DEFAULT_GPTAQ_ALPHA: dict[int, float] = {
     2: 0.50,
     22: 0.50,

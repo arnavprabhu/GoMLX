@@ -3305,7 +3305,7 @@ class TestCLIQuantizeAndHelpOverhaul:
         assert "Traceback" not in err
         assert str(exc) in err
 
-    def test_quantize_help_has_plain_english_flags_and_allow_low_memory(self):
+    def test_quantize_help_has_allow_low_memory(self):
         result = subprocess.run(
             [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
             capture_output=True,
@@ -3313,10 +3313,7 @@ class TestCLIQuantizeAndHelpOverhaul:
             timeout=15,
         )
         assert result.returncode == 0
-        out = result.stdout
-        assert "--allow-low-memory" in out
-        for jargon in ("YAQA", "Fisher", "block-Hadamard", "MTP"):
-            assert jargon not in out
+        assert "--allow-low-memory" in result.stdout
 
     def test_quantize_preset_choices_populate_dynamically_from_presets(
         self, monkeypatch

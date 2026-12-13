@@ -119,28 +119,25 @@ def validate_quant_preflight(
     memory_mode: str = "streaming",
     surface: str = "web",
     can_stream: bool = False,
-) -> dict[str, int | str | bool]:
+) -> None:
     """Enforce hard disk-space check and soft RAM guardrail before quantization."""
-    disk_required = compute_disk_required_bytes(estimated_output_bytes)
-    disk_free = get_host_disk_free_bytes(output_dir)
-    if disk_free is not None and disk_free < disk_required:
+    fit = build_hardware_fit(
+        output_dir,
+        estimated_output_bytes,
+        ram_required_bytes,
+        memory_mode=memory_mode,
+    )
+    if not fit["fits_disk"]:
         raise PreflightError(
             f"Insufficient free disk space on {output_dir}: "
-            f"need at least {format_size(disk_required)} (includes 5% safety buffer), "
-            f"only {format_size(disk_free)} available.",
+            f"need at least {fit['disk_required_formatted']} (includes 5% safety buffer), "
+            f"only {fit['disk_free_formatted']} available.",
             reason="disk",
-            required_bytes=disk_required,
-            available_bytes=disk_free,
+            required_bytes=int(fit["disk_required_bytes"]),
+            available_bytes=int(fit["disk_free_bytes"]),
         )
 
-    ram_required = max(0, int(ram_required_bytes))
-    ram_available = get_host_ram_available_bytes()
-    if (
-        not allow_low_memory
-        and ram_required > 0
-        and ram_available is not None
-        and ram_available < ram_required
-    ):
+    if not allow_low_memory and not fit["fits_ram"]:
         mode_label = "full-model" if memory_mode == "full_model" else "streaming"
         if surface == "cli":
             if can_stream:
@@ -155,32 +152,10 @@ def validate_quant_preflight(
                 "Confirm low-memory override (allow_low_memory=true) to start anyway."
             )
         raise PreflightError(
-            f"Estimated {mode_label} memory ({format_size(ram_required)}) exceeds "
-            f"currently available RAM ({format_size(ram_available)}). "
+            f"Estimated {mode_label} memory ({fit['ram_required_formatted']}) exceeds "
+            f"currently available RAM ({fit['ram_available_formatted']}). "
             f"{guidance}",
             reason="ram",
-            required_bytes=ram_required,
-            available_bytes=ram_available,
+            required_bytes=int(fit["ram_required_bytes"]),
+            available_bytes=int(fit["ram_available_bytes"]),
         )
-
-    return {
-        "disk_free_bytes": disk_free if disk_free is not None else 0,
-        "disk_required_bytes": disk_required,
-        "disk_free_formatted": (
-            format_size(disk_free) if disk_free is not None else "Unknown"
-        ),
-        "disk_required_formatted": format_size(disk_required),
-        "fits_disk": True if disk_free is None else disk_free >= disk_required,
-        "ram_available_bytes": ram_available if ram_available is not None else 0,
-        "ram_required_bytes": ram_required,
-        "ram_available_formatted": (
-            format_size(ram_available) if ram_available is not None else "Unknown"
-        ),
-        "ram_required_formatted": format_size(ram_required),
-        "fits_ram": (
-            True
-            if ram_available is None or ram_required == 0
-            else ram_available >= ram_required
-        ),
-        "memory_mode": memory_mode,
-    }
