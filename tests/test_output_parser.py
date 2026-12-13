@@ -15,6 +15,7 @@ from mlx_lm.tool_parsers import json_tools, qwen3_coder
 from omlx.adapter.gemma4 import Gemma4OutputParserSession
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.thinking import ThinkingParser
 from omlx.api.tool_calling import parse_tool_calls
 from omlx.api.utils import _chat_template_supports_tool_role
 from omlx.patches.ernie5_5.processing import Processor
@@ -33,6 +34,27 @@ class FakeDetokenizer:
 
     def finalize(self):
         self.last_segment = ""
+
+
+class BufferingDetokenizer:
+    """Streaming detokenizer that holds back the latest token until the next token or finalize()."""
+
+    def __init__(self, decode_one):
+        self._decode_one = decode_one
+        self._pending = ""
+        self.last_segment = ""
+
+    def reset(self):
+        self._pending = ""
+        self.last_segment = ""
+
+    def add_token(self, token_id: int):
+        self.last_segment = self._pending
+        self._pending = self._decode_one(token_id)
+
+    def finalize(self):
+        self.last_segment = self._pending
+        self._pending = ""
 
 
 class GemmaTokenizer:
@@ -130,6 +152,96 @@ def test_k2_reasoning_modes_and_tool_envelopes():
         assert clean == "answer"
         assert calls[0].function.name == "weather"
         assert json.loads(calls[0].function.arguments) == {"city": "Paris"}
+
+
+def test_k2_flushes_buffered_detokenizer_before_think_close_and_tool_calls():
+    markers = [
+        f"{prefix}ifm|{name}>"
+        for name in ("think", "think_fast", "think_faster", "tool_calls")
+        for prefix in ("<", "</")
+    ]
+    ids = {marker: i + 10 for i, marker in enumerate(markers)}
+
+    class BufferingK2Tokenizer(CohereTokenizer):
+        @property
+        def detokenizer(self):
+            return BufferingDetokenizer(lambda token_id: self._token_map[token_id])
+
+        def convert_tokens_to_ids(self, text):
+            return ids.get(text, -1)
+
+        def encode(self, text, **kwargs):
+            return [ids[text]] if text in ids else []
+
+    token_map = {
+        **{value: key for key, value in ids.items()},
+        1: "thought_head ",
+        2: "thought_tail",
+        3: "answer_head ",
+        4: "answer_tail",
+        5: '{"name":"weather"}',
+    }
+    tokenizer = BufferingK2Tokenizer(token_map)
+    factory = detect_output_parser("k2", tokenizer, {"model_type": "k2_horizon"})
+    assert factory is not None
+
+    # Case 1: </ifm|think> must flush buffered reasoning before </think>.
+    session = factory.create_session(tokenizer)
+    tokens = [ids["<ifm|think>"], 1, 2, ids["</ifm|think>"], 3, 4]
+    chunks = [session.process_token(token).stream_text for token in tokens]
+    chunks.append(session.finalize().stream_text)
+    assert (
+        "".join(chunks)
+        == "<think>\nthought_head thought_tail</think>answer_head answer_tail"
+    )
+
+    parser = ThinkingParser()
+    thinking_parts = []
+    content_parts = []
+    for chunk in chunks:
+        t, c = parser.feed(chunk)
+        thinking_parts.append(t)
+        content_parts.append(c)
+    t, c = parser.finish()
+    thinking_parts.append(t)
+    content_parts.append(c)
+    assert "".join(thinking_parts).strip() == "thought_head thought_tail"
+    assert "".join(content_parts) == "answer_head answer_tail"
+    assert "thought_tail" not in "".join(content_parts)
+
+    # Case 2: <ifm|tool_calls> during reasoning must flush before </think><ifm|tool_calls>
+    # and </ifm|tool_calls> must flush tool payload before closing marker.
+    session = factory.create_session(tokenizer)
+    tokens = [
+        ids["<ifm|think>"],
+        1,
+        2,
+        ids["<ifm|tool_calls>"],
+        5,
+        ids["</ifm|tool_calls>"],
+    ]
+    chunks = [session.process_token(token).stream_text for token in tokens]
+    chunks.append(session.finalize().stream_text)
+    assert "".join(chunks) == (
+        "<think>\nthought_head thought_tail</think>"
+        '<ifm|tool_calls>{"name":"weather"}</ifm|tool_calls>'
+    )
+
+    parser = ThinkingParser()
+    thinking_parts = []
+    content_parts = []
+    for chunk in chunks:
+        t, c = parser.feed(chunk)
+        thinking_parts.append(t)
+        content_parts.append(c)
+    t, c = parser.finish()
+    thinking_parts.append(t)
+    content_parts.append(c)
+    assert "".join(thinking_parts).strip() == "thought_head thought_tail"
+    assert (
+        "".join(content_parts) == '<ifm|tool_calls>{"name":"weather"}</ifm|tool_calls>'
+    )
+    assert "thought_tail" not in "".join(content_parts)
 
 
 class ErnieTokenizer:
@@ -1685,6 +1797,87 @@ class TestOutputParserFactory:
         thinking, content = extract_thinking(output_text)
         assert thinking == "Let me think about this"
         assert content == "Four"
+
+    def test_harmony_flushes_buffered_detokenizer_across_boundaries(self):
+        encoding = load_harmony_gpt_oss_encoding()
+
+        class BufferingHarmonyTokenizer(HarmonyTokenizer):
+            @property
+            def detokenizer(self):
+                return BufferingDetokenizer(
+                    lambda token_id: self._encoding.decode([token_id])
+                )
+
+        tokenizer = BufferingHarmonyTokenizer(encoding)
+        factory = detect_output_parser(
+            "gpt-oss-20b",
+            tokenizer,
+            {"model_type": "gpt_oss"},
+        )
+        assert factory is not None
+
+        def run_stream(text: str):
+            session = factory.create_session(tokenizer)
+            tokens = encoding.encode(text, allowed_special="all")
+            stream_chunks = []
+            visible_chunks = []
+            for token in tokens:
+                result = session.process_token(token)
+                stream_chunks.append(result.stream_text)
+                visible_chunks.append(result.visible_text)
+            final = session.finalize()
+            stream_chunks.append(final.stream_text)
+            visible_chunks.append(final.visible_text)
+
+            parser = ThinkingParser()
+            thinking_parts = []
+            content_parts = []
+            for chunk in stream_chunks:
+                t, c = parser.feed(chunk)
+                thinking_parts.append(t)
+                content_parts.append(c)
+            t, c = parser.finish()
+            thinking_parts.append(t)
+            content_parts.append(c)
+            return (
+                "".join(stream_chunks),
+                "".join(visible_chunks),
+                "".join(thinking_parts),
+                "".join(content_parts),
+            )
+
+        # Case 1: analysis -> final transition
+        stream, visible, thinking, content = run_stream(
+            "<|channel|>analysis<|message|>thought_head thought_tail<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Answer text<|return|>"
+        )
+        assert stream == "<think>\nthought_head thought_tail</think>\nAnswer text"
+        assert visible == "Answer text"
+        assert thinking.strip() == "thought_head thought_tail"
+        assert content.strip() == "Answer text"
+        assert "thought_tail" not in content
+
+        # Case 2: final -> analysis transition
+        stream, visible, thinking, content = run_stream(
+            "<|channel|>final<|message|>Intro tail<|end|>"
+            "<|start|>assistant<|channel|>analysis<|message|>More thought<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Done<|return|>"
+        )
+        assert stream == "Intro tail<think>\nMore thought</think>\nDone"
+        assert visible == "Intro tailDone"
+        assert thinking.strip() == "More thought"
+        assert content == "Intro tail\nDone"
+        assert "More thought" not in content
+
+        # Case 3: truncation inside analysis (finalize closes <think>)
+        stream, visible, thinking, content = run_stream(
+            "<|channel|>analysis<|message|>truncated thought_tail"
+        )
+        assert stream == "<think>\ntruncated thought_tail</think>\n"
+        assert visible == ""
+        assert thinking.strip() == "truncated thought_tail"
+        assert content.strip() == ""
+        assert "thought_tail" not in content
 
     @staticmethod
     def _labeled_json_tools(template, parser=json_tools.parse_tool_call):
