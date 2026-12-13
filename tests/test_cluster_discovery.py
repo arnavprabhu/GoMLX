@@ -979,11 +979,13 @@ def test_mdns_service_filters_disallowed_addresses_and_invalid_ports():
 
     peer = service.peers()[0]
     assert peer.addrs == [
+        {"ip": "fe80::1", "if_type": "mdns"},
         {"ip": "10.0.0.7", "if_type": "mdns"},
         {"ip": "100.64.0.2", "if_type": "mdns"},
         {"ip": "fe80::2", "if_type": "mdns"},
     ]
     assert set(service._candidates) == {
+        ("fe80::1", 8000),
         ("10.0.0.7", 8000),
         ("100.64.0.2", 8000),
         ("fe80::2", 8000),

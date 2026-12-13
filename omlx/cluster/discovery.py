@@ -589,9 +589,6 @@ class _NoProbeRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_IPV6_LOOPBACK_ISH = ipaddress.IPv6Address("fe80::1")
-
-
 def _parse_probe_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP literal (stripping any %scope suffix); ``None`` if invalid."""
 
@@ -618,12 +615,7 @@ def _is_allowed_mdns_address(ip: str) -> bool:
         parsed = parsed.ipv4_mapped
     if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
         return False
-    if isinstance(parsed, ipaddress.IPv4Address):
-        if parsed.is_link_local:
-            return False
-    elif parsed == _IPV6_LOOPBACK_ISH:
-        return False
-    return True
+    return not (isinstance(parsed, ipaddress.IPv4Address) and parsed.is_link_local)
 
 
 def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | None:
