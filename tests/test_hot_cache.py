@@ -832,6 +832,315 @@ class TestHotCacheByteAccounting:
         finally:
             mgr.close()
 
+    def test_shared_budget_eviction_order_interleaved_chains_touch_and_unrooted(self):
+        evicted_order: list[bytes] = []
+
+        class _Owner:
+            def _hot_cache_remove(self, block_hash: bytes, update_budget: bool = True):
+                evicted_order.append(block_hash)
+                return {"hash": block_hash}
+
+            def _handle_hot_cache_eviction(self, block_hash: bytes, evicted):
+                pass
+
+        owner = _Owner()
+        budget = SharedHotCacheBudget(100)
+
+        # Interleaved chains: a0 -> a1 -> a2 and b0 -> b1, plus unrooted u0.
+        budget.put(owner, b"a0", 1, None)
+        budget.put(owner, b"b0", 1, None)
+        budget.put(owner, b"a1", 1, b"a0")
+        budget.put(owner, b"b1", 1, b"b0")
+        budget.put(owner, b"a2", 1, b"a1")
+        budget.put(owner, b"u0", 1, b"missing_parent")
+
+        # Touching a2 moves it to newest, so b1 is now older than a2.
+        budget.touch(owner, b"a2")
+        # Touching unrooted u0 keeps it at the front (oldest).
+        budget.touch(owner, b"u0")
+
+        freed = budget.shrink_to(0)
+        assert freed == 6
+        assert budget.total_bytes == 0
+        # u0 (unrooted) -> b1 (oldest rooted leaf) -> b0 (newly exposed, older than a2)
+        # -> a2 -> a1 -> a0
+        assert evicted_order == [b"u0", b"b1", b"b0", b"a2", b"a1", b"a0"]
+
+    def test_shared_budget_shrink_protected_leaves_ancestor_fallback_and_restore(self):
+        evicted_order: list[bytes] = []
+
+        class _Owner:
+            def _hot_cache_remove(self, block_hash: bytes, update_budget: bool = True):
+                evicted_order.append(block_hash)
+                return {"hash": block_hash}
+
+            def _handle_hot_cache_eviction(self, block_hash: bytes, evicted):
+                pass
+
+        owner = _Owner()
+        budget = SharedHotCacheBudget(100)
+
+        # Build d -> e and a -> b -> c, then touch a so LRU order is [d, b, c, e, a].
+        budget.put(owner, b"d", 1, None)
+        budget.put(owner, b"a", 1, None)
+        budget.put(owner, b"b", 1, b"a")
+        budget.put(owner, b"c", 1, b"b")
+        budget.put(owner, b"e", 1, b"d")
+        budget.touch(owner, b"a")
+
+        # Protect both leaves c and e.
+        # Fallback evicts d (oldest unprotected), then b (exposing a as an unprotected
+        # leaf), then a (as leaf). c and e stay protected and restored in the heap.
+        freed = budget.shrink_to(0, protected_hashes={b"c", b"e"})
+        assert freed == 3
+        assert budget.total_bytes == 2
+        assert evicted_order == [b"d", b"b", b"a"]
+
+        # Subsequent shrink without protection must evict restored leaves c then e.
+        evicted_order.clear()
+        freed_rest = budget.shrink_to(0)
+        assert freed_rest == 2
+        assert budget.total_bytes == 0
+        assert evicted_order == [b"c", b"e"]
+
+    def test_shared_budget_leaf_heap_compaction_on_repeated_touch_and_forget(self):
+        owner = object()
+        budget = SharedHotCacheBudget(100)
+        for i in range(10):
+            budget.put(owner, f"k{i}".encode(), 1, None)
+
+        for i in range(500):
+            budget.touch(owner, f"k{i % 10}".encode())
+
+        assert len(budget._leaf_heap) <= max(64, 4 * len(budget._entries))
+
+        for i in range(10):
+            budget.forget(owner, f"k{i}".encode())
+        assert budget.total_bytes == 0
+        assert len(budget._leaf_heap) <= max(64, 4 * len(budget._entries))
+
+    def test_shared_budget_oversized_put_preserves_existing_and_heap(self):
+        evicted_order: list[bytes] = []
+
+        class _Owner:
+            def _hot_cache_remove(self, block_hash: bytes, update_budget: bool = True):
+                evicted_order.append(block_hash)
+                return {"hash": block_hash}
+
+            def _handle_hot_cache_eviction(self, block_hash: bytes, evicted):
+                pass
+
+        owner = _Owner()
+        budget = SharedHotCacheBudget(10)
+        assert budget.put(owner, b"a", 4, None) == []
+        assert budget.put(owner, b"b", 4, b"a") == []
+        assert budget.put(owner, b"huge", 20, b"b") == [(owner, b"huge")]
+        assert budget.total_bytes == 8
+
+        assert budget.shrink_to(0) == 8
+        assert evicted_order == [b"b", b"a"]
+
+    def test_shared_budget_matches_linear_reference_model(self):
+        import random
+        from collections import Counter, OrderedDict
+
+        class _RefOwner:
+            def __init__(self, name: str):
+                self.name = name
+                self.evicted: list[bytes] = []
+
+            def _hot_cache_remove(self, block_hash: bytes, update_budget: bool = True):
+                self.evicted.append(block_hash)
+                return {"hash": block_hash}
+
+            def _handle_hot_cache_eviction(self, block_hash: bytes, evicted):
+                pass
+
+        class _LinearBudgetRef:
+            def __init__(self, max_bytes: int):
+                self.max_bytes = max_bytes
+                self.entries: OrderedDict[tuple[int, bytes], list] = OrderedDict()
+                self.children: Counter[tuple[int, bytes | None]] = Counter()
+                self.total_bytes = 0
+
+            def _touch(self, key: tuple[int, bytes]) -> None:
+                entry = self.entries.get(key)
+                if entry is not None:
+                    parent = self.entries.get((key[0], entry[3]))
+                    entry[4] = entry[3] is None or (parent is not None and parent[4])
+                    self.entries.move_to_end(key, last=entry[4])
+
+            def _pop(self, key: tuple[int, bytes]):
+                entry = self.entries.pop(key, None)
+                if entry is not None:
+                    self.total_bytes = max(0, self.total_bytes - entry[2])
+                    parent = (key[0], entry[3])
+                    self.children[parent] -= 1
+                    if not self.children[parent]:
+                        del self.children[parent]
+                return entry
+
+            def _oldest(self, protected: set[bytes]):
+                fallback = None
+                for key in self.entries:
+                    if key[1] in protected:
+                        continue
+                    if key not in self.children:
+                        return key
+                    fallback = fallback or key
+                return fallback
+
+            def touch(self, owner, block_hash: bytes) -> None:
+                self._touch((id(owner), block_hash))
+
+            def forget(self, owner, block_hash: bytes) -> None:
+                self._pop((id(owner), block_hash))
+
+            def forget_owner(self, owner) -> None:
+                oid = id(owner)
+                for key in [k for k in self.entries if k[0] == oid]:
+                    self._pop(key)
+
+            def put(self, owner, block_hash: bytes, size: int, parent: bytes | None):
+                key = (id(owner), block_hash)
+                self._pop(key)
+                if size > self.max_bytes:
+                    return [(owner, block_hash)]
+                self.entries[key] = [owner, block_hash, size, parent, True]
+                self.children[(key[0], parent)] += 1
+                self.total_bytes += size
+                self._touch(key)
+                victims = []
+                while self.total_bytes > self.max_bytes:
+                    vkey = self._oldest(set())
+                    if vkey is None:
+                        break
+                    v = self._pop(vkey)
+                    victims.append((v[0], v[1]))
+                return victims
+
+            def shrink_to(self, target_bytes: int, protected: set[bytes]) -> int:
+                victims = []
+                while self.total_bytes > target_bytes and self.entries:
+                    vkey = self._oldest(protected)
+                    if vkey is None:
+                        break
+                    v = self._pop(vkey)
+                    victims.append((v[0], v[1], v[2]))
+                freed = 0
+                for owner, bh, sz in victims:
+                    owner._hot_cache_remove(bh, update_budget=False)
+                    freed += sz
+                return freed
+
+        rng = random.Random(42)
+        owners = [_RefOwner(f"o{i}") for i in range(3)]
+        ref_owners = [_RefOwner(f"o{i}") for i in range(3)]
+        owner_map = {o: ro for o, ro in zip(owners, ref_owners)}
+        hashes = [f"h{i}".encode() for i in range(18)]
+
+        budget = SharedHotCacheBudget(40)
+        ref = _LinearBudgetRef(40)
+
+        for _ in range(400):
+            op = rng.choices(
+                ["put", "touch", "forget", "shrink", "forget_owner"],
+                weights=[45, 25, 10, 15, 5],
+            )[0]
+            owner = rng.choice(owners)
+            ro = owner_map[owner]
+            if op == "put":
+                bh = rng.choice(hashes)
+                parent = rng.choice([None, None, *hashes])
+                if parent == bh:
+                    parent = None
+                size = rng.choice([1, 2, 4, 8, 12, 45])
+                got = [(o.name, h) for o, h in budget.put(owner, bh, size, parent)]
+                exp = [(o.name, h) for o, h in ref.put(ro, bh, size, parent)]
+                assert got == exp
+            elif op == "touch":
+                bh = rng.choice(hashes)
+                budget.touch(owner, bh)
+                ref.touch(ro, bh)
+            elif op == "forget":
+                bh = rng.choice(hashes)
+                budget.forget(owner, bh)
+                ref.forget(ro, bh)
+            elif op == "forget_owner":
+                budget.forget_owner(owner)
+                ref.forget_owner(ro)
+            else:
+                target = rng.randint(0, 30)
+                protected = set(rng.sample(hashes, rng.randint(0, 6)))
+                for o, r in zip(owners, ref_owners):
+                    o.evicted.clear()
+                    r.evicted.clear()
+                assert budget.shrink_to(target, protected_hashes=protected) == (
+                    ref.shrink_to(target, protected)
+                )
+                for o, r in zip(owners, ref_owners):
+                    assert o.evicted == r.evicted
+
+            assert budget.total_bytes == ref.total_bytes
+            assert [(e.owner.name, e.block_hash) for e in budget._entries.values()] == [
+                (e[0].name, e[1]) for e in ref.entries.values()
+            ]
+            assert len(budget._leaf_heap) <= max(64, 4 * len(budget._entries))
+
+    def test_local_hot_cache_shrink_skips_leading_protected_and_staging_entries(
+        self, tmp_path
+    ):
+        _, entry_size = self._make_raw_entry(tmp_path, b"local_lead_probe")
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "local_lead_shrink",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=entry_size * 10,
+            hot_cache_only=True,
+        )
+
+        try:
+            prot_hashes = [f"prot_{i}".encode() for i in range(3)]
+            stage_hashes = [f"stage_{i}".encode() for i in range(3)]
+            evict_hashes = [f"evict_{i}".encode() for i in range(4)]
+
+            for h in prot_hashes:
+                e, _ = self._make_raw_entry(tmp_path, h)
+                mgr._hot_cache_put(h, e)
+            for h in stage_hashes:
+                e, _ = self._make_raw_entry(tmp_path, h)
+                e["staging"] = True
+                mgr._hot_cache_put(h, e)
+            for h in evict_hashes:
+                e, _ = self._make_raw_entry(tmp_path, h)
+                mgr._hot_cache_put(h, e)
+
+            evicted_order: list[bytes] = []
+            orig_handle = mgr._handle_hot_cache_eviction
+
+            def _record(bh, entry):
+                evicted_order.append(bh)
+                orig_handle(bh, entry)
+
+            mgr._handle_hot_cache_eviction = _record
+
+            # Target keeps 3 protected + 1 trailing evictable entry (4 * entry_size).
+            freed = mgr.shrink_hot_cache_to(
+                entry_size * 4, protected_hashes=set(prot_hashes)
+            )
+
+            assert freed == entry_size * 3
+            assert evicted_order == evict_hashes[:3]
+            assert mgr.get_stats().hot_cache_size_bytes == entry_size * 4
+            for h in prot_hashes:
+                assert h in mgr._hot_cache
+            for h in stage_hashes:
+                assert h in mgr._hot_cache
+            assert evict_hashes[3] in mgr._hot_cache
+            for h in evict_hashes[:3]:
+                assert h not in mgr._hot_cache
+        finally:
+            mgr.close()
+
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestHotCacheStatsAccuracy:
