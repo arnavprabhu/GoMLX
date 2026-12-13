@@ -332,12 +332,30 @@ class TestHarmonyTruncation:
         assert isinstance(content, str)
         assert "<truncated " in content
 
+    def test_list_json_truncation_wrapped_for_harmony(self, tokenizer):
+        """List-form JSON tool results should use shared Harmony truncation."""
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal_harmony
+
+        data = {"key": "value " * 50}
+        list_content = [{"type": "text", "text": json.dumps(data)}]
+
+        request = self._make_request(list_content)
+        messages = convert_anthropic_to_internal_harmony(
+            request, max_tool_result_tokens=10, tokenizer=tokenizer
+        )
+
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        content = tool_msgs[0]["content"]
+        assert isinstance(content, dict)
+        assert "output" in content
+        assert "truncated" in content
+        assert "Showing" in content["truncated"]
+
     def test_mixed_user_turn_emits_tool_results_before_user_text(self, tokenizer):
         """Mixed user turns emit role=tool before role=user and preserve assistant boundaries."""
-        from omlx.api.anthropic_utils import (
-            _PRESERVE_ROLE_BOUNDARY,
-            convert_anthropic_to_internal_harmony,
-        )
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal_harmony
+        from omlx.api.utils import _PRESERVE_BOUNDARY_KEY
 
         request = MagicMock(spec=[])
         request.system = None
@@ -369,7 +387,7 @@ class TestHarmonyTruncation:
         )
 
         assert [m["role"] for m in messages] == ["assistant", "tool", "user"]
-        assert messages[0][_PRESERVE_ROLE_BOUNDARY] is True
+        assert messages[0][_PRESERVE_BOUNDARY_KEY] is True
         assert messages[0]["tool_calls"][0]["id"] == "call_1"
         assert messages[1]["tool_call_id"] == "call_1"
         assert messages[1]["content"] == ["a.py", "b.py"]

@@ -517,6 +517,9 @@
             logTotalLines: 0,
             logLastUpdated: '',
             logMinLevel: 'TRACE',
+            logSearch: '',
+            logDownloading: false,
+            logExporting: false,
             _logRefreshTimer: null,
 
             // Models sub-tab state
@@ -533,7 +536,6 @@
             updateAvailable: false,
             latestVersion: null,
             releaseUrl: null,
-            versionHover: false,
             _updateCheckTimer: null,
 
             // HF Downloader state
@@ -1093,7 +1095,33 @@
                 return window.t(keys[this.mainTab] || 'navbar.tab.status');
             },
 
-            openTabDropdown(name, triggerEl, focusFirst = false) {
+            ensureOverlayDismissible() {
+                if (this._overlayEscapeRegistered || !window.omlxMenuTooltip) return;
+                this._overlayEscapeRegistered = true;
+                window.omlxMenuTooltip.registerDismissible(() => {
+                    let dismissed = false;
+                    if (this.tip.visible) {
+                        this.hideTip(true);
+                        dismissed = true;
+                    }
+                    if (this.benchTip) {
+                        this.benchTip = null;
+                        dismissed = true;
+                    }
+                    if (this.modelsDropdown || this.settingsDropdown || this.benchDropdown) {
+                        this.closeTabDropdowns(false);
+                        dismissed = true;
+                    }
+                    if (this.themeDropdown) {
+                        this.closeThemeDropdown(false);
+                        dismissed = true;
+                    }
+                    return dismissed;
+                });
+            },
+
+            openTabDropdown(name, triggerEl, focusPos = false) {
+                this.ensureOverlayDismissible();
                 this.cancelCloseTabDropdown();
                 const pill = triggerEl?.closest('[data-nav-pill]');
                 if (pill && triggerEl) {
@@ -1104,12 +1132,10 @@
                 this.modelsDropdown = name === 'models';
                 this.settingsDropdown = name === 'settings';
                 this.benchDropdown = name === 'bench';
-                if (focusFirst) {
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
                     this.$nextTick(() => {
-                        requestAnimationFrame(() => {
-                            const firstItem = document.querySelector(`#${name}-dropdown-menu button`);
-                            if (firstItem) firstItem.focus();
-                        });
+                        window.omlxMenuTooltip?.focusMenuItem(`${name}-dropdown-menu`, position);
                     });
                 }
             },
@@ -1118,7 +1144,7 @@
                 this.cancelCloseTabDropdown();
                 this._tabDropdownCloseTimer = setTimeout(() => {
                     this[`${name}Dropdown`] = false;
-                }, 120);
+                }, 150);
             },
 
             cancelCloseTabDropdown() {
@@ -1140,34 +1166,74 @@
                 }
             },
 
-            handleMainTabKeydown(event) {
-                if (!event.target.matches('[role="tab"]')
-                    || event.altKey || event.ctrlKey || event.metaKey) return;
-                if (event.key === 'ArrowDown') {
-                    const dropdownTabs = {
-                        'tab-models': 'models',
-                        'tab-settings': 'settings',
-                        'tab-bench': 'bench',
-                    };
-                    const dropdownName = dropdownTabs[event.target.id];
-                    if (!dropdownName) return;
-                    event.preventDefault();
-                    this.openTabDropdown(dropdownName, event.target, true);
-                    return;
+            handleNavMenuTriggerKeydown(event, name) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this[`${name}Dropdown`]),
+                    open: (focusPos) => this.openTabDropdown(name, event.currentTarget, focusPos),
+                    close: (restoreFocus) => this.closeTabDropdowns(restoreFocus),
+                });
+            },
+
+            openThemeDropdown(focusPos = false) {
+                this.ensureOverlayDismissible();
+                this.cancelCloseThemeDropdown();
+                this.themeDropdown = true;
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
+                    this.$nextTick(() => {
+                        window.omlxMenuTooltip?.focusMenuItem('dashboard-theme-menu', position);
+                    });
                 }
+            },
+
+            toggleThemeDropdown() {
+                if (this.themeDropdown) {
+                    this.closeThemeDropdown(false);
+                } else {
+                    this.openThemeDropdown(false);
+                }
+            },
+
+            cancelCloseThemeDropdown() {
+                if (this._themeDropdownCloseTimer) {
+                    clearTimeout(this._themeDropdownCloseTimer);
+                    this._themeDropdownCloseTimer = null;
+                }
+            },
+
+            closeThemeDropdown(restoreFocus = false) {
+                this.cancelCloseThemeDropdown();
+                const wasOpen = this.themeDropdown;
+                this.themeDropdown = false;
+                if (restoreFocus && wasOpen) {
+                    const trigger = document.getElementById('dashboard-theme-trigger');
+                    if (trigger) trigger.focus();
+                }
+            },
+
+            handleThemeMenuTriggerKeydown(event) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this.themeDropdown),
+                    open: (focusPos) => this.openThemeDropdown(focusPos),
+                    close: (restoreFocus) => this.closeThemeDropdown(restoreFocus),
+                });
+            },
+
+            handleMainTabKeydown(event) {
+                if (!event.target.matches('button')
+                    || event.altKey || event.ctrlKey || event.metaKey) return;
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
-                    .filter(tab => !tab.disabled && tab.getClientRects().length);
-                const index = tabs.indexOf(event.target);
+                const buttons = Array.from(event.currentTarget.querySelectorAll('button'))
+                    .filter(btn => !btn.disabled && btn.getClientRects().length);
+                const index = buttons.indexOf(event.target);
                 if (index < 0) return;
                 event.preventDefault();
                 let next;
                 if (event.key === 'Home') next = 0;
-                else if (event.key === 'End') next = tabs.length - 1;
-                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+                else if (event.key === 'End') next = buttons.length - 1;
+                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
                 this.closeTabDropdowns(false);
-                tabs[next].focus();
-                tabs[next].click();
+                buttons[next].focus();
             },
 
             setSettingsTab(tab) {
@@ -2317,9 +2383,18 @@
             // Floating tooltip shared by preset/profile pills (position:fixed escapes
             // the scroll container's overflow clipping, unlike absolute+group-hover).
             tip: { visible: false, text: '', x: 0, y: 0 },
+            _tipHideTimer: null,
+            _tipTriggerEl: null,
 
             showTip(el, text) {
                 if (!text) return;
+                this.ensureOverlayDismissible();
+                this.cancelHideTip();
+                if (this._tipTriggerEl && this._tipTriggerEl !== el) {
+                    window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                }
+                this._tipTriggerEl = el;
+                window.omlxMenuTooltip?.linkDescribedBy(el, 'dashboard-floating-tooltip');
                 // A tooltip must share the dialog's top layer to remain visible.
                 const tooltip = this.$refs.floatingTooltip;
                 const container = el.closest('dialog') || this.$root;
@@ -2334,8 +2409,30 @@
                     y: rect.bottom + 6,
                 };
             },
-            hideTip() {
-                this.tip.visible = false;
+            cancelHideTip() {
+                if (this._tipHideTimer) {
+                    clearTimeout(this._tipHideTimer);
+                    this._tipHideTimer = null;
+                }
+            },
+            hideTip(immediate = false) {
+                this.cancelHideTip();
+                const close = () => {
+                    this.tip.visible = false;
+                    if (this._tipTriggerEl) {
+                        window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                        this._tipTriggerEl = null;
+                    }
+                };
+                if (immediate) {
+                    close();
+                    return;
+                }
+                const delay = window.omlxMenuTooltip?.DEFAULT_CLOSE_DELAY_MS ?? 150;
+                this._tipHideTimer = setTimeout(() => {
+                    this._tipHideTimer = null;
+                    close();
+                }, delay);
             },
 
             isDiffusionModel(model) {
@@ -7194,16 +7291,36 @@
 
             // Log viewer functions
             filteredLogContent() {
+                if (window.OmlxLogs && window.OmlxLogs.filterRawText) {
+                    return window.OmlxLogs.filterRawText(this.logContent, this.logMinLevel, this.logSearch);
+                }
                 const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
                 const minIdx = LEVELS.indexOf(this.logMinLevel);
-                if (minIdx <= 0) return this.logContent;
+                const needle = (this.logSearch || '').trim().toLowerCase();
+                if (minIdx <= 0 && !needle) return this.logContent;
                 const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
                 let visible = true;
                 return this.logContent.split('\n').filter(line => {
                     const m = line.match(levelRe);
                     if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
-                    return visible;
+                    return visible && (!needle || line.toLowerCase().includes(needle));
                 }).join('\n');
+            },
+
+            get logIsFiltered() {
+                return this.logMinLevel !== 'TRACE' || Boolean((this.logSearch || '').trim());
+            },
+
+            get logShownLineCount() {
+                if (!this.logIsFiltered) return Math.min(this.logLines, this.logTotalLines);
+                if (this.logView === 'table') {
+                    return this.logRows.reduce((sum, row) => sum + ((row.lines || 1) * (row.count || 1)), 0);
+                }
+                const text = this.filteredLogContent();
+                if (!text) return 0;
+                const lines = text.split('\n');
+                if (lines.length && lines[lines.length - 1] === '') lines.pop();
+                return lines.length;
             },
 
             get logWindow() {
@@ -7271,9 +7388,98 @@
             },
 
             rebuildLogRows() {
-                this.logRows = window.OmlxLogs.aggregateLogRows(this._logRecords, this.logMinLevel, this.logRows);
+                this.logRows = window.OmlxLogs.aggregateLogRows(
+                    this._logRecords, this.logMinLevel, this.logRows, this.logSearch
+                );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
                     this.logSelectedKey = '';
+                }
+            },
+
+            onLogSearchInput() {
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+            },
+
+            clearLogSearch() {
+                this.logSearch = '';
+                this.onLogSearchInput();
+            },
+
+            _filenameFromDisposition(header, fallback) {
+                if (!header) return fallback;
+                const match = header.match(/filename="?([^";]+)"?/i);
+                return match && match[1] ? match[1] : fallback;
+            },
+
+            async downloadLog() {
+                if (this.logDownloading) return;
+                this.logDownloading = true;
+                this.logError = '';
+                try {
+                    const params = new URLSearchParams({ redact: 'true' });
+                    if (this.logFile) params.append('file', this.logFile);
+                    const response = await fetch(`/admin/api/logs/download?${params}`);
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.download_log_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        this.logFile || 'server.log'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to download log:', err);
+                    this.logError = window.t('js.error.download_log_failed');
+                } finally {
+                    this.logDownloading = false;
+                }
+            },
+
+            async exportDiagnostics() {
+                if (this.logExporting) return;
+                this.logExporting = true;
+                this.logError = '';
+                try {
+                    const response = await fetch('/admin/api/diagnostics/bundle');
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.export_diagnostics_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        'omlx-diagnostics.zip'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to export diagnostics:', err);
+                    this.logError = window.t('js.error.export_diagnostics_failed');
+                } finally {
+                    this.logExporting = false;
                 }
             },
 

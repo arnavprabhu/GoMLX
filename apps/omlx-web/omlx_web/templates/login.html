@@ -73,7 +73,7 @@
                             {{ ui.credential_input(
                                 id='setup_api_key',
                                 model_expr='apiKey',
-                                autocomplete='new-password',
+                                autocomplete='off',
                                 type_expr="showSetupKey ? 'text' : 'password'",
                                 placeholder=t('login.setup.placeholder_new'),
                                 cls='flex-1 px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
@@ -120,7 +120,7 @@
                         {{ ui.credential_input(
                             id='setup_api_key_confirm',
                             model_expr='apiKeyConfirm',
-                            autocomplete='new-password',
+                            autocomplete='off',
                             type_expr="showSetupKey ? 'text' : 'password'",
                             placeholder=t('login.setup.placeholder_confirm'),
                             cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
