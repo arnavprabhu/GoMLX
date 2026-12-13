@@ -3,7 +3,7 @@
 # omlx-cuda-helper for linux/amd64 (Linux, Docker Desktop on Windows) and
 # linux/arm64 (DGX Spark). Build from this folder:
 #   docker buildx build --platform linux/amd64 -t omlx-cuda-helper .
-FROM nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04@sha256:e071e85c52ad91fc9ea24158ff5330876b2d1a5c4ac83ccc6066976835873c01 AS build
+FROM nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04@sha256:4911635169eb95f61de7336c29d8cef4990505b423491c45c0a6c3518d8c37ef AS build
 ARG TARGETARCH
 # Empty: Ampere and newer on amd64 (the kernels need bf16 tensor cores), GB10
 # on arm64.
@@ -35,7 +35,7 @@ COPY pyproject.toml README.md /src/helper/
 COPY omlx_cuda_helper /src/helper/omlx_cuda_helper
 RUN pip install --no-cache-dir /wheels/mlx-*.whl /src/helper
 
-FROM nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04@sha256:14d94b039cb94bbd5da559f303b46bc4b0d5d6c24ab1a9d7b186e566ed3400dc
+FROM nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04@sha256:a655819abc3a2bc27eeecc98cab0afb8f0bcca70bdf4a2fdad47d91430d740dc
 # MLX compiles its kernels at run time against the CUDA and CCCL headers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 iproute2 libopenblas0 liblapacke \
