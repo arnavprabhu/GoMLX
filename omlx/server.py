@@ -103,6 +103,7 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.decisions_models import DecisionRequest
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -184,20 +185,22 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
-from .api.decisions_models import DecisionRequest
+from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
-    ResponsesStreamState as _ResponsesStreamState,
     StreamProtocol,
-    aclose_async_iterator as _aclose_async_iterator,
     format_json_error_body,
     format_sse_error_frames,
-    openai_error_body as _openai_error_body,
-    prefill_memory_error_body as _prefill_memory_openai_error_body,
-    prefill_memory_error_detail as _prefill_memory_error_detail,
-    release_after_stream as _release_after_stream,
     resolve_stream_protocol,
-    status_to_openai_error_type as _status_to_error_type,
 )
+from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
+from .api.stream_lifecycle import openai_error_body as _openai_error_body
+from .api.stream_lifecycle import (
+    prefill_memory_error_body as _prefill_memory_openai_error_body,
+)
+from .api.stream_lifecycle import (
+    prefill_memory_error_detail as _prefill_memory_error_detail,
+)
+from .api.stream_lifecycle import release_after_stream as _release_after_stream
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
     ThinkingParser,
@@ -207,8 +210,8 @@ from .api.thinking import (
 )
 from .api.tool_calling import (
     ToolCallExtraction,
-    ToolCallStreamSegment,
     ToolCallStreamFilter,
+    ToolCallStreamSegment,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
@@ -220,6 +223,7 @@ from .api.tool_calling import (
 )
 from .api.utils import (
     _drop_void_assistant_messages,
+    cache_reasoning_output,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -228,7 +232,6 @@ from .api.utils import (
     has_nonleading_system_message,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
-    cache_reasoning_output,
     uses_native_reasoning_content,
 )
 from .engine_pool import (
