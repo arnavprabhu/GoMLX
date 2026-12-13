@@ -46,6 +46,7 @@ from omlx.api.responses_utils import (
 from omlx.api.utils import (
     _LONE_SURROGATE_RE,
     clean_output_text,
+    extract_harmony_messages,
     find_lone_surrogate,
     prepare_system_messages_for_template,
 )
@@ -339,6 +340,49 @@ def test_anthropic_harmony_never_drops_consecutive_assistant_tool_calls(
 
     tool_msgs = [m for m in internal if m.get("role") == "tool"]
     assert [m["tool_call_id"] for m in tool_msgs] == last_turn_ids
+
+
+@given(
+    tool_result=st.sampled_from(["0", "false", "[]", "{}", '""', "0.0"]),
+    user_text=st.text(min_size=1, max_size=40),
+)
+def test_harmony_tool_result_values_and_ordering(
+    tool_result: str, user_text: str
+) -> None:
+    """Falsy JSON tool results survive the Harmony pipeline and precede user text."""
+    req = MessagesRequest(
+        model="gpt-oss-test",
+        max_tokens=64,
+        messages=[
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    ContentBlockToolUse(
+                        type="tool_use", id="call_1", name="fn_a", input={}
+                    )
+                ],
+            ),
+            AnthropicMessage(
+                role="user",
+                content=[
+                    ContentBlockText(type="text", text=user_text),
+                    ContentBlockToolResult(
+                        type="tool_result", tool_use_id="call_1", content=tool_result
+                    ),
+                ],
+            ),
+        ],
+    )
+    visible = extract_harmony_messages(convert_anthropic_to_internal_harmony(req))
+
+    expected = json.loads(tool_result)
+    tool_messages = [m for m in visible if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    assert tool_messages[0]["content"] == expected
+    assert type(tool_messages[0]["content"]) is type(expected)
+
+    roles = [m["role"] for m in visible]
+    assert roles.index("tool") < roles.index("user")
 
 
 # ---------------------------------------------------------------------------

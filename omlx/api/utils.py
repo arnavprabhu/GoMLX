@@ -272,6 +272,40 @@ def _convert_anthropic_image_block(block_dict: dict[str, Any]) -> dict[str, Any]
     return None
 
 
+_CONTENT_PART_TYPES = frozenset(
+    {
+        "text",
+        "input_text",
+        "output_text",
+        "image_url",
+        "image",
+        "input_audio",
+        "video_url",
+        "input_video",
+        "file",
+        "refusal",
+        "thinking",
+        "document",
+    }
+)
+
+
+def _is_content_part_list(content: list) -> bool:
+    if not content:
+        return False
+    for item in content:
+        if hasattr(item, "model_dump"):
+            item = item.model_dump()
+        if not isinstance(item, dict):
+            return False
+        part_type = item.get("type")
+        if part_type not in _CONTENT_PART_TYPES:
+            return False
+        if part_type == "text" and "text" not in item:
+            return False
+    return True
+
+
 def _extract_multimodal_content_list(content: list) -> list:
     """Extract text, image, and audio parts from a content array.
 
@@ -1407,7 +1441,7 @@ def extract_k2_horizon_messages(
 
 
 def _format_harmony_tool_result(
-    tool_content: str,
+    tool_content: Any,
     max_tool_result_tokens: int | None,
     tokenizer: Any | None,
 ) -> Any:
@@ -1421,7 +1455,10 @@ def _format_harmony_tool_result(
             if "<truncated " in truncated:
                 return _wrap_truncated_for_harmony(truncated)
             return parsed_json
-        return truncate_tool_result(tool_content, max_tool_result_tokens, tokenizer)
+        if isinstance(tool_content, str):
+            return truncate_tool_result(
+                tool_content, max_tool_result_tokens, tokenizer
+            )
     return parsed_json
 
 
@@ -1495,11 +1532,13 @@ def extract_harmony_messages(
         # Tool response messages - preserve role and tool_call_id
         # Parse content as JSON if possible (chat_template applies |tojson)
         if role == "tool":
-            # Convert list content to string if needed
-            if isinstance(content, list):
+            # Extract text only from content-part lists; keep parsed JSON arrays intact.
+            if isinstance(content, list) and _is_content_part_list(content):
                 tool_content = _extract_text_from_content_list(content)
+            elif content is None:
+                tool_content = ""
             else:
-                tool_content = content if content else ""
+                tool_content = content
             parsed_content = _format_harmony_tool_result(
                 tool_content, max_tool_result_tokens, tokenizer
             )

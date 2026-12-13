@@ -223,8 +223,14 @@ def _parse_harmony_tool_result(
     tokenizer: Any | None,
 ) -> Any:
     if isinstance(raw_content, str):
+        try:
+            parsed = json.loads(raw_content)
+        except (json.JSONDecodeError, ValueError):
+            parsed = raw_content
         return _format_harmony_tool_result(
-            raw_content, max_tool_result_tokens, tokenizer
+            raw_content if parsed is None else parsed,
+            max_tool_result_tokens,
+            tokenizer,
         )
     if isinstance(raw_content, list):
         extracted = _extract_tool_result_content(raw_content)
@@ -490,10 +496,6 @@ def convert_anthropic_to_internal_harmony(
                 msg_dict[_PRESERVE_BOUNDARY_KEY] = True
             processed_messages.append(msg_dict)
         elif role == "user":
-            if text_parts:
-                processed_messages.append(
-                    {"role": "user", "content": "\n".join(text_parts)}
-                )
             for tr in tool_results:
                 processed_messages.append(
                     {
@@ -501,6 +503,10 @@ def convert_anthropic_to_internal_harmony(
                         "tool_call_id": tr["tool_use_id"],
                         "content": tr["content"],
                     }
+                )
+            if text_parts:
+                processed_messages.append(
+                    {"role": "user", "content": "\n".join(text_parts)}
                 )
         else:
             processed_messages.append(
