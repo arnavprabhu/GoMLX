@@ -90,7 +90,9 @@ jobs:
 
   test:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: >-
+      ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && matrix.python-version == '3.11' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
