@@ -485,15 +485,17 @@
                                         </p>
                                     </div>
                                     <div class="flex flex-wrap sm:flex-nowrap sm:flex-shrink-0 items-center gap-2 sm:gap-3">
-                                        <div class="segmented segmented--sm flex-shrink-0">
+                                        {% call ui.segmented_group(aria_labelledby='settings-cold-cache-limit-label', size='sm', extra_cls='flex-shrink-0') %}
                                             <button type="button" @click="globalSettings.cache.ssd_cache_max_size = 'auto'"
                                                     :class="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_auto') }}</button>
                                             <button type="button"
                                                     @click="if (globalSettings.cache.ssd_cache_max_size === 'auto') updateCacheFromInput(Math.max(1, cacheSizeGB))"
                                                     :class="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_fixed') }}</button>
-                                        </div>
+                                        {% endcall %}
                                         <input id="settings-cold-cache-slider" type="range" min="1" max="100" step="1"
                                                x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'"
                                                x-model.number="cachePercent"
@@ -552,11 +554,12 @@
                                     </select>
                                 {% endcall %}
                                 <!-- Prefill Priority -->
-                                {% call ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
-                                    <div class="segmented segmented--sm flex-shrink-0">
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
+                                    {% call ui.segmented_group(aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0') %}
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'context'"
                                                 :class="globalSettings.scheduler.prefill_priority !== 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority !== 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.max_context') }}
@@ -564,11 +567,12 @@
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'speed'"
                                                 :class="globalSettings.scheduler.prefill_priority === 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority === 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.speed') }}
                                         </button>
-                                    </div>
+                                    {% endcall %}
                                 {% endcall %}
                                 <!-- Idle Timeout -->
                                 {% call(input_id, label_id) ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
