@@ -1445,6 +1445,35 @@ def _grid_image_token_starts(
     return starts
 
 
+def _image_token_run_starts(
+    token_ids: list[int],
+    image_token_id: int,
+    image_break_token_id: int | None = None,
+) -> list[int]:
+    starts: list[int] = []
+    in_run = False
+    for i, token in enumerate(token_ids):
+        if token == image_token_id:
+            if not in_run:
+                starts.append(i)
+                in_run = True
+        elif not (
+            in_run
+            and image_break_token_id is not None
+            and token == image_break_token_id
+        ):
+            in_run = False
+    return starts
+
+
+def _first_int_attr(candidates: tuple[tuple[object, str], ...]) -> int | None:
+    for obj, attr in candidates:
+        val = getattr(obj, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
 def _splice_media_token_ids(
     token_ids: tuple[int, ...],
     media_ids: list[int],
@@ -4016,81 +4045,64 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         or sum(count for _, count in image_message_ranges) != num_images
                     ):
                         raise ValueError("Image boundary count does not match images")
-                prefix_template_kwargs = {
-                    "tokenize": False,
-                    "add_generation_prompt": False,
-                }
-                if self._enable_thinking is not None:
-                    prefix_template_kwargs["enable_thinking"] = self._enable_thinking
-                if tools:
-                    prefix_template_kwargs["tools"] = tools
-                if chat_template_kwargs:
-                    prefix_template_kwargs.update(chat_template_kwargs)
-                _apply_template_thinking_mode(model_type, prefix_template_kwargs)
+                else:
+                    config = getattr(self._vlm_model, "config", None)
+                    image_token_id = _first_int_attr(
+                        (
+                            (config, "image_token_id"),
+                            (config, "image_token_index"),
+                            (self._processor, "image_token_id"),
+                        )
+                    )
+                    image_break_token_id = _first_int_attr(
+                        (
+                            (config, "image_break_token_id"),
+                            (self._processor, "image_break_token_id"),
+                        )
+                    )
+                    run_starts: list[int] = []
+                    if image_token_id is not None:
+                        run_starts = _image_token_run_starts(
+                            token_ids, image_token_id, image_break_token_id
+                        )
+                    else:
+                        mm_types = inputs.get("mm_token_type_ids")
+                        if mm_types is not None:
+                            mm_list = (
+                                mm_types.tolist()
+                                if hasattr(mm_types, "tolist")
+                                else list(mm_types)
+                            )
+                            if mm_list and isinstance(mm_list[0], list):
+                                mm_list = mm_list[0]
+                            if len(mm_list) == len(token_ids):
+                                run_starts = [
+                                    i
+                                    for i, val in enumerate(mm_list)
+                                    if val and (i == 0 or not mm_list[i - 1])
+                                ]
+                    if (
+                        len(run_starts) == num_images
+                        and sum(count for _, count in image_message_ranges)
+                        == num_images
+                    ):
+                        image_starts = run_starts
+                    elif run_starts:
+                        image_cache_key_ranges = [
+                            (run_starts[0], cumulative_hashes[-1])
+                        ]
+                        image_cache_key_start = run_starts[0]
 
-                images_consumed = 0
-                for msg_idx, msg_num_images in image_message_ranges:
-                    prefix_messages = formatted_messages[:msg_idx]
-                    boundary_tokens = 0
-                    if image_starts is not None:
+                if image_starts is not None:
+                    images_consumed = 0
+                    for _, msg_num_images in image_message_ranges:
                         boundary_tokens = image_starts[images_consumed]
-                    elif prefix_messages:
-                        try:
-                            prefix_prompt = (
-                                apply_chat_template_with_reasoning_effort_fallback(
-                                    template_target,
-                                    prefix_messages,
-                                    prefix_template_kwargs,
-                                    is_harmony=model_type == "gpt_oss",
-                                )
-                            )
-                        except TypeError:
-                            local_kwargs = dict(prefix_template_kwargs)
-                            if chat_template_kwargs:
-                                for key in chat_template_kwargs:
-                                    local_kwargs.pop(key, None)
-                            local_kwargs.pop("enable_thinking", None)
-                            prefix_prompt = template_target.apply_chat_template(
-                                prefix_messages, **local_kwargs
-                            )
-                        prefix_inputs = prepare_inputs(
-                            self._processor,
-                            images=(
-                                images[:images_consumed]
-                                if images_consumed > 0
-                                else None
-                            ),
-                            prompts=(
-                                [prefix_prompt]
-                                if isinstance(prefix_prompt, str)
-                                else prefix_prompt
-                            ),
+                        images_consumed += msg_num_images
+                        cumulative_hash = cumulative_hashes[images_consumed - 1]
+                        image_cache_key_ranges.append(
+                            (boundary_tokens, cumulative_hash)
                         )
-                        prefix_ids = prefix_inputs["input_ids"]
-                        prefix_tokens = (
-                            prefix_ids[0].tolist()
-                            if prefix_ids.ndim > 1
-                            else prefix_ids.tolist()
-                        )
-                        # Rendering a shorter conversation can retain reasoning
-                        # that the full template removes. Only a matching token
-                        # prefix is a valid position in the final model input.
-                        for actual, prefix in zip(token_ids, prefix_tokens):
-                            if actual != prefix:
-                                break
-                            boundary_tokens += 1
-
-                    images_consumed += msg_num_images
-                    cumulative_hash = cumulative_hashes[images_consumed - 1]
-                    image_cache_key_ranges.append((boundary_tokens, cumulative_hash))
-
-                # A later image's prefix can diverge earlier. Its cumulative
-                # hash must apply there, including all preceding images.
-                for i in range(len(image_cache_key_ranges) - 2, -1, -1):
-                    start, image_key = image_cache_key_ranges[i]
-                    next_start = image_cache_key_ranges[i + 1][0]
-                    image_cache_key_ranges[i] = (min(start, next_start), image_key)
-                image_cache_key_start = image_cache_key_ranges[0][0]
+                    image_cache_key_start = image_cache_key_ranges[0][0]
             except Exception:
                 logger.debug(
                     "Failed to compute segmented VLM cache boundaries, "
