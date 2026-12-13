@@ -2334,9 +2334,7 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         seen_engine_messages: list[dict] = []
 
         class _FakeTokenizer:
-            chat_template = (
-                "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
-            )
+            chat_template = "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
 
             def encode(self, text, add_special_tokens=False):
                 return text.split()
