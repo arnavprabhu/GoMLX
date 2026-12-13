@@ -113,52 +113,68 @@ def test_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
 
 
 def test_inv_spec_02_rotating_kv_trim_replay_conservation():
-    """INV-SPEC-02: RotatingKVCache.trim(n) conserves offset via k = keys.shape[2] - n and clears _mtp_undo."""
+    """INV-SPEC-02: RotatingKVCache.trim(n) replays the accepted prefix from the undo snapshot and conserves offset.
+
+    Design model of cache_rollback._wrap_rotating.trim; the live test drives
+    the real wrapped cache and is the conformance layer.
+    """
+    max_steps = 4
     snap_offset = z3.Int("snap_offset")
-    buf_steps = z3.Int("buf_steps")
+    snap_idx = z3.Int("snap_idx")
+    window = z3.Int("window")
+    keys_len = z3.Int("keys_len")
+    offset_before = z3.Int("offset_before")
     n = z3.Int("n")
-    orig_trimmable = z3.Bool("orig_trimmable")
-    undo_present = z3.Bool("undo_present")
     decode_consistent = z3.Bool("decode_consistent")
 
-    cur_offset = snap_offset + buf_steps
     base_premises = [
         snap_offset >= 0,
-        buf_steps >= 1,
+        window >= max_steps,
+        snap_idx >= 0,
+        snap_idx < window,
+        keys_len >= 1,
+        keys_len <= max_steps,
+        # The staged verify update appended keys_len positions to the snapshot.
+        offset_before == snap_offset + keys_len,
         n >= 0,
-        z3.Not(orig_trimmable),
-        undo_present,
     ]
 
-    def build_violation(guard_negative_k: bool, clear_undo: bool):
-        k = buf_steps - n
-        valid_trim = k >= 0 if guard_negative_k else z3.BoolVal(True)
-        # Replay k steps: whether k==0, k single-step decode-consistent updates, or one k-step concat.
+    def build_violation(guard_negative_k: bool):
+        k = keys_len - n
+        over_trim = z3.And(guard_negative_k, k < 0)
+        # A decode-consistent verify replays k single-token updates; otherwise
+        # one k-token concat update. Both must advance the offset by k.
         replayed = z3.If(
-            k == 0,
-            0,
-            z3.If(decode_consistent, k, k),
+            decode_consistent,
+            z3.Sum([z3.If(i < k, 1, 0) for i in range(max_steps)]),
+            k,
         )
-        offset_next = z3.If(valid_trim, snap_offset + replayed, cur_offset)
-        ret = z3.If(valid_trim, n, 0)
-        undo_next = z3.BoolVal(False) if clear_undo else undo_present
+        offset_after = z3.If(over_trim, offset_before, snap_offset + replayed)
+        ret = z3.If(over_trim, 0, n)
+        idx_replayed = (snap_idx + replayed) % window
+        idx_concat = (snap_idx + k) % window
 
         return z3.Or(
-            # Conservation: new offset equals pre-trim offset minus returned trim count.
-            offset_next != cur_offset - ret,
-            # Returned trim count must be bounded by [0, buf_steps] and offset >= snap_offset.
+            # Over-trim must leave the cache untouched and report no trim.
+            z3.And(over_trim, offset_after != offset_before),
+            z3.And(over_trim, ret != 0),
+            # A successful trim conserves the offset: before - returned.
+            z3.And(z3.Not(over_trim), offset_after != offset_before - ret),
+            # Replay never moves behind the snapshot and returns a bounded count.
+            offset_after < snap_offset,
             ret < 0,
-            ret > buf_steps,
-            offset_next < snap_offset,
-            # _mtp_undo must always be cleared after trim.
-            undo_next,
+            ret > n,
+            # Replay covers exactly the accepted prefix.
+            z3.And(z3.Not(over_trim), offset_after != snap_offset + k),
+            # Single-step and concat replay must land on the same ring index.
+            z3.And(z3.Not(over_trim), idx_replayed != idx_concat),
         )
 
     assert_proven_invariant(
         name="INV-SPEC-02",
         premises=base_premises,
-        violation=build_violation(guard_negative_k=True, clear_undo=True),
-        mutated_violation=build_violation(guard_negative_k=False, clear_undo=True),
+        violation=build_violation(guard_negative_k=True),
+        mutated_violation=build_violation(guard_negative_k=False),
     )
 
 
