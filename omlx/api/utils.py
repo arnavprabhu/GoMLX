@@ -9,7 +9,10 @@ import re
 from typing import Any, List
 
 from .openai_models import Message
-from .thinking import extract_thinking, merge_reasoning_effort_chat_template_kwargs
+from .thinking import extract_thinking
+from .thinking import (
+    merge_reasoning_effort_chat_template_kwargs as merge_reasoning_effort_chat_template_kwargs,
+)
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {

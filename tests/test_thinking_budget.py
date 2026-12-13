@@ -888,12 +888,12 @@ class TestResolveThinkingBudget:
 
         # Case 2: zero budget with no explicit enable_thinking sets enable_thinking=False.
         monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: None)
-        monkeypatch.setattr(server_mod, "_resolve_thinking_budget", lambda *_: 0)
         req_zero = AnthropicMessagesRequest(
             model="test-model",
             max_tokens=64,
             messages=[{"role": "user", "content": "hi"}],
         )
+        object.__setattr__(req_zero, "thinking_budget", 0)
         prompt_zero = await server_mod._prepare_anthropic_prompt(
             req_zero, engine, "test-model"
         )
@@ -907,6 +907,7 @@ class TestResolveThinkingBudget:
             messages=[{"role": "user", "content": "hi"}],
             chat_template_kwargs={"enable_thinking": True},
         )
+        object.__setattr__(req_override, "thinking_budget", 0)
         prompt_override = await server_mod._prepare_anthropic_prompt(
             req_override, engine, "test-model"
         )
