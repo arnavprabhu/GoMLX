@@ -117,6 +117,7 @@ from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
+from ..quant_preflight import get_host_disk_free_bytes
 from ..request import live_decode_rate
 from ..settings import (
     BURST_DECODE_MODES,
@@ -2206,6 +2207,14 @@ def set_admin_getters(
     _get_global_settings = global_settings_getter
 
 
+def _sync_downloader_peers() -> None:
+    peers = [dl for dl in (_hf_downloader, _ms_downloader) if dl is not None]
+    for dl in peers:
+        setter = getattr(dl, "set_peer_downloaders", None)
+        if callable(setter):
+            setter(peers)
+
+
 def set_hf_downloader(downloader):
     """Set the HFDownloader instance for admin routes.
 
@@ -2214,6 +2223,7 @@ def set_hf_downloader(downloader):
     """
     global _hf_downloader
     _hf_downloader = downloader
+    _sync_downloader_peers()
 
 
 def set_ms_downloader(downloader):
@@ -2224,6 +2234,7 @@ def set_ms_downloader(downloader):
     """
     global _ms_downloader
     _ms_downloader = downloader
+    _sync_downloader_peers()
 
 
 def set_oq_manager(manager):
@@ -8576,8 +8587,35 @@ async def _dl_retry(downloader, label: str, task_id: str, token: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _dl_remove(downloader, label: str, task_id: str):
-    if not _require_downloader(downloader, label).remove_task(task_id):
+def _completed_model_paths() -> set[Path]:
+    paths: set[Path] = set()
+    engine_pool = _get_engine_pool() if _get_engine_pool is not None else None
+    if engine_pool is None:
+        return paths
+    status = engine_pool.get_status()
+    for entry in status.get("models", []):
+        raw_path = entry.get("model_path") if isinstance(entry, dict) else None
+        if not raw_path:
+            continue
+        try:
+            paths.add(Path(raw_path).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return paths
+
+
+def _dl_remove(downloader, label: str, task_id: str, *, delete_files: bool = False):
+    dl = _require_downloader(downloader, label)
+    completed_paths = _completed_model_paths() if delete_files else None
+    try:
+        removed = dl.remove_task(
+            task_id,
+            delete_files=delete_files,
+            completed_model_paths=completed_paths,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if not removed:
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
 
@@ -8614,7 +8652,14 @@ def _register_downloader_queue_routes(
         )
 
     async def _tasks(is_admin: bool = Depends(require_admin)):
-        return {"tasks": _require_downloader(_dl(), not_init).get_tasks()}
+        dl = _require_downloader(_dl(), not_init)
+        return {
+            "tasks": dl.get_tasks(),
+            "disk_free_bytes": await asyncio.to_thread(
+                get_host_disk_free_bytes, dl.model_dir
+            ),
+            "disk_reserved_bytes": dl.reserved_bytes(),
+        }
 
     async def _cancel(task_id: str, is_admin: bool = Depends(require_admin)):
         return await _dl_cancel(_dl(), not_init, task_id)
@@ -8627,8 +8672,12 @@ def _register_downloader_queue_routes(
         req = await _parse(http_request, retry_model, optional=True)
         return await _dl_retry(_dl(), not_init, task_id, getattr(req, token_field))
 
-    async def _remove(task_id: str, is_admin: bool = Depends(require_admin)):
-        return _dl_remove(_dl(), not_init, task_id)
+    async def _remove(
+        task_id: str,
+        delete_files: bool = False,
+        is_admin: bool = Depends(require_admin),
+    ):
+        return _dl_remove(_dl(), not_init, task_id, delete_files=delete_files)
 
     router.add_api_route(f"/api/{prefix}/download", _start, methods=["POST"])
     router.add_api_route(f"/api/{prefix}/tasks", _tasks, methods=["GET"])
@@ -8683,13 +8732,8 @@ async def get_recommended_models(
 
 def _free_disk_bytes(path: str | Path) -> int:
     """Free bytes on the volume holding `path` (or its nearest existing parent)."""
-    try:
-        check_path = Path(path).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
-    except OSError:
-        return 0
+    free = get_host_disk_free_bytes(path)
+    return free if free is not None else 0
 
 
 @router.get("/api/hf/recommendations")
@@ -8796,7 +8840,7 @@ async def get_hf_model_info(
         raise HTTPException(status_code=502, detail=str(e))
     if _hf_downloader is not None:
         result["disk_free"] = await asyncio.to_thread(
-            _free_disk_bytes, _hf_downloader.model_dir
+            get_host_disk_free_bytes, _hf_downloader.model_dir
         )
         # An unfinished download resumes with Retry, not as an update.
         if _hf_downloader.has_unfinished_download(repo_id):
@@ -9367,7 +9411,7 @@ async def get_ms_model_info(
     from .ms_downloader import MSDownloader
 
     try:
-        return await MSDownloader.get_model_info(model_id=model_id.strip())
+        result = await MSDownloader.get_model_info(model_id=model_id.strip())
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -9381,6 +9425,11 @@ async def get_ms_model_info(
                 status_code=404, detail=f"Model '{model_id.strip()}' not found"
             )
         raise HTTPException(status_code=502, detail=str(e))
+    if _ms_downloader is not None:
+        result["disk_free"] = await asyncio.to_thread(
+            get_host_disk_free_bytes, _ms_downloader.model_dir
+        )
+    return result
 
 
 # =============================================================================

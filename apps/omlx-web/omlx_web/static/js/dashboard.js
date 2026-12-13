@@ -543,6 +543,9 @@
             hfToken: '',
             hfDownloading: false,
             hfTasks: [],
+            hfDiskFree: null,
+            hfDiskReserved: 0,
+            queueRemoveMenuTaskId: null,
             hfModels: [],
             hfModelsLoaded: false,
             hfError: '',
@@ -628,6 +631,8 @@
             msToken: '',
             msDownloading: false,
             msTasks: [],
+            msDiskFree: null,
+            msDiskReserved: 0,
             msError: '',
             msSuccess: '',
             _msRefreshTimer: null,
@@ -8633,6 +8638,8 @@
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/tasks`);
                 if (!ok) return;
                 this[tasksKey] = data.tasks || [];
+                this[`${kind}DiskFree`] = data.disk_free_bytes ?? null;
+                this[`${kind}DiskReserved`] = data.disk_reserved_bytes || 0;
                 const hasActive = this[tasksKey].some(t => t.status === 'pending' || t.status === 'downloading');
                 if (!hasActive) {
                     this[stopFn]();
@@ -8643,12 +8650,24 @@
                 }
             },
 
-            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, body = null } = {}) {
+            formatQueueDiskSummary(freeBytes, reservedBytes) {
+                if (freeBytes == null) return '';
+                const freeLabel = (window.t('models.queue.disk_free') || '{size} free')
+                    .replace('{size}', this.formatFileSize(freeBytes) || '0 B');
+                if (reservedBytes > 0) {
+                    const reservedLabel = (window.t('models.queue.disk_reserved') || '{size} reserved')
+                        .replace('{size}', this.formatFileSize(reservedBytes));
+                    return `${freeLabel} \u00b7 ${reservedLabel}`;
+                }
+                return freeLabel;
+            },
+
+            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, showError = false, body = null } = {}) {
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/${path}`, { method, ...(body !== null ? { body } : {}), redirectOn401: false });
                 if (ok) {
                     await this._loadHubTasks(kind);
                     if (refresh) this[kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh']();
-                } else if (retryError) {
+                } else if (retryError || showError) {
                     this.setTimedError(`${kind}Error`, data.detail || window.t('js.error.retry_failed'));
                 }
             },
@@ -8724,8 +8743,10 @@
                 return this._hubTaskAction('hf', 'POST', `retry/${taskId}`, { refresh: true, retryError: true });
             },
 
-            async removeHFTask(taskId) {
-                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}`);
+            async removeHFTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             async deleteHFModel(modelName) {
@@ -10035,9 +10056,18 @@
                 return this.hfModelDetail?.download_all_size || 0;
             },
 
+            fitsDisk(bytes, diskFree) {
+                if (diskFree == null || !bytes || bytes <= 0) return true;
+                if (diskFree <= 0) return false;
+                return Math.ceil(bytes * 1.05) <= diskFree;
+            },
+
             hfFitsDisk(bytes) {
-                const free = this.hfModelDetail?.disk_free;
-                return !free || bytes <= free;
+                return this.fitsDisk(bytes, this.hfModelDetail?.disk_free);
+            },
+
+            msFitsDisk(bytes) {
+                return this.fitsDisk(bytes, this.msModelDetail?.disk_free);
             },
 
             formatFileSize(bytes) {
@@ -10108,8 +10138,10 @@
                 });
             },
 
-            async removeMSTask(taskId) {
-                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}`);
+            async removeMSTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             startMSRefresh() {
