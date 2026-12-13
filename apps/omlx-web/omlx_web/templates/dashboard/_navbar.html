@@ -19,8 +19,14 @@
                        @focus="show()"
                        @blur="hide()">
                         v{{ version }}
-                        <span x-show="updateAvailable" x-cloak
-                              class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
+                        {{ ui.status_indicator(
+                            label=t('navbar.update_badge'),
+                            icon='arrow-up-circle',
+                            show_expr='updateAvailable',
+                            cls='inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
+                            icon_cls='w-3 h-3 flex-shrink-0',
+                            title_expr="latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.update_badge')"
+                        ) }}
                     </a>
                     {% endcall %}
                 </div>
@@ -174,7 +180,7 @@
                     class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
                     x-cloak
                 >
-                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
                         {% for tab_key, icon, label_key in [
                             ('manager', 'hard-drive', 'navbar.dropdown.manager'),
                             ('downloader', 'cloud-download', 'navbar.dropdown.downloader'),
@@ -215,7 +221,7 @@
                     class="absolute top-full pt-1.5 -translate-x-1/2 w-52 z-[60]"
                     x-cloak
                 >
-                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
                         {% for tab_key, icon, label_key in [
                             ('global', 'globe', 'navbar.dropdown.global_settings'),
                             ('models', 'cpu', 'navbar.dropdown.model_settings'),
@@ -256,7 +262,7 @@
                     class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
                     x-cloak
                 >
-                    <div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
                         <button
                             type="button"
                             role="menuitem"
@@ -391,7 +397,13 @@
                         >
                             <i data-lucide="palette" class="w-3.5 h-3.5"></i>
                             <span class="flex-1">{{ t('navbar.theme.customize') }}</span>
-                            <span x-show="customThemeActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+                            {{ ui.status_indicator(
+                                label=t('navbar.theme.custom_active'),
+                                icon='check',
+                                show_expr='customThemeActive',
+                                cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
+                                icon_cls='w-3 h-3 flex-shrink-0'
+                            ) }}
                         </button>
                     {% endcall %}
                 </div>
@@ -538,7 +550,13 @@
                 >
                     <i data-lucide="palette" class="w-4 h-4"></i>
                     <span class="flex-1 text-left">{{ t('navbar.theme.customize') }}</span>
-                    <span x-show="customThemeActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+                    {{ ui.status_indicator(
+                        label=t('navbar.theme.custom_active'),
+                        icon='check',
+                        show_expr='customThemeActive',
+                        cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
+                        icon_cls='w-3 h-3 flex-shrink-0'
+                    ) }}
                 </button>
             </div>
         </div>
