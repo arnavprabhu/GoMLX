@@ -1476,7 +1476,6 @@ def extract_harmony_messages(
             for field in (
                 "tool_call_id",
                 "tool_calls",
-                "reasoning_content",
                 "name",
                 "partial",
             ):
@@ -1514,8 +1513,6 @@ def extract_harmony_messages(
             continue
 
         extra: dict[str, Any] = {}
-        if msg.get("reasoning_content"):
-            extra["reasoning_content"] = msg["reasoning_content"]
         if msg.get("name"):
             extra["name"] = msg["name"]
         if msg.get("partial"):

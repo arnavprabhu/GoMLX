@@ -4959,7 +4959,7 @@ class TestConsolidatedApiConversionHelpers:
         assert "partial" not in result[0]
 
         assistant_msg = result[1]
-        assert assistant_msg["reasoning_content"] == "Need both cities."
+        assert "reasoning_content" not in assistant_msg
         assert assistant_msg["name"] == "helper"
         assert assistant_msg["partial"] is True
 
