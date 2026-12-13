@@ -1162,7 +1162,11 @@ class TestPrefixIndexOperations:
         block_ids = [1, 2]
 
         # Allocate blocks and set them up
-        blocks = paged_cache.get_new_blocks(2)
+        blocks = []
+        for _ in range(2):
+            block = paged_cache.allocate_block()
+            assert block is not None
+            blocks.append(block)
         block_ids = [b.block_id for b in blocks]
 
         prefix_cache._update_prefix_index(tokens, block_ids)
@@ -1204,7 +1208,11 @@ class TestPrefixIndexOperations:
         tokens = [1, 2, 3, 4, 5, 6, 7, 8]  # 2 blocks (block_size=4)
 
         # Allocate blocks
-        blocks = paged_cache.get_new_blocks(2)
+        blocks = []
+        for _ in range(2):
+            block = paged_cache.allocate_block()
+            assert block is not None
+            blocks.append(block)
         block_ids = [b.block_id for b in blocks]
         original_ids = list(block_ids)  # snapshot for assertion
 
@@ -1249,9 +1257,12 @@ class TestPrefixIndexLifecycle:
     def _indexed_blocks(self, prefix_cache, paged_cache, tokens):
         """Allocate blocks for tokens and index them; returns the blocks."""
         num = len(tokens) // paged_cache.block_size
-        blocks = paged_cache.get_new_blocks(num)
-        for block in blocks:
+        blocks = []
+        for _ in range(num):
+            block = paged_cache.allocate_block()
+            assert block is not None
             block.token_count = paged_cache.block_size
+            blocks.append(block)
         prefix_cache._update_prefix_index(tokens, [block.block_id for block in blocks])
         return blocks
 
@@ -1288,7 +1299,8 @@ class TestPrefixIndexLifecycle:
         blocks = self._indexed_blocks(prefix_cache, paged_cache, [1, 2, 3, 4])
         block = blocks[0]
         block_hash = block.block_hash
-        other = paged_cache.get_new_blocks(1)[0]
+        other = paged_cache.allocate_block()
+        assert other is not None
         other.block_hash = block_hash
         paged_cache.cached_block_hash_to_block.insert(block_hash, block)
         paged_cache.cached_block_hash_to_block.insert(block_hash, other)
@@ -1324,11 +1336,12 @@ class TestPrefixIndexLifecycle:
     def test_update_stops_at_unallocated_block_id(self, prefix_cache, paged_cache):
         """Unallocated block ids must not be indexed: no block owns the
         hash, so the lifecycle hooks could never drop the entry."""
-        blocks = paged_cache.get_new_blocks(1)
-        blocks[0].token_count = paged_cache.block_size
+        block = paged_cache.allocate_block()
+        assert block is not None
+        block.token_count = paged_cache.block_size
 
         prefix_cache._update_prefix_index(
-            [1, 2, 3, 4, 5, 6, 7, 8], [blocks[0].block_id, 9999]
+            [1, 2, 3, 4, 5, 6, 7, 8], [block.block_id, 9999]
         )
 
         assert len(prefix_cache._prefix_index) == 1
@@ -1360,9 +1373,12 @@ class TestPrefixIndexValidation:
 
     def _indexed_blocks(self, prefix_cache, paged_cache, tokens):
         num = len(tokens) // paged_cache.block_size
-        blocks = paged_cache.get_new_blocks(num)
-        for block in blocks:
+        blocks = []
+        for _ in range(num):
+            block = paged_cache.allocate_block()
+            assert block is not None
             block.token_count = paged_cache.block_size
+            blocks.append(block)
         prefix_cache._update_prefix_index(tokens, [block.block_id for block in blocks])
         return blocks
 
