@@ -2296,6 +2296,57 @@ class TestAnthropicMessagesEndpoint:
             _server_state.engine_pool = original_pool
             _server_state.default_model = original_default
 
+    def test_anthropic_messages_gpt_oss_drops_thinking_only_assistant_turn(self):
+        """A thinking-only assistant turn does not reach the gpt_oss prompt empty."""
+        from omlx.server import _server_state, app
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            model_type="gpt_oss",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [
+                        {"role": "user", "content": "Start."},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "Considering the request.",
+                                }
+                            ],
+                        },
+                        {"role": "user", "content": "Continue."},
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            assert not [
+                m for m in messages if m["role"] == "assistant" and not m.get("content")
+            ]
+            assert [m["content"] for m in messages if m["role"] == "user"] == [
+                "Start.",
+                "Continue.",
+            ]
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+
     def test_anthropic_messages_sanitize_thinking_tool_call_markup(
         self, client, mock_llm_engine
     ):
