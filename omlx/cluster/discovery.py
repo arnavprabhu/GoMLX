@@ -605,6 +605,14 @@ def _is_valid_port(port: Any) -> bool:
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
+_CLOUD_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+    }
+)
+
+
 def _is_allowed_mdns_address(ip: str) -> bool:
     """Return True if an mDNS-announced IP is safe to record and probe."""
 
@@ -615,7 +623,9 @@ def _is_allowed_mdns_address(ip: str) -> bool:
         parsed = parsed.ipv4_mapped
     if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
         return False
-    return not (isinstance(parsed, ipaddress.IPv4Address) and parsed.is_link_local)
+    # IPv4 link-local is a legitimate direct-link peer address; only the
+    # cloud metadata endpoints on it must never be probed.
+    return parsed not in _CLOUD_METADATA_IPS
 
 
 def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | None:
