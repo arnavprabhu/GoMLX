@@ -29,30 +29,7 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
-from ..quant_preflight import (
-    DISK_SAFETY_MARGIN as DISK_SAFETY_MARGIN,
-)
-from ..quant_preflight import (
-    PreflightError as PreflightError,
-)
-from ..quant_preflight import (
-    build_hardware_fit as build_hardware_fit,
-)
-from ..quant_preflight import (
-    compute_disk_required_bytes as compute_disk_required_bytes,
-)
-from ..quant_preflight import (
-    format_size as _format_size,
-)
-from ..quant_preflight import (
-    get_host_disk_free_bytes as get_host_disk_free_bytes,
-)
-from ..quant_preflight import (
-    get_host_ram_available_bytes as get_host_ram_available_bytes,
-)
-from ..quant_preflight import (
-    validate_quant_preflight as validate_quant_preflight,
-)
+from ..quant_preflight import format_size, validate_quant_preflight
 from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
@@ -354,7 +331,7 @@ class OQManager:
                                 "path": str(path),
                                 "source_repo_id": source_repo_id,
                                 "size": size,
-                                "size_formatted": _format_size(size),
+                                "size_formatted": format_size(size),
                                 "model_type": config.get("model_type", "")
                                 or tc.get("model_type", ""),
                                 "is_quantized": "quantization" in config
@@ -1019,7 +996,7 @@ class OQManager:
                 elapsed = task.completed_at - task.started_at
                 logger.info(
                     f"oQ quantization completed: {task.output_name} "
-                    f"({elapsed:.0f}s, {_format_size(task.output_size)})"
+                    f"({elapsed:.0f}s, {format_size(task.output_size)})"
                 )
 
                 if self._on_complete:

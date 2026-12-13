@@ -1063,7 +1063,7 @@ class TestOQPreflightGuardrails:
     def test_build_hardware_fit_enforces_five_percent_disk_buffer(
         self, tmp_path, monkeypatch
     ):
-        from omlx.admin.oq_manager import (
+        from omlx.quant_preflight import (
             build_hardware_fit,
             compute_disk_required_bytes,
         )
