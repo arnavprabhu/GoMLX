@@ -1,6 +1,6 @@
 /*
- * Web UI color tokens. The palette and the light semantic values live here;
- * dashboard.css supplies the dark values of the neutral utility channels.
+ * Web UI color tokens. The palette, neutral utility channels, and both light
+ * and dark semantic values live here.
  * Palette entries are "R G B" channels so `rgb(var(--palette-x) / <alpha>)`
  * and Tailwind's opacity modifiers keep working. The semantic tokens below
  * name roles and refer to the palette; stylesheets and templates refer to
@@ -21,7 +21,7 @@
     --palette-neutral-900: 23 23 23;
     --palette-neutral-950: 10 10 10;
 
-    /* Neutral utility channels; the dark values are in dashboard.css. */
+    /* Neutral utility channels (dark overrides below). */
     --text-scale-300: var(--palette-neutral-450);
     --text-scale-400: var(--palette-neutral-450);
     --text-scale-500: var(--palette-neutral-450);
@@ -269,6 +269,7 @@
     --text-muted: rgb(var(--palette-slate-550));
     --border-faint: rgb(var(--palette-slate-200));
     --border-normal: rgb(var(--palette-slate-300));
+    --border-control: rgb(var(--palette-neutral-500));
     --code-bg: rgb(var(--palette-neutral-100));
     --link-color: rgb(var(--palette-blue-600));
     --btn-primary: rgb(var(--palette-neutral-900));
@@ -279,6 +280,10 @@
     --timeline-accent: rgb(var(--palette-blue-600));
     --focus-ring-color: rgb(var(--palette-neutral-900));
     --switch-on: rgb(var(--palette-black));
+    --switch-off-track: rgb(var(--palette-neutral-500));
+    --switch-off-border: transparent;
+    --switch-knob-on: rgb(var(--palette-white));
+    --switch-knob-off: rgb(var(--palette-white));
     /* Status roles. `--<role>-text` is text on the soft fill, unlike
        `--text-danger`, which is destructive text on the page surfaces. */
     --success: rgb(var(--palette-green-500));
@@ -302,6 +307,20 @@
 }
 
 [data-theme="dark"] {
+    --text-scale-300: var(--palette-zinc-450);
+    --text-scale-400: var(--palette-zinc-450);
+    --text-scale-500: var(--palette-zinc-450);
+    --text-scale-600: var(--palette-zinc-400);
+    --text-scale-700: var(--palette-zinc-400);
+    --text-scale-800: var(--palette-night-50);
+    --text-scale-900: var(--palette-night-50);
+    --surface-scale-white: var(--palette-night-850);
+    --surface-scale-50: var(--palette-night-800);
+    --surface-scale-100: var(--palette-night-700);
+    --surface-scale-200: var(--palette-night-700);
+    --border-scale-100: var(--palette-zinc-700);
+    --border-scale-200: var(--palette-zinc-700);
+    --border-scale-300: var(--palette-zinc-600);
     --bg-primary: rgb(var(--palette-night-850));
     --bg-secondary: rgb(var(--palette-night-800));
     --bg-tertiary: rgb(var(--palette-night-700));
@@ -311,6 +330,7 @@
     --text-muted: rgb(var(--palette-zinc-450));
     --border-faint: rgb(var(--palette-zinc-700));
     --border-normal: rgb(var(--palette-zinc-600));
+    --border-control: rgb(var(--palette-zinc-450));
     --code-bg: rgb(var(--palette-zinc-800));
     --link-color: rgb(var(--palette-blue-400));
     --btn-primary: rgb(var(--palette-neutral-200));
@@ -321,6 +341,10 @@
     --timeline-accent: rgb(var(--palette-blue-400));
     --focus-ring-color: rgb(var(--palette-night-50));
     --switch-on: rgb(var(--palette-zinc-400));
+    --switch-off-track: rgb(var(--palette-night-700));
+    --switch-off-border: var(--border-control);
+    --switch-knob-on: rgb(var(--palette-zinc-900));
+    --switch-knob-off: rgb(var(--palette-white));
     --success: rgb(var(--palette-green-500));
     --success-soft: rgb(var(--palette-green-500) / 0.15);
     --success-line: rgb(var(--palette-green-500) / 0.3);
