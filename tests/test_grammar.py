@@ -1438,7 +1438,7 @@ class TestGrammarThinkingBudget:
             ({"reasoning_effort": "high"}, ""),
             ({"enable_thinking": False}, None),
             ({"reasoning_effort": "off"}, None),
-            ({"enable_thinking": False, "reasoning_effort": "high"}, "Check."),
+            ({"enable_thinking": False, "reasoning_effort": "high"}, None),
             ({"reasoning_effort": "none"}, None),
         ],
     )
