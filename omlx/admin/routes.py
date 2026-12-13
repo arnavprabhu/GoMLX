@@ -107,6 +107,7 @@ from ..model_settings import (
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
+    validate_chat_template_kwargs,
     validate_kv_compression_settings,
     validate_moe_expert_offload,
 )
@@ -167,7 +168,6 @@ from .auth import (
     is_local_origin,
     require_admin,
     validate_api_key,
-    verify_any_api_key,
     verify_api_key,
     verify_session,
     web_ui_enabled,
@@ -603,6 +603,11 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def validate_ct_kwargs(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(value)
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -3292,39 +3297,73 @@ async def abort_model_request(
     return {"status": "ok", "model_id": model_id, "request_id": request_id}
 
 
-async def _require_admin_or_bearer(request: Request) -> bool:
-    """Allow admin session OR a valid Bearer API key (for CLI use)."""
-    gs = _get_global_settings() if _get_global_settings else None
+class LoadModelRequest(BaseModel):
+    """Optional ephemeral runtime overrides for POST /api/models/{model_id}/load."""
 
-    if gs is not None and gs.auth.skip_api_key_verification:
-        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
-            return True
+    max_context_window: int | None = None
+    ttl_seconds: int | None = None
+    turboquant_kv_bits: float | None = None
+    is_pinned: bool | None = None
 
-    if verify_session(request):
-        return True
 
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and gs is not None:
-        token = auth_header[7:]
-        if check_api_key(
-            request,
-            lambda: verify_any_api_key(
-                token, gs.auth.api_key or "", gs.auth.sub_keys or []
-            ),
-        ):
-            return True
+@router.post("/api/models/unload-all")
+async def unload_all_models(
+    is_admin: bool = Depends(require_admin),
+):
+    """Unload all currently loaded models from memory."""
+    assert _get_engine_pool is not None
+    engine_pool = _get_engine_pool()
+    if engine_pool is None:
+        raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    raise HTTPException(
-        status_code=401,
-        detail="Admin authentication required",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    unloaded: list[str] = []
+    queued: list[str] = []
+    skipped: list[str] = []
+
+    for model_id in sorted(list(engine_pool._entries.keys())):
+        entry = engine_pool.get_entry(model_id)
+        if entry is None:
+            continue
+        if entry.is_loading:
+            skipped.append(model_id)
+            continue
+        if entry.engine is None:
+            continue
+        try:
+            unloaded_now = await engine_pool.request_unload(
+                model_id, reason="manual admin unload-all"
+            )
+        except ModelLoadingError:
+            skipped.append(model_id)
+            continue
+        if unloaded_now:
+            unloaded.append(model_id)
+        else:
+            queued.append(model_id)
+
+    parts: list[str] = []
+    if unloaded:
+        parts.append(f"Unloaded {len(unloaded)}: {', '.join(unloaded)}")
+    if queued:
+        parts.append(f"Queued {len(queued)}: {', '.join(queued)}")
+    if skipped:
+        parts.append(f"Skipped {len(skipped)}: {', '.join(skipped)}")
+    message = "; ".join(parts) if parts else "No models currently loaded."
+    logger.info("Bulk unload result: %s", message)
+    return {
+        "status": "ok",
+        "unloaded": unloaded,
+        "queued": queued,
+        "skipped": skipped,
+        "message": message,
+    }
 
 
 @router.post("/api/models/{model_id}/load")
 async def load_model(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    request: LoadModelRequest | None = None,
+    is_admin: bool = Depends(require_admin),
 ):
     """Manually load a model into memory."""
     engine_pool = _get_engine_pool()
@@ -3334,7 +3373,19 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None and not entry.pending_unload_reason:
+
+    has_overrides = request is not None and (
+        request.max_context_window is not None
+        or request.ttl_seconds is not None
+        or request.turboquant_kv_bits is not None
+        or request.is_pinned is not None
+    )
+
+    if (
+        not has_overrides
+        and entry.engine is not None
+        and not entry.pending_unload_reason
+    ):
         return {
             "status": "ok",
             "model_id": model_id,
@@ -3345,8 +3396,49 @@ async def load_model(
             status_code=409, detail=f"Model is already loading: {model_id}"
         )
 
+    runtime_settings: ModelSettings | None = None
+    if has_overrides and request is not None:
+        if request.max_context_window is not None and request.max_context_window <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="max_context_window must be a positive integer",
+            )
+        if request.ttl_seconds is not None and request.ttl_seconds < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="ttl_seconds must be a non-negative integer",
+            )
+        settings_manager = _get_settings_manager() if _get_settings_manager else None
+        base_settings = (
+            settings_manager.get_settings(model_id)
+            if settings_manager is not None
+            else ModelSettings()
+        )
+        override_data = base_settings.to_dict()
+        if request.turboquant_kv_bits is not None:
+            kv_scheme = override_data.get("turboquant_kv_scheme", "turboquant")
+            try:
+                validate_kv_compression_settings(kv_scheme, request.turboquant_kv_bits)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            override_data["turboquant_kv_enabled"] = True
+            override_data["turboquant_kv_bits"] = request.turboquant_kv_bits
+        if request.max_context_window is not None:
+            override_data["max_context_window"] = request.max_context_window
+        if request.ttl_seconds is not None:
+            override_data["ttl_seconds"] = request.ttl_seconds
+        if request.is_pinned is not None:
+            override_data["is_pinned"] = request.is_pinned
+        try:
+            runtime_settings = ModelSettings.from_dict(override_data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     try:
-        await engine_pool.get_engine(model_id)
+        if runtime_settings is not None:
+            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+        else:
+            await engine_pool.get_engine(model_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3358,6 +3450,15 @@ async def load_model(
     except Exception as e:
         # Some load failures are not EnginePoolError; keep their reason.
         raise HTTPException(status_code=500, detail=str(e))
+
+    if has_overrides and request is not None:
+        loaded_entry = engine_pool.get_entry(model_id) or entry
+        if request.ttl_seconds is not None:
+            loaded_entry.runtime_ttl_seconds = request.ttl_seconds
+        if request.is_pinned is not None:
+            loaded_entry.runtime_pin_override = request.is_pinned
+        if request.max_context_window is not None:
+            loaded_entry.runtime_max_context_window = request.max_context_window
 
     logger.info(f"Manually loaded model: {model_id}")
     return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
@@ -3402,7 +3503,7 @@ async def get_moe_offload_fit(
 @router.post("/api/models/{model_id}/import-mtplx")
 async def import_mtplx(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    is_admin: bool = Depends(require_admin),
 ):
     """Import an MTPLX side-car MTP head into the model's checkpoint index."""
     from ..oq import import_mtplx_sidecar
@@ -7640,10 +7741,16 @@ def _build_active_models_data() -> dict:
             elif last_access is not None and last_access > 0:
                 idle_seconds = max(0.0, time.time() - last_access)
 
-        # Determine effective TTL: per-model ttl_seconds first, then global idle_timeout.
+        # Determine effective TTL: transient override, then per-model ttl_seconds, then global idle_timeout.
         effective_ttl: int | None = None
+        if (
+            is_loaded
+            and entry is not None
+            and getattr(entry, "runtime_ttl_seconds", None) is not None
+        ):
+            effective_ttl = entry.runtime_ttl_seconds
         settings_manager = _get_settings_manager()
-        if is_loaded and settings_manager is not None:
+        if effective_ttl is None and is_loaded and settings_manager is not None:
             model_settings = settings_manager.get_settings(model_id)
             if (
                 model_settings is not None
@@ -10063,7 +10170,7 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
-    from .oq_manager import _format_size, build_hardware_fit
+    from ..quant_preflight import build_hardware_fit, format_size
 
     model_dirs = _get_configured_model_dirs()
     try:
@@ -10112,8 +10219,8 @@ async def estimate_oq(
             return {
                 **est,
                 "output_size_bytes": est["estimated_size_bytes"],
-                "output_size_formatted": _format_size(est["estimated_size_bytes"]),
-                "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+                "output_size_formatted": format_size(est["estimated_size_bytes"]),
+                "memory_streaming_formatted": format_size(est["memory_streaming"]),
                 **fit,
             }
         except Exception as e:

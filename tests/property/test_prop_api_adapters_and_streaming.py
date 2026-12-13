@@ -10,11 +10,13 @@ import math
 import struct
 
 import numpy as np
-from hypothesis import given, strategies as st
+from hypothesis import given
+from hypothesis import strategies as st
 
 from omlx.api.anthropic_models import (
     AnthropicMessage,
     AnthropicTool,
+    ContentBlock,
     ContentBlockText,
     ContentBlockToolResult,
     ContentBlockToolUse,
@@ -23,6 +25,7 @@ from omlx.api.anthropic_models import (
 )
 from omlx.api.anthropic_utils import (
     convert_anthropic_to_internal,
+    convert_anthropic_to_internal_harmony,
     convert_anthropic_tools_to_internal,
     format_sse_event,
     map_finish_reason_to_stop_reason,
@@ -44,12 +47,12 @@ from omlx.api.responses_utils import (
 from omlx.api.utils import (
     _LONE_SURROGATE_RE,
     clean_output_text,
+    extract_harmony_messages,
     find_lone_surrogate,
     prepare_system_messages_for_template,
 )
 from omlx.engine.audio_utils import audio_to_wav_bytes, wav_bytes_to_pcm_frames
 from omlx.server import _chat_keepalive_chunk, _completion_keepalive_chunk
-
 
 # ---------------------------------------------------------------------------
 # Family 5.1: HTTP Server Lifecycle, Body Limits & Middleware Validation
@@ -259,6 +262,128 @@ def test_anthropic_conversion_tool_result_order_and_finish_reason(
 
     sse = format_sse_event("ping", {"type": "ping"})
     assert sse.startswith("event: ping\ndata: ") and sse.endswith("\n\n")
+
+
+@given(
+    turns=st.lists(
+        st.tuples(
+            st.text(
+                alphabet=st.characters(
+                    whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+                ),
+                min_size=0,
+                max_size=12,
+            ),
+            st.lists(
+                st.tuples(
+                    st.text(
+                        alphabet=st.characters(
+                            whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+                        ),
+                        min_size=1,
+                        max_size=10,
+                    ),
+                    st.integers(min_value=0, max_value=100),
+                ),
+                min_size=1,
+                max_size=3,
+            ),
+        ),
+        min_size=2,
+        max_size=4,
+    ),
+    reverse_results=st.booleans(),
+)
+def test_anthropic_harmony_never_drops_consecutive_assistant_tool_calls(
+    turns: list[tuple[str, list[tuple[str, int]]]],
+    reverse_results: bool,
+) -> None:
+    messages: list[AnthropicMessage] = [AnthropicMessage(role="user", content="start")]
+    expected_call_ids_per_turn: list[list[str]] = []
+    call_counter = 0
+
+    for text, calls in turns:
+        blocks: list[ContentBlock] = []
+        if text:
+            blocks.append(ContentBlockText(type="text", text=text))
+        turn_ids: list[str] = []
+        for fn_name, arg_val in calls:
+            call_counter += 1
+            call_id = f"call_{call_counter}"
+            turn_ids.append(call_id)
+            blocks.append(
+                ContentBlockToolUse(
+                    type="tool_use",
+                    id=call_id,
+                    name=fn_name,
+                    input={"v": arg_val},
+                )
+            )
+        expected_call_ids_per_turn.append(turn_ids)
+        messages.append(AnthropicMessage(role="assistant", content=blocks))
+
+    last_turn_ids = expected_call_ids_per_turn[-1]
+    result_blocks: list[ContentBlock] = [
+        ContentBlockToolResult(
+            type="tool_result", tool_use_id=cid, content=f"out_{cid}"
+        )
+        for cid in (reversed(last_turn_ids) if reverse_results else last_turn_ids)
+    ]
+    messages.append(AnthropicMessage(role="user", content=result_blocks))
+
+    req = MessagesRequest(model="gpt-oss", max_tokens=128, messages=messages)
+    internal = convert_anthropic_to_internal_harmony(req)
+
+    assistant_msgs = [m for m in internal if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == len(turns)
+    for msg, expected_ids in zip(assistant_msgs, expected_call_ids_per_turn):
+        assert [tc["id"] for tc in msg.get("tool_calls", [])] == expected_ids
+
+    tool_msgs = [m for m in internal if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == last_turn_ids
+
+
+@given(
+    tool_result=st.sampled_from(["0", "false", "[]", "{}", '""', "0.0"]),
+    user_text=st.text(min_size=1, max_size=40),
+)
+def test_harmony_tool_result_values_and_ordering(
+    tool_result: str, user_text: str
+) -> None:
+    """Falsy JSON tool results survive the Harmony pipeline and precede user text."""
+    req = MessagesRequest(
+        model="gpt-oss-test",
+        max_tokens=64,
+        messages=[
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    ContentBlockToolUse(
+                        type="tool_use", id="call_1", name="fn_a", input={}
+                    )
+                ],
+            ),
+            AnthropicMessage(
+                role="user",
+                content=[
+                    ContentBlockText(type="text", text=user_text),
+                    ContentBlockToolResult(
+                        type="tool_result", tool_use_id="call_1", content=tool_result
+                    ),
+                ],
+            ),
+        ],
+    )
+    visible = extract_harmony_messages(convert_anthropic_to_internal_harmony(req))
+
+    expected = json.loads(tool_result)
+    tool_messages = [m for m in visible if m.get("role") == "tool"]
+    assert len(tool_messages) == 1
+    assert tool_messages[0]["content"] == expected
+    assert type(tool_messages[0]["content"]) is type(expected)
+
+    roles = [m["role"] for m in visible]
+    assert roles.index("tool") < roles.index("user")
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -23,11 +26,17 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus, wire
+from omlx_cuda_helper import cli, families, gpus, wire
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
-from omlx_cuda_helper.pairing import Joiner, PairingError, _http
+from omlx_cuda_helper.pairing import (
+    PBKDF2_ITERATIONS,
+    Joiner,
+    PairingError,
+    _http,
+    unwrap_cluster_key,
+)
 from omlx_cuda_helper.state import State
 from omlx_cuda_helper.supervisor import RESERVE_BYTES, Supervisor
 from omlx_cuda_helper.worker import Upstream
@@ -79,33 +88,44 @@ def host(tmp_path):
 
     client = TestClient(app)
 
-    def http(url, body=None, timeout=5.0):
+    def http(url, body=None, timeout=5.0, headers=None):
         path = url.split("/", 3)[3]
         response = (
-            client.get(f"/{path}")
+            client.get(f"/{path}", headers=headers)
             if body is None
-            else client.post(f"/{path}", json=body)
+            else client.post(f"/{path}", json=body, headers=headers)
         )
         if response.status_code >= 400:
             raise OSError(f"HTTP {response.status_code}: {response.text}")
         return response.json()
 
-    yield manager, http, calls
+    yield manager, http, calls, client
     pairing_routes.set_pairing_manager_getter(None)
 
 
 def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
-    manager, http, ssh_calls = host
+    manager, http, ssh_calls, client = host
     state = State(tmp_path / "helper", name="nvidia1")
     joiner = Joiner(state, lambda: CAPS, 8765, http=http, poll_seconds=0.01)
 
     with caplog.at_level(logging.INFO, logger="omlx_cuda_helper.pairing"):
         joiner.join("192.0.2.1", 8000, node_id="host-node")
+    status_token = joiner._attempt["status_token"]
     code = caplog.messages[-1].split("PAIRING CODE ")[1][:6]
     pending = manager.pending_requests()[0]
     assert (pending["friendly_name"], pending["caps"]["control"]) == (
         "nvidia1",
         "agent",
+    )
+
+    # Unauthenticated and wrong-token status polls return 403.
+    assert client.get(f"/api/cluster/pair/status/{state.node_id}").status_code == 403
+    assert (
+        client.get(
+            f"/api/cluster/pair/status/{state.node_id}",
+            headers={"X-Pair-Status-Token": "0" * 64},
+        ).status_code
+        == 403
     )
 
     with pytest.raises(Exception, match="code does not match"):
@@ -119,9 +139,18 @@ def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
     assert ssh_calls == []
     assert (state.root / "pairing-keys.json").stat().st_mode & 0o777 == 0o600
 
+    # The package stays available to the helper's token until the TTL.
+    repoll = client.get(
+        f"/api/cluster/pair/status/{state.node_id}",
+        headers={"X-Pair-Status-Token": status_token},
+    )
+    assert repoll.status_code == 200
+    assert repoll.json()["state"] == "approved"
+    assert "cluster_key_package" in repoll.json()
+
 
 def test_helper_refuses_another_host_than_the_one_that_invited(tmp_path, host):
-    _, http, _ = host
+    _, http, _, _ = host
     joiner = Joiner(State(tmp_path / "helper"), lambda: CAPS, 8765, http=http)
     with pytest.raises(PairingError, match="not the oMLX that sent the invite"):
         joiner.join("192.0.2.1", 8000, node_id="someone-else")
@@ -372,7 +401,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
     cancelled: list[str] = []
     pair_requests: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if ":18001/" in url:
                 return {"node_id": "legit-host"}
@@ -401,6 +430,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -471,6 +501,7 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -497,6 +528,111 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         discovery.stop()
 
 
+def test_invite_endpoint_rejects_unauthenticated_invites_by_default(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    invoked: list[tuple[str, str, int | None]] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, addr, port: invoked.append((node_id, addr, port)),
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status, _ = _post_json(
+            invite_url, {"node_id": "unauth-peer-marker", "http_port": 18002}
+        )
+        assert status == 403
+        assert invoked == []
+    finally:
+        discovery.stop()
+
+
+def test_invite_endpoint_closes_when_pairing_window_expires(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    window_open = True
+    invoked: list[str] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, _addr, _port: invoked.append(node_id),
+        allow_invites=lambda: window_open,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status_open, _ = _post_json(
+            invite_url, {"node_id": "host-1", "http_port": 8000}
+        )
+        assert status_open == 202
+        _wait(lambda: invoked == ["host-1"] and not discovery._invite_lock.locked())
+
+        window_open = False
+        status_closed, _ = _post_json(
+            invite_url, {"node_id": "host-2", "http_port": 8001}
+        )
+        assert status_closed == 403
+        assert invoked == ["host-1"]
+    finally:
+        discovery.stop()
+
+
+def test_unwrap_cluster_key_enforces_pbkdf2_iteration_floor():
+    key = bytes(range(32))
+    code = "123456"
+    salt = b"0123456789abcdef"
+
+    def make_package(iterations: int) -> dict[str, object]:
+        wrap_key = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), salt, iterations, dklen=32
+        )
+        ciphertext = bytes(a ^ b for a, b in zip(key, wrap_key))
+        tag = hmac.new(
+            wrap_key, b"omlx-cluster-key-v1" + ciphertext, hashlib.sha256
+        ).digest()
+        return {
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": iterations,
+            "salt": base64.b64encode(salt).decode(),
+            "ciphertext": base64.b64encode(ciphertext).decode(),
+            "tag": base64.b64encode(tag).decode(),
+        }
+
+    assert unwrap_cluster_key(make_package(PBKDF2_ITERATIONS), code) == key
+    for low_iterations in (1, 1000, PBKDF2_ITERATIONS - 1):
+        with pytest.raises(PairingError, match="unsupported cluster-key wrap"):
+            unwrap_cluster_key(make_package(low_iterations), code)
+
+
+def test_cli_allow_pair_flag_defaults_closed_and_validates_window(monkeypatch):
+    seen: list[int | None] = []
+
+    def fake_serve(args):
+        seen.append(args.allow_pair)
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve"]) == 0
+    assert cli.main(["serve", "--allow-pair"]) == 0
+    assert cli.main(["serve", "--allow-pair", "120"]) == 0
+    assert seen == [None, cli.DEFAULT_PAIR_WINDOW_SECONDS, 120]
+
+    for bad in ("0", "-10"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["serve", "--allow-pair", bad])
+        assert exc.value.code == 2
+
+
 def test_invite_rate_limiter_bounds_ip_table():
     limiter = _InviteRateLimiter(rate_per_second=0.5, burst=4, max_keys=8)
     for i in range(50):
@@ -509,7 +645,7 @@ def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
     cancelled: list[str] = []
     requests_sent: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if "192.0.2.1:8000" in url:
                 return {"node_id": "host-a"}
@@ -618,6 +754,7 @@ def test_pairing_invite_does_not_follow_redirects_to_internal_targets(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
