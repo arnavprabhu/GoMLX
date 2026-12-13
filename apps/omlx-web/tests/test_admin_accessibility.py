@@ -962,9 +962,12 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
 
 
 def test_credential_input_macro_enforces_required_args_and_autocomplete():
-    from jinja2 import UndefinedError
+    from jinja2 import TemplateRuntimeError
+
+    from omlx_web import routes as webui
 
     env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    env.globals["raise_template_error"] = webui.templates.env.globals["raise_template_error"]
 
     def render_macro(call: str) -> str:
         return str(
@@ -988,12 +991,21 @@ def test_credential_input_macro_enforces_required_args_and_autocomplete():
     assert 'id="pw_err" x-show="err"' in banner
     assert banner.index("aria-live=") < banner.index('x-show="err"')
 
-    for invalid_call in (
-        "{{ ui.credential_input(id='', model_expr='secret', autocomplete='current-password') }}",
-        "{{ ui.credential_input(id='pw', model_expr='', autocomplete='current-password') }}",
-        "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='off') }}",
+    for invalid_call, message in (
+        (
+            "{{ ui.credential_input(id='', model_expr='secret', autocomplete='current-password') }}",
+            "credential_input requires id and model_expr",
+        ),
+        (
+            "{{ ui.credential_input(id='pw', model_expr='', autocomplete='current-password') }}",
+            "credential_input requires id and model_expr",
+        ),
+        (
+            "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='off') }}",
+            "credential_input autocomplete must be 'new-password' or 'current-password'",
+        ),
     ):
-        with pytest.raises(UndefinedError):
+        with pytest.raises(TemplateRuntimeError, match=re.escape(message)):
             render_macro(invalid_call)
 
 
