@@ -6,6 +6,7 @@ This module provides abstract and concrete handlers for various cache types
 from mlx-lm, enabling type-aware cache operations like slicing and reconstruction.
 """
 
+import importlib
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -317,6 +318,40 @@ class CacheTypeHandler(ABC):
         prefix). Most caches are fixed-length and return False.
         """
         return False
+
+    def _pack_axis_state(
+        self,
+        elements: tuple[Any, ...],
+        *,
+        is_full_state: bool = False,
+    ) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            info.name: value
+            for info, value in zip(self.get_state_axis_info(), elements)
+        }
+        state["states"] = elements
+        if is_full_state:
+            state["is_full_state"] = True
+        state["cache_type"] = self.cache_type.value
+        return state
+
+    def _reconstruct_from_axis_state(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        elements = state.get("states")
+        if elements is None:
+            elements = tuple(
+                state.get(info.name) for info in self.get_state_axis_info()
+            )
+        return self.deserialize_state(tuple(elements), meta_state)
+
+    @staticmethod
+    def _concatenate_last_state(
+        states: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return states[-1] if states else {}
 
     def is_composite_cache(self) -> bool:
         """Whether this is a composite cache wrapping sub-caches.
@@ -817,10 +852,7 @@ class ArraysCacheHandler(CacheTypeHandler):
         self,
         states: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        if not states:
-            return {}
-        # Use latest state
-        return states[-1]
+        return self._concatenate_last_state(states)
 
     def deserialize_state(
         self,
@@ -988,9 +1020,7 @@ class CacheListHandler(CacheTypeHandler):
         states: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Use the most recent (last) state."""
-        if not states:
-            return {}
-        return states[-1]
+        return self._concatenate_last_state(states)
 
     def reconstruct_cache(
         self,
@@ -1163,14 +1193,41 @@ class _MiniMaxM3CacheHandlerBase(CacheTypeHandler):
             return int(index_keys.shape[2])
         return 0
 
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        return self._pack_axis_state(
+            self.serialize_state(cache_obj),
+            is_full_state=not self.supports_block_slicing,
+        )
+
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
-        return states[-1] if states else {}
+        return self._concatenate_last_state(states)
+
+    def reconstruct_cache(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        return self._reconstruct_from_axis_state(state, meta_state)
 
     def _get_state_keys(self) -> tuple[str, ...]:
-        return ("keys", "values", "index_keys")
+        return tuple(info.name for info in self.get_state_axis_info())
 
     def _get_meta_state_keys(self) -> tuple[str, ...]:
         return ("index_offset",)
+
+    @staticmethod
+    def _load_minimax_cache_class(class_name: str) -> Any:
+        try:
+            from ..patches.mlx_vlm_minimax_m3_compat import (
+                apply_mlx_vlm_minimax_m3_compat_patch,
+            )
+
+            apply_mlx_vlm_minimax_m3_compat_patch()
+            language = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+            return getattr(language, class_name)
+        except Exception as exc:
+            logger.error("mlx-vlm %s unavailable: %s", class_name, exc)
+            return None
 
 
 class MiniMaxM3KVCacheHandler(_MiniMaxM3CacheHandlerBase):
@@ -1199,16 +1256,6 @@ class MiniMaxM3KVCacheHandler(_MiniMaxM3CacheHandlerBase):
             return (kv_state[0], kv_state[1], index_state)
         return (None, None, index_state)
 
-    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
-        keys, values, index_keys = self.serialize_state(cache_obj)
-        return {
-            "keys": keys,
-            "values": values,
-            "index_keys": index_keys,
-            "states": (keys, values, index_keys),
-            "cache_type": self.cache_type.value,
-        }
-
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         if not HAS_MLX or not states:
             return {}
@@ -1224,36 +1271,22 @@ class MiniMaxM3KVCacheHandler(_MiniMaxM3CacheHandlerBase):
         keys = mx.concatenate(keys_list, axis=2)
         values = mx.concatenate(values_list, axis=2)
         index_keys = mx.concatenate(index_list, axis=2) if index_list else None
-        return {
-            "keys": keys,
-            "values": values,
-            "index_keys": index_keys,
-            "states": (keys, values, index_keys),
-            "cache_type": self.cache_type.value,
-        }
+        return self._pack_axis_state((keys, values, index_keys))
 
     def deserialize_state(
         self,
         elements: tuple[Any, ...],
         meta_state: Any | None = None,
     ) -> Any:
-        try:
-            from ..patches.mlx_vlm_minimax_m3_compat import (
-                apply_mlx_vlm_minimax_m3_compat_patch,
-            )
-
-            apply_mlx_vlm_minimax_m3_compat_patch()
-
-            from mlx_vlm.models.minimax_m3_vl.language import MiniMaxM3KVCache
-        except Exception as e:  # noqa: BLE001
-            logger.error("mlx-vlm MiniMaxM3KVCache unavailable: %s", e)
+        cache_cls = self._load_minimax_cache_class("MiniMaxM3KVCache")
+        if cache_cls is None:
             return None
 
         keys = elements[0] if len(elements) > 0 else None
         values = elements[1] if len(elements) > 1 else None
         index_keys = elements[2] if len(elements) > 2 else None
 
-        cache = MiniMaxM3KVCache()
+        cache = cache_cls()
         if keys is not None and values is not None:
             cache.kv_cache.keys = keys
             cache.kv_cache.values = values
@@ -1261,20 +1294,6 @@ class MiniMaxM3KVCacheHandler(_MiniMaxM3CacheHandlerBase):
         cache.index_keys = index_keys
         cache.index_offset = _minimax_index_offset(index_keys, meta_state)
         return cache
-
-    def reconstruct_cache(
-        self,
-        state: dict[str, Any],
-        meta_state: tuple | None = None,
-    ) -> Any:
-        elements = state.get("states")
-        if elements is None:
-            elements = (
-                state.get("keys"),
-                state.get("values"),
-                state.get("index_keys"),
-            )
-        return self.deserialize_state(tuple(elements), meta_state)
 
 
 class MiniMaxM3BatchKVCacheHandler(_MiniMaxM3CacheHandlerBase):
@@ -1305,34 +1324,13 @@ class MiniMaxM3BatchKVCacheHandler(_MiniMaxM3CacheHandlerBase):
             )
         return (None, None, None, None, index_state)
 
-    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
-        keys, values, offset, left_padding, index_keys = self.serialize_state(cache_obj)
-        return {
-            "keys": keys,
-            "values": values,
-            "offset": offset,
-            "left_padding": left_padding,
-            "index_keys": index_keys,
-            "states": (keys, values, offset, left_padding, index_keys),
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
-
     def deserialize_state(
         self,
         elements: tuple[Any, ...],
         meta_state: Any | None = None,
     ) -> Any:
-        try:
-            from ..patches.mlx_vlm_minimax_m3_compat import (
-                apply_mlx_vlm_minimax_m3_compat_patch,
-            )
-
-            apply_mlx_vlm_minimax_m3_compat_patch()
-
-            from mlx_vlm.models.minimax_m3_vl.language import MiniMaxM3BatchKVCache
-        except Exception as e:  # noqa: BLE001
-            logger.error("mlx-vlm MiniMaxM3BatchKVCache unavailable: %s", e)
+        cache_cls = self._load_minimax_cache_class("MiniMaxM3BatchKVCache")
+        if cache_cls is None:
             return None
 
         keys = elements[0] if len(elements) > 0 else None
@@ -1342,26 +1340,10 @@ class MiniMaxM3BatchKVCacheHandler(_MiniMaxM3CacheHandlerBase):
         index_keys = elements[4] if len(elements) > 4 else None
 
         left_padding_arg = left_padding if left_padding is not None else [0]
-        cache = MiniMaxM3BatchKVCache(left_padding_arg)
+        cache = cache_cls(left_padding_arg)
         cache.state = ((keys, values, offset, left_padding_arg), index_keys)
         cache.index_offset = _minimax_index_offset(index_keys, meta_state)
         return cache
-
-    def reconstruct_cache(
-        self,
-        state: dict[str, Any],
-        meta_state: tuple | None = None,
-    ) -> Any:
-        elements = state.get("states")
-        if elements is None:
-            elements = (
-                state.get("keys"),
-                state.get("values"),
-                state.get("offset"),
-                state.get("left_padding"),
-                state.get("index_keys"),
-            )
-        return self.deserialize_state(tuple(elements), meta_state)
 
 
 def _serialize_qsa_positions(position_ids: Any) -> Any:
@@ -1447,7 +1429,52 @@ def _normalize_qsa_position_states(position_states: list[Any]) -> list[Any]:
     ]
 
 
-class Qwen4QSAKVCacheHandler(CacheTypeHandler):
+class _Qwen4QSACacheHandlerBase(CacheTypeHandler):
+    """Shared Qwen4 QSA cache serialization helpers."""
+
+    @property
+    def supports_block_slicing(self) -> bool:
+        return False
+
+    def _get_state_keys(self) -> tuple[str, ...]:
+        return tuple(info.name for info in self.get_state_axis_info())
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        return self._pack_axis_state(
+            self.serialize_state(cache_obj),
+            is_full_state=not self.supports_block_slicing,
+        )
+
+    def get_seq_len(self, state: dict[str, Any]) -> int:
+        keys = state.get("keys")
+        return int(keys.shape[2]) if keys is not None else 0
+
+    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._concatenate_last_state(states)
+
+    def reconstruct_cache(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        return self._reconstruct_from_axis_state(state, meta_state)
+
+    @staticmethod
+    def _load_qwen4_cache_class(class_name: str) -> Any:
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+            return getattr(language, class_name)
+        except Exception as exc:
+            logger.error("Qwen4 %s unavailable: %s", class_name, exc)
+            return None
+
+
+class Qwen4QSAKVCacheHandler(_Qwen4QSACacheHandlerBase):
     """Handler for Qwen4 QSA caches with raw index keys and positions."""
 
     @property
@@ -1465,9 +1492,6 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
             CacheStateAxisInfo("index_keys", 1, True),
             CacheStateAxisInfo("index_position_ids", 2, True),
         )
-
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return tuple(info.name for info in self.get_state_axis_info())
 
     @staticmethod
     def _validate_serialized_state(elements: tuple[Any, ...]) -> int:
@@ -1542,20 +1566,9 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
         return elements
 
     def extract_state(self, cache_obj: Any) -> dict[str, Any]:
-        elements = self.serialize_state(cache_obj)
-        return {
-            "keys": elements[0],
-            "values": elements[1],
-            "index_keys": elements[2],
-            "index_position_ids": elements[3],
-            "states": elements,
-            "offset": getattr(cache_obj, "offset", 0),
-            "cache_type": self.cache_type.value,
-        }
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        keys = state.get("keys")
-        return int(keys.shape[2]) if keys is not None else 0
+        state = super().extract_state(cache_obj)
+        state["offset"] = getattr(cache_obj, "offset", 0)
+        return state
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         if not HAS_MLX or not states:
@@ -1586,14 +1599,7 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
             concatenated.append(
                 mx.concatenate(elements, axis=info.sequence_axis) if elements else None
             )
-        return {
-            **{
-                info.name: value
-                for info, value in zip(self.get_state_axis_info(), concatenated)
-            },
-            "states": tuple(concatenated),
-            "cache_type": self.cache_type.value,
-        }
+        return self._pack_axis_state(tuple(concatenated))
 
     def deserialize_state(
         self,
@@ -1601,21 +1607,14 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
         meta_state: Any | None = None,
     ) -> Any:
         del meta_state
-        try:
-            from ..patches.mlx_vlm_qwen4_exp_compat import (
-                apply_mlx_vlm_qwen4_exp_compat_patch,
-            )
-
-            apply_mlx_vlm_qwen4_exp_compat_patch()
-            from mlx_vlm.models.qwen4_exp.language import QSAKVCache
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Qwen4 QSAKVCache unavailable: %s", exc)
+        cache_cls = self._load_qwen4_cache_class("QSAKVCache")
+        if cache_cls is None:
             return None
 
         elements = tuple(elements)
         self._validate_serialized_state(elements)
         keys, values, index_keys, position_ids = elements
-        cache = QSAKVCache()
+        cache = cache_cls()
         cache.state = (
             keys,
             values,
@@ -1623,18 +1622,6 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
             _deserialize_qsa_positions(position_ids),
         )
         return cache
-
-    def reconstruct_cache(
-        self,
-        state: dict[str, Any],
-        meta_state: tuple | None = None,
-    ) -> Any:
-        elements = state.get("states")
-        if elements is None:
-            elements = tuple(
-                state.get(info.name) for info in self.get_state_axis_info()
-            )
-        return self.deserialize_state(tuple(elements), meta_state)
 
 
 class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
@@ -1656,16 +1643,12 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
         return elements
 
 
-class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
+class Qwen4BatchQSAKVCacheHandler(_Qwen4QSACacheHandlerBase):
     """Full-state handler for batched Qwen4 QSA caches."""
 
     @property
     def cache_type(self) -> CacheType:
         return CacheType.QWEN4_BATCH_QSA_KVCACHE
-
-    @property
-    def supports_block_slicing(self) -> bool:
-        return False
 
     def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
         return (
@@ -1689,64 +1672,26 @@ class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
             _serialize_qsa_positions(position_ids),
         )
 
-    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
-        elements = self.serialize_state(cache_obj)
-        return {
-            **{
-                info.name: value
-                for info, value in zip(self.get_state_axis_info(), elements)
-            },
-            "states": elements,
-            "is_full_state": True,
-            "cache_type": self.cache_type.value,
-        }
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        keys = state.get("keys")
-        return int(keys.shape[2]) if keys is not None else 0
-
-    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
-        return states[-1] if states else {}
-
     def deserialize_state(
         self,
         elements: tuple[Any, ...],
         meta_state: Any | None = None,
     ) -> Any:
         del meta_state
-        try:
-            from ..patches.mlx_vlm_qwen4_exp_compat import (
-                apply_mlx_vlm_qwen4_exp_compat_patch,
-            )
-
-            apply_mlx_vlm_qwen4_exp_compat_patch()
-            from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Qwen4 BatchQSAKVCache unavailable: %s", exc)
+        cache_cls = self._load_qwen4_cache_class("BatchQSAKVCache")
+        if cache_cls is None:
             return None
 
         padded = tuple(elements) + (None,) * max(0, 6 - len(elements))
         keys, values, offset, left_padding, index_keys, position_ids = padded[:6]
         left_padding_arg = left_padding if left_padding is not None else [0]
-        cache = BatchQSAKVCache(left_padding_arg)
+        cache = cache_cls(left_padding_arg)
         cache.state = (
             (keys, values, offset, left_padding_arg),
             index_keys,
             _deserialize_qsa_positions(position_ids),
         )
         return cache
-
-    def reconstruct_cache(
-        self,
-        state: dict[str, Any],
-        meta_state: tuple | None = None,
-    ) -> Any:
-        elements = state.get("states")
-        if elements is None:
-            elements = tuple(
-                state.get(info.name) for info in self.get_state_axis_info()
-            )
-        return self.deserialize_state(tuple(elements), meta_state)
 
 
 # Default handler for unknown types - falls back to KVCache behavior
