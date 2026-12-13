@@ -3540,7 +3540,7 @@ class TestHFAPITimeouts:
             mock_api.list_models.side_effect = slow_list_models
             mock_api_cls.return_value = mock_api
 
-            with pytest.raises(asyncio.TimeoutError):
+            with pytest.raises(TimeoutError):
                 await HFDownloader.get_recommended_models(
                     max_memory_bytes=16 * 1024**3
                 )
@@ -3561,7 +3561,7 @@ class TestHFAPITimeouts:
             mock_api.list_models.side_effect = slow_list_models
             mock_api_cls.return_value = mock_api
 
-            with pytest.raises(asyncio.TimeoutError):
+            with pytest.raises(TimeoutError):
                 await HFDownloader.search_models(query="test")
 
             assert blocked_worker.started.is_set()
@@ -3579,7 +3579,7 @@ class TestHFAPITimeouts:
             mock_api.model_info.side_effect = slow_model_info
             mock_api_cls.return_value = mock_api
 
-            with pytest.raises(asyncio.TimeoutError):
+            with pytest.raises(TimeoutError):
                 await HFDownloader.get_model_info("org/model")
 
             assert blocked_worker.started.is_set()
@@ -3603,7 +3603,7 @@ class TestHFAPITimeouts:
             mock_api.list_models.side_effect = lazy_hanging_list_models
             mock_api_cls.return_value = mock_api
 
-            with pytest.raises(asyncio.TimeoutError):
+            with pytest.raises(TimeoutError):
                 await HFDownloader.search_models(query="test")
 
             assert blocked_worker.started.is_set()
@@ -3627,7 +3627,7 @@ class TestHFAPITimeouts:
             mock_api.list_models.side_effect = lazy_hanging_list_models
             mock_api_cls.return_value = mock_api
 
-            with pytest.raises(asyncio.TimeoutError):
+            with pytest.raises(TimeoutError):
                 await HFDownloader.get_recommended_models(
                     max_memory_bytes=16 * 1024**3
                 )
