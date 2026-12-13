@@ -2,6 +2,7 @@
 """Tests for _with_sse_keepalive SSE wrapper."""
 
 import asyncio
+import gc
 import json
 import socket
 import time
@@ -15,6 +16,7 @@ from fastapi import HTTPException
 from omlx import server
 from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import GenerationOutput
+from omlx.exceptions import RequestAbortedError
 from omlx.server import (
     ClientDisconnectTrackingMiddleware,
     _ResponsesStreamState,
@@ -143,6 +145,220 @@ class TestSSEKeepaliveExceptionHandling:
 
         assert items[0] == ": keep-alive\n\n"
         assert request.checks == 2
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_disconnect_poll_request_aborted_closes_iterator(self):
+        """RequestAbortedError during disconnect cancel must not escape or skip aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class AbortingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RequestAbortedError(
+                        "client disconnected", request_id="req-poll"
+                    ) from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        items = await asyncio.wait_for(
+            _collect(
+                _with_sse_keepalive(
+                    AbortingIterator(),
+                    http_request=Request(),
+                    interval=10.0,
+                    disconnect_poll=0.01,
+                )
+            ),
+            timeout=1.0,
+        )
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_response_scope_request_aborted_closes_iterator(self):
+        """RequestAbortedError during cancelled scope unwind must still run aclose."""
+        started = asyncio.Event()
+        blocked = asyncio.Event()
+        closed = asyncio.Event()
+
+        class AbortingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                started.set()
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RequestAbortedError(
+                        "scope cancelled", request_id="req-scope"
+                    ) from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                closed.set()
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                _collect,
+                _with_sse_keepalive(AbortingIterator(), keepalive_chunk=None),
+            )
+            await started.wait()
+            task_group.cancel_scope.cancel()
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_teardown_closes_iterator_when_task_fails_on_unwind(self):
+        """Unexpected Exception raised while draining task must not skip aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class FailingUnwindIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RuntimeError("unwind failure") from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        items = await asyncio.wait_for(
+            _collect(
+                _with_sse_keepalive(
+                    FailingUnwindIterator(),
+                    http_request=Request(),
+                    interval=10.0,
+                    disconnect_poll=0.01,
+                )
+            ),
+            timeout=1.0,
+        )
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RequestAbortedError("aborted during poll", request_id="req-race"),
+            RuntimeError("failed during poll"),
+        ],
+    )
+    async def test_disconnect_poll_retrieves_exception_from_completed_task(self, exc):
+        """Task finishing with an exception during is_disconnected must be drained and closed."""
+        trigger_fail = asyncio.Event()
+        raising = asyncio.Event()
+        closed = asyncio.Event()
+
+        class RacingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await trigger_fail.wait()
+                raising.set()
+                raise exc
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                trigger_fail.set()
+                await raising.wait()
+                await asyncio.sleep(0)
+                return True
+
+        loop = asyncio.get_running_loop()
+        loop_exceptions: list[dict] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_exceptions.append(ctx))
+        try:
+            items = await asyncio.wait_for(
+                _collect(
+                    _with_sse_keepalive(
+                        RacingIterator(),
+                        http_request=Request(),
+                        interval=10.0,
+                        disconnect_poll=0.01,
+                    )
+                ),
+                timeout=1.0,
+            )
+            gc.collect()
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+        assert loop_exceptions == []
+
+    @pytest.mark.asyncio
+    async def test_teardown_propagates_non_cancelled_base_exception_after_aclose(self):
+        """Non-CancelledError BaseException must propagate after running aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class _FatalBaseException(BaseException):
+            pass
+
+        class FatalUnwindIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise _FatalBaseException("fatal") from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        with pytest.raises(_FatalBaseException, match="fatal"):
+            await asyncio.wait_for(
+                _collect(
+                    _with_sse_keepalive(
+                        FatalUnwindIterator(),
+                        http_request=Request(),
+                        interval=10.0,
+                        disconnect_poll=0.01,
+                    )
+                ),
+                timeout=1.0,
+            )
+
         assert closed.is_set()
 
 
@@ -898,6 +1114,177 @@ async def test_no_empty_response_snapshot_after_output_starts(responses_route):
             with pytest.raises(asyncio.CancelledError):
                 await pending
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,request_kwargs,chunk_text",
+    [
+        (
+            "buffered_json",
+            {"text": {"format": {"type": "json_object"}}},
+            '{"ok": true}',
+        ),
+        (
+            "buffered_tools",
+            {
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ]
+            },
+            "Checking weather",
+        ),
+    ],
+)
+async def test_keepalive_continues_during_buffered_generation(
+    responses_route, monkeypatch, case, request_kwargs, chunk_text
+):
+    route = responses_route
+    route.finish.clear()
+    first_processed = asyncio.Event()
+    if case == "buffered_tools":
+        monkeypatch.setattr(
+            server,
+            "_create_stream_tool_filters",
+            lambda *args, **kwargs: (None, None, False),
+        )
+
+    async def buffered_stream_chat(**kwargs):
+        try:
+            route.started.set()
+            await route.ready.wait()
+            yield GenerationOutput(
+                text=chunk_text,
+                new_text=chunk_text,
+                prompt_tokens=10,
+                completion_tokens=1,
+            )
+            first_processed.set()
+            await route.finish.wait()
+        finally:
+            route.closed.set()
+
+    route.engine.stream_chat = buffered_stream_chat
+    stream = await route.create(**request_kwargs)
+    pending = None
+    try:
+        events = [_event(await anext(stream)), _event(await anext(stream))]
+        assert [e["type"] for e in events] == [
+            "response.created",
+            "response.in_progress",
+        ]
+        route.ready.set()
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(first_processed.wait(), timeout=1)
+        hb = _event(await asyncio.wait_for(pending, timeout=1))
+        pending = None
+        assert hb["type"] == "response.in_progress"
+        assert hb["response"]["output"] == []
+        events.append(hb)
+        hb2 = _event(await asyncio.wait_for(anext(stream), timeout=1))
+        assert hb2["type"] == "response.in_progress"
+        assert hb2["response"]["output"] == []
+        events.append(hb2)
+        route.finish.set()
+        events.extend([_event(frame) async for frame in stream])
+    finally:
+        route.finish.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        await stream.aclose()
+
+    assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+    terminal = events[-1]
+    assert terminal["type"] == "response.completed"
+    assert terminal["response"]["output"][0]["content"][0]["text"] == chunk_text
+    assert route.closed.is_set()
+    route.release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_keepalive_stops_when_reasoning_opens_before_buffered_json(
+    responses_route,
+):
+    route = responses_route
+    route.finish.clear()
+    json_buffered = asyncio.Event()
+
+    async def reasoning_then_json_stream_chat(**kwargs):
+        try:
+            route.started.set()
+            await route.ready.wait()
+            yield GenerationOutput(
+                text="<think>plan</think>",
+                new_text="<think>plan</think>",
+                prompt_tokens=10,
+                completion_tokens=1,
+            )
+            yield GenerationOutput(
+                text='<think>plan</think>{"ok": ',
+                new_text='{"ok": ',
+                prompt_tokens=10,
+                completion_tokens=2,
+            )
+            json_buffered.set()
+            await route.finish.wait()
+            yield GenerationOutput(
+                text='<think>plan</think>{"ok": true}',
+                new_text="true}",
+                prompt_tokens=10,
+                completion_tokens=3,
+            )
+        finally:
+            route.closed.set()
+
+    route.engine.tokenizer = SimpleNamespace(encode=lambda text, **kwargs: text.split())
+    route.engine.stream_chat = reasoning_then_json_stream_chat
+    stream = await route.create(text={"format": {"type": "json_object"}})
+    pending = None
+    try:
+        events = [_event(await anext(stream)), _event(await anext(stream))]
+        assert [e["type"] for e in events] == [
+            "response.created",
+            "response.in_progress",
+        ]
+        route.ready.set()
+        while True:
+            ev = _event(await asyncio.wait_for(anext(stream), timeout=1))
+            events.append(ev)
+            if ev["type"] == "response.reasoning_summary_text.delta":
+                break
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(json_buffered.wait(), timeout=1)
+        done, _ = await asyncio.wait({pending}, timeout=0.05)
+        assert not done, "Empty response snapshot emitted after reasoning item opened"
+        route.finish.set()
+        first_after = _event(await asyncio.wait_for(pending, timeout=1))
+        events.append(first_after)
+        tail = [_event(frame) async for frame in stream]
+        events.extend(tail)
+        assert all(e["type"] != "response.in_progress" for e in [first_after, *tail])
+    finally:
+        route.finish.set()
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        await stream.aclose()
+
+    assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+    terminal = events[-1]
+    assert terminal["type"] == "response.completed"
+    output_types = [item["type"] for item in terminal["response"]["output"]]
+    assert output_types == ["reasoning", "message"]
+    assert terminal["response"]["output"][0]["summary"][0]["text"] == "plan"
+    assert terminal["response"]["output"][1]["content"][0]["text"] == '{"ok": true}'
+    assert route.closed.is_set()
+    route.release.assert_awaited_once()
 
 
 class TestStreamLifecycleProtocolFraming:
