@@ -113,6 +113,8 @@ def test_governance_policy_matches_expected_baselines() -> None:
         "SymBlock",
     }
 
+    assert policy["duplicate_window_lines"] == 16
+
 
 def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
     noqa_token = "#" + " noqa"
@@ -303,6 +305,87 @@ def test_diff_scoped_mypy_handles_namespace_test_imports(tmp_path: Path) -> None
 
     assert not result.failed
     assert result.mypy_violations == []
+
+
+@_REQUIRES_MYPY
+def test_mypy_handles_tests_formal_and_tests_files_together(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/formal/__init__.py": "",
+            "tests/formal/test_sample.py": "def sample() -> int:\n    return 1\n",
+            "tests/test_unit.py": "def unit() -> int:\n    return 1\n",
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/formal/test_sample.py").write_text(
+        "def sample() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/test_unit.py").write_text(
+        "def unit() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit tests/formal and tests together")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout", "expected"),
+    [
+        (
+            "",
+            "tests/formal/test_sample.py: error: Duplicate module named 'formal'\n",
+            "mypy failed (exit 2): tests/formal/test_sample.py: error: Duplicate module named 'formal'",
+        ),
+        (
+            "fatal stderr\n",
+            "fatal stdout\n",
+            "mypy failed (exit 2): fatal stderr\nfatal stdout",
+        ),
+        (
+            "",
+            "",
+            "mypy failed (exit 2): ",
+        ),
+    ],
+)
+def test_mypy_fatal_exit_reports_stderr_and_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+    stdout: str,
+    expected: str,
+) -> None:
+    mod_path = tmp_path / "omlx" / "sample.py"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("VALUE = 1\n", encoding="utf-8")
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["mypy"],
+            returncode=2,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    monkeypatch.setattr(_GUARDRAILS, "_tool_argv", lambda name: [name])
+    monkeypatch.setattr(_GUARDRAILS.subprocess, "run", fake_run)
+
+    diff_data = _GUARDRAILS.DiffData(
+        changed_files={"omlx/sample.py": "modified"},
+        added_lines={"omlx/sample.py": {1: "VALUE = 1"}},
+    )
+    assert _GUARDRAILS._check_mypy(tmp_path, diff_data) == [expected]
 
 
 def test_ratchet_blocks_expanded_suppressions_and_allows_fmt_on_and_strings(
@@ -745,3 +828,120 @@ def test_protected_capability_classification(path: str, expected: list[str]) -> 
         _GUARDRAILS.classify_protected_capabilities(path, policy.protected_capabilities)
         == expected
     )
+
+
+def _sample_block(prefix: str = "step", count: int = 16) -> str:
+    """Return a deterministic block of `count` normalized Python statements."""
+    lines = [f"def run_{prefix}(value: int) -> int:"]
+    for idx in range(1, count - 1):
+        lines.append(f"    value = value + {idx}")
+    lines.append("    return value")
+    return "\n".join(lines) + "\n"
+
+
+def test_duplicate_ratchet_blocks_new_16_line_clone_with_line_numbers(
+    tmp_path: Path,
+) -> None:
+    shared_body = (
+        "def compute_score(items: list[int]) -> int:\n"
+        "    total = 0\n"
+        "    for idx, val in enumerate(items):\n"
+        "        adjusted = val * 2\n"
+        "        if adjusted > 10:\n"
+        "            adjusted -= 3\n"
+        "        else:\n"
+        "            adjusted += 1\n"
+        "        bucket = adjusted + idx\n"
+        "        total += bucket\n"
+        "    normalized = total // max(len(items), 1)\n"
+        "    capped = min(normalized, 100)\n"
+        "    scaled = capped * 3\n"
+        "    shifted = scaled + 7\n"
+        "    floor = max(shifted, 0)\n"
+        "    return floor\n"
+    )
+    repo = _init_repo(tmp_path, {"omlx/original.py": shared_body})
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/copied.py").write_text(
+        "# Leading comment ignored by normalization\n\n" + shared_body,
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add duplicated function")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert result.failed
+    assert len(result.duplicate_violations) == 1
+    violation = result.duplicate_violations[0]
+    assert "omlx/copied.py:3-18:" in violation
+    assert "omlx/original.py:1-16" in violation
+    assert "16 normalized lines" in violation
+
+
+def test_duplicate_ratchet_grandfathers_untouched_legacy_clones(tmp_path: Path) -> None:
+    legacy_clone = _sample_block("legacy", 16)
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/legacy_a.py": legacy_clone,
+            "omlx/legacy_b.py": (
+                legacy_clone + "\ndef unrelated(x: int) -> int:\n    return x\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "omlx/legacy_b.py").write_text(
+        legacy_clone + "\ndef unrelated(x: int) -> int:\n    return x + 42\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit unrelated function in file with legacy clone")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.duplicate_violations == []
+
+
+def test_merge_commit_scope_excludes_merged_main_clones(tmp_path: Path) -> None:
+    shared_body = _sample_block("merged", 16)
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/base_mod.py": shared_body,
+            "omlx/feature_mod.py": "VALUE = 1\n",
+        },
+    )
+    initial_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feature")
+    (repo / "omlx/feature_mod.py").write_text(
+        "VALUE = 1\nEXTRA = 2\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "small feature edit")
+
+    _git(repo, "checkout", "main")
+    (repo / "omlx/main_clone.py").write_text(shared_body, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main adds duplicate block")
+
+    _git(repo, "checkout", "feature")
+    _git(repo, "merge", "--no-edit", "main")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=initial_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.duplicate_violations == []

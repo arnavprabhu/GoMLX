@@ -1208,3 +1208,222 @@ StreamingQuantizerStateMachine.TestCase.settings = settings(
     deadline=None,
 )
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
+
+
+@given(
+    root_layer_idxs=st.lists(
+        st.integers(min_value=0, max_value=15), min_size=1, max_size=4, unique=True
+    ),
+    prefixed_layer_idxs=st.lists(
+        st.integers(min_value=0, max_value=15), max_size=4, unique=True
+    ),
+    include_root_norm=st.booleans(),
+    include_prefixed_norm=st.booleans(),
+    other_suffixes=st.lists(
+        st.sampled_from(
+            ["rotary_emb.inv_freq", "aux.scale", "my_layers.0.weight", "extra.bias"]
+        ),
+        max_size=4,
+        unique=True,
+    ),
+)
+@settings(max_examples=25, deadline=None)
+def test_prop_v4_streaming_key_partition_completeness(
+    root_layer_idxs: list[int],
+    prefixed_layer_idxs: list[int],
+    include_root_norm: bool,
+    include_prefixed_norm: bool,
+    other_suffixes: list[str],
+) -> None:
+    """Every tensor key in a V4 streaming checkpoint lands in exactly one bucket with zero drops."""
+    from omlx._sym_streaming import _StreamingShardReader
+
+    tensors: dict[str, mx.array] = {
+        "model.embed_tokens.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "lm_head.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+    }
+    for idx in root_layer_idxs:
+        tensors[f"layers.{idx}.self_attn.q_proj.weight"] = mx.zeros(
+            (4, 4), dtype=mx.bfloat16
+        )
+    for idx in prefixed_layer_idxs:
+        tensors[f"model.layers.{idx}.mlp.down_proj.weight"] = mx.zeros(
+            (4, 4), dtype=mx.bfloat16
+        )
+    if include_root_norm:
+        tensors["norm.weight"] = mx.ones((4,), dtype=mx.bfloat16)
+    if include_prefixed_norm:
+        tensors["model.norm.weight"] = mx.ones((4,), dtype=mx.bfloat16)
+    for key in other_suffixes:
+        tensors[key] = mx.ones((4,), dtype=mx.float32)
+
+    mx.eval(*tensors.values())
+    with tempfile.TemporaryDirectory(prefix="omlx_prop_v4_keys_") as td:
+        src = Path(td)
+        mx.save_safetensors(str(src / "model.safetensors"), tensors)
+        reader = _StreamingShardReader(src, nn.Module())
+
+        for idx in root_layer_idxs:
+            assert f"layers.{idx}.self_attn.q_proj.weight" in reader._by_layer.get(
+                idx, []
+            )
+        for idx in prefixed_layer_idxs:
+            assert f"model.layers.{idx}.mlp.down_proj.weight" in reader._by_layer.get(
+                idx, []
+            )
+        if include_root_norm:
+            assert "norm.weight" in reader._tail_keys
+        if include_prefixed_norm:
+            assert "model.norm.weight" in reader._tail_keys
+
+        all_routed = [
+            *[k for ks in reader._by_layer.values() for k in ks],
+            *reader._ple_shards.values(),
+            *reader._embed_keys,
+            *reader._tail_keys,
+            *reader._vision_keys,
+            *reader._mtp_keys,
+            *reader._other_keys,
+        ]
+        assert len(all_routed) == len(tensors)
+        assert set(all_routed) == set(tensors.keys())
+        assert set(reader.load_other().keys()) == set(other_suffixes)
+
+
+@given(
+    prior_flushes=st.integers(min_value=0, max_value=4),
+    has_remaining=st.booleans(),
+)
+@settings(max_examples=20, deadline=None)
+def test_prop_v4_streaming_shard_finalization(
+    prior_flushes: int,
+    has_remaining: bool,
+) -> None:
+    """Shard finalization leaves zero .tmp.safetensors and emits valid single or indexed shards."""
+    from omlx._sym_streaming import _finalize_output_shards
+
+    if prior_flushes == 0 and not has_remaining:
+        return
+
+    with tempfile.TemporaryDirectory(prefix="omlx_prop_v4_shards_") as td:
+        out = Path(td)
+        out_shards: list[str] = []
+        weight_map: dict[str, str] = {}
+        total_size = 0
+
+        for idx in range(1, prior_flushes + 1):
+            fname = f"model-{idx:05d}.tmp.safetensors"
+            arr = mx.array([float(idx)], dtype=mx.float32)
+            mx.eval(arr)
+            mx.save_safetensors(str(out / fname), {f"t_{idx}": arr})
+            out_shards.append(fname)
+            weight_map[f"t_{idx}"] = fname
+            total_size += arr.nbytes
+
+        if has_remaining:
+            idx = len(out_shards) + 1
+            fname = (
+                "model.safetensors"
+                if (prior_flushes == 0 and idx == 1)
+                else f"model-{idx:05d}.tmp.safetensors"
+            )
+            arr = mx.array([float(idx)], dtype=mx.float32)
+            mx.eval(arr)
+            mx.save_safetensors(str(out / fname), {f"t_{idx}": arr})
+            out_shards.append(fname)
+            weight_map[f"t_{idx}"] = fname
+            total_size += arr.nbytes
+
+        final_shards = _finalize_output_shards(out, out_shards, weight_map, total_size)
+        expected_total = prior_flushes + (1 if has_remaining else 0)
+        assert len(final_shards) == expected_total
+        assert not list(out.glob("*.tmp.safetensors"))
+
+        if expected_total == 1:
+            assert final_shards == ["model.safetensors"]
+            assert (out / "model.safetensors").is_file()
+            assert not (out / "model.safetensors.index.json").exists()
+        else:
+            index_path = out / "model.safetensors.index.json"
+            assert index_path.is_file()
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            assert index["metadata"]["total_size"] == total_size
+            assert len(set(index["weight_map"].values())) == expected_total
+            for shard_name in final_shards:
+                assert (out / shard_name).is_file()
+
+
+@given(
+    seed=st.integers(min_value=0, max_value=1000),
+    bits=st.sampled_from([4, 22]),
+    extreme_rhs=st.booleans(),
+    worsen_cd=st.booleans(),
+)
+@settings(max_examples=16, deadline=None)
+def test_prop_v4_batched_expert_scale_refit_finiteness(
+    seed: int,
+    bits: int,
+    extreme_rhs: bool,
+    worsen_cd: bool,
+) -> None:
+    """_pack_batched_experts_v4 preserves finite non-negative scales and rolls back worsening CD."""
+    from omlx import _sym_streaming as streaming
+    from omlx import _sym_vq
+
+    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk = inputs[0], inputs[1]
+        if not worsen_cd:
+            return u_blk, mx.zeros_like(u_blk)
+        qmax_u = float(dict(template)["QMAX"])
+        new_u = mx.where(
+            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+        )
+        return new_u, (new_u - u_blk) * s_blk[:, None]
+
+    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
+        if not worsen_cd:
+            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+        new_q = -q_blk - 5.0
+        return (
+            new_q,
+            (new_q - q_blk) * s_blk[:, None],
+            mx.zeros_like(idx_blk),
+            mx.zeros_like(sgn_blk),
+        )
+
+    mx.random.seed(seed)
+    e_cnt, n_out, k_in = 1, 2, 128
+    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32)
+    h_qq = [mx.eye(k_in, dtype=mx.float32)]
+    h_qb = [
+        (
+            mx.full((k_in, k_in), 1e38, dtype=mx.float32)
+            if extreme_rhs
+            else mx.eye(k_in, dtype=mx.float32)
+        )
+    ]
+
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_stub_u),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_stub_vq),
+    ):
+        pw, sc = streaming._pack_batched_experts_v4(
+            w_all,
+            bits,
+            h_qq,
+            h_qb,
+            [1],
+            h_sh,
+            hadamard=False,
+            mse_clip=True,
+            alpha=1.0 if extreme_rhs else 0.0,
+            scale_dtype=mx.float16,
+            batch_experts=1,
+        )
+    mx.eval(pw, sc)
+    assert bool(mx.all(mx.isfinite(sc)).item())
+    assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
+    if extreme_rhs:
+        assert float(mx.max(sc.astype(mx.float32))) < 10.0

@@ -451,7 +451,6 @@ class EngineEntry:
     runtime_max_context_window: int | None = None
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
-    load_failure_at: float | None = None
 
     @property
     def effective_is_pinned(self) -> bool:
@@ -2053,12 +2052,10 @@ class EnginePool:
     def _clear_load_failure(self, entry: EngineEntry) -> None:
         entry.load_failed = False
         entry.load_failure_message = None
-        entry.load_failure_at = None
 
     def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
         entry.load_failed = True
         entry.load_failure_message = str(exc) or type(exc).__name__
-        entry.load_failure_at = time.time()
 
     def _raise_if_model_path_missing_locked(
         self, model_id: str, entry: EngineEntry
