@@ -179,7 +179,6 @@ def convert_responses_input_to_messages(
     previous_messages: Optional[List[Dict[str, Any]]] = None,
     consolidate_system_messages: bool = True,
     preserve_images: bool = False,
-    copy_previous_messages: bool = True,
 ) -> List[Dict[str, Any]]:
     """Convert Responses API input to internal messages format.
 
@@ -195,9 +194,6 @@ def convert_responses_input_to_messages(
             preserved as a user message following the tool run so VLM engines
             can extract them. If False, they become a text placeholder, and
             message image parts are dropped so the content stays a string.
-        copy_previous_messages: If True, deep-copy previous_messages before
-            prepending. Callers passing already isolated history may set this
-            to False.
 
     Returns:
         List of message dicts compatible with chat template.
@@ -215,11 +211,7 @@ def convert_responses_input_to_messages(
 
     # Prepend previous response context
     if previous_messages:
-        messages.extend(
-            copy.deepcopy(previous_messages)
-            if copy_previous_messages
-            else previous_messages
-        )
+        messages.extend(copy.deepcopy(previous_messages))
     current_message_start = len(messages)
 
     if input_data is None:

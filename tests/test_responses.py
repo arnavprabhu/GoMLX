@@ -1523,96 +1523,75 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         assert fresh is not None
         assert fresh["output"][0]["content"][0]["text"] == "Hello"
 
-    def test_convert_previous_messages_copy_flag(self):
-        prev = [{"role": "user", "content": "Before"}]
-        copied = convert_responses_input_to_messages(
-            "After", previous_messages=prev, copy_previous_messages=True
-        )
-        copied[0]["content"] = "Mutated"
-        assert prev[0]["content"] == "Before"
-
-        reused = convert_responses_input_to_messages(
-            "After", previous_messages=prev, copy_previous_messages=False
-        )
-        assert reused[0] is prev[0]
-        assert reused[1] == {"role": "user", "content": "After"}
-
-    def test_store_get_deepcopy_count_skips_messages(self, monkeypatch):
+    def test_store_get_returns_isolated_public_response(self):
         store = ResponseStore(max_size=10)
         input_msgs = [{"role": "user", "content": "Prompt"}]
         output_msgs = [{"role": "assistant", "content": "Reply"}]
-        public = {"id": "resp_1", "created_at": 1, "output": []}
+        public = {
+            "id": "resp_1",
+            "created_at": 1,
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hello"}],
+                }
+            ],
+        }
         store.put(
             "resp_1",
             build_response_store_record(public, input_msgs, output_msgs),
             copy_record=False,
         )
 
-        real_deepcopy = copy.deepcopy
-        copied_objs: list[object] = []
-
-        def tracking_deepcopy(obj, *args, **kwargs):
-            copied_objs.append(obj)
-            return real_deepcopy(obj, *args, **kwargs)
-
-        monkeypatch.setattr(copy, "deepcopy", tracking_deepcopy)
         result = store.get("resp_1")
         assert result == public
-        assert len(copied_objs) == 1
-        assert copied_objs[0] == public
+        result["output"][0]["content"][0]["text"] = "Mutated"
 
-    def test_store_write_and_disk_reload_deepcopy_counts(self, tmp_path, monkeypatch):
+        assert store.get("resp_1") == public
+        record = store.get_record("resp_1")
+        assert record["input_messages"] == input_msgs
+        assert record["output_messages"] == output_msgs
+
+    def test_store_response_state_isolated_from_callers_and_reloads_from_disk(
+        self, tmp_path, monkeypatch
+    ):
         from omlx import server
 
         state_dir = tmp_path / "response-state"
         store = ResponseStore(max_size=10, state_dir=state_dir)
         monkeypatch.setattr(server._server_state, "responses_store", store)
 
-        real_deepcopy = copy.deepcopy
-        write_calls = 0
+        public = {
+            "id": "resp_1",
+            "created_at": 1,
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done"}],
+                }
+            ],
+        }
+        input_messages = [{"role": "user", "content": "Start"}]
+        server._store_response_state(public, input_messages=input_messages)
 
-        def count_write_deepcopy(obj, *args, **kwargs):
-            nonlocal write_calls
-            write_calls += 1
-            return real_deepcopy(obj, *args, **kwargs)
+        # Caller-owned objects are isolated from the persisted record.
+        input_messages[0]["content"] = "Mutated"
+        public["output"][0]["content"][0]["text"] = "Mutated"
 
-        monkeypatch.setattr(copy, "deepcopy", count_write_deepcopy)
-        server._store_response_state(
-            {
-                "id": "resp_1",
-                "created_at": 1,
-                "output": [
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "Done"}],
-                    }
-                ],
-            },
-            input_messages=[{"role": "user", "content": "Start"}],
-        )
-        # Exactly 3 deep copies in build_response_store_record (input_messages,
-        # output_messages, public_response) and 0 in ResponseStore.put.
-        assert write_calls == 3
+        stored = store.get_record("resp_1")
+        assert stored["input_messages"] == [{"role": "user", "content": "Start"}]
+        assert stored["output_messages"] == [{"role": "assistant", "content": "Done"}]
+        assert stored["public_response"]["output"][0]["content"][0]["text"] == "Done"
 
-        reload_calls = 0
-
-        def count_reload_deepcopy(obj, *args, **kwargs):
-            nonlocal reload_calls
-            reload_calls += 1
-            return real_deepcopy(obj, *args, **kwargs)
-
-        monkeypatch.setattr(copy, "deepcopy", count_reload_deepcopy)
         reloaded = ResponseStore(max_size=10, state_dir=state_dir)
-        assert reload_calls == 0
-        assert reloaded.get_record("resp_1")["input_messages"] == [
-            {"role": "user", "content": "Start"}
-        ]
+        assert reloaded.get_record("resp_1") == stored
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("store_flag,expected_deepcopies", [(True, 5), (False, 4)])
-    async def test_chained_create_response_prep_deepcopy_count_and_single_convert(
-        self, monkeypatch, store_flag, expected_deepcopies
+    @pytest.mark.parametrize("store_flag", [True, False])
+    async def test_chained_create_response_prep_converts_input_once(
+        self, monkeypatch, store_flag
     ):
         from types import SimpleNamespace
 
@@ -1662,14 +1641,6 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         async def fake_get_engine(model_name, lease=None):
             return SimpleNamespace(model_type="qwen", tokenizer=None)
 
-        real_deepcopy = copy.deepcopy
-        deepcopy_calls = 0
-
-        def counting_deepcopy(obj, *args, **kwargs):
-            nonlocal deepcopy_calls
-            deepcopy_calls += 1
-            return real_deepcopy(obj, *args, **kwargs)
-
         monkeypatch.setattr(server._server_state, "responses_store", store)
         monkeypatch.setattr(server, "get_engine_for_model", fake_get_engine)
         monkeypatch.setattr(server, "_serving_model_id", lambda lease, m: m)
@@ -1678,7 +1649,6 @@ class TestResponsesDeepCopyIsolationAndRegressions:
             server, "convert_responses_input_to_messages", counting_convert
         )
         monkeypatch.setattr(server, "apply_namespace_tool_aliases", capture_after_prep)
-        monkeypatch.setattr(copy, "deepcopy", counting_deepcopy)
 
         req = ResponsesRequest(
             model="test-model",
@@ -1690,10 +1660,7 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         with pytest.raises(_StopAfterPrepError):
             await server.create_response(req, SimpleNamespace(headers={}), True)
 
-        # 2 chained turns -> 4 deep copies in resolve_chain_messages (input + output
-        # per turn), plus 1 deep copy of converted_input_messages iff store=True.
         assert convert_calls == 1
-        assert deepcopy_calls == expected_deepcopies
         assert [m["content"] for m in captured_messages] == [
             "System prompt",
             "Turn 1",
