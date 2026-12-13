@@ -21,10 +21,6 @@ enum DistributionConfig {
     static func productName() -> String { "GoMLX" }
 }
 
-enum DistributionConfig {
-    static func productName() -> String { "GoMLX" }
-}
-
 struct HealthProbeResult: Sendable {
     let ok: Bool
     let url: String
