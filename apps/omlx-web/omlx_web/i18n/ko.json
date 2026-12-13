@@ -1613,5 +1613,12 @@
   "chat.open_sidebar": "사이드바 열기",
   "navbar.mobile_menu": "탐색 메뉴 전환",
   "settings.model.remove_directory": "디렉토리 제거",
-  "modal.model_settings.remove_kwarg": "매개변수 제거"
+  "modal.model_settings.remove_kwarg": "매개변수 제거",
+  "models.downloader.source_label": "모델 다운로드 소스",
+  "models.detail.tabs_label": "모델 세부 정보 섹션",
+  "cluster.plan.node_role_label": "노드 역할",
+  "status.scope_label": "서빙 통계 범위",
+  "modal.model_settings.profiles.scope_label": "프로필 범위",
+  "chat.response_variants_label": "응답 변형",
+  "chat.settings_tabs_label": "설정 패널 탭"
 }
