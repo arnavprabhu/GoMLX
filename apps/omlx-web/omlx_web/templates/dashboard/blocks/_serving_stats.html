@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 <!-- Serving Stats Header -->
 <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-8">
     <div>
@@ -6,18 +7,9 @@
     </div>
     <div class="flex flex-wrap items-center gap-2">
         <!-- Scope toggle -->
-        <div class="segmented segmented--sm">
-            <button @click="statsScope = 'session'; showClearStatsConfirm = false; showClearAlltimeConfirm = false"
-                    :class="statsScope === 'session' ? 'segmented__item--active' : ''"
-                    class="segmented__item">
-                {{ t('status.scope_session') }}
-            </button>
-            <button @click="statsScope = 'alltime'; showClearStatsConfirm = false; showClearAlltimeConfirm = false"
-                    :class="statsScope === 'alltime' ? 'segmented__item--active' : ''"
-                    class="segmented__item">
-                {{ t('status.scope_alltime') }}
-            </button>
-        </div>
+        {{ ui.segmented([('session', t('status.scope_session')), ('alltime', t('status.scope_alltime'))],
+                        'statsScope', "statsScope = '{value}'; showClearStatsConfirm = false; showClearAlltimeConfirm = false",
+                        aria_label=t('status.scope_label'), size='sm') }}
         <!-- Clear button -->
         <div class="flex items-center gap-1.5">
             <button x-show="(statsScope === 'session' && !showClearStatsConfirm) || (statsScope === 'alltime' && !showClearAlltimeConfirm)"
