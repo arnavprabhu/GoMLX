@@ -6,6 +6,7 @@ Utility functions for text processing.
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any, List
 
 from .openai_models import Message
@@ -1134,13 +1135,16 @@ def _extract_tool_call_fields(
 
 def _normalize_tool_call(tc: Any) -> dict[str, Any]:
     tc_id, name, args = _extract_tool_call_fields(tc)
-    return {
-        "id": tc_id,
-        "function": {
-            "name": name,
-            "arguments": _try_parse_json(args),
-        },
-    }
+    if isinstance(tc, dict):
+        func = tc.get("function") or {}
+        namespace = func.get("namespace") if isinstance(func, dict) else None
+    else:
+        func = getattr(tc, "function", None)
+        namespace = getattr(func, "namespace", None) if func is not None else None
+    function: dict[str, Any] = {"name": name, "arguments": _try_parse_json(args)}
+    if namespace:
+        function["namespace"] = namespace
+    return {"id": tc_id, "function": function}
 
 
 def _normalize_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
@@ -1148,22 +1152,35 @@ def _normalize_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
 
 
 def _extract_message_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     *,
     preserve_multimodal: bool,
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     processed_messages = []
     multimodal_types = {"image_url", "video_url", "input_audio"}
 
     for msg in messages:
-        role = msg.role
-        content = msg.content
+        if isinstance(msg, dict):
+            role = msg.get("role", "")
+            content = msg.get("content")
+            reasoning = msg.get("reasoning_content")
+            tool_call_id_raw = msg.get("tool_call_id")
+            tool_calls = msg.get("tool_calls")
+            name = msg.get("name")
+            partial = bool(msg.get("partial", False))
+        else:
+            role = msg.role
+            content = msg.content
+            reasoning = getattr(msg, "reasoning_content", None)
+            tool_call_id_raw = getattr(msg, "tool_call_id", None)
+            tool_calls = getattr(msg, "tool_calls", None)
+            name = getattr(msg, "name", None)
+            partial = bool(getattr(msg, "partial", False))
 
-        reasoning = getattr(msg, "reasoning_content", None)
         content, reasoning_out = _apply_reasoning_reconstruction(
             role, content, reasoning, native_reasoning_content
         )
@@ -1172,7 +1189,7 @@ def _extract_message_content(
             role = "system"
 
         if role == "tool":
-            tool_call_id = getattr(msg, "tool_call_id", None) or ""
+            tool_call_id = tool_call_id_raw or ""
             tool_content = (
                 _extract_text_from_content_list(content)
                 if isinstance(content, list)
@@ -1202,22 +1219,25 @@ def _extract_message_content(
                 )
             continue
 
-        if role == "assistant" and hasattr(msg, "tool_calls") and msg.tool_calls:
+        if role == "assistant" and tool_calls:
             if isinstance(content, list):
                 content = _extract_text_from_content_list(content)
-            msg_dict = {"role": role, "content": content if content else ""}
+            msg_dict: dict[str, Any] = {
+                "role": role,
+                "content": content if content else "",
+            }
             if reasoning_out is not None:
                 msg_dict["reasoning_content"] = reasoning_out
-            if getattr(msg, "name", None):
-                msg_dict["name"] = msg.name
-            if getattr(msg, "partial", False):
+            if name:
+                msg_dict["name"] = name
+            if partial:
                 msg_dict["partial"] = True
 
             if _chat_template_supports_tool_role(tokenizer):
-                msg_dict["tool_calls"] = _normalize_tool_calls(msg.tool_calls)
+                msg_dict["tool_calls"] = _normalize_tool_calls(tool_calls)
             else:
                 tool_calls_text = []
-                for tc in msg.tool_calls:
+                for tc in tool_calls:
                     _, name, args = _extract_tool_call_fields(
                         tc, default_name="unknown"
                     )
@@ -1231,10 +1251,10 @@ def _extract_message_content(
             processed_messages.append(msg_dict)
             continue
 
-        _extra: dict = {}
-        if getattr(msg, "name", None):
-            _extra["name"] = msg.name
-        if getattr(msg, "partial", False):
+        _extra: dict[str, Any] = {}
+        if name:
+            _extra["name"] = name
+        if partial:
             _extra["partial"] = True
         if reasoning_out is not None:
             _extra["reasoning_content"] = reasoning_out
@@ -1266,12 +1286,12 @@ def _extract_message_content(
 
 
 def extract_text_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     """
     Extract text content from OpenAI-format messages.
 
@@ -1307,12 +1327,12 @@ def extract_text_content(
 
 
 def extract_multimodal_content(
-    messages: List[Message],
+    messages: Sequence[Message | dict[str, Any]],
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
-) -> List[dict]:
+) -> list[dict[str, Any]]:
     """
     Extract content from messages, preserving image_url parts for VLM.
 
