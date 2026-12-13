@@ -1413,7 +1413,7 @@
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
                 {% call ui.status_banner('apiKeyError', kind='alert', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
-                <input type="password" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
+                <input type="password" x-ref="apiKeyInput" x-model="apiKeyInput" @input="apiKeyError = ''" autofocus @keydown.enter="saveApiKey"
                     aria-label="{{ t('login.login.label_api_key') }}"
                     placeholder="{{ t('chat.api_key_placeholder') }}"
                     class="w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong"
@@ -1838,7 +1838,7 @@
                                     </div>
                                 </template>
                                 <template x-if="getTurnVariantsForUser(index).length > 1">
-                                    <div class="response-tabs w-full">
+                                    <div class="response-tabs w-full" role="group" aria-label="{{ t('chat.response_variants_label') }}">
                                         <template x-for="(variant, vi) in getTurnVariantsForUser(index)"
                                             :key="variant.id">
                                             <div class="response-tab-group"
@@ -1851,6 +1851,7 @@
                                                     title="{{ t('chat.generating_tooltip') }}"></span>
                                                 <button type="button" class="response-tab text-xs"
                                                     :class="{ 'response-tab--active': isActiveVariantForUser(index, variant.id) }"
+                                                    :aria-pressed="isActiveVariantForUser(index, variant.id) ? 'true' : 'false'"
                                                     @click="selectVariant(index, variant.id)"
                                                     x-text="variantTabLabel(variant, vi)"></button>
                                                 <button type="button" class="response-tab-delete"
@@ -1975,18 +1976,17 @@
                                 </div>
                                 <div class="flex gap-1" x-data="{ contextOpen: false }">
                                     <!-- Timeline toggle: only visible when timeline data is attached -->
-                                    <button type="button" x-show="msg._perfLog?.length > 0"
-                                        @click="msg._perfVisible = !msg._perfVisible"
-                                        class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
-                                        :style="msg._perfVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
-                                        :title="msg._perfVisible
-                                            ? window.t('chat.hide_info_tooltip')
-                                            : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)"
-                                        :aria-label="msg._perfVisible
-                                            ? window.t('chat.hide_info_tooltip')
-                                            : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)">
+                                    {% call ui.disclosure_button(
+                                        'msg._perfVisible',
+                                        'msg._perfVisible = !msg._perfVisible',
+                                        cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt',
+                                        show_expr='msg._perfLog?.length > 0',
+                                        style_expr="msg._perfVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'",
+                                        title_expr="msg._perfVisible ? window.t('chat.hide_info_tooltip') : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)",
+                                        aria_label_expr="msg._perfVisible ? window.t('chat.hide_info_tooltip') : window.t('chat.show_info_tooltip').replace('{count}', msg._perfTotal)"
+                                    ) %}
                                         <i data-lucide="activity" class="w-4 h-4"></i>
-                                    </button>
+                                    {% endcall %}
                                     <button type="button" @click="copyMarkdown(msg)"
                                         class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                         title="{{ t('chat.copy_tooltip') }}" aria-label="{{ t('chat.copy_tooltip') }}">
@@ -2097,13 +2097,14 @@
                                         @click="dismissErrorMessage(index)">
                                         {{ t('chat.error_card.dismiss') }}
                                     </button>
-                                    <button type="button"
-                                        x-show="Boolean(msg._error?.raw)"
-                                        class="chat-error-btn-details"
-                                        data-chat-error-details-toggle
-                                        @click="detailsOpen = !detailsOpen"
-                                        x-text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')">
-                                    </button>
+                                    {{ ui.disclosure_button(
+                                        'detailsOpen',
+                                        'detailsOpen = !detailsOpen',
+                                        cls='chat-error-btn-details',
+                                        show_expr='Boolean(msg._error?.raw)',
+                                        x_text="detailsOpen ? window.t('chat.error_card.hide_details') : window.t('chat.error_card.show_details')",
+                                        attrs='data-chat-error-details-toggle'
+                                    ) }}
                                 </div>
                             </div>
                         {% endcall %}
@@ -2124,12 +2125,16 @@
                         </div>
                         <div class="flex gap-1">
                             <!-- Timeline toggle for streaming -->
-                            <button type="button" @click="toggleCurrentStreamTimeline()"
-                                class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt"
-                                :style="currentStream()?.statusTimelineVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'"
-                                title="{{ t('chat.toggle_info_tooltip') }}" aria-label="{{ t('chat.toggle_info_tooltip') }}">
+                            {% call ui.disclosure_button(
+                                'currentStream()?.statusTimelineVisible',
+                                'toggleCurrentStreamTimeline()',
+                                cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent cursor-pointer transition-all hover:bg-surface-alt',
+                                style_expr="currentStream()?.statusTimelineVisible ? 'color:var(--text-primary);' : 'color:var(--text-tertiary);'",
+                                title=t('chat.toggle_info_tooltip'),
+                                aria_label=t('chat.toggle_info_tooltip')
+                            ) %}
                                 <i data-lucide="activity" class="w-4 h-4"></i>
-                            </button>
+                            {% endcall %}
                             <button type="button" @click="stopStreaming()"
                                 class="w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary"
                                 title="{{ t('chat.stop_tooltip') }}" aria-label="{{ t('chat.stop_tooltip') }}">
@@ -2270,6 +2275,61 @@
                 </button>
             </div>
             <div class="max-w-4xl mx-auto">
+                <!-- Inline Recovery Banners -->
+                {% call ui.status_banner('!apiKeySet && apiKeyDismissed', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="key" class="w-4 h-4 flex-shrink-0"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.api_key_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="apiKeyError || window.t('chat.recovery.api_key_description')"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-shrink-0">
+                        <button type="button" @click="openApiKeyModal()"
+                            class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-3 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.recovery.enter_api_key') }}
+                        </button>
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner("apiKeySet && modelsLoadState === 'error' && messages.length > 0", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.models_error_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="modelsLoadError || window.t('chat.models_error_description')"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-shrink-0">
+                        <a href="/admin/dashboard?tab=models&modelsTab=downloader"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_open_models') }}
+                        </a>
+                        <button type="button" @click="retryLoadModels()" :disabled="modelsLoadState === 'loading'"
+                            class="inline-flex items-center justify-center bg-accent text-accent-fg hover:bg-accent-hover rounded-lg px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0" style="color: var(--text-primary);">{{ t('chat.recovery.refresh_failed_title') }}</span>
+                            <span class="truncate" x-text="modelsRefreshError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLoadModels({ background: true })"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                        <button type="button" @click="modelsRefreshError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                {% endcall %}
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2383,12 +2443,17 @@
                                 </button>
                                 <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
-                                <button x-show="!hasAsrSupport()" class="composer-menu-item" @click="toggleWebSearch()"
-                                    :title="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')">
+                                {% call ui.inline_switch(
+                                    'chatSettings.webSearchEnabled',
+                                    'toggleWebSearch()',
+                                    cls='composer-menu-item',
+                                    show_expr='!hasAsrSupport()',
+                                    aria_label=t('chat.composer.web_search'),
+                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')"
+                                ) %}
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
-                                    <span class="composer-switch" :class="{ 'is-on': chatSettings.webSearchEnabled }"></span>
-                                </button>
+                                {% endcall %}
                             </div>
                         </div>
 
@@ -2443,10 +2508,11 @@
                                 <div class="grid grid-cols-2 gap-2">
                                     <template x-for="f in samplingFields()" :key="f.key">
                                         <div class="space-y-1">
-                                            <label class="text-caption font-bold uppercase tracking-wider block"
-                                                style="color: var(--text-secondary);" x-text="f.label"></label>
+                                            <span :id="'chat-model-sampling-' + f.key"
+                                                class="text-caption font-bold uppercase tracking-wider block"
+                                                style="color: var(--text-secondary);" x-text="f.label"></span>
                                             <input x-show="samplingMode() === 'custom'" type="number"
-                                                :aria-label="f.label"
+                                                :aria-labelledby="'chat-model-sampling-' + f.key"
                                                 x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                                 :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                                 class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
@@ -2473,7 +2539,7 @@
                         <div class="flex-1 min-w-0"></div>
 
                         <!-- Model picker -->
-                        <div x-show="currentModel && availableModels.length > 0" x-cloak
+                        <div x-show="apiKeySet && currentModel && availableModels.length > 0" x-cloak
                             class="composer-menu min-w-0" style="max-width: 15rem;" x-data="{ open: false }"
                             @click.outside="open = false"
                             @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
@@ -2502,8 +2568,23 @@
                             </div>
                         </div>
 
+                        <!-- Interactive recovery pill when API key is missing or model loading failed -->
+                        <button type="button" x-show="!apiKeySet" x-cloak @click="openApiKeyModal()"
+                            class="composer-pill border border-line bg-surface-alt hover:bg-surface-muted"
+                            style="color: var(--text-primary);">
+                            <i data-lucide="key" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span>{{ t('chat.recovery.enter_api_key') }}</span>
+                        </button>
+                        <button type="button" x-show="apiKeySet && modelsLoadState === 'error' && (!currentModel || availableModels.length === 0)" x-cloak
+                            @click="retryLoadModels()"
+                            class="composer-pill border border-line bg-surface-alt hover:bg-surface-muted"
+                            style="color: var(--text-primary);">
+                            <i data-lucide="refresh-cw" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                            <span>{{ t('chat.composer.retry_models') }}</span>
+                        </button>
+
                         <!-- Muted model status pill when no chat model is loaded -->
-                        {% call ui.status_banner('!currentModel || availableModels.length === 0', kind='status', cls='composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none', attrs="x-text=\"modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')\"", tag='span') %}{% endcall %}
+                        {% call ui.status_banner("apiKeySet && modelsLoadState !== 'error' && (!currentModel || availableModels.length === 0)", kind='status', cls='composer-pill composer-pill--muted border border-line bg-surface-alt pointer-events-none select-none', attrs="x-text=\"modelsLoadState === 'loading' ? window.t('chat.composer.loading_models') : window.t('chat.composer.no_model_loaded')\"", tag='span') %}{% endcall %}
 
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
@@ -2554,13 +2635,16 @@
 
                                 <!-- Advanced: thinking budget -->
                                 <div x-show="advanced" x-cloak class="mt-3 pt-3 border-t border-line space-y-2">
-                                    <button class="w-full flex items-center justify-between text-xs disabled:opacity-50 disabled:cursor-not-allowed"
-                                        :disabled="!thinkingModes().includes('on_limit') || reasoningLevel() === 'off'"
-                                        @click="setThinkingBudgetEnabled(thinkingModeValue() !== 'on_limit')"
-                                        style="color: var(--text-primary);">
+                                    {% call ui.inline_switch(
+                                        "thinkingModeValue() === 'on_limit'",
+                                        "setThinkingBudgetEnabled(thinkingModeValue() !== 'on_limit')",
+                                        cls='w-full flex items-center justify-between text-xs disabled:opacity-50 disabled:cursor-not-allowed',
+                                        disabled_expr="!thinkingModes().includes('on_limit') || reasoningLevel() === 'off'",
+                                        aria_label=t('chat.reasoning.budget'),
+                                        style='color: var(--text-primary);'
+                                    ) %}
                                         <span>{{ t('chat.reasoning.budget') }}</span>
-                                        <span class="composer-switch" :class="{ 'is-on': thinkingModeValue() === 'on_limit' }"></span>
-                                    </button>
+                                    {% endcall %}
                                     <div x-show="thinkingModeValue() === 'on_limit'" class="flex items-center gap-2">
                                         <input type="number"
                                             aria-label="{{ t('chat.reasoning.budget') }}"
@@ -2674,8 +2758,9 @@
         <!-- Sidebar Header with tabs -->
         <div class="p-4 border-b border-line flex-shrink-0">
             <div class="flex items-center gap-1">
-                <div class="flex flex-1 items-center gap-1">
-                    <button @click="rightSidebarTab = 'profile'"
+                <div class="flex flex-1 items-center gap-1" role="group" aria-label="{{ t('chat.settings_tabs_label') }}">
+                    <button type="button" @click="rightSidebarTab = 'profile'"
+                        :aria-pressed="rightSidebarTab === 'profile' ? 'true' : 'false'"
                         class="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-caption font-bold uppercase tracking-wider transition-colors"
                         :class="rightSidebarTab === 'profile'
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
@@ -2683,7 +2768,8 @@
                         <i data-lucide="user" class="w-3 h-3"></i>
                         <span>{{ t('chat.profile_tab') }}</span>
                     </button>
-                    <button @click="rightSidebarTab = 'chat'"
+                    <button type="button" @click="rightSidebarTab = 'chat'"
+                        :aria-pressed="rightSidebarTab === 'chat' ? 'true' : 'false'"
                         class="flex-1 flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-caption font-bold uppercase tracking-wider transition-colors"
                         :class="rightSidebarTab === 'chat'
                             ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
@@ -2811,21 +2897,22 @@
 
                 <!-- Sampling -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</h3>
                     <div class="grid grid-cols-2 gap-2">
                         <template x-for="f in samplingFields()" :key="f.key">
                             <div class="space-y-1">
-                                <label class="text-caption font-bold uppercase tracking-wider block"
-                                    style="color: var(--text-secondary);" x-text="f.label"></label>
+                                <span :id="'chat-sidebar-sampling-' + f.key"
+                                    class="text-caption font-bold uppercase tracking-wider block"
+                                    style="color: var(--text-secondary);" x-text="f.label"></span>
                                 <input x-show="samplingMode() === 'custom'" type="number"
-                                    :aria-label="f.label"
+                                    :aria-labelledby="'chat-sidebar-sampling-' + f.key"
                                     x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <input x-show="samplingMode() === 'profile'" type="number"
-                                    :aria-label="f.label"
+                                    :aria-labelledby="'chat-sidebar-sampling-' + f.key"
                                     x-model.number="profileParamsDraft[f.key]" @input="updateProfileDirty()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
@@ -2858,8 +2945,8 @@
 
                 <!-- Keyboard shortcuts -->
                 <div class="space-y-1">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.shortcuts') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.shortcuts') }}</h3>
                     <button @click="showShortcutsHelp = true"
                         class="w-full px-3 py-2 text-xs border border-line rounded-xl font-medium bg-surface-muted hover:bg-surface-alt transition-colors flex items-center justify-center gap-2"
                         style="color: var(--text-primary);">
@@ -2870,8 +2957,8 @@
 
                 <!-- Attachments -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.attachments') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.attachments') }}</h3>
                     <div class="grid grid-cols-2 gap-3">
                         <div class="space-y-1">
                             <label for="chat-max-images" class="text-caption font-bold uppercase tracking-wider"
@@ -2895,8 +2982,8 @@
 
                 <!-- Appearance -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.appearance') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.appearance') }}</h3>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="flex items-center justify-between gap-3">
                             <label class="text-xs font-medium" style="color: var(--text-primary);"
@@ -2931,8 +3018,8 @@
 
                 <!-- Behavior -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.behavior') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.behavior') }}</h3>
                     <div class="p-3 bg-surface-muted rounded-xl border border-line space-y-3">
                         <div class="svg-allow-row">
                             <div class="svg-allow-label">
@@ -2966,8 +3053,8 @@
 
                 <!-- Chat History -->
                 <div class="space-y-2">
-                    <label class="text-caption font-bold uppercase tracking-wider block"
-                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</label>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.chat_history_label') }}</h3>
                     <input type="file" accept=".json,application/json" x-ref="importChatsInput"
                         aria-label="{{ t('chat.import_chats') }}"
                         @change="importChats($event)" class="hidden">
@@ -3140,6 +3227,7 @@
             // Models Load State
             modelsLoadState: 'idle',
             modelsLoadError: '',
+            modelsRefreshError: '',
             hasOnlyNonChatModels: false,
 
             // UI State
@@ -4812,7 +4900,7 @@
             clearTimeout(this._modelsVisibilityTimer);
             this._modelsVisibilityTimer = setTimeout(async () => {
                 try {
-                    await this.loadModels();
+                    await this.loadModels({ background: true });
                     if (this.currentModel) {
                         await this.loadModelCapabilities(this.currentModel);
                     }
@@ -5554,6 +5642,23 @@
         reader.readAsText(file);
     },
 
+    openApiKeyModal() {
+        this.apiKeyDismissed = false;
+        this.$nextTick?.(() => {
+            this.$refs?.apiKeyInput?.focus();
+        });
+    },
+
+    handleUnauthorized(message) {
+        const errorMessage = message || window.t('chat.error.incorrect_api_key');
+        window.omlxToast?.('error', errorMessage);
+        localStorage.removeItem(API_KEY_STORAGE_KEY);
+        this.apiKeySet = false;
+        this.apiKeyDismissed = false;
+        this.apiKeyError = errorMessage;
+        this.modelsRefreshError = '';
+    },
+
     async saveApiKey() {
         if (!this.apiKeyInput.trim()) return;
         this.apiKeyError = '';
@@ -5585,8 +5690,8 @@
             : { ...extra };
     },
 
-    async retryLoadModels() {
-        await this.loadModels();
+    async retryLoadModels(options = {}) {
+        await this.loadModels(options);
         if (this.currentModel) {
             await this.loadModelCapabilities(this.currentModel);
         }
@@ -5626,10 +5731,13 @@
         return { signal: controller.signal, dispose };
     },
 
-            async loadModels() {
-        this.modelsLoadState = 'loading';
-        this.modelsLoadError = '';
-        this.hasOnlyNonChatModels = false;
+            async loadModels({ background = false } = {}) {
+        if (!background) {
+            this.modelsLoadState = 'loading';
+            this.modelsLoadError = '';
+            this.modelsRefreshError = '';
+            this.hasOnlyNonChatModels = false;
+        }
         try {
             this._adminModelsList = null;
             const apiHeaders = this.authHeaders();
@@ -5654,14 +5762,11 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    window.omlxToast?.('error', window.t('chat.error.incorrect_api_key'));
-                    localStorage.removeItem(API_KEY_STORAGE_KEY);
-                    this.apiKeySet = false;
-                    this.apiKeyError = window.t('chat.error.incorrect_api_key');
-                    this.modelsLoadState = 'idle';
-                    this.modelsLoadError = '';
-                    this.messages = [];
-                    this.currentChatId = null;
+                    this.handleUnauthorized();
+                    if (!background) {
+                        this.modelsLoadState = 'idle';
+                        this.modelsLoadError = '';
+                    }
                     return;
                 }
                 throw new Error(
@@ -5750,12 +5855,20 @@
             this.hasOnlyNonChatModels = this.availableModels.length === 0 && allModels.length > 0;
             this.reconcileCurrentModelAfterLoad(defaultModel);
             this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
+            this.modelsLoadError = '';
+            this.modelsRefreshError = '';
         } catch (error) {
             console.error('Error loading models:', error);
+            const errorMessage = error?.message || window.t('chat.models_error_description');
+            if (background && this.availableModels.length > 0 && this.currentModel) {
+                this.modelsRefreshError = errorMessage;
+                return;
+            }
             this.availableModels = [];
             this.reconcileCurrentModelAfterLoad(null);
             this.modelsLoadState = 'error';
-            this.modelsLoadError = error?.message || window.t('chat.models_error_description');
+            this.modelsLoadError = errorMessage;
+            this.modelsRefreshError = '';
         }
     },
 
@@ -6769,10 +6882,14 @@
                     payload = JSON.parse(errorText);
                     detail = payload?.error?.message || payload?.detail;
                 } catch (e) { }
-                throw this.createStructuredError(payload || errorText, response.status, {
+                const structured = this.createStructuredError(payload || errorText, response.status, {
                     fallbackMessage: typeof detail === 'string' && detail ? detail : null,
                     rawText: errorText,
                 });
+                if (response.status === 401) {
+                    this.handleUnauthorized(structured.message || window.t('chat.error.incorrect_api_key'));
+                }
+                throw structured;
             }
 
             const reader = response.body.getReader();
@@ -7308,7 +7425,11 @@
 
             if (!response.ok) {
                 const errorText = await response.text();
-                throw this.createStructuredError(errorText, response.status);
+                const structured = this.createStructuredError(errorText, response.status);
+                if (response.status === 401) {
+                    this.handleUnauthorized(structured.message || window.t('chat.error.incorrect_api_key'));
+                }
+                throw structured;
             }
 
             const reader = response.body.getReader();
