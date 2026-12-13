@@ -145,12 +145,12 @@ jobs:
           raw_tags=()
           if [ "$EVENT_NAME" = "release" ] && [ -n "$RELEASE_TAG" ]; then
             raw_tags+=("$RELEASE_TAG")
+            raw_tags+=("$helper_version")
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              raw_tags+=("latest")
+            fi
           else
             raw_tags+=("sha-${GIT_SHA:0:12}")
-          fi
-          raw_tags+=("$helper_version")
-          if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" != "true" ]; then
-            raw_tags+=("latest")
           fi
 
           declare -A seen=()
