@@ -183,7 +183,7 @@ class TestCliKernelDiagnostics:
             cli._print_startup_kernel_warning()
 
     def test_probe_metal_toolchain_success(self):
-        from omlx import cli
+        from omlx import diagnostics
 
         fake_proc = subprocess.CompletedProcess(
             args=["xcrun", "metal", "--version"],
@@ -197,7 +197,7 @@ class TestCliKernelDiagnostics:
             stderr="",
         )
         with patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
-            result = cli._probe_metal_toolchain()
+            result = diagnostics.probe_metal_toolchain()
 
         run_mock.assert_called_once_with(
             ["xcrun", "metal", "--version"],
@@ -217,7 +217,7 @@ class TestCliKernelDiagnostics:
         assert result["error"] is None
 
     def test_probe_metal_toolchain_xcode26_shim_failure(self):
-        from omlx import cli
+        from omlx import diagnostics
 
         fake_proc = subprocess.CompletedProcess(
             args=["xcrun", "metal", "--version"],
@@ -229,7 +229,7 @@ class TestCliKernelDiagnostics:
             ),
         )
         with patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
-            result = cli._probe_metal_toolchain()
+            result = diagnostics.probe_metal_toolchain()
 
         run_mock.assert_called_once_with(
             ["xcrun", "metal", "--version"],
@@ -243,7 +243,7 @@ class TestCliKernelDiagnostics:
         assert "missing Metal Toolchain" in str(result["error"])
 
     def test_probe_metal_toolchain_timeout(self):
-        from omlx import cli
+        from omlx import diagnostics
 
         with patch.object(
             subprocess,
@@ -252,17 +252,17 @@ class TestCliKernelDiagnostics:
                 cmd=["xcrun", "metal", "--version"], timeout=2
             ),
         ):
-            result = cli._probe_metal_toolchain()
+            result = diagnostics.probe_metal_toolchain()
 
         assert result["available"] is False
         assert result["version"] is None
         assert "timed out" in str(result["error"])
 
     def test_probe_metal_toolchain_missing_xcrun(self):
-        from omlx import cli
+        from omlx import diagnostics
 
         with patch.object(subprocess, "run", side_effect=FileNotFoundError):
-            result = cli._probe_metal_toolchain()
+            result = diagnostics.probe_metal_toolchain()
 
         assert result["available"] is False
         assert result["version"] is None

@@ -5,7 +5,7 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 
 from omlx.admin.auth import require_admin
@@ -176,6 +176,8 @@ def test_global_settings_toggle_applies_at_runtime(client, tmp_path, monkeypatch
         admin_routes.update_global_settings(
             request=admin_routes.GlobalSettingsRequest(usage_history=False),
             is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
     )
     assert result["success"] is True
@@ -194,6 +196,8 @@ def test_global_settings_toggle_applies_at_runtime(client, tmp_path, monkeypatch
         admin_routes.update_global_settings(
             request=admin_routes.GlobalSettingsRequest(usage_history=True),
             is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
     )
     assert result["success"] is True
@@ -206,7 +210,10 @@ def test_global_settings_toggle_applies_at_runtime(client, tmp_path, monkeypatch
 
     untouched = asyncio.run(
         admin_routes.update_global_settings(
-            request=admin_routes.GlobalSettingsRequest(), is_admin=True
+            request=admin_routes.GlobalSettingsRequest(),
+            is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
     )
     assert "usage_history" not in untouched["runtime_applied"]

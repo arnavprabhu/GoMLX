@@ -906,6 +906,9 @@ class TestResponsesEndpoint:
                 MockGenerationOutput(text="Done.", finish_reason="stop"),
             ]
         )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         original_pool = _server_state.engine_pool
@@ -992,6 +995,9 @@ class TestResponsesEndpoint:
         from omlx.server import app, _server_state
 
         engine = RecordingResponsesEngine(outputs=[MockGenerationOutput(text="Done.")])
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         def tool_turn(call_id, reasoning, text=None):
@@ -1314,6 +1320,9 @@ class TestResponsesEndpoint:
             outputs=[MockGenerationOutput(text="Done.")],
             message_extractor=None,
             model_type="llama",
+        )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
         )
         pool = MockEnginePool(llm_engine=engine)
         monkeypatch.setattr(

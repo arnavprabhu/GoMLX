@@ -11,13 +11,13 @@ import logging
 
 import mlx.core as mx
 
-from .._kernel_base import arrays_close, run_depthwise_conv_kernel
+from .._kernel_base import arrays_close, cuda_available, run_depthwise_conv_kernel
 
 logger = logging.getLogger(__name__)
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def attention_matches(got: mx.array, want: mx.array) -> bool:

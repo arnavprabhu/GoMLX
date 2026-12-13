@@ -16,6 +16,7 @@ from .._stage_base import (
     BaseStage,
     capture_window,
     device_name,
+    load_embed_parts,
     materialize_layer,
     two_pass_warm,
 )
@@ -65,22 +66,6 @@ def _canonical(found: dict[str, mx.array], config: Config) -> dict[str, mx.array
     return out
 
 
-class _Embedding:
-    def __init__(self, found: dict[str, mx.array], quant: dict[str, Any] | None):
-        self.weight = found["weight"]
-        self.scales, self.biases = found.get("scales"), found.get("biases")
-        self.quant = quant
-
-    def parameters(self) -> list[mx.array]:
-        return [a for a in (self.weight, self.scales, self.biases) if a is not None]
-
-    def __call__(self, ids: mx.array) -> mx.array:
-        if self.scales is None:
-            return self.weight[ids]
-        biases = None if self.biases is None else self.biases[ids]
-        return tensors.unpack(self.weight[ids], self.scales[ids], biases, self.quant)
-
-
 class Stage(BaseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
         raw = checkpoint.load_config(model_dir)
@@ -109,15 +94,19 @@ class Stage(BaseStage):
         self.first, self.last = first, last
         self._load_layer = load_layer
         self.layers = [load_layer(index) for index in range(first, last)]
-        self.embedding = None
+        self.embedding: list[mx.array] | None = None
+        self.embedding_quant: dict[str, Any] | None = None
         if first == 0:
             table = raw.get("quantization") or raw.get("quantization_config") or {}
             paths = [prefix + "embed_tokens", "model.embed_tokens"]
             path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
-            self.embedding = _Embedding(
-                tensors_under("embed_tokens."), checkpoint.quantization(raw, path)
+            embed_prefix = prefix + "embed_tokens"
+            wanted = [n for n in names if n.startswith(embed_prefix + ".")]
+            self.embedding = load_embed_parts(
+                tensors.load(model_dir, wanted), embed_prefix
             )
-            mx.eval(self.embedding.parameters())
+            self.embedding_quant = checkpoint.quantization(raw, path)
+            mx.eval(self.embedding)
         self.device = device_name()
         # A later stage makes its own input for the warm run in this dtype.
         self.dtype = self.layers[0].attn_norm.weight.dtype
@@ -179,7 +168,7 @@ class Stage(BaseStage):
         capture: dict[str, Any] | None,
     ) -> tuple[dict[str, HostArray], dict[str, HostArray]]:
         if boundary is None:
-            h = self.embedding(mx.array(tokens)[None])
+            h = self._embed(mx.array(tokens)[None])
             streams = (*h.shape[:2], self.config.hc_mult, h.shape[-1])
             h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
         else:

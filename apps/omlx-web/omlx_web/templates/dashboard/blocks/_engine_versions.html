@@ -1,11 +1,7 @@
+{% import "components/ui.html" as ui %}
 <!-- Engine Versions -->
 <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-    <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-        <div class="flex items-center gap-3">
-            <i data-lucide="cpu" class="w-4 h-4 text-neutral-500"></i>
-            <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('status.engines.section_label') }}</span>
-        </div>
-    </div>
+    {{ ui.section_head('cpu', 'status.engines.section_label') }}
     <div class="divide-y divide-neutral-100">
         <template x-for="[key, engine] in Object.entries(stats.engines || {})" :key="key">
             <div class="flex items-center justify-between px-6 py-4">
