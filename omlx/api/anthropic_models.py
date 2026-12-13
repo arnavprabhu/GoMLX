@@ -10,9 +10,18 @@ These models define the request and response schemas for:
 
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 from omlx.api.shared_models import IDPrefix, generate_id
+from omlx.model_settings import validate_chat_template_kwargs
 
 # =============================================================================
 # Content Blocks
@@ -218,7 +227,7 @@ class ThinkingConfig(BaseModel):
     """Configuration for extended thinking/reasoning."""
 
     type: Literal["enabled", "disabled", "adaptive"] = "enabled"
-    budget_tokens: int | None = None
+    budget_tokens: int | None = Field(default=None, ge=0)
 
 
 class OutputConfig(BaseModel):
@@ -252,6 +261,13 @@ class MessagesRequest(BaseModel):
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
 
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def check_chat_template_kwargs(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(v)
+
 
 # =============================================================================
 # Token Counting
@@ -268,6 +284,15 @@ class TokenCountRequest(BaseModel):
     tool_choice: ToolChoice | dict[str, Any] | None = None
     thinking: ThinkingConfig | None = None
     output_config: OutputConfig | None = None
+    # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
+    chat_template_kwargs: dict[str, Any] | None = None
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def check_chat_template_kwargs(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(v)
 
 
 class TokenCountResponse(BaseModel):

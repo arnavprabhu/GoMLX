@@ -115,6 +115,7 @@ app.resolveAutoChatTitle = (messages, existing) => existing?.title || 'Untitled'
 app.syncSessionModelSettingsFromUi = () => {};
 app.captureSessionModelSettings = () => ({});
 app.saveModelSettingsForModel = () => {};
+app.resetStreamRenderState = () => {};
 app.resolveGatewayModelId = model => model;
 app.messages = [];
 app.sidebarOpen = true;

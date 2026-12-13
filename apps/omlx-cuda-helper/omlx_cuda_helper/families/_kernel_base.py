@@ -50,6 +50,12 @@ _DEPTHWISE_CONV_SOURCE = """
 _DEPTHWISE_CONV_KERNELS: dict[tuple[str, mx.Dtype], object] = {}
 
 
+def cuda_available() -> bool:
+    """Whether MLX's CUDA backend is present and available."""
+    cuda = getattr(mx, "cuda", None)
+    return cuda is not None and bool(cuda.is_available())
+
+
 def third_party_text(project: str, *parts: str) -> str:
     """Read a borrowed kernel source file under ``third_party/<project>``."""
     return THIRD_PARTY_DIR.joinpath(project, *parts).read_text()
@@ -66,9 +72,10 @@ def cached_kernel(
     **kwargs,
 ):
     """Compile and cache one ``mx.fast.cuda_kernel`` instance."""
-    kernel = cache.get(key)
+    cache_key = (key, source)
+    kernel = cache.get(cache_key)
     if kernel is None:
-        kernel = cache[key] = mx.fast.cuda_kernel(
+        kernel = cache[cache_key] = mx.fast.cuda_kernel(
             name=name,
             input_names=input_names,
             output_names=output_names,

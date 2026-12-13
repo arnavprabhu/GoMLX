@@ -26,13 +26,15 @@ def test_settings_template_exposes_audio_upload_limit_under_advanced_uploads():
 
 def test_dashboard_defaults_and_posts_audio_upload_limit():
     script = DASHBOARD_JS.read_text()
-    payload_start = script.index("async saveGlobalSettings()")
-    payload_end = script.index("async saveModelSettings()", payload_start)
-    payload = script[payload_start:payload_end]
+    fields_start = script.index("const GLOBAL_SETTINGS_FIELDS = [")
+    fields = script[fields_start:script.index("];", fields_start)]
 
     assert "max_audio_upload_size: '100MB'" in script
-    assert "max_audio_upload_size:" in payload
-    assert "window.t('settings.advanced.max_audio_upload_size')" in payload
+    assert "['settings-advanced', 'server', 'max_audio_upload_size', 'max_audio_upload_size']" in fields
+    assert (
+        "if (!s.server.max_audio_upload_size) "
+        "errors.push(window.t('settings.advanced.max_audio_upload_size'))"
+    ) in script
 
 
 def test_audio_upload_i18n_keys_exist_in_every_locale():

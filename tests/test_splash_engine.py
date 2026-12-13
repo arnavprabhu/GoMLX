@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import numpy as np
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from safetensors.numpy import save_file
 from tokenizers import pre_tokenizers
@@ -2205,7 +2205,10 @@ class TestEnginePool:
 async def _post_global(settings: GlobalSettings, **fields) -> dict:
     with patch.object(admin_routes, "_get_global_settings", lambda: settings):
         return await admin_routes.update_global_settings(
-            request=admin_routes.GlobalSettingsRequest(**fields), is_admin=True
+            request=admin_routes.GlobalSettingsRequest(**fields),
+            is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
 
 

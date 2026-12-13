@@ -13,14 +13,17 @@ import time
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import given
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx import cli
 from omlx.admin import auth, benchmark, model_recommender
+from omlx.admin import routes as admin_routes
 from omlx.admin.auth import (
     KEY_FAILURES_PER_LOCKOUT,
     KEY_FIRST_LOCKOUT_SECONDS,
@@ -56,7 +59,9 @@ from omlx.model_discovery import (
     estimate_model_size,
     is_ernie5_5_release_config,
 )
+from omlx.model_settings import ModelSettings as PerModelSettings
 from omlx.model_settings import (
+    merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -65,16 +70,22 @@ from omlx.model_settings import (
 from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyEntry
 from omlx.usage_history import UsageHistory
 
+from .conftest import profile_settings
+
 
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
-    temperature=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
-    top_p=st.floats(min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False),
+    temperature=st.floats(
+        min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+    top_p=st.floats(
+        min_value=0.01, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
     max_tokens=st.integers(min_value=1, max_value=65536),
     prompt_tokens=st.integers(min_value=0, max_value=10000),
     completion_tokens=st.integers(min_value=0, max_value=10000),
@@ -131,7 +142,6 @@ def test_admin_profile_normalization_idempotence_and_usage_history_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     port=st.integers(min_value=1, max_value=65535),
     host=st.sampled_from(["127.0.0.1", "0.0.0.0", "127.0.0.1, 10.0.0.2"]),
@@ -213,6 +223,41 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
             validate_kv_compression_settings(scheme, bits)
 
 
+@profile_settings(ci_max_examples=25)
+@given(
+    model_flag=st.booleans(),
+    req_flag=st.booleans(),
+    force_thinking=st.booleans(),
+    force_chat_template=st.booleans(),
+    include_chat_template=st.booleans(),
+    template_payload=st.one_of(st.none(), st.text(max_size=40)),
+)
+def test_merge_chat_template_request_kwargs_strips_reserved_chat_template(
+    model_flag: bool,
+    req_flag: bool,
+    force_thinking: bool,
+    force_chat_template: bool,
+    include_chat_template: bool,
+    template_payload: str | None,
+) -> None:
+    forced: list[str] = []
+    if force_thinking:
+        forced.append("enable_thinking")
+    if force_chat_template:
+        forced.append("chat_template")
+    ms = PerModelSettings(
+        chat_template_kwargs={"enable_thinking": model_flag},
+        forced_ct_kwargs=forced,
+    )
+    req_kwargs: dict[str, object] = {"enable_thinking": req_flag}
+    if include_chat_template:
+        req_kwargs["chat_template"] = template_payload
+    merged = merge_chat_template_request_kwargs(ms, req_kwargs)
+    assert "chat_template" not in merged
+    expected = model_flag if force_thinking else req_flag
+    assert merged["enable_thinking"] is expected
+
+
 # ---------------------------------------------------------------------------
 # Family 10.3: HF/ModelScope Download Resume, Stall Detection & Cancellation
 # ---------------------------------------------------------------------------
@@ -280,7 +325,7 @@ TestDownloadMeterStateMachine = DownloadMeterStateMachine.TestCase
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     prompt_lengths=st.lists(
         st.sampled_from(list(VALID_PROMPT_LENGTHS)), min_size=1, max_size=4
@@ -341,10 +386,12 @@ def test_benchmark_request_validation_queue_and_cleanup_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     model_type=st.sampled_from(["llama", "qwen3_5", "gemma4", "ernie5_5_moe"]),
-    shard_sizes=st.lists(st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4),
+    shard_sizes=st.lists(
+        st.integers(min_value=1024, max_value=65536), min_size=1, max_size=4
+    ),
     bad_ref_bytes=st.binary(min_size=1, max_size=32),
     thinking_default=st.booleans(),
 )
@@ -405,7 +452,7 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=15)
+@profile_settings(ci_max_examples=15)
 @given(
     port=st.integers(min_value=1024, max_value=65535),
     host=st.sampled_from(["127.0.0.1", "0.0.0.0"]),
@@ -456,7 +503,6 @@ def test_cli_serve_flags_propagate_without_noops(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     api_key=st.text(min_size=0, max_size=24),
     sub_key=st.text(
@@ -579,7 +625,6 @@ def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) 
     assert has_sparse_error is (sparse_kv_gb is not None and sparse_kv_gb <= 0)
 
 
-@settings(max_examples=25)
 @given(
     num_layers=st.integers(min_value=4, max_value=24),
     num_experts=st.sampled_from([8, 16, 32, 64]),
@@ -693,7 +738,6 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
     assert model_recommender.dense_equivalent_params(fam_looped) >= model_recommender.dense_equivalent_params(fam_plain)
 
 
-@settings(max_examples=25)
 @given(
     status_code=st.sampled_from([403, 503]),
     trigger=st.sampled_from(["header", "just_a_moment", "cf_chl"]),
@@ -730,7 +774,7 @@ def test_benchmark_cloudflare_challenge_network_notice_and_ray_id(
         assert "Ray ID" not in msg
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     drafter_attr=st.sampled_from(["dflash_drafter", "vlm_mtp_drafter"]),
     draft_name=st.text(
@@ -819,3 +863,193 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
     assert retained_during_unload == [False]
     features_event = next(e for e in run.events if e["type"] == "features")
     assert features_event["drafter"] == draft_name
+
+
+# ---------------------------------------------------------------------------
+# Family 10.8: Usable Memory Budgets, Scenarios & /api/settings Budget Fields
+# ---------------------------------------------------------------------------
+
+
+@profile_settings(ci_max_examples=60)
+@given(
+    total_ram_gb=st.integers(min_value=0, max_value=512),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    guard_enabled=st.booleans(),
+    custom_ceiling_gb=st.integers(min_value=0, max_value=512),
+    metal_cap_gb=st.integers(min_value=0, max_value=512),
+    resident_gb=st.integers(min_value=0, max_value=512),
+    mmap_gb=st.integers(min_value=0, max_value=512),
+)
+def test_memory_budget_and_scenarios_invariants(
+    total_ram_gb: int,
+    tier: str,
+    guard_enabled: bool,
+    custom_ceiling_gb: int,
+    metal_cap_gb: int,
+    resident_gb: int,
+    mmap_gb: int,
+) -> None:
+    """MemoryInputs, budget_for, active_memory_budget, memory_scenarios, and _table_goes_to_ssd invariants."""
+    gib = 1024**3
+    total_ram = total_ram_gb * gib
+    custom_ceiling = custom_ceiling_gb * gib
+    metal_cap = metal_cap_gb * gib
+    resident = resident_gb * gib
+    mmap = mmap_gb * gib
+
+    mem = model_recommender.MemoryInputs(
+        total_ram=total_ram,
+        tier=tier,
+        guard_enabled=guard_enabled,
+        custom_ceiling=custom_ceiling,
+        metal_cap=metal_cap,
+    )
+    static = model_recommender._static_ceiling(mem, tier)
+    budget = model_recommender.budget_for(mem, tier, metal_cap)
+
+    assert 0 <= static <= total_ram
+    assert 0 <= budget.usable <= budget.ceiling <= static <= total_ram
+
+    mem_settings = SimpleNamespace(
+        memory_guard_tier=tier,
+        prefill_memory_guard=guard_enabled,
+        memory_guard_custom_ceiling_gb=float(custom_ceiling_gb),
+    )
+    with (
+        patch.object(
+            model_recommender._settings, "get_system_memory", return_value=total_ram
+        ),
+        patch.object(
+            model_recommender, "get_effective_metal_cap_bytes", return_value=metal_cap
+        ),
+    ):
+        active_budget, binding = model_recommender.active_memory_budget(mem_settings)
+        assert active_budget == budget
+        expected_binding = (
+            "metal" if (guard_enabled and 0 < metal_cap < static) else "static"
+        )
+        assert binding == expected_binding
+        if binding == "metal":
+            assert active_budget.ceiling == metal_cap < static
+        else:
+            assert active_budget.ceiling == static
+
+        scenarios = model_recommender.memory_scenarios(mem)
+        assert set(scenarios.keys()) == {"now", "memory_guard", "wired_limit", "both"}
+        for scen_budget in scenarios.values():
+            assert 0 <= scen_budget.usable <= scen_budget.ceiling <= total_ram
+        if tier in ("safe", "balanced", "aggressive") and metal_cap > 0:
+            assert (
+                scenarios["now"].ceiling
+                <= scenarios["memory_guard"].ceiling
+                <= scenarios["both"].ceiling
+            )
+            assert (
+                scenarios["now"].ceiling
+                <= scenarios["wired_limit"].ceiling
+                <= scenarios["both"].ceiling
+            )
+            assert (
+                scenarios["now"].usable
+                <= scenarios["memory_guard"].usable
+                <= scenarios["both"].usable
+            )
+            assert (
+                scenarios["now"].usable
+                <= scenarios["wired_limit"].usable
+                <= scenarios["both"].usable
+            )
+
+    goes_ssd = model_recommender._table_goes_to_ssd(resident, mmap, budget)
+    if budget.ceiling <= 0:
+        assert goes_ssd is False
+    if goes_ssd:
+        assert mmap <= budget.ceiling
+
+
+@profile_settings(ci_max_examples=40)
+@given(
+    total_ram_gb=st.integers(min_value=0, max_value=256),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    guard_enabled=st.booleans(),
+    custom_ceiling_gb=st.floats(
+        min_value=0.0, max_value=256.0, allow_nan=False, allow_infinity=False
+    ),
+    metal_cap_gb=st.integers(min_value=0, max_value=256),
+)
+def test_admin_settings_budget_fields_and_recommended_max_memory(
+    total_ram_gb: int,
+    tier: Literal["safe", "balanced", "aggressive", "custom"],
+    guard_enabled: bool,
+    custom_ceiling_gb: float,
+    metal_cap_gb: int,
+) -> None:
+    """Fuzz /api/settings system budget fields and _recommended_max_memory_bytes without network calls."""
+    gib = 1024**3
+    total_ram = total_ram_gb * gib
+    metal_cap = metal_cap_gb * gib
+
+    gs = GlobalSettings()
+    gs.memory.memory_guard_tier = tier
+    gs.memory.prefill_memory_guard = guard_enabled
+    gs.memory.memory_guard_custom_ceiling_gb = custom_ceiling_gb
+
+    fake_mem_info = {
+        "total_bytes": total_ram,
+        "total_formatted": (
+            admin_routes.format_size(total_ram) if total_ram > 0 else "0 B"
+        ),
+        "auto_limit_formatted": "0 B",
+        "available_bytes": total_ram,
+        "omlx_phys_footprint_bytes": 0,
+        "free_memory_bytes": total_ram,
+        "inactive_memory_bytes": 0,
+        "active_memory_bytes": 0,
+        "iogpu_wired_limit_bytes": metal_cap,
+        "omlx_wired_limit_request_bytes": 0,
+        "memory_guard_preview": {},
+    }
+    fake_disk_info = {"total_bytes": 100 * gib, "total_formatted": "100.0 GB"}
+
+    with (
+        patch.object(
+            model_recommender._settings, "get_system_memory", return_value=total_ram
+        ),
+        patch.object(
+            model_recommender, "get_effective_metal_cap_bytes", return_value=metal_cap
+        ),
+        patch.object(
+            admin_routes, "get_system_memory_info", return_value=fake_mem_info
+        ),
+        patch.object(admin_routes, "get_ssd_disk_info", return_value=fake_disk_info),
+        patch.object(admin_routes, "_get_global_settings", lambda: gs),
+    ):
+        expected_budget, expected_binding = model_recommender.active_memory_budget(
+            gs.memory
+        )
+        payload = admin_routes._global_settings_response(gs)
+        system = payload["system"]
+
+        assert system["usable_memory_bytes"] == expected_budget.usable
+        assert system["memory_ceiling_bytes"] == expected_budget.ceiling
+        assert system["memory_binding_limit"] == expected_binding
+        assert system["memory_binding_limit"] in ("metal", "static")
+        assert system["usable_memory_formatted"] == (
+            admin_routes.format_size(expected_budget.usable)
+            if expected_budget.usable > 0
+            else ""
+        )
+        assert (
+            0
+            <= system["usable_memory_bytes"]
+            <= system["memory_ceiling_bytes"]
+            <= total_ram
+        )
+
+        rec_max = admin_routes._recommended_max_memory_bytes()
+        if expected_budget.usable > 0:
+            assert rec_max == expected_budget.usable
+        elif total_ram > 0:
+            assert rec_max == int(total_ram * 0.75)
+        else:
+            assert rec_max == 16 * gib

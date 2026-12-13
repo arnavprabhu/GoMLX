@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 
 import omlx.admin.routes as admin_routes
 import omlx.server  # noqa: F401 — ensure server module is imported first (triggers set_admin_getters)
@@ -58,6 +58,16 @@ def _make_global_settings(
     gs.validate.return_value = []
     gs.save.return_value = None
     return gs
+
+
+def _update_global_settings(request: GlobalSettingsRequest):
+    """Call the route with the Request/Response objects FastAPI injects."""
+    return admin_routes.update_global_settings(
+        request=request,
+        response=Response(),
+        http_request=Request({"type": "http", "headers": []}),
+        is_admin=True,
+    )
 
 
 @contextmanager
@@ -430,9 +440,7 @@ class TestUpdateGlobalSettingsAliases:
         request = GlobalSettingsRequest(server_aliases=["custom.local", "10.0.0.5"])
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert "server_aliases" in result["runtime_applied"]
@@ -446,9 +454,7 @@ class TestUpdateGlobalSettingsAliases:
         )
 
         with _patched_global_settings(gs):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert gs.server.server_aliases == ["foo.local", "10.0.0.5"]
 
@@ -460,9 +466,7 @@ class TestUpdateGlobalSettingsAliases:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "not valid!!!" in exc_info.value.detail
@@ -475,9 +479,7 @@ class TestUpdateGlobalSettingsAliases:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "0.0.0.0" in exc_info.value.detail
@@ -489,9 +491,7 @@ class TestUpdateGlobalSettingsAliases:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
 
@@ -500,9 +500,7 @@ class TestUpdateGlobalSettingsAliases:
         request = GlobalSettingsRequest(server_aliases=["::1"])
 
         with _patched_global_settings(gs):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert gs.server.server_aliases == ["::1"]
 
@@ -511,9 +509,7 @@ class TestUpdateGlobalSettingsAliases:
         request = GlobalSettingsRequest(server_aliases=[])
 
         with _patched_global_settings(gs):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert gs.server.server_aliases == []
 
@@ -529,9 +525,7 @@ class TestUpdateGlobalSettingsNetworkAuth:
             _patched_global_settings(gs),
             pytest.raises(HTTPException) as exc_info,
         ):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "API key is required" in exc_info.value.detail
@@ -547,9 +541,7 @@ class TestUpdateGlobalSettingsNetworkAuth:
             _patched_global_settings(gs),
             patch.object(omlx.server, "_server_state", server_state),
         ):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.server.host == "0.0.0.0"
@@ -566,9 +558,7 @@ class TestUpdateGlobalSettingsNetworkAuth:
             _patched_global_settings(gs),
             pytest.raises(HTTPException) as exc_info,
         ):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "cannot be skipped" in exc_info.value.detail
@@ -592,9 +582,7 @@ class TestUpdateGlobalSettingsNetworkAuth:
             patch.object(admin_routes, "_get_server_state", lambda: server_state),
             pytest.raises(HTTPException) as exc_info,
         ):
-            asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "running server" in exc_info.value.detail
@@ -607,9 +595,7 @@ class TestUpdateGlobalSettingsNetworkAuth:
         request = GlobalSettingsRequest(skip_api_key_verification=True)
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.auth.skip_api_key_verification is True
@@ -627,9 +613,7 @@ class TestUpdateGlobalSettingsHotCache:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "hot_cache_max_size" in exc_info.value.detail
@@ -653,9 +637,7 @@ class TestUpdateGlobalSettingsGdnSplit:
         )
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_ssd_split_enabled is True
@@ -670,9 +652,7 @@ class TestUpdateGlobalSettingsGdnSplit:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "hot_cache_only" in exc_info.value.detail
@@ -686,9 +666,7 @@ class TestUpdateGlobalSettingsGdnSplit:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "gdn_ssd_pending_max_size" in exc_info.value.detail
@@ -705,9 +683,7 @@ class TestUpdateGlobalSettingsGdnSplit:
         )
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_ssd_split_enabled is None
@@ -725,9 +701,7 @@ class TestUpdateGlobalSettingsGdnSplit:
         )
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_ssd_split_enabled is None
@@ -744,9 +718,7 @@ class TestUpdateGlobalSettingsGdnSplit:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "cannot be combined" in exc_info.value.detail
@@ -799,9 +771,7 @@ class TestUpdateGlobalSettingsAudioUpload:
         request = GlobalSettingsRequest(max_audio_upload_size="250MB")
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert "max_audio_upload_size" in result["runtime_applied"]
@@ -815,9 +785,7 @@ class TestUpdateGlobalSettingsAudioUpload:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "max_audio_upload_size" in exc_info.value.detail
@@ -854,9 +822,8 @@ class TestHuggingFaceTokenSetting:
 
         with _patched_global_settings(gs):
             result = asyncio.run(
-                admin_routes.update_global_settings(
-                    request=GlobalSettingsRequest(hf_token="hf_secret_value"),
-                    is_admin=True,
+                _update_global_settings(
+                    GlobalSettingsRequest(hf_token="hf_secret_value")
                 )
             )
             assert "hf_token" in result["runtime_applied"]
@@ -864,11 +831,7 @@ class TestHuggingFaceTokenSetting:
             assert fetch()["huggingface"]["token_set"] is True
             assert "hf_secret_value" not in json.dumps(fetch())
 
-            asyncio.run(
-                admin_routes.update_global_settings(
-                    request=GlobalSettingsRequest(hf_token=""), is_admin=True
-                )
-            )
+            asyncio.run(_update_global_settings(GlobalSettingsRequest(hf_token="")))
             assert "HF_TOKEN" not in os.environ
             assert fetch()["huggingface"]["token_set"] is False
 
@@ -912,9 +875,7 @@ class TestUpdateGlobalSettingsMidSystemCache:
         request = GlobalSettingsRequest(preserve_mid_system_cache=False)
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert "preserve_mid_system_cache" in result["runtime_applied"]
@@ -953,9 +914,7 @@ class TestUpdateGlobalSettingsSampling:
                 server_state,
             ),
         ):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert "sampling" in result["runtime_applied"]
@@ -981,9 +940,7 @@ class TestUpdateGlobalSettingsSampling:
                 server_state,
             ),
         ):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert "sampling_max_context_window_policy" in request.model_fields_set
         assert result["success"] is True
@@ -1021,9 +978,7 @@ class TestUpdateGlobalSettingsEmbeddingBatchSize:
                 server_state,
             ),
         ):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert "embedding_batch_size" in result["runtime_applied"]
@@ -1040,9 +995,7 @@ class TestUpdateGlobalSettingsEmbeddingBatchSize:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "embedding_batch_size" in exc_info.value.detail
@@ -1066,9 +1019,7 @@ class TestUpdateGlobalSettingsEmbeddingBatchSize:
             ),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         pool.apply_embedding_batch_size.assert_not_awaited()
@@ -1093,9 +1044,7 @@ class TestUpdateGlobalSettingsEmbeddingBatchSize:
             ),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         pool.apply_embedding_batch_size.assert_not_awaited()
@@ -1120,9 +1069,7 @@ class TestUpdateGlobalSettingsEmbeddingBatchSize:
             ),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 500
         pool.apply_embedding_batch_size.assert_not_awaited()
@@ -1151,9 +1098,7 @@ class TestUpdateGlobalSettingsMaxConcurrentRequests:
                 omlx.server, "_server_state", SimpleNamespace(engine_pool=pool)
             ),
         ):
-            return asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            return asyncio.run(_update_global_settings(request))
 
     def test_saves_and_hot_applies_max_concurrent_requests(self):
         gs, pool = self._setup()
@@ -1194,9 +1139,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
     """
 
     def test_ignores_v060_request_field_name(self):
-        request = GlobalSettingsRequest(
-            **{"gdn_sidecar_state_dtype": "rht_int16"}
-        )
+        request = GlobalSettingsRequest(**{"gdn_sidecar_state_dtype": "rht_int16"})
 
         assert request.gdn_sidecar_precision is None
 
@@ -1208,9 +1151,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
         request = GlobalSettingsRequest(gdn_sidecar_precision="rht_int8")
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_sidecar_state_dtype == "rht_int8"
@@ -1224,9 +1165,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
         request = GlobalSettingsRequest(gdn_sidecar_precision="rht_int8")
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_sidecar_state_dtype == "rht_int8"
@@ -1240,9 +1179,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
         request = GlobalSettingsRequest(gdn_ssd_split_enabled=False)
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_ssd_split_enabled is False
@@ -1260,9 +1197,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
         request = GlobalSettingsRequest(gdn_sidecar_precision=value)
 
         with _patched_global_settings(gs):
-            result = asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
-            )
+            result = asyncio.run(_update_global_settings(request))
 
         assert result["success"] is True
         assert gs.cache.gdn_sidecar_state_dtype == value.lower()
@@ -1277,9 +1212,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert exc_info.value.status_code == 400
         assert "gdn_sidecar_precision" in exc_info.value.detail
@@ -1302,9 +1235,7 @@ class TestUpdateGlobalSettingsGdnSidecarStateDtype:
 
         with _patched_global_settings(gs):
             with pytest.raises(HTTPException):
-                asyncio.run(
-                    admin_routes.update_global_settings(request=request, is_admin=True)
-                )
+                asyncio.run(_update_global_settings(request))
 
         assert gs.cache.enabled is True
         assert gs.cache.gdn_ssd_pending_max_size == "512MB"
@@ -1363,22 +1294,14 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
         payload["cache_enabled"] = payload.pop("enabled")
         payload.pop("gdn_ssd_split_enabled")
         payload.pop("ane_compile_cache")
-        result = asyncio.run(
-            admin_routes.update_global_settings(
-                GlobalSettingsRequest(**payload), is_admin=True
-            )
-        )
+        result = asyncio.run(_update_global_settings(GlobalSettingsRequest(**payload)))
         assert "cache" not in result["runtime_applied"]
         pool._unload_engine.assert_not_awaited()
         assert gs.cache.ssd_cache_dir is None
         assert gs.cache.ssd_cache_max_size == cache_size
 
         payload["initial_cache_blocks"] = 512
-        result = asyncio.run(
-            admin_routes.update_global_settings(
-                GlobalSettingsRequest(**payload), is_admin=True
-            )
-        )
+        result = asyncio.run(_update_global_settings(GlobalSettingsRequest(**payload)))
         assert "cache" in result["runtime_applied"]
         pool._unload_engine.assert_awaited_once_with("loaded-model")
         assert pool._scheduler_config.paged_ssd_cache_auto_size == (
@@ -1403,10 +1326,10 @@ def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
             return_value=(True, "applied"),
         ) as apply_cache,
     ):
-        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+        asyncio.run(_update_global_settings(request))
         apply_cache.assert_not_awaited()
         gs.cache.gdn_ssd_split_enabled = not split
-        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+        asyncio.run(_update_global_settings(request))
         apply_cache.assert_awaited_once()
         assert gs.cache.gdn_ssd_split_enabled is split
 
@@ -1431,7 +1354,7 @@ def test_unavailable_ssd_cache_dir_stays_off_on_save(tmp_path):
             return_value=(True, "applied"),
         ) as apply_cache,
     ):
-        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+        asyncio.run(_update_global_settings(request))
     apply_cache.assert_not_awaited()
 
     pool = MagicMock()

@@ -31,7 +31,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -111,6 +111,9 @@ from .utils.sampling import (
 from .utils.sampling import make_sampler as omlx_make_sampler
 from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
 from .utils.tokenizer import create_streaming_detokenizer
+
+if TYPE_CHECKING:
+    from .cache.prefix_cache import PrefixLookupResult
 
 
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
@@ -3058,6 +3061,10 @@ class Scheduler:
         # at a time until they leave the scheduler.
         self._pending_memory_requeue = False
         self._memory_requeue_ids: set[str] = set()
+        # Requests whose store failed during a requeue. While any of them is
+        # still live, request_memory_requeue() reports 0 so the enforcer takes
+        # the abort path instead of retrying the same failing store forever.
+        self._failed_memory_requeue_ids: set[str] = set()
 
         # Thread-safe set for deferred aborts (main thread → executor thread)
         # CPython GIL guarantees set.add() and `x in set` are atomic.
@@ -3283,6 +3290,7 @@ class Scheduler:
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
+        self._pending_prefix_lookups: dict[str, PrefixLookupResult] = {}
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
@@ -6711,6 +6719,7 @@ class Scheduler:
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
             prefetch.future.cancel()
+        self._pending_prefix_lookups.pop(request_id, None)
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
@@ -11852,7 +11861,11 @@ class Scheduler:
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
-        if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
+        if (
+            self.block_aware_cache is None
+            or self.paged_ssd_cache_manager is None
+            or self.paged_ssd_cache_manager.is_hot_cache_only is True
+        ):
             return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
@@ -11880,7 +11893,7 @@ class Scheduler:
         self._ssd_prefetches[rid] = None
         if self._model_has_unreconstructible_cache():
             return False
-        files = self.block_aware_cache.ssd_prefetch_candidates(
+        files, lookup = self.block_aware_cache.ssd_prefetch_candidates_with_lookup(
             request.prompt_token_ids,
             extra_keys=request.vlm_extra_keys_for_cache,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
@@ -11888,7 +11901,10 @@ class Scheduler:
         )
         n_bytes = sum(size for _path, size in files)
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
+            if lookup is not None:
+                self._pending_prefix_lookups[rid] = lookup
             return False
+        self._pending_prefix_lookups.pop(rid, None)
         if self._ssd_prefetch_executor is None:
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
@@ -12084,6 +12100,8 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
+        precomputed_lookup = self._pending_prefix_lookups.pop(request.request_id, None)
+
         # Check support before lookup, including partial prefix hits.
         if (
             self.block_aware_cache is not None
@@ -12099,6 +12117,7 @@ class Scheduler:
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     record_stats=False,
+                    precomputed_lookup=precomputed_lookup,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
             # A split GDN sidecar represents state at a full block boundary.
@@ -13310,6 +13329,12 @@ class Scheduler:
             live = [*self.running.values(), *self.prefilling]
         except RuntimeError:  # The inference thread changed a queue mid-read.
             return 0
+        # A failed store leaves its requests attached: retrying them would
+        # report progress that never relieves pressure, so let the caller abort.
+        if self._failed_memory_requeue_ids:
+            if any(r.request_id in self._failed_memory_requeue_ids for r in live):
+                return 0
+            self._failed_memory_requeue_ids.clear()
         # A lone request is re-admitted at once and needs the same memory.
         if len(live) < 2 or any(self._memory_requeue_blocker(r) for r in live):
             return 0
@@ -13641,13 +13666,18 @@ class Scheduler:
 
     def _refresh_generation_overflow_recovery_ids(self) -> None:
         """Drop serial-retry markers once the affected requests leave the scheduler."""
-        if not (self._generation_overflow_recovery_ids or self._memory_requeue_ids):
+        if not (
+            self._generation_overflow_recovery_ids
+            or self._memory_requeue_ids
+            or self._failed_memory_requeue_ids
+        ):
             return
         active_ids = set(self.running)
         active_ids.update(request.request_id for request in self.waiting)
         active_ids.update(request.request_id for request in self.prefilling)
         self._generation_overflow_recovery_ids.intersection_update(active_ids)
         self._memory_requeue_ids.intersection_update(active_ids)
+        self._failed_memory_requeue_ids.intersection_update(active_ids)
 
     def _effective_max_num_seqs(self) -> int:
         """Current admission cap, narrowed for models that require serial decode."""
@@ -14459,6 +14489,7 @@ class Scheduler:
 
             if self.batch_generator is None:
                 # Put back and try again later
+                self._pending_prefix_lookups.pop(request.request_id, None)
                 self.waiting.appendleft(request)
                 break
 
@@ -16534,6 +16565,9 @@ class Scheduler:
                         request.request_id,
                         e,
                     )
+                    self._failed_memory_requeue_ids.update(r.request_id for r in live)
+                    aborted_mid = True
+                    break
         if aborted_mid or self._pending_abort_ids:
             logger.info(
                 "Memory requeue aborted mid-store (%d stored before abort); "
@@ -17181,6 +17215,7 @@ class Scheduler:
         self.uid_to_request_id.clear()
         self._generation_overflow_recovery_ids.clear()
         self._memory_requeue_ids.clear()
+        self._failed_memory_requeue_ids.clear()
         self._pending_memory_requeue = False
         # Async store_cache bookkeeping. shutdown() drains these before us,
         # but clear here too so reset() is safe to call standalone (e.g. tests
@@ -17190,6 +17225,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
+        self._pending_prefix_lookups.clear()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
@@ -17366,6 +17402,7 @@ class Scheduler:
             self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)
             self._ssd_prefetch_executor = None
             self._ssd_prefetches.clear()
+        self._pending_prefix_lookups.clear()
         if self._boundary_snapshot_store is not None:
             try:
                 self._boundary_snapshot_store.cleanup_all()

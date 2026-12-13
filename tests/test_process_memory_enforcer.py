@@ -127,6 +127,7 @@ def _make_entry(model_id, engine=None, is_loading=False, is_pinned=False):
     entry.engine = engine
     entry.is_loading = is_loading
     entry.is_pinned = is_pinned
+    entry.effective_is_pinned = is_pinned
     entry.abort_loading = False
     entry.in_use = 0
     entry.last_access = 0.0
@@ -424,6 +425,16 @@ class TestCheckAndEnforce:
             )
             await enforcer._check_and_enforce()
         enforcer._engine_pool._unload_engine.assert_called_once_with("model-a")
+
+    def test_busy_victim_honors_transient_pin_override(self, enforcer):
+        """A transient --pin override protects a busy model from hard-pressure abort."""
+        entry = _make_entry("busy-model", engine=MagicMock())
+        entry.in_use = 1
+        entry.is_pinned = False
+        entry.effective_is_pinned = True
+        enforcer._engine_pool._entries = {"busy-model": entry}
+
+        assert enforcer._find_lru_busy_non_pinned_victim_locked() is None
 
     @pytest.mark.asyncio
     async def test_stops_when_all_pinned(self, enforcer):

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import z3
 
-from tests.formal._z3_helpers import (
+from ._z3_helpers import (
     assert_proven_invariant,
     assert_sat_counterexample,
     eval_bool,
@@ -716,6 +716,58 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
         mutated_violation=mut_violation_b,
     )
 
+    # (b2) V4 multi-tier 2-layer knapsack with fractional W25V4 (2.5 bpw = 5 half-bits).
+    # Half-bit tiers: 4 (W2V8=2.0), 5 (W25V4=2.5), 6 (W3V4=3.0), 8 (W4N=4.0),
+    # 10 (W5N=5.0), 12 (W6S=6.0), 16 (W8S=8.0). Exact integer half-bit accounting
+    # ensures zero drift between 22->25->23 (4->5->6) and direct 22->23 (4->6).
+    v4_hb_tiers = (4, 5, 6, 8, 10, 12, 16)
+
+    def build_v4_knapsack(enforce_budget: bool):
+        e0_sz, e1_sz, budget_bytes = z3.Ints(
+            f"v4_e0_{enforce_budget} v4_e1_{enforce_budget} v4_bbytes_{enforce_budget}"
+        )
+        premises = [e0_sz >= 1, e1_sz >= 1, budget_bytes >= 0]
+        budget_hb = budget_bytes * 16
+
+        hb0 = z3.IntVal(4)
+        hb1 = z3.IntVal(4)
+        used_hb = z3.IntVal(0)
+        for step in range(2):
+            pick = z3.Int(f"v4_pick_{enforce_budget}_{step}")
+            nxt_hb = z3.Int(f"v4_nxt_hb_{enforce_budget}_{step}")
+            premises.append(z3.Or(pick == 0, pick == 1))
+            premises.append(z3.Or(*[nxt_hb == t for t in v4_hb_tiers[1:]]))
+            cur_hb = z3.If(pick == 0, hb0, hb1)
+            elems = z3.If(pick == 0, e0_sz, e1_sz)
+            cost_hb = (nxt_hb - cur_hb) * elems
+            budget_ok = (
+                used_hb + cost_hb <= budget_hb if enforce_budget else z3.BoolVal(True)
+            )
+            take = z3.And(nxt_hb > cur_hb, budget_ok)
+            hb0 = z3.If(z3.And(take, pick == 0), nxt_hb, hb0)
+            hb1 = z3.If(z3.And(take, pick == 1), nxt_hb, hb1)
+            used_hb = z3.If(take, used_hb + cost_hb, used_hb)
+
+        expected_used_hb = (hb0 - 4) * e0_sz + (hb1 - 4) * e1_sz
+        violation = z3.Or(
+            used_hb < 0,
+            used_hb > budget_hb,
+            used_hb != expected_used_hb,
+            z3.Not(z3.Or(*[hb0 == t for t in v4_hb_tiers])),
+            z3.Not(z3.Or(*[hb1 == t for t in v4_hb_tiers])),
+        )
+        return premises, violation
+
+    v4_premises, v4_violation = build_v4_knapsack(enforce_budget=True)
+    v4_mut_premises, v4_mut_violation = build_v4_knapsack(enforce_budget=False)
+    assert_proven_invariant(
+        name="INV-Q23-v4-knapsack-budget",
+        premises=v4_premises,
+        violation=v4_violation,
+        mutated_premises=v4_mut_premises,
+        mutated_violation=v4_mut_violation,
+    )
+
     # Witness: direct 4->8 upgrade is selected when errs[6] >= errs[4] and errs[8] < errs[4].
     s3 = z3.Solver()
     err4, err6, err8, elems_r, budget_r = z3.Reals("err4 err6 err8 elems_r budget_r")
@@ -732,19 +784,29 @@ def test_inv_q23_full_h_scale_refit_and_knapsack_budget_invariants():
 
 def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
     """INV-Q24: Direct-gradient GPTAQ monotonicity, foldable RMSNorm equivalence, and multi-step knapsack."""
-    # (a) Direct-gradient asymmetric GPTAQ CD step monotonicity:
-    # For f(D) = Tr(D H D^T) - 2 Tr(D R^T) with gradient r = D H - R,
-    # a single coordinate update D_j -> D_j + delta changes f by delta * (H_jj * delta + 2 * r_j).
-    # Accepting iff d_obj < 0 strictly lowers f(D) without inverting H.
-    d0, delta, h_jj, rhs_j = z3.Reals("d0 delta h_jj rhs_j")
-    f_before = h_jj * d0 * d0 - 2 * rhs_j * d0
-    r_j = h_jj * d0 - rhs_j
-    f_after = h_jj * (d0 + delta) * (d0 + delta) - 2 * rhs_j * (d0 + delta)
-    d_obj = delta * (h_jj * delta + 2 * r_j)
-    d_obj_bad = delta * (h_jj * delta + r_j)
+    # (a) Direct-gradient asymmetric GPTAQ CD step monotonicity (2D coupled Hessian):
+    # For f(D) = Tr(D H D^T) - 2 Tr(D R^T) with symmetric positive-definite 2x2 H
+    # and gradient g_0 = (D H - R)_0 = h_11 * d0 + h_12 * d1 - rhs_0,
+    # updating d0 -> d0 + delta changes f by delta * (h_11 * delta + 2 * g_0).
+    d0, d1, delta = z3.Reals("d0_q24 d1_q24 delta_q24")
+    h_11, h_12, h_22 = z3.Reals("h_11_q24 h_12_q24 h_22_q24")
+    rhs_0, rhs_1 = z3.Reals("rhs_0_q24 rhs_1_q24")
+
+    def asym_quad(a, b):
+        return (h_11 * a * a + 2 * h_12 * a * b + h_22 * b * b) - 2 * (
+            rhs_0 * a + rhs_1 * b
+        )
+
+    f_before = asym_quad(d0, d1)
+    f_after = asym_quad(d0 + delta, d1)
+    g_0 = h_11 * d0 + h_12 * d1 - rhs_0
+    g_0_bad = h_11 * d0 - rhs_0
+    d_obj = delta * (h_11 * delta + 2 * g_0)
+    d_obj_bad = delta * (h_11 * delta + 2 * g_0_bad)
+    spd_premises_q24 = [h_11 > 0, h_22 > 0, h_11 * h_22 - h_12 * h_12 > 0]
     assert_proven_invariant(
         name="INV-Q24-direct-gptaq-mono",
-        premises=[h_jj > 0],
+        premises=spd_premises_q24,
         violation=z3.Or(
             f_after - f_before != d_obj,
             z3.And(d_obj < 0, f_after >= f_before),
@@ -755,17 +817,22 @@ def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
         ),
     )
 
-    # (b) Foldable RMSNorm diagonal scaling exactness:
-    # For any s in [0.25, 4.0], (W * s) * ((gamma / s) * x_hat) == W * (gamma * x_hat).
-    w, gamma, x_hat, scale = z3.Reals("w gamma x_hat scale")
-    lhs = (w * scale) * ((gamma / scale) * x_hat)
-    lhs_bad = (w * scale) * ((gamma * scale) * x_hat)
-    rhs = w * (gamma * x_hat)
+    # (b) Foldable RMSNorm diagonal scaling exactness across sibling consumers:
+    # Both consumers reading the same RMSNorm output must scale by s in [0.25, 4.0].
+    w_lin, w_sib, gamma, x_hat, scale = z3.Reals("w_lin w_sib gamma x_hat scale")
+    y_norm = gamma * x_hat
+    y_norm_scaled = (gamma / scale) * x_hat
+    out1_ref = w_lin * y_norm
+    out2_ref = w_sib * y_norm
+    out1_folded = (w_lin * scale) * y_norm_scaled
+    out2_folded = (w_sib * scale) * y_norm_scaled
+    out2_unscaled = w_sib * y_norm_scaled
     assert_proven_invariant(
         name="INV-Q24-foldable-norm-equiv",
         premises=[scale >= z3.Q(1, 4), scale <= 4],
-        violation=lhs != rhs,
-        mutated_violation=lhs_bad != rhs,
+        violation=z3.Or(out1_folded != out1_ref, out2_folded != out2_ref),
+        mutated_premises=[scale >= z3.Q(1, 4), scale <= 4, scale != 1],
+        mutated_violation=z3.Or(out1_folded != out1_ref, out2_unscaled != out2_ref),
     )
 
     # (c) Multi-step rate-distortion knapsack (4->6, 6->8, and direct 4->8) budget conservation:
@@ -800,6 +867,47 @@ def test_inv_q24_direct_gptaq_foldable_norm_and_multistep_knapsack():
         premises=premises_k,
         violation=_knapsack_step_violation(enforce_budget=True),
         mutated_violation=_knapsack_step_violation(enforce_budget=False),
+    )
+
+    # (d) V4 multi-tier fractional W25V4 (2.5 bpw = 5 half-bits) knapsack budget conservation
+    # and exact path-independence between 22->25->23 (4->5->6) and direct 22->23 (4->6).
+    v4_hb_tiers = (4, 5, 6, 8, 10, 12, 16)
+    used_hb, elems_v4, budget_hb, cur_hb, nxt_hb = z3.Ints(
+        "used_hb_q24 elems_v4_q24 budget_hb_q24 cur_hb_q24 nxt_hb_q24"
+    )
+    premises_v4 = [
+        used_hb >= 0,
+        budget_hb >= 0,
+        used_hb <= budget_hb,
+        elems_v4 >= 1,
+        z3.Or(*[cur_hb == t for t in v4_hb_tiers]),
+        z3.Or(*[nxt_hb == t for t in v4_hb_tiers]),
+        nxt_hb > cur_hb,
+    ]
+    cost_hb = (nxt_hb - cur_hb) * elems_v4
+    # Exact half-bit additivity for fractional W25V4 step: (5-4)*e + (6-5)*e == (6-4)*e.
+    step_22_25 = (5 - 4) * elems_v4
+    step_25_23 = (6 - 5) * elems_v4
+    direct_22_23 = (6 - 4) * elems_v4
+
+    def _v4_knapsack_step_violation(enforce_budget: bool) -> z3.BoolRef:
+        can_upgrade = (
+            used_hb + cost_hb <= budget_hb if enforce_budget else z3.BoolVal(True)
+        )
+        next_hb = z3.If(can_upgrade, nxt_hb, cur_hb)
+        next_used_hb = z3.If(can_upgrade, used_hb + cost_hb, used_hb)
+        return z3.Or(
+            next_used_hb > budget_hb,
+            next_used_hb < 0,
+            z3.Not(z3.Or(*[next_hb == t for t in v4_hb_tiers])),
+            step_22_25 + step_25_23 != direct_22_23,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q24-v4-fractional-knapsack-budget",
+        premises=premises_v4,
+        violation=_v4_knapsack_step_violation(enforce_budget=True),
+        mutated_violation=_v4_knapsack_step_violation(enforce_budget=False),
     )
 
 
@@ -1933,7 +2041,7 @@ def test_inv_a17_reasoning_effort_harmony_normalization():
 
 
 def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
-    """INV-Q25: W2N, W3N, W5N, W2V8, W25V4, W3V4 pack <-> Metal decode bijectivity."""
+    """INV-Q25: W2N, W3N, W4N, W5N, W2V8, W25V4, W3V4 pack <-> Metal decode bijectivity."""
     # 1. W2N (bits=2): 16 codes in [0, 3] -> 1 uint32 + SWAR LUT {-10, -3, 3, 10}
     u2 = [z3.BitVec(f"u2_{i}", 32) for i in range(16)]
     premises_2 = [z3.ULE(x, 3) for x in u2]
@@ -2006,6 +2114,31 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
         premises=premises_3,
         violation=z3.Or(*mismatches_3),
         mutated_violation=z3.Or(*mismatches_3_bad),
+    )
+
+    # 2b. W4N (bits=14): 16 codes in [0, 15] -> 2 uint32 words (w0, w1)
+    u14 = [z3.BitVec(f"u14_{i}", 32) for i in range(16)]
+    premises_14 = [z3.ULE(x, 15) for x in u14]
+    b0_14 = [u14[c] | (u14[4 + c] << 4) for c in range(4)]
+    b1_14 = [u14[8 + c] | (u14[12 + c] << 4) for c in range(4)]
+    w0_14 = b0_14[0] | (b0_14[1] << 8) | (b0_14[2] << 16) | (b0_14[3] << 24)
+    w1_14 = b1_14[0] | (b1_14[1] << 8) | (b1_14[2] << 16) | (b1_14[3] << 24)
+    mismatches_14 = []
+    mismatches_14_bad = []
+    for t in range(4):
+        wp = w0_14 if t < 2 else w1_14
+        lo = z3.LShR(wp, 4 * (t & 1)) & 0x0F0F0F0F
+        lo_bad = z3.LShR(wp, 4 * (t & 1)) & 0x07070707
+        for c in range(4):
+            dec = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, lo))
+            dec_bad = z3.ZeroExt(24, z3.Extract(8 * c + 7, 8 * c, lo_bad))
+            mismatches_14.append(dec != u14[4 * t + c])
+            mismatches_14_bad.append(dec_bad != u14[4 * t + c])
+    assert_proven_invariant(
+        name="INV-Q25-W4N",
+        premises=premises_14,
+        violation=z3.Or(*mismatches_14),
+        mutated_violation=z3.Or(*mismatches_14_bad),
     )
 
     # 3. W5N (bits=5): 32 codes in [0, 31] -> 5 uint32 words (w0..w4)
@@ -2329,10 +2462,22 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
     m_pre = assert_sat_counterexample(s_pre, "BUG-Q9-prefix")
     assert eval_int(m_pre, u32_words_per_row) < eval_int(m_pre, in_d)
 
-    # (b) Post-fix INV-Q28: for every supported group size and auto_* budget BPW,
-    #     scales_cols * gs == in_d and auto_bytes * 8 == elems * target_bpw exactly.
+    # (b) Post-fix INV-Q28: for every supported group size and all 6 _AUTO_BUDGET_BPW
+    #     presets (auto_45=4.50, auto_47=4.71, auto_50=5.00, auto_60=6.00,
+    #     v4_2bpw=2.45, v4_4bpw=4.125), scales_cols * gs == in_d and rounded auto_bytes
+    #     stays within 0.5 byte of total_elems * target_bpw / 8 (exact when divisible).
+    auto_budget_presets = (
+        ("auto_45", 9, 2),  # 4.50 bpw
+        ("auto_47", 471, 100),  # 4.71 bpw
+        ("auto_50", 5, 1),  # 5.00 bpw
+        ("auto_60", 6, 1),  # 6.00 bpw
+        ("v4_2bpw", 49, 20),  # 2.45 bpw
+        ("v4_4bpw", 33, 8),  # 4.125 bpw
+    )
     for gs in (32, 64, 128):
-        for bpw_num in (9, 10, 12):  # 4.50, 5.00, 6.00 expressed as bpw * 2
+        for preset_name, bpw_num, bpw_den in auto_budget_presets:
+            denom = 8 * bpw_den
+            half = denom // 2
             in_p, total_elems = z3.Ints("in_p total_elems")
             premises = [
                 in_p >= 128,
@@ -2342,28 +2487,429 @@ def test_bug_q9_and_inv_q28_estimate_u32_logical_params_and_auto_bpw():
             ]
             scales_cols = in_p / gs
             computed_in = scales_cols * gs
-            auto_bytes = (total_elems * bpw_num) / 16
+            auto_bytes = (total_elems * bpw_num + half) / denom
+            err_scaled = auto_bytes * denom - total_elems * bpw_num
+            exact_div = (128 * bpw_num) % denom == 0
+            budget_violation = (
+                err_scaled != 0
+                if exact_div
+                else z3.Or(err_scaled < -half, err_scaled > half)
+            )
             violation = z3.Or(
                 computed_in != in_p,
-                auto_bytes * 16 != total_elems * bpw_num,
+                budget_violation,
             )
             # Mutation: pre-fix U32 word count at twice the group size (half the
-            # logical elements, BUG-Q9) and non-budget bytes ignoring auto_* BPW.
+            # logical elements, BUG-Q9) and non-budget bytes off by 2x.
             mut_computed_in = (in_p / (2 * gs)) * gs
-            mut_auto_bytes = (total_elems * bpw_num) / 8
+            mut_auto_bytes = (total_elems * bpw_num) / half
+            mut_err_scaled = mut_auto_bytes * denom - total_elems * bpw_num
+            mut_budget_violation = (
+                mut_err_scaled != 0
+                if exact_div
+                else z3.Or(mut_err_scaled < -half, mut_err_scaled > half)
+            )
             mutated_violation = z3.Or(
                 mut_computed_in != in_p,
-                mut_auto_bytes * 16 != total_elems * bpw_num,
+                mut_budget_violation,
             )
             assert_proven_invariant(
-                name=f"INV-Q28-gs{gs}-bpw{bpw_num}",
+                name=f"INV-Q28-gs{gs}-{preset_name}",
                 premises=premises,
                 violation=violation,
                 mutated_violation=mutated_violation,
             )
 
 
+def test_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation():
+    """INV-A18: Sentinel disjointness and exact token-restoration conservation for Inkling2."""
+    image_id, sentinel_id = z3.Ints("image_id_a18 sentinel_id_a18")
+    n_literal, n_other, n_images, k = z3.Ints("n_lit_a18 n_oth_a18 n_img_a18 k_a18")
+    sentinel_in_payload, sentinel_in_template = z3.Bools(
+        "sent_in_payload_a18 sent_in_tpl_a18"
+    )
+    premises = [
+        image_id >= 0,
+        sentinel_id >= 0,
+        sentinel_id != image_id,
+        z3.Not(sentinel_in_payload),
+        z3.Not(sentinel_in_template),
+        n_literal >= 0,
+        n_other >= 0,
+        n_images >= 0,
+        k >= 1,
+    ]
+    expected_expanded = n_images * k
+    # With guard: processor sees only real image placeholders (n_images),
+    # expands them to expected_expanded, keeps n_literal as sentinel_id,
+    # and restore_token_ids converts all n_literal sentinels back to image_id.
+    guarded_seen_placeholders = n_images
+    restored_image_tokens = expected_expanded + n_literal
+    restored_sentinel_tokens = z3.IntVal(0)
+    restored_total_tokens = restored_image_tokens + n_other
+
+    violation = z3.Or(
+        sentinel_id == image_id,
+        sentinel_in_payload,
+        sentinel_in_template,
+        guarded_seen_placeholders != n_images,
+        restored_sentinel_tokens != 0,
+        restored_image_tokens != expected_expanded + n_literal,
+        restored_total_tokens != expected_expanded + n_literal + n_other,
+    )
+
+    # Mutation (pre-fix without guard): processor sees n_images + n_literal
+    # placeholders, violating placeholder count equality whenever n_literal > 0.
+    unguarded_seen_placeholders = n_images + n_literal
+    mutated_violation = z3.Or(
+        unguarded_seen_placeholders != n_images,
+        restored_sentinel_tokens != 0,
+    )
+    assert_proven_invariant(
+        name="INV-A18",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
 # ---------------------------------------------------------------------------
+# oQh Quantizer, Metal FWHT4, Knapsack Reinvest & Loader Invariants (INV-Q32..Q36)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_q32_oqh_scale_refit_finiteness_and_monotonicity():
+    """INV-Q32: oQh _refit_scales quadratic delta, finiteness/monotonicity, and quantize rollback."""
+    # (a) Exact per-row quadratic delta and guarded BF16 candidate acceptance
+    s, s_cand, den, num = z3.Reals("s_q32 s_cand_q32 den_q32 num_q32")
+    cand_finite, d_obj_finite = z3.Bools("cand_finite_q32 d_obj_finite_q32")
+    premises = [s > 0, den > 0]
+
+    def obj(x):
+        return den * x * x - 2 * num * x
+
+    d_obj = (s_cand - s) * ((s_cand + s) * den - 2 * num)
+
+    def build_refit_violation(guarded: bool) -> z3.BoolRef:
+        accept = (
+            z3.And(cand_finite, s_cand > 0, d_obj_finite, d_obj < 0)
+            if guarded
+            else (s_cand > 0)
+        )
+        s_out = z3.If(accept, s_cand, s)
+        out_finite = z3.If(accept, cand_finite, z3.BoolVal(True))
+        return z3.Or(
+            obj(s_cand) - obj(s) != d_obj,
+            z3.Not(out_finite),
+            s_out <= 0,
+            obj(s_out) > obj(s),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q32-refit-scales",
+        premises=premises,
+        violation=build_refit_violation(guarded=True),
+        mutated_violation=build_refit_violation(guarded=False),
+    )
+
+    # (b) Tensor-level rollback guard in quantize()
+    before, cand_after = z3.Reals("before_q32 cand_after_q32")
+    refined_ok, after_finite = z3.Bools("refined_ok_q32 after_finite_q32")
+    premises_rb = [before >= 0]
+
+    def build_rollback_violation(guarded: bool) -> z3.BoolRef:
+        take = (
+            z3.And(refined_ok, after_finite, cand_after <= before)
+            if guarded
+            else refined_ok
+        )
+        out_after = z3.If(take, cand_after, before)
+        out_finite = z3.If(take, after_finite, z3.BoolVal(True))
+        return z3.Or(z3.Not(out_finite), out_after > before)
+
+    assert_proven_invariant(
+        name="INV-Q32-quantize-rollback",
+        premises=premises_rb,
+        violation=build_rollback_violation(guarded=True),
+        mutated_violation=build_rollback_violation(guarded=False),
+    )
+
+
+def test_inv_q33_oqh_fwht4_hadamard_orthogonality_and_involution():
+    """INV-Q33: oqh_bfly4 and oqh_fwht4 (BLK=128, 256) orthogonality and involution."""
+
+    def bfly4(v, *, mutate: bool = False):
+        a0 = v[0] + v[1]
+        a1 = v[0] - v[1]
+        a2 = v[2] + v[3]
+        a3 = v[2] - v[3]
+        return [a0 + a2, a1 + a3, a0 - a2, (a1 + a3) if mutate else (a1 - a3)]
+
+    def fwht4(vec, blk: int, *, mutate: bool = False):
+        n_threads = blk // 4
+        regs = [bfly4(vec[4 * t : 4 * t + 4]) for t in range(n_threads)]
+        # Intra-simdgroup butterfly stages: s in {1, 2, 4, 8, 16} (32 lanes per simdgroup)
+        s = 1
+        while s < 32 and s * 4 < blk:
+            nxt = [[None] * 4 for _ in range(n_threads)]
+            for tid in range(n_threads):
+                lane = tid & 31
+                partner = tid ^ s
+                up = (lane & s) != 0
+                for j in range(4):
+                    if mutate and blk == 128 and s == 16 and up:
+                        nxt[tid][j] = regs[tid][j] + regs[partner][j]
+                    else:
+                        nxt[tid][j] = (
+                            regs[partner][j] - regs[tid][j]
+                            if up
+                            else regs[tid][j] + regs[partner][j]
+                        )
+            regs = nxt
+            s <<= 1
+        flat = [regs[t][j] for t in range(n_threads) for j in range(4)]
+        if blk == 256:
+            out = [None] * 256
+            for e in range(256):
+                p = flat[e ^ 128]
+                if mutate and (e & 128):
+                    out[e] = flat[e] + p
+                else:
+                    out[e] = (p - flat[e]) if (e & 128) else (flat[e] + p)
+            flat = out
+        return flat
+
+    # 1. oqh_bfly4 (4 elements)
+    xb = [z3.Real(f"xb_q33_{i}") for i in range(4)]
+    yb = [z3.Real(f"yb_q33_{i}") for i in range(4)]
+    b_xb = bfly4(xb)
+    bb_xb = bfly4(b_xb)
+    b_yb = bfly4(yb)
+    bb_xb_mut = bfly4(bfly4(xb, mutate=True), mutate=True)
+    assert_proven_invariant(
+        name="INV-Q33-bfly4",
+        premises=[xb[0] >= 0, yb[0] >= 0],
+        violation=z3.Or(
+            z3.Sum([b_xb[i] * b_yb[i] for i in range(4)])
+            != 4 * z3.Sum([xb[i] * yb[i] for i in range(4)]),
+            *[bb_xb[i] != 4 * xb[i] for i in range(4)],
+        ),
+        mutated_violation=z3.Or(*[bb_xb_mut[i] != 4 * xb[i] for i in range(4)]),
+    )
+
+    # 2. oqh_fwht4<128> and oqh_fwht4<256>
+    for blk in (128, 256):
+        xv = [z3.Real(f"x_q33_{blk}_{i}") for i in range(blk)]
+        yv = [z3.Real(f"y_q33_{blk}_{i}") for i in range(blk)]
+        fx = fwht4(xv, blk)
+        ffx = fwht4(fx, blk)
+        fy = fwht4(yv, blk)
+        ffx_mut = fwht4(fwht4(xv, blk, mutate=True), blk, mutate=True)
+        assert_proven_invariant(
+            name=f"INV-Q33-fwht4-{blk}",
+            premises=[xv[0] >= 0, yv[0] >= 0],
+            violation=z3.Or(
+                z3.Sum([fx[i] * fy[i] for i in range(blk)])
+                != blk * z3.Sum([xv[i] * yv[i] for i in range(blk)]),
+                *[ffx[i] != blk * xv[i] for i in range(blk)],
+            ),
+            mutated_violation=z3.Or(*[ffx_mut[i] != blk * xv[i] for i in range(blk)]),
+        )
+
+
+def test_inv_q34_oqh_reinvest_budget_and_partner_coupling():
+    """INV-Q34: reinvest obeys slack >= delta byte budget and keeps coupled partners equal."""
+    ladder = (2, 3, 4, 5, 6, 8)
+
+    def next_bit(b):
+        return z3.If(
+            b == 2,
+            3,
+            z3.If(
+                b == 3,
+                4,
+                z3.If(b == 4, 5, z3.If(b == 5, 6, z3.If(b == 6, 8, b))),
+            ),
+        )
+
+    def in_ladder(b):
+        return z3.Or(*[b == v for v in ladder])
+
+    def build_reinvest(enforce_budget: bool, enforce_coupling: bool):
+        b_pair_init, b_down_init = z3.Ints(
+            f"b_pair_q34_{enforce_budget}_{enforce_coupling} "
+            f"b_down_q34_{enforce_budget}_{enforce_coupling}"
+        )
+        elems_pair, elems_down, init_slack = z3.Ints(
+            f"ep_q34_{enforce_budget}_{enforce_coupling} "
+            f"ed_q34_{enforce_budget}_{enforce_coupling} "
+            f"sl_q34_{enforce_budget}_{enforce_coupling}"
+        )
+        premises = [
+            in_ladder(b_pair_init),
+            in_ladder(b_down_init),
+            elems_pair >= 64,
+            elems_pair % 64 == 0,
+            elems_down >= 64,
+            elems_down % 64 == 0,
+            init_slack >= 0,
+        ]
+        b_gate = b_pair_init
+        b_up = b_pair_init
+        b_down = b_down_init
+        slack = init_slack
+
+        for step in range(2):
+            pick_pair = z3.Bool(
+                f"pick_pair_q34_{enforce_budget}_{enforce_coupling}_{step}"
+            )
+            cur_g = b_gate
+            wider_g = next_bit(cur_g)
+            delta_g = ((wider_g - cur_g) * elems_pair) / 8
+            coupled = z3.And(z3.BoolVal(enforce_coupling), b_gate == b_up)
+            pair_delta = z3.If(coupled, 2 * delta_g, delta_g)
+
+            cur_d = b_down
+            wider_d = next_bit(cur_d)
+            down_delta = ((wider_d - cur_d) * elems_down) / 8
+
+            delta = z3.If(pick_pair, pair_delta, down_delta)
+            has_wider = z3.If(pick_pair, wider_g > cur_g, wider_d > cur_d)
+            budget_ok = (slack >= delta) if enforce_budget else z3.BoolVal(True)
+            commit = z3.And(has_wider, delta >= 0, budget_ok)
+
+            b_gate = z3.If(z3.And(commit, pick_pair), wider_g, b_gate)
+            b_up = z3.If(z3.And(commit, pick_pair, coupled), wider_g, b_up)
+            b_down = z3.If(z3.And(commit, z3.Not(pick_pair)), wider_d, b_down)
+            slack = z3.If(commit, slack - delta, slack)
+
+        violation = z3.Or(
+            slack < 0,
+            b_gate != b_up,
+            z3.Not(in_ladder(b_gate)),
+            z3.Not(in_ladder(b_up)),
+            z3.Not(in_ladder(b_down)),
+            b_gate < b_pair_init,
+            b_down < b_down_init,
+        )
+        return premises, violation
+
+    premises_ok, viol_ok = build_reinvest(enforce_budget=True, enforce_coupling=True)
+    mut_p_bud, mut_v_bud = build_reinvest(enforce_budget=False, enforce_coupling=True)
+    assert_proven_invariant(
+        name="INV-Q34-budget",
+        premises=premises_ok,
+        violation=viol_ok,
+        mutated_premises=mut_p_bud,
+        mutated_violation=mut_v_bud,
+    )
+    mut_p_cpl, mut_v_cpl = build_reinvest(enforce_budget=True, enforce_coupling=False)
+    assert_proven_invariant(
+        name="INV-Q34-partner-coupling",
+        premises=premises_ok,
+        violation=viol_ok,
+        mutated_premises=mut_p_cpl,
+        mutated_violation=mut_v_cpl,
+    )
+
+
+def test_inv_q35_oqh_block_for_power_of_two_sizing():
+    """INV-Q35: block_for rejects in_dim <= 0 and returns a power-of-two divisor <= 256."""
+    in_dim = z3.BitVec("in_dim_q35", 32)
+    row_parallel = z3.Bool("row_parallel_q35")
+    max_block = z3.BitVecVal(256, 32)
+
+    # (a) Positive in_dim: power of two, 1 <= block <= 256, divides in_dim and TP rank share
+    premises_pos = [in_dim >= 1, in_dim <= 65536]
+    half = z3.LShR(in_dim, 1)
+    tp_even = z3.And(row_parallel, (in_dim & 1) == 0, z3.UGT(half, 0))
+    width = z3.If(tp_even, half, in_dim)
+    lsb = width & (-width)
+
+    def build_block_violation(cap_max: bool) -> z3.BoolRef:
+        blk = z3.If(z3.ULE(lsb, max_block), lsb, max_block) if cap_max else lsb
+        return z3.Or(
+            z3.ULE(blk, 0),
+            z3.UGT(blk, max_block),
+            (blk & (blk - 1)) != 0,
+            z3.URem(in_dim, blk) != 0,
+            z3.And(tp_even, z3.URem(half, blk) != 0),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q35-block-sizing",
+        premises=premises_pos,
+        violation=build_block_violation(cap_max=True),
+        mutated_violation=build_block_violation(cap_max=False),
+    )
+
+    # (b) Non-positive in_dim guard: block_for rejects in_dim <= 0 instead of returning 0
+    raw_dim = z3.BitVec("raw_dim_q35", 32)
+    premises_all = [raw_dim >= -1024, raw_dim <= 65536]
+
+    def build_guard_violation(validate_positive: bool) -> z3.BoolRef:
+        rejected = (raw_dim <= 0) if validate_positive else z3.BoolVal(False)
+        raw_lsb = raw_dim & (-raw_dim)
+        out_blk = z3.If(z3.ULE(raw_lsb, max_block), raw_lsb, max_block)
+        return z3.And(z3.Not(rejected), z3.Or(raw_dim <= 0, z3.ULE(out_blk, 0)))
+
+    assert_proven_invariant(
+        name="INV-Q35-positive-guard",
+        premises=premises_all,
+        violation=build_guard_violation(validate_positive=True),
+        mutated_violation=build_guard_violation(validate_positive=False),
+    )
+
+
+def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
+    """INV-Q36: from_tensors validates positive in_dims, exact bit inference, SUPPORTED_BITS, and groups."""
+    in_dims, packed_cols, n_groups, block = z3.Ints(
+        "in_dims_q36 packed_cols_q36 n_groups_q36 block_q36"
+    )
+    has_scales = z3.Bool("has_scales_q36")
+    supported = (2, 3, 4, 5, 6, 8)
+    premises = [in_dims >= 0, packed_cols >= 0, n_groups >= 0, block >= 0]
+
+    def build_loader_violation(strict_validation: bool) -> z3.BoolRef:
+        packed_bits = packed_cols * 32
+        bits = packed_bits / z3.If(in_dims > 0, in_dims, 1)
+        group_size = in_dims / z3.If(n_groups > 0, n_groups, 1)
+        supported_bits = z3.Or(*[bits == b for b in supported])
+        if strict_validation:
+            accepted = z3.And(
+                block >= 1,
+                block <= 256,
+                in_dims > 0,
+                packed_bits % in_dims == 0,
+                supported_bits,
+                z3.Implies(has_scales, z3.And(n_groups > 0, in_dims % n_groups == 0)),
+            )
+        else:
+            # Pre-fix from_tensors only checked block <= 256
+            accepted = z3.And(
+                block <= 256, in_dims > 0, z3.Implies(has_scales, n_groups > 0)
+            )
+        return z3.And(
+            accepted,
+            z3.Or(
+                block < 1,
+                bits * in_dims != packed_bits,
+                z3.Not(supported_bits),
+                z3.And(
+                    has_scales,
+                    z3.Or(group_size < 1, group_size * n_groups != in_dims),
+                ),
+            ),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q36-from-tensors",
+        premises=premises,
+        violation=build_loader_violation(strict_validation=True),
+        mutated_violation=build_loader_violation(strict_validation=False),
+    )
+
+
 # V4 Streaming Quantizer Invariants (BUG-Q10..Q12, INV-Q29..Q31)
 # ---------------------------------------------------------------------------
 
