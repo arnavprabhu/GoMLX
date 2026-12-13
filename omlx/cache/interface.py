@@ -7,6 +7,7 @@ should follow for consistency across the codebase.
 """
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from .stats import BaseCacheStats
@@ -116,3 +117,18 @@ class CacheManager(ABC):
         if self.max_size == 0:
             return 0.0
         return self.size / self.max_size
+
+
+class ModelScopedSSDCacheObservability(ABC):
+    """Abstract interface for SSD cache managers exposing model-scoped stats
+    and tracked files in a single lock acquisition."""
+
+    @abstractmethod
+    def get_stats_and_tracked_files_for_model(
+        self,
+        model_name: str,
+        *,
+        include_tracked_files: bool = True,
+    ) -> tuple[BaseCacheStats, dict[Path, int]]:
+        """Return model-scoped SSD cache stats and tracked files."""
+        pass

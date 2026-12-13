@@ -43,7 +43,7 @@ import numpy as np
 from omlx.utils.formatting import format_bytes
 
 from ..utils.fatal import fatal_exit
-from .interface import CacheManager
+from .interface import CacheManager, ModelScopedSSDCacheObservability
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
@@ -1952,7 +1952,7 @@ _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
 _SSD_DIRECTORIES_LOCK = threading.Lock()
 
 
-class PagedSSDCacheManager(CacheManager):
+class PagedSSDCacheManager(CacheManager, ModelScopedSSDCacheObservability):
     """
     Manages SSD storage for KV cache blocks.
 

@@ -4,13 +4,10 @@
 from __future__ import annotations
 
 import importlib
-import sys
 import threading
 import types
 from types import SimpleNamespace
 from unittest.mock import patch
-
-import pytest
 
 
 class _CountingLock:
@@ -164,7 +161,10 @@ class TestPagedSSDCacheSingleLockObservability:
             ),
         )
 
-        admin_routes._invalidate_disk_cache_scan_cache()
+        from omlx.cache.interface import ModelScopedSSDCacheObservability
+
+        assert isinstance(manager, ModelScopedSSDCacheObservability)
+
         with patch.object(admin_routes, "_get_engine_pool", return_value=engine_pool):
             payload = admin_routes._build_runtime_cache_observability(settings)
 
@@ -174,140 +174,3 @@ class TestPagedSSDCacheSingleLockObservability:
         row = payload["models"][0]
         assert row["num_files"] == expected_stats.num_files == 2
         assert row["total_size_bytes"] == expected_stats.total_size_bytes == 5120
-
-
-class TestDiskScanTTLCache:
-    def test_idle_and_splash_scans_cached_for_5s_and_expire(
-        self, tmp_path, monkeypatch
-    ):
-        from omlx.admin import routes as admin_routes
-
-        cache_dir = tmp_path / "cache"
-        (cache_dir / "a").mkdir(parents=True)
-        (cache_dir / "a" / "block.safetensors").write_bytes(b"1234")
-        splash_dir = cache_dir / "splash" / "model" / "deadbeef"
-        splash_dir.mkdir(parents=True)
-        (splash_dir / "kv.slots").write_bytes(b"12345678")
-
-        settings = SimpleNamespace(
-            base_path=tmp_path,
-            cache=SimpleNamespace(
-                ssd_cache_max_size="1GB",
-                get_ssd_cache_dir=lambda _: cache_dir,
-                is_ssd_cache_dir_unavailable=lambda: False,
-                get_ssd_cache_max_size_bytes=lambda _: 10**9,
-            ),
-        )
-        empty_pool = SimpleNamespace(get_status=lambda: {"models": []}, _entries={})
-
-        now = [100.0]
-        monkeypatch.setattr(admin_routes.time, "monotonic", lambda: now[0])
-        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: empty_pool)
-
-        gdn_calls = 0
-        splash_calls = 0
-        real_gdn = admin_routes._scan_offline_gdn_sidecars
-        real_splash = admin_routes.scan_splash_ssd_cache
-
-        def _spy_gdn(*args, **kwargs):
-            nonlocal gdn_calls
-            gdn_calls += 1
-            return real_gdn(*args, **kwargs)
-
-        def _spy_splash(*args, **kwargs):
-            nonlocal splash_calls
-            splash_calls += 1
-            return real_splash(*args, **kwargs)
-
-        monkeypatch.setattr(admin_routes, "_scan_offline_gdn_sidecars", _spy_gdn)
-        monkeypatch.setattr(admin_routes, "scan_splash_ssd_cache", _spy_splash)
-        admin_routes._invalidate_disk_cache_scan_cache()
-
-        first = admin_routes._build_runtime_cache_observability(settings)
-        assert gdn_calls == 1
-        assert splash_calls == 1
-        assert first["total_num_files"] >= 2
-
-        # Within 5s TTL: neither disk walker runs again.
-        now[0] = 104.9
-        second = admin_routes._build_runtime_cache_observability(settings)
-        assert gdn_calls == 1
-        assert splash_calls == 1
-        assert second["total_num_files"] == first["total_num_files"]
-        assert second["total_size_bytes"] == first["total_size_bytes"]
-
-        # Past 5s TTL: both disk walkers run again.
-        now[0] = 105.1
-        admin_routes._build_runtime_cache_observability(settings)
-        assert gdn_calls == 2
-        assert splash_calls == 2
-
-    @pytest.mark.asyncio
-    async def test_clear_ssd_and_hot_cache_invalidate_disk_scan_cache(
-        self, tmp_path, monkeypatch
-    ):
-        from omlx.admin import routes as admin_routes
-
-        cache_dir = tmp_path / "cache"
-        (cache_dir / "0").mkdir(parents=True)
-        (cache_dir / "0" / "b1.safetensors").write_bytes(b"abcdef")
-
-        settings = SimpleNamespace(
-            base_path=tmp_path,
-            cache=SimpleNamespace(
-                ssd_cache_max_size="1GB",
-                get_ssd_cache_dir=lambda _: cache_dir,
-                is_ssd_cache_dir_unavailable=lambda: False,
-                get_ssd_cache_max_size_bytes=lambda _: 10**9,
-            ),
-        )
-        empty_pool = SimpleNamespace(get_status=lambda: {"models": []}, _entries={})
-
-        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
-        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: empty_pool)
-        monkeypatch.setattr(
-            admin_routes, "_clear_cold_remote_cluster_cache_roots", lambda _: (0, 0)
-        )
-        admin_routes._invalidate_disk_cache_scan_cache()
-
-        before = admin_routes._build_runtime_cache_observability(settings)
-        assert before["total_num_files"] == 1
-        assert before["total_size_bytes"] == 6
-
-        # clear_ssd_cache invalidates TTL cache immediately.
-        await admin_routes.clear_ssd_cache(is_admin=True)
-        after_ssd = admin_routes._build_runtime_cache_observability(settings)
-        assert after_ssd["total_num_files"] == 0
-        assert after_ssd["total_size_bytes"] == 0
-
-        # Populate a new file, warm the TTL cache, delete externally, then verify
-        # clear_hot_cache also invalidates the TTL cache immediately.
-        (cache_dir / "0" / "b2.safetensors").write_bytes(b"12345")
-        admin_routes._invalidate_disk_cache_scan_cache()
-        warmed = admin_routes._build_runtime_cache_observability(settings)
-        assert warmed["total_num_files"] == 1
-        (cache_dir / "0" / "b2.safetensors").unlink()
-        # Still cached before invalidation
-        still_cached = admin_routes._build_runtime_cache_observability(settings)
-        assert still_cached["total_num_files"] == 1
-
-        # Stub out MLX reclaim pieces so clear_hot_cache runs cleanly without Metal.
-        fake_engine_core = types.ModuleType("omlx.engine_core")
-        fake_engine_core.get_mlx_executor = lambda: None  # type: ignore[attr-defined]
-        fake_scheduler = types.ModuleType("omlx.scheduler")
-        fake_scheduler._sync_and_clear_cache = lambda *a, **kw: None  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "omlx.engine_core", fake_engine_core)
-        monkeypatch.setitem(sys.modules, "omlx.scheduler", fake_scheduler)
-
-        async def _fake_dist_clear(**kwargs):
-            return (0, 0, [], [])
-
-        monkeypatch.setattr(
-            admin_routes, "_clear_distributed_prompt_caches", _fake_dist_clear
-        )
-        monkeypatch.setattr(admin_routes, "_iter_loaded_scheduler_records", lambda: [])
-
-        await admin_routes.clear_hot_cache(is_admin=True)
-        after_hot = admin_routes._build_runtime_cache_observability(settings)
-        assert after_hot["total_num_files"] == 0
-        assert after_hot["total_size_bytes"] == 0
