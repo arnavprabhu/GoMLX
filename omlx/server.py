@@ -366,7 +366,6 @@ class ServerState:
     engine_pool: Optional[EnginePool] = None
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
-    mcp_executor: Optional[object] = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -3111,11 +3110,6 @@ async def _with_sse_keepalive(
                     next_disconnect_check = time.monotonic() + disconnect_poll
                     if await client_disconnected():
                         get_server_metrics().record_stream_abort("client_disconnect")
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
                         return
                 # Send keepalive at the configured interval
                 keepalive_elapsed += wait_time
@@ -3130,8 +3124,10 @@ async def _with_sse_keepalive(
                         if chunk is not None:
                             yield chunk
             if task.done():
+                finished_task = task
+                task = None
                 try:
-                    result = task.result()
+                    result = finished_task.result()
                 except Exception as e:
                     _record_stream_exception(e)
                     if isinstance(e, PrefillMemoryExceededError):
@@ -3152,14 +3148,31 @@ async def _with_sse_keepalive(
         # Starlette's cancelled response scope would cancel this cleanup again
         # and cut it short, e.g. closing an upstream connection.
         with anyio.CancelScope(shield=True):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
-            if hasattr(ait, "aclose"):
-                await ait.aclose()
+            try:
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (
+                            asyncio.CancelledError,
+                            StopAsyncIteration,
+                            RequestAbortedError,
+                        ):
+                            pass
+                        except Exception as e:
+                            logger.debug(f"SSE generator raised during teardown: {e}")
+                    elif not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None and not isinstance(
+                            exc, (StopAsyncIteration, RequestAbortedError)
+                        ):
+                            if not isinstance(exc, Exception):
+                                raise exc
+                            logger.debug(f"SSE generator failed before teardown: {exc}")
+            finally:
+                if hasattr(ait, "aclose"):
+                    await ait.aclose()
 
 
 async def _run_with_disconnect_guard(
@@ -9228,6 +9241,7 @@ async def stream_responses_api(
                 part_event = "response.content_part.added"
                 part = {"type": "output_text", "text": "", "annotations": []}
 
+            stream_state.prefilling = False
             output_index = next_output_index
             next_output_index += 1
             delta_prefix = (
@@ -9348,7 +9362,6 @@ async def stream_responses_api(
         engine_stream = engine.stream_chat(messages=messages, **kwargs)
         try:
             async for output in engine_stream:
-                stream_state.prefilling = False
                 if first_token_time is None and (
                     output.new_text
                     or output.tool_calls
@@ -9710,13 +9723,11 @@ async def delete_response(
 async def init_mcp(config_path: str):
     """Initialize MCP manager from config file."""
     try:
-        from omlx.mcp import MCPClientManager, ToolExecutor, load_mcp_config
+        from omlx.mcp import MCPClientManager, load_mcp_config
 
         config = load_mcp_config(config_path)
         _server_state.mcp_manager = MCPClientManager(config)
         await _server_state.mcp_manager.start()
-
-        _server_state.mcp_executor = ToolExecutor(_server_state.mcp_manager)
 
         logger.info(
             f"MCP initialized with {len(_server_state.mcp_manager.get_all_tools())} tools"
