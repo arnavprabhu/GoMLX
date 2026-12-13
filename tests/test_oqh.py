@@ -20,9 +20,14 @@ from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets  # noqa: E402
 from omlx.oqh.loading import install_load_hook  # noqa: E402
+from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels  # noqa: E402
 
 _requires_native = pytest.mark.skipif(
     not fast.has_native(), reason="oQh kernels not built"
+)
+_requires_fused_decode = pytest.mark.skipif(
+    not decode_kernels.fused_decode_supported(),
+    reason="fused decode kernels require a gen-15+ GPU",
 )
 
 
@@ -936,6 +941,7 @@ def test_glm5_next_experts_round_trip(tmp_path, monkeypatch, level):
 
 
 @_requires_native
+@_requires_fused_decode
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
 def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     from omlx.oqh import runtime

@@ -25,7 +25,6 @@ contract, so the vendored module replaces it even when it was imported first.
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 from .._shared_layers import register_vendored_module
@@ -38,23 +37,26 @@ _QUALNAME = "mlx_lm.models.minimax_m3_vl"
 _ALIASES = ("mlx_lm.models.minimax_m3",)
 
 
-def _register_module(qualname: str, file_name: str) -> None:
+def _register_module(
+    qualname: str, file_name: str, *, aliases: tuple[str, ...] = ()
+) -> None:
     """Load a local file as if it were ``qualname``. Idempotent."""
-    register_vendored_module(qualname, Path(__file__).parent / file_name, warn_replace=True)
+    register_vendored_module(
+        qualname,
+        Path(__file__).parent / file_name,
+        aliases=aliases,
+        warn_replace=True,
+    )
 
 
 def apply_minimax_m3_mlx_lm_patch() -> bool:
     """Make ``minimax_m3_vl`` loadable by mlx-lm. Safe to call repeatedly."""
 
     try:
-        _register_module(_QUALNAME, "minimax_m3_vl_model.py")
+        _register_module(_QUALNAME, "minimax_m3_vl_model.py", aliases=_ALIASES)
     except Exception as exc:
         logger.warning("Could not register %s: %s", _QUALNAME, exc)
         return False
-
-    base = sys.modules[_QUALNAME]
-    for alias in _ALIASES:
-        sys.modules[alias] = base
     return True
 
 
