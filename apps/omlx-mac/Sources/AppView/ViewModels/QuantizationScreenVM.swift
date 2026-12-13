@@ -436,20 +436,6 @@ final class QuantizationScreenVM {
         }
     }
 
-    func retryEstimate(client: OMLXClient) {
-        estimateDebounceTask?.cancel()
-        allowLowMemory = false
-        guard !selectedModelPath.isEmpty else {
-            estimateState = .idle
-            return
-        }
-        estimateState = .loading
-        estimateDebounceTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            await self.performEstimateFetch(client: client)
-        }
-    }
-
     func performEstimateFetch(client: OMLXClient) async {
         guard !selectedModelPath.isEmpty else {
             estimateState = .idle

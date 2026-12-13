@@ -81,7 +81,7 @@ struct QuantizationScreen: View {
                     bpwText: vm.bpwText,
                     outputSizeText: vm.outputSizeText,
                     allowLowMemory: $vm.allowLowMemory,
-                    onRetry: { vm.retryEstimate(client: services.client) }
+                    onRetry: { vm.scheduleEstimateRefresh(client: services.client) }
                 )
             }
 
