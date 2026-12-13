@@ -1481,5 +1481,16 @@
   "status.scope_label": "Escopo das estatísticas de serviço",
   "modal.model_settings.profiles.scope_label": "Escopo do perfil",
   "chat.response_variants_label": "Variantes de resposta",
-  "chat.settings_tabs_label": "Abas do painel de configurações"
+  "chat.settings_tabs_label": "Abas do painel de configurações",
+  "navbar.update_badge": "Atualização",
+  "navbar.theme.custom_active": "Ativo",
+  "modal.model_settings.profiles.drift_badge": "Modificado",
+  "status.active_models.state_active": "Ativo",
+  "status.active_models.state_slow": "Lento",
+  "status.active_models.state_stalled": "Travado",
+  "models.recommend.smarts_meter_value": "{value} de {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} de {max}",
+  "chat.image_preview_named": "Imagem anexada: {name}",
+  "chat.image_preview_numbered": "Imagem anexada {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} token(s)"
 }

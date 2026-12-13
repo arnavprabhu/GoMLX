@@ -1380,6 +1380,7 @@ class TestProcessChatMessages:
             chat_template_kwargs=None,
             tools=None,
             is_partial=None,
+            add_generation_prompt=None,
         )
 
     def test_prepared_prompt_stops_before_generation(self):

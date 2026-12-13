@@ -4,10 +4,16 @@
 import json
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from ..model_settings import validate_chat_template_kwargs
 from .shared_models import IDPrefix, generate_id, get_unix_timestamp
-
 
 # =============================================================================
 # Request Models
@@ -126,6 +132,13 @@ class ResponsesRequest(BaseModel):
     seed: Optional[int] = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def check_chat_template_kwargs(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(v)
 
     model_config = {"extra": "allow"}
 
