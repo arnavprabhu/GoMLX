@@ -114,6 +114,11 @@ _AUTO_BUDGET_BPW: dict[str, float] = {
     "v4_2bpw": 2.45,
     "v4_4bpw": 4.125,
 }
+
+
+def preset_uses_auto_budget(preset: str) -> bool:
+    """Return whether preset derives its bit allocation from the automatic YAQA budget."""
+    return preset in _AUTO_BUDGET_BPW
 _DEFAULT_GPTAQ_ALPHA: dict[int, float] = {
     2: 0.50,
     22: 0.50,
@@ -2834,6 +2839,8 @@ def estimate_sym_block_int(
     include_quantized: bool = False,
     hessian_refine: bool = False,
     preserve_mtp: bool = True,
+    streaming: bool = True,
+    target_bpw: float | None = None,
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
     src_path = Path(model_path)
@@ -2850,7 +2857,9 @@ def estimate_sym_block_int(
         else None
     )
     default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 64
-    auto_bpw = _AUTO_BUDGET_BPW.get(preset)
+    auto_bpw = (
+        float(target_bpw) if target_bpw is not None else _AUTO_BUDGET_BPW.get(preset)
+    )
     source_bytes = sum(s.stat().st_size for s in shards)
     est_bytes = 0
     total_params = 0
@@ -2923,7 +2932,7 @@ def estimate_sym_block_int(
         # Hessian refinement falls back to full-model loading plus rotated Gram buffers.
         memory_streaming = int(source_bytes * 1.35) + 512 * 1024 * 1024
         memory_mode = "full_model"
-    elif auto_bpw is not None:
+    elif auto_bpw is not None or not streaming:
         memory_streaming = max(256 * 1024 * 1024, source_bytes)
         memory_mode = "full_model"
     else:
@@ -3491,36 +3500,62 @@ def _apply_foldable_rmsnorm_scaling(
 ) -> int:
     """Fold exact equivalent diagonal scales ``S`` into RMSNorm -> 4-bit consumers."""
     mods = dict(layer.named_modules())
-    subpaths = [sp for sp, m in mods.items() if sp and isinstance(m, nn.Linear)]
-    norm_groups = [
+    norm_groups: list[tuple[Any, tuple[str, ...], tuple[str, ...]]] = [
         (
-            getattr(layer, "operator_norm", None) or getattr(layer, "input_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("self_attn.", "attn.", "conv.", "linear_attn."))
-                and not sp.endswith((".o_proj", ".out_proj"))
-            ],
+            getattr(layer, "operator_norm", None)
+            or getattr(layer, "input_layernorm", None),
+            ("self_attn.", "attn.", "conv.", "linear_attn."),
+            (".o_proj", ".out_proj"),
         ),
         (
-            getattr(layer, "ffn_norm", None) or getattr(layer, "post_attention_layernorm", None),
-            [
-                sp
-                for sp in subpaths
-                if sp.startswith(("feed_forward.", "mlp."))
-                and not sp.endswith((".w2", ".down_proj"))
-            ],
+            getattr(layer, "ffn_norm", None)
+            or getattr(layer, "post_attention_layernorm", None),
+            ("feed_forward.", "mlp."),
+            (".w2", ".down_proj"),
         ),
     ]
     eligible_groups: list[tuple[nn.RMSNorm, list[str], list[str]]] = []
     probe_paths: list[str] = []
-    for norm, consumers in norm_groups:
-        if not isinstance(norm, nn.RMSNorm) or not consumers:
+    for norm, prefixes, excluded_suffixes in norm_groups:
+        if not isinstance(norm, nn.RMSNorm):
             continue
         k_dim = int(norm.weight.shape[0])
         if k_dim % SYM_GROUP_SIZE != 0:
             continue
-        if not all(int(mods[sp].weight.shape[1]) == k_dim for sp in consumers):
+        prefix_roots = tuple(p[:-1] for p in prefixes)
+        consumers: list[str] = []
+        group_ok = True
+        for sp, mod in mods.items():
+            if not sp or not (sp.startswith(prefixes) or sp in prefix_roots):
+                continue
+            children = mod.children()
+            direct_params = {
+                k: v
+                for k, v in mod.parameters().items()
+                if k not in children and k not in ("A_log", "dt_bias")
+            }
+            if not tree_flatten(direct_params):
+                continue
+            if isinstance(mod, (nn.RMSNorm, nn.Conv1d)):
+                # q/k norm, gated norm and GDN conv read projected tensors, not the
+                # norm output; a k_dim-wide input would mean they read it directly.
+                in_width = int(mod.weight.shape[-1])
+                if isinstance(mod, nn.Conv1d):
+                    in_width *= int(mod.groups)
+                if in_width == k_dim:
+                    group_ok = False
+                    break
+                continue
+            if not isinstance(mod, nn.Linear):
+                group_ok = False
+                break
+            if sp.endswith(excluded_suffixes):
+                continue
+            if int(mod.weight.shape[1]) != k_dim:
+                group_ok = False
+                break
+            consumers.append(sp)
+        if not group_ok or not consumers:
             continue
         q_consumers = [sp for sp in consumers if sp in bits_map]
         if not q_consumers or any(_sym_eff_bits(bits_map[sp]) > max_bits for sp in q_consumers):

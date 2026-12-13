@@ -78,6 +78,11 @@ def _harmony_effort(value: Any) -> str | None:
     return _HARMONY_ALIASES.get(value.strip().lower())
 
 
+_ENGINE_TEMPLATE_KWARGS: frozenset[str] = frozenset(
+    {"tokenize", "add_generation_prompt", "continue_final_message", "tools"}
+)
+
+
 def apply_chat_template_with_reasoning_effort_fallback(
     target: Any,
     messages: Any,
@@ -86,7 +91,11 @@ def apply_chat_template_with_reasoning_effort_fallback(
     is_harmony: bool = False,
 ) -> Any:
     """Render with one alias retry, then the template's native default."""
-    original_kwargs = dict(template_kwargs)
+    from .model_settings import sanitize_chat_template_kwargs
+
+    original_kwargs = sanitize_chat_template_kwargs(
+        template_kwargs, allow=_ENGINE_TEMPLATE_KWARGS
+    )
     if "reasoning_effort" not in original_kwargs:
         return target.apply_chat_template(messages, **original_kwargs)
 

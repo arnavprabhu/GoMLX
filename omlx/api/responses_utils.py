@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ..exceptions import InvalidRequestError
 from .responses_models import (
     InputItem,
     InputTokensDetails,
@@ -18,6 +19,7 @@ from .responses_models import (
     ResponseUsage,
 )
 from .shared_models import IDPrefix, generate_id
+from .utils import _consolidate_system_messages, _try_parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -32,19 +34,6 @@ class ResponseStateNotFoundError(ResponseStateError):
 
 class ResponseStateCorruptError(ResponseStateError):
     """Raised when a stored response chain is incomplete or invalid."""
-
-
-def _try_parse_json(s: str):
-    """Try to parse a string as JSON dict/list, return original string on failure."""
-    if not isinstance(s, str):
-        return s
-    s = s.strip()
-    if not s or not (s.startswith("{") or s.startswith("[")):
-        return s
-    try:
-        return json.loads(s)
-    except (json.JSONDecodeError, ValueError):
-        return s
 
 
 _TOOL_OUTPUT_TEXT_TYPES = ("input_text", "text", "output_text")
@@ -140,32 +129,16 @@ def _flush_pending_tool_calls(
         if pending_reasoning:
             messages[-1]["reasoning_content"] = pending_reasoning
     else:
-        msg: Dict[str, Any] = {"role": "assistant", "tool_calls": list(pending)}
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": list(pending),
+        }
         if pending_reasoning:
             msg["reasoning_content"] = pending_reasoning
         messages.append(msg)
     pending.clear()
     return ""
-
-
-def _consolidate_system_messages(
-    messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """Move all system messages to the front and merge them into one."""
-    system_parts: List[str] = []
-    non_system: List[Dict[str, Any]] = []
-    for msg in messages:
-        if msg.get("role") == "system":
-            content = msg.get("content", "")
-            if content:
-                system_parts.append(content)
-        else:
-            non_system.append(msg)
-
-    if not system_parts:
-        return messages
-
-    return [{"role": "system", "content": "\n\n".join(system_parts)}] + non_system
 
 
 # =============================================================================
@@ -276,7 +249,16 @@ def convert_responses_input_to_messages(
                 for part in content:
                     if isinstance(part, dict):
                         if part.get("type") in ("input_text", "text", "output_text"):
-                            text = part.get("text", "")
+                            raw_text = part.get("text")
+                            if raw_text is None:
+                                text = ""
+                            elif isinstance(raw_text, str):
+                                text = raw_text
+                            else:
+                                raise InvalidRequestError(
+                                    "Content part 'text' must be a string or null",
+                                    field="input",
+                                )
                             text_parts.append(text)
                             converted_parts.append({"type": "text", "text": text})
                         elif part.get("type") == "input_image":
@@ -641,9 +623,10 @@ class ResponseStore:
         self,
         response_id: str,
         response_data: Dict[str, Any],
+        copy_data: bool = True,
     ) -> Dict[str, Any]:
         if "public_response" in response_data:
-            record = copy.deepcopy(response_data)
+            record = copy.deepcopy(response_data) if copy_data else response_data
             record.setdefault("response_id", response_id)
             record.setdefault(
                 "created_at", record.get("public_response", {}).get("created_at", 0)
@@ -661,7 +644,7 @@ class ResponseStore:
             )
             return record
 
-        public_response = copy.deepcopy(response_data)
+        public_response = copy.deepcopy(response_data) if copy_data else response_data
         public_response.setdefault("id", response_id)
         return {
             "response_id": response_id,
@@ -706,7 +689,7 @@ class ResponseStore:
                 ).get("id")
                 if not response_id:
                     raise ValueError("missing response_id")
-                loaded.append(self._normalize_record(response_id, raw))
+                loaded.append(self._normalize_record(response_id, raw, copy_data=False))
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 logger.warning("Skipping corrupt response state file %s: %s", path, exc)
 
@@ -717,9 +700,16 @@ class ResponseStore:
             self._store[record["response_id"]] = record
         self._evict_oldest()
 
-    def put(self, response_id: str, response_data: Dict[str, Any]) -> None:
+    def put(
+        self,
+        response_id: str,
+        response_data: dict[str, Any],
+        copy_record: bool = True,
+    ) -> None:
         """Store response state, evicting oldest records if needed."""
-        record = self._normalize_record(response_id, response_data)
+        record = self._normalize_record(
+            response_id, response_data, copy_data=copy_record
+        )
         if response_id in self._store:
             self._store.move_to_end(response_id)
         self._store[response_id] = record
@@ -736,10 +726,11 @@ class ResponseStore:
 
     def get(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve the public response object for a stored record."""
-        data = self.get_record(response_id)
-        if data is None:
+        record = self._store.get(response_id)
+        if record is None:
             return None
-        return data.get("public_response")
+        self._store.move_to_end(response_id)
+        return copy.deepcopy(record.get("public_response"))
 
     def resolve_chain_messages(self, response_id: str) -> List[Dict[str, Any]]:
         """Resolve the full previous_response_id chain into message history."""

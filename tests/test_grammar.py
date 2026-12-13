@@ -163,6 +163,51 @@ class TestBuildFormatElement:
         so = StructuredOutputOptions()
         assert self._call(structured_outputs=so) is None
 
+    def test_chat_completion_request_accepts_valid_structured_outputs(self):
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        req_alias = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            structured_outputs={"json": json.dumps(schema)},
+        )
+        assert isinstance(req_alias.structured_outputs, StructuredOutputOptions)
+        assert req_alias.structured_outputs.json_schema == schema
+
+        req_name = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            structured_outputs={"json_schema": schema},
+        )
+        assert isinstance(req_name.structured_outputs, StructuredOutputOptions)
+        assert req_name.structured_outputs.json_schema == schema
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"choice": "not-a-list"},
+            {"regex": 123},
+            {"json": "{not valid json"},
+            {"json": "[1, 2, 3]"},
+            {"json": '"scalar"'},
+            {"json_schema": "123"},
+        ],
+    )
+    def test_chat_completion_request_rejects_malformed_structured_outputs(
+        self, payload
+    ):
+        from pydantic import ValidationError
+
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                structured_outputs=payload,
+            )
+
 
 # =========================================================================
 # _normalize_structured_outputs / _settings_guided_grammar

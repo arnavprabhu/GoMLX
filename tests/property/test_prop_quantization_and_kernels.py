@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import shutil
 import struct
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,7 +18,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
@@ -40,7 +42,15 @@ from omlx.oq import (
     universal_quant_predicate,
     validate_gemma4_assistant_pair,
 )
-from omlx.oqh.quantize import dequantize, quantize
+from omlx.oqh import format as oqh_fmt
+from omlx.oqh import modules as oqh_modules
+from omlx.oqh import targets as oqh_targets
+from omlx.oqh.quantize import (
+    dequantize,
+    dequantize_affine,
+    quantize,
+    quantize_affine,
+)
 from omlx.sym_block_int import (
     _AUTO_BUDGET_BPW,
     SYM_CODEBOOKS,
@@ -65,12 +75,27 @@ from omlx.sym_block_int import (
     quantize_checkpoint_streaming,
 )
 
+from .conftest import profile_settings
+
 # ---------------------------------------------------------------------------
 # Family 8.1: oQ/oQh/SymBlock Quantization Plan, Sanitization & MTP Merge
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=8)
+def _oqh_refine_ctx():
+    """Use real Metal refinement on GPU, or a monotonic CPU noop when Metal is unavailable."""
+    if mx.metal.is_available():
+        return nullcontext()
+
+    def _cpu_noop_refine(w3, u3, s64, b64, h, b, gs):
+        err = mx.repeat(s64, gs, axis=-1) * u3 + mx.repeat(b64, gs, axis=-1) - w3
+        obj = float(mx.sum(err * (err @ h)).item())
+        return u3, obj, obj
+
+    return patch.object(oq, "_refine_code_block", side_effect=_cpu_noop_refine)
+
+
+@profile_settings(ci_max_examples=8)
 @given(
     out_dim=st.sampled_from([64, 128]),
     in_dim=st.sampled_from([128, 256]),
@@ -92,15 +117,19 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     assert packed.shape[0] == out_dim
     assert bool(mx.all(mx.isfinite(scales)).item())
 
-    if bits == 4 and mx.metal.is_available():
-        gram = mx.eye(in_dim, dtype=mx.float32)[None]
-        signs = mx.ones((in_dim,), dtype=mx.float32)
-        q_packed, rscale, before, after = quantize(w, gram, bits=bits, signs=signs, block=128)
-        assert after <= before + 1e-4
-        recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
-        mx.eval(recon)
-        assert recon.shape == w.shape
-        assert bool(mx.all(mx.isfinite(recon)).item())
+    gram = mx.eye(in_dim, dtype=mx.float32)[None]
+    signs = mx.ones((in_dim,), dtype=mx.float32)
+    with _oqh_refine_ctx():
+        q_packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=128
+        )
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before + 1e-4
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    recon = dequantize(q_packed, rscale, bits=bits, signs=signs, block=128)
+    mx.eval(recon)
+    assert recon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(recon)).item())
 
     out_name = resolve_output_name("org/MyModel", oq_level=oq_level, hadamard=True)
     assert f"oQ{oq_level}" in out_name or "MyModel" in out_name
@@ -129,6 +158,217 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
         pass
 
 
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    out_dim=st.sampled_from([16, 32]),
+    in_dim=st.sampled_from([128, 256]),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oqh_all_supported_bits_row_scale_and_affine_invariants(
+    out_dim: int,
+    in_dim: int,
+    bits: int,
+    seed: int,
+) -> None:
+    mx.random.seed(seed)
+    block = oqh_fmt.block_for(in_dim)
+    signs = mx.array(oqh_fmt.make_signs(f"prop_{seed}", in_dim)).astype(mx.float32)
+    w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * 0.1
+    gram = mx.eye(in_dim, dtype=mx.float32)[None]
+
+    with _oqh_refine_ctx():
+        packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=block
+        )
+        apacked, ascales, abiases, abefore, aafter = quantize_affine(
+            w, gram, bits=bits, signs=signs, block=block, group_size=128
+        )
+
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before + 1e-4
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    recon = dequantize(packed, rscale, bits=bits, signs=signs, block=block)
+    mx.eval(recon)
+    assert recon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(recon)).item())
+
+    assert math.isfinite(abefore) and math.isfinite(aafter)
+    assert aafter <= abefore + 1e-4
+    assert bool(mx.all(mx.isfinite(ascales)).item())
+    assert bool(mx.all(mx.isfinite(abiases)).item())
+    arecon = dequantize_affine(
+        apacked, ascales, abiases, bits=bits, signs=signs, block=block
+    )
+    mx.eval(arecon)
+    assert arecon.shape == w.shape
+    assert bool(mx.all(mx.isfinite(arecon)).item())
+
+    # Round-trip tensor loading through from_tensors
+    signs_2d = signs.reshape(in_dim // block, block).astype(mx.bfloat16)
+    row_mod = oqh_modules.from_tensors(
+        "layer",
+        {"layer.weight": packed, "layer.oqh_signs": signs_2d, "layer.rscale": rscale},
+    )
+    assert isinstance(row_mod, oqh_modules.OqhLinear)
+    assert row_mod.bits == bits
+    assert row_mod.input_dims == in_dim
+
+    aff_mod = oqh_modules.from_tensors(
+        "layer",
+        {
+            "layer.weight": apacked,
+            "layer.oqh_signs": signs_2d,
+            "layer.oqh_scales": ascales,
+            "layer.oqh_biases": abiases,
+        },
+    )
+    assert isinstance(aff_mod, oqh_modules.OqhAffineLinear)
+    assert aff_mod.bits == bits
+    assert aff_mod.group_size == 128
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    scale_mag=st.sampled_from([0.0, 1e-6, 1e4, 1e14]),
+    cond_exp=st.sampled_from([0.0, 3.0, 6.0]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oqh_adversarial_extreme_scales_and_ill_conditioned_hessian(
+    bits: int,
+    scale_mag: float,
+    cond_exp: float,
+    seed: int,
+) -> None:
+    mx.random.seed(seed)
+    out_dim, in_dim, block = 8, 128, 128
+    signs = mx.array(oqh_fmt.make_signs(f"adv_{seed}", in_dim)).astype(mx.float32)
+    if scale_mag == 0.0:
+        w = mx.zeros((out_dim, in_dim), dtype=mx.float32)
+    else:
+        w = mx.random.normal((out_dim, in_dim), dtype=mx.float32) * scale_mag
+
+    # Ill-conditioned PSD Hessian with diagonal spectrum spanning 1..10**cond_exp
+    diag = mx.array(np.geomspace(1.0, 10.0**cond_exp, in_dim, dtype=np.float32))
+    gram = mx.diag(diag)[None]
+
+    with _oqh_refine_ctx():
+        packed, rscale, before, after = quantize(
+            w, gram, bits=bits, signs=signs, block=block
+        )
+    mx.eval(packed, rscale)
+    assert bool(mx.all(mx.isfinite(rscale)).item())
+    if math.isfinite(before):
+        assert math.isfinite(after)
+        assert after <= before + 1e-4 * max(1.0, abs(before))
+    recon = dequantize(packed, rscale, bits=bits, signs=signs, block=block)
+    mx.eval(recon)
+    assert bool(mx.all(mx.isfinite(recon)).item())
+
+
+@profile_settings(ci_max_examples=16, deadline=None)
+@given(
+    in_dim=st.sampled_from([64, 128, 256, 384, 512, 768, 1024]),
+    row_parallel=st.booleans(),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    base_bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    group_size=st.sampled_from([None, 128]),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_oqh_reinvest_block_for_and_from_tensors_invariants(
+    in_dim: int,
+    row_parallel: bool,
+    bits: int,
+    base_bits: int,
+    group_size: int | None,
+    score0: float,
+    score1: float,
+) -> None:
+    # 1. block_for invariants and rejection of non-positive widths
+    blk = oqh_fmt.block_for(in_dim, row_parallel=row_parallel)
+    assert 1 <= blk <= oqh_fmt.MAX_BLOCK
+    assert (blk & (blk - 1)) == 0
+    assert in_dim % blk == 0
+    if row_parallel and in_dim % oqh_fmt.TP_BLOCK_RANKS == 0:
+        assert (in_dim // oqh_fmt.TP_BLOCK_RANKS) % blk == 0
+    with pytest.raises(ValueError):
+        oqh_fmt.block_for(0, row_parallel=row_parallel)
+    with pytest.raises(ValueError):
+        oqh_fmt.block_for(-in_dim, row_parallel=row_parallel)
+
+    # 2. reinvest byte-budget conservation and partner coupling
+    dim = max(128, (in_dim // 128) * 128)
+    named_shapes = {
+        "model.layers.0.mlp.gate_proj": (128, dim),
+        "model.layers.0.mlp.up_proj": (128, dim),
+        "model.layers.0.mlp.down_proj": (dim, 128),
+        "model.layers.1.mlp.w1": (128, dim),
+        "model.layers.1.mlp.w3": (128, dim),
+        "model.layers.1.mlp.w2": (dim, 128),
+    }
+    planned = {k: {"bits": base_bits, "group_size": 64} for k in named_shapes}
+    init_cost = sum(
+        oqh_targets.price(named_shapes[p], base_bits, group_size) for p in planned
+    )
+    affine_budget = sum(
+        oqh_targets._affine_bytes(named_shapes[p], planned[p]) for p in planned
+    )
+    out = oqh_targets.reinvest(
+        named_shapes, planned, {"0": score0, "1": score1}, group_size=group_size
+    )
+    final_cost = sum(
+        oqh_targets.price(named_shapes[p], out[p], group_size) for p in planned
+    )
+    if affine_budget >= init_cost:
+        assert final_cost <= affine_budget
+    else:
+        assert final_cost == init_cost
+    assert out["model.layers.0.mlp.gate_proj"] == out["model.layers.0.mlp.up_proj"]
+    assert out["model.layers.1.mlp.w1"] == out["model.layers.1.mlp.w3"]
+    for b in out.values():
+        assert b in oqh_fmt.SUPPORTED_BITS
+        assert b >= base_bits
+
+    # 3. from_tensors valid construction & malformed-input rejection
+    signs = mx.ones((dim // 128, 128), dtype=mx.bfloat16)
+    packed_cols = (dim * bits) // 32
+    w_dense = mx.zeros((16, packed_cols), dtype=mx.uint32)
+    mod = oqh_modules.from_tensors(
+        "m",
+        {
+            "m.weight": w_dense,
+            "m.oqh_signs": signs,
+            "m.rscale": mx.ones((16,), dtype=mx.bfloat16),
+        },
+    )
+    assert isinstance(mod, oqh_modules.OqhLinear)
+    assert mod.bits == bits
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "m",
+            {
+                "m.weight": mx.zeros((16, (dim * 7) // 32), dtype=mx.uint32),
+                "m.oqh_signs": signs,
+            },
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "m",
+            {
+                "m.weight": w_dense,
+                "m.oqh_signs": signs,
+                "m.oqh_scales": mx.ones((16, 7), dtype=mx.bfloat16),
+                "m.oqh_biases": mx.zeros((16, 7), dtype=mx.bfloat16),
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # Family 8.2: Custom Metal/NAX Kernels, Quantized GEMM/QMV & Row-Exact Verify
 # ---------------------------------------------------------------------------
@@ -138,7 +378,7 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
 )
-@settings(max_examples=8)
+@profile_settings(ci_max_examples=8)
 @given(
     m=st.integers(min_value=1, max_value=18),
     k=st.sampled_from([128, 256]),
@@ -189,7 +429,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
 )
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     n_experts=st.integers(min_value=2, max_value=4),
     top_k=st.integers(min_value=1, max_value=2),
@@ -290,7 +530,7 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     assert t_rs.sources == ["w0"]
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
     text_only=st.booleans(),
@@ -350,7 +590,7 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
         assert sanitizer(sample_weights) is sample_weights
 
 
-@settings(max_examples=12)
+@profile_settings(ci_max_examples=12)
 @given(
     model_type=st.sampled_from(sorted(QWEN4_EXP_MODEL_TYPES)),
     skip_lm_head=st.booleans(),
@@ -507,7 +747,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=8, deadline=None)
+@profile_settings(ci_max_examples=8)
 @given(
     m_tok=st.sampled_from([16, 24, 32]),
     top_k=st.sampled_from([2, 4]),
@@ -603,7 +843,7 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         assert a8_rel < 0.03
 
 
-@settings(max_examples=12, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     out_dim=st.sampled_from([128, 256]),
     in_dim=st.sampled_from([128, 256]),
@@ -801,7 +1041,7 @@ def _dequant_vq_cpu(packed: mx.array, scales: mx.array, bits: int) -> mx.array:
     return mx.array(q_np * s_np, dtype=mx.float32)
 
 
-@settings(max_examples=20, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     n=st.sampled_from([1, 16, 64]),
     k=st.sampled_from([128, 256]),
@@ -864,7 +1104,7 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
             assert int(np.max(np.abs(codes_np))) == 0
 
 
-@settings(max_examples=15, deadline=None)
+@profile_settings(ci_max_examples=8)
 @given(
     n=st.sampled_from([4, 8]),
     k=st.sampled_from([128, 256]),
@@ -1059,7 +1299,7 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
     assert obj_after <= obj_before + 1e-3
 
 
-@settings(max_examples=12, deadline=None)
+@profile_settings(ci_max_examples=12)
 @given(
     target_bpw=st.sampled_from([3.5, 4.125, 4.5, 5.0, 6.0, 8.5]),
     n_experts=st.sampled_from([2, 4]),
@@ -1109,7 +1349,7 @@ def test_plan_sym_bits_by_sensitivity_budget_and_switch_properties(
         assert used_bytes == 0
 
 
-@settings(max_examples=20, deadline=None)
+@profile_settings(ci_max_examples=20)
 @given(
     target_bpw=st.floats(
         min_value=4.0, max_value=8.5, allow_nan=False, allow_infinity=False
@@ -1145,9 +1385,11 @@ def test_sym_rate_distortion_knapsack_universal_properties(
         assert all(b == 4 for b in plan.values())
 
 
-@settings(max_examples=20, deadline=None)
+@profile_settings(ci_max_examples=20)
 @given(
-    target_bpw=st.floats(min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False),
+    target_bpw=st.floats(
+        min_value=2.0, max_value=6.5, allow_nan=False, allow_infinity=False
+    ),
     n_layers=st.integers(min_value=1, max_value=8),
     seed=st.integers(min_value=0, max_value=10_000),
 )
@@ -1446,9 +1688,227 @@ class StreamingQuantizerStateMachine(RuleBasedStateMachine):
             assert bool(mx.array_equal(got_arr, ref_arr).item())
 
 
-StreamingQuantizerStateMachine.TestCase.settings = settings(
-    max_examples=12,
-    stateful_step_count=5,
-    deadline=None,
+StreamingQuantizerStateMachine.TestCase.settings = profile_settings(
+    ci_max_examples=12,
+    ci_stateful_step_count=5,
 )
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
+
+
+@given(
+    root_layer_idxs=st.lists(
+        st.integers(min_value=0, max_value=15), min_size=1, max_size=4, unique=True
+    ),
+    prefixed_layer_idxs=st.lists(
+        st.integers(min_value=0, max_value=15), max_size=4, unique=True
+    ),
+    include_root_norm=st.booleans(),
+    include_prefixed_norm=st.booleans(),
+    other_suffixes=st.lists(
+        st.sampled_from(
+            ["rotary_emb.inv_freq", "aux.scale", "my_layers.0.weight", "extra.bias"]
+        ),
+        max_size=4,
+        unique=True,
+    ),
+)
+@profile_settings(ci_max_examples=25, deadline=None)
+def test_prop_v4_streaming_key_partition_completeness(
+    root_layer_idxs: list[int],
+    prefixed_layer_idxs: list[int],
+    include_root_norm: bool,
+    include_prefixed_norm: bool,
+    other_suffixes: list[str],
+) -> None:
+    """Every tensor key in a V4 streaming checkpoint lands in exactly one bucket with zero drops."""
+    from omlx._sym_streaming import _StreamingShardReader
+
+    tensors: dict[str, mx.array] = {
+        "model.embed_tokens.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "lm_head.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+    }
+    for idx in root_layer_idxs:
+        tensors[f"layers.{idx}.self_attn.q_proj.weight"] = mx.zeros(
+            (4, 4), dtype=mx.bfloat16
+        )
+    for idx in prefixed_layer_idxs:
+        tensors[f"model.layers.{idx}.mlp.down_proj.weight"] = mx.zeros(
+            (4, 4), dtype=mx.bfloat16
+        )
+    if include_root_norm:
+        tensors["norm.weight"] = mx.ones((4,), dtype=mx.bfloat16)
+    if include_prefixed_norm:
+        tensors["model.norm.weight"] = mx.ones((4,), dtype=mx.bfloat16)
+    for key in other_suffixes:
+        tensors[key] = mx.ones((4,), dtype=mx.float32)
+
+    mx.eval(*tensors.values())
+    with tempfile.TemporaryDirectory(prefix="omlx_prop_v4_keys_") as td:
+        src = Path(td)
+        mx.save_safetensors(str(src / "model.safetensors"), tensors)
+        reader = _StreamingShardReader(src, nn.Module())
+
+        for idx in root_layer_idxs:
+            assert f"layers.{idx}.self_attn.q_proj.weight" in reader._by_layer.get(
+                idx, []
+            )
+        for idx in prefixed_layer_idxs:
+            assert f"model.layers.{idx}.mlp.down_proj.weight" in reader._by_layer.get(
+                idx, []
+            )
+        if include_root_norm:
+            assert "norm.weight" in reader._tail_keys
+        if include_prefixed_norm:
+            assert "model.norm.weight" in reader._tail_keys
+
+        all_routed = [
+            *[k for ks in reader._by_layer.values() for k in ks],
+            *reader._ple_shards.values(),
+            *reader._embed_keys,
+            *reader._tail_keys,
+            *reader._vision_keys,
+            *reader._mtp_keys,
+            *reader._other_keys,
+        ]
+        assert len(all_routed) == len(tensors)
+        assert set(all_routed) == set(tensors.keys())
+        assert set(reader.load_other().keys()) == set(other_suffixes)
+
+
+@given(
+    prior_flushes=st.integers(min_value=0, max_value=4),
+    has_remaining=st.booleans(),
+)
+@profile_settings(ci_max_examples=20, deadline=None)
+def test_prop_v4_streaming_shard_finalization(
+    prior_flushes: int,
+    has_remaining: bool,
+) -> None:
+    """Shard finalization leaves zero .tmp.safetensors and emits valid single or indexed shards."""
+    from omlx._sym_streaming import _finalize_output_shards
+
+    if prior_flushes == 0 and not has_remaining:
+        return
+
+    with tempfile.TemporaryDirectory(prefix="omlx_prop_v4_shards_") as td:
+        out = Path(td)
+        out_shards: list[str] = []
+        weight_map: dict[str, str] = {}
+        total_size = 0
+
+        for idx in range(1, prior_flushes + 1):
+            fname = f"model-{idx:05d}.tmp.safetensors"
+            arr = mx.array([float(idx)], dtype=mx.float32)
+            mx.eval(arr)
+            mx.save_safetensors(str(out / fname), {f"t_{idx}": arr})
+            out_shards.append(fname)
+            weight_map[f"t_{idx}"] = fname
+            total_size += arr.nbytes
+
+        if has_remaining:
+            idx = len(out_shards) + 1
+            fname = (
+                "model.safetensors"
+                if (prior_flushes == 0 and idx == 1)
+                else f"model-{idx:05d}.tmp.safetensors"
+            )
+            arr = mx.array([float(idx)], dtype=mx.float32)
+            mx.eval(arr)
+            mx.save_safetensors(str(out / fname), {f"t_{idx}": arr})
+            out_shards.append(fname)
+            weight_map[f"t_{idx}"] = fname
+            total_size += arr.nbytes
+
+        final_shards = _finalize_output_shards(out, out_shards, weight_map, total_size)
+        expected_total = prior_flushes + (1 if has_remaining else 0)
+        assert len(final_shards) == expected_total
+        assert not list(out.glob("*.tmp.safetensors"))
+
+        if expected_total == 1:
+            assert final_shards == ["model.safetensors"]
+            assert (out / "model.safetensors").is_file()
+            assert not (out / "model.safetensors.index.json").exists()
+        else:
+            index_path = out / "model.safetensors.index.json"
+            assert index_path.is_file()
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            assert index["metadata"]["total_size"] == total_size
+            assert len(set(index["weight_map"].values())) == expected_total
+            for shard_name in final_shards:
+                assert (out / shard_name).is_file()
+
+
+@given(
+    seed=st.integers(min_value=0, max_value=1000),
+    bits=st.sampled_from([4, 22]),
+    extreme_rhs=st.booleans(),
+    worsen_cd=st.booleans(),
+)
+@profile_settings(ci_max_examples=16, deadline=None)
+def test_prop_v4_batched_expert_scale_refit_finiteness(
+    seed: int,
+    bits: int,
+    extreme_rhs: bool,
+    worsen_cd: bool,
+) -> None:
+    """_pack_batched_experts_v4 preserves finite non-negative scales and rolls back worsening CD."""
+    from omlx import _sym_streaming as streaming
+    from omlx import _sym_vq
+
+    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk = inputs[0], inputs[1]
+        if not worsen_cd:
+            return u_blk, mx.zeros_like(u_blk)
+        qmax_u = float(dict(template)["QMAX"])
+        new_u = mx.where(
+            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+        )
+        return new_u, (new_u - u_blk) * s_blk[:, None]
+
+    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
+        if not worsen_cd:
+            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+        new_q = -q_blk - 5.0
+        return (
+            new_q,
+            (new_q - q_blk) * s_blk[:, None],
+            mx.zeros_like(idx_blk),
+            mx.zeros_like(sgn_blk),
+        )
+
+    mx.random.seed(seed)
+    e_cnt, n_out, k_in = 1, 2, 128
+    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32)
+    h_qq = [mx.eye(k_in, dtype=mx.float32)]
+    h_qb = [
+        (
+            mx.full((k_in, k_in), 1e38, dtype=mx.float32)
+            if extreme_rhs
+            else mx.eye(k_in, dtype=mx.float32)
+        )
+    ]
+
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_stub_u),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_stub_vq),
+    ):
+        pw, sc = streaming._pack_batched_experts_v4(
+            w_all,
+            bits,
+            h_qq,
+            h_qb,
+            [1],
+            h_sh,
+            hadamard=False,
+            mse_clip=True,
+            alpha=1.0 if extreme_rhs else 0.0,
+            scale_dtype=mx.float16,
+            batch_experts=1,
+        )
+    mx.eval(pw, sc)
+    assert bool(mx.all(mx.isfinite(sc)).item())
+    assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
+    if extreme_rhs:
+        assert float(mx.max(sc.astype(mx.float32))) < 10.0
