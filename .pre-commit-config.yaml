@@ -31,7 +31,6 @@ repos:
         entry: python3 .github/scripts/check_guardrails.py --staged --skip-tools
         language: system
         pass_filenames: false
-        types: [python]
 
       - id: omlx-web-i18n
         name: Normalize omlx-web i18n catalogs
