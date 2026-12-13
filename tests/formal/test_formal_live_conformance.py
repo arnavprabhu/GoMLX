@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import z3
 
+import omlx.scheduler as sched_mod
 from omlx import oq
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
@@ -32,17 +33,16 @@ from omlx.memory_monitor import MemoryMonitor
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import PrefillTransientTracker, Scheduler
-import omlx.scheduler as sched_mod
 from omlx.sym_block_int import pack_sym_weights
 from omlx.turboquant_kv import TurboQuantMSEState, _infer_head_dim
 from scripts.repack_ternary_t5 import pack_t5
-from tests.formal._z3_helpers import (
+
+from ._z3_helpers import (
     assert_sat_counterexample,
     eval_int,
     z3_ceil_div,
     z3_max,
 )
-
 
 # ---------------------------------------------------------------------------
 # Runtime Bugs (BUG-01 .. BUG-06)
@@ -473,7 +473,6 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
         prompt_token_ids=[1],
         num_prompt_tokens=1,
         status=RequestStatus.RUNNING,
-        batch_uid=1,
     )
     sched._build_state_machine(req)
     sched.running[req.request_id] = req
@@ -1215,7 +1214,6 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
         prompt_token_ids=[1, 2, 3],
         num_prompt_tokens=3,
         status=RequestStatus.RUNNING,
-        batch_uid=1,
     )
     # Without ready storage, memory requeue storage must report not ready (blocks detach)
     assert sched._memory_requeue_storage_ready() is False
@@ -1951,31 +1949,31 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
         pack_sym_weights,
     )
 
-    if not fast.sym_int_available():
-        pytest.skip("sym_int native kernels unavailable")
+    if fast.sym_int_available():
+        mx.random.seed(2027)
+        n_out, k_in = 64, 256
+        w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+        x_b = mx.random.normal((96, k_in)).astype(mx.float32)
+        x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
+        xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
+        xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
+        h_qq = (xq_r.T @ xq_r) / 96.0
+        h_qb = (xq_r.T @ xb_r) / 96.0
+        h_reg = _shrink_sym_gram(h_qq, 1.0)
+        w_rot = mx.hadamard_transform(
+            w.astype(mx.float32).reshape(n_out, 2, 128)
+        ).reshape(n_out, k_in)
+        asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
 
-    mx.random.seed(2027)
-    N, K = 64, 256
-    w = mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05
-    x_b = mx.random.normal((96, K)).astype(mx.float32)
-    x_q = x_b + 0.1 * mx.random.normal((96, K)).astype(mx.float32)
-    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, K)
-    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, K)
-    h_qq = (xq_r.T @ xq_r) / 96.0
-    h_qb = (xq_r.T @ xb_r) / 96.0
-    h_reg = _shrink_sym_gram(h_qq, 1.0)
-    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(N, 2, 128)).reshape(N, K)
-    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
-
-    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
-    pw1, sc1 = pack_sym_weights(
-        w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
-    )
-    d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
-    d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
-    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
-    assert obj1 <= obj0 + 1e-5
+        pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+        pw1, sc1 = pack_sym_weights(
+            w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+        )
+        d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
+        d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
+        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+        assert obj1 <= obj0 + 1e-5
 
     # Multi-step knapsack budget conservation
     sens = {
@@ -2055,12 +2053,8 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
 
 def test_live_inv_q26_streaming_deferred_mlx_order_invariance(tmp_path):
     """Live conformance for INV-Q26: weight-first deferred MLX keys pack exactly once."""
-    from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import _pack_mlx_deferred, quantize_checkpoint_streaming
     from tests.test_sym_block_int import _write_ordered_safetensors
-
-    if not fast.sym_int_available():
-        pytest.skip("sym_int native kernels unavailable")
 
     mx.random.seed(99)
     w_src = mx.random.normal((128, 256)).astype(mx.float16) * 0.05
@@ -2445,3 +2439,804 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
 
     max_win_idx = ((b_val - 1) * (3 + s_val) + (3 + s_val - 1)) * c_dim + (c_dim - 1)
     assert 0 <= max_win_idx < win_cap
+
+
+def test_live_inv_q32_oqh_scale_refit_finiteness_and_monotonicity():
+    """Live conformance for INV-Q32: _refit_scales stays finite/monotonic and quantize rolls back."""
+    import math
+
+    from omlx import oq
+    from omlx.oqh import quantize as oqh_q
+
+    # 1. Overflow witness: num/den overflows BF16 to +inf while objective stays finite.
+    n_in = 64
+    wr_ovf = mx.full((1, 1, n_in), 2e38, dtype=mx.float32)
+    codes_ovf = mx.full((1, 1, n_in), 8.0, dtype=mx.float32)  # c = codes - 7.5 = 0.5
+    scale_ovf = mx.array([[1.0]], dtype=mx.float32)
+    hr_ovf = mx.eye(n_in, dtype=mx.float32)[None] * 1e-42
+    before_ovf = oqh_q._objective(wr_ovf, codes_ovf, scale_ovf, hr_ovf, 4)
+    new_scale_ovf = oqh_q._refit_scales(wr_ovf, codes_ovf, scale_ovf, hr_ovf, 4)
+    mx.eval(new_scale_ovf)
+    assert bool(mx.all(mx.isfinite(new_scale_ovf)).item())
+    assert float(new_scale_ovf.item()) == 1.0
+    after_ovf = oqh_q._objective(wr_ovf, codes_ovf, new_scale_ovf, hr_ovf, 4)
+    assert math.isfinite(before_ovf) and math.isfinite(after_ovf)
+    assert after_ovf <= before_ovf
+
+    # 2. Positive-definite Hessian BF16-rounding regression witness:
+    # BF16 rounding of num/den increases objective; _refit_scales must reject it.
+    codes_reg = mx.full((1, 1, n_in), 8.0, dtype=mx.float32)
+    s_reg = mx.array([[1.00390625]], dtype=mx.float32)
+    wr_reg = mx.full((1, 1, n_in), 0.5 * 1.00390625, dtype=mx.float32)
+    hr_reg = mx.eye(n_in, dtype=mx.float32)[None] * 1024.0
+    before_reg = oqh_q._objective(wr_reg, codes_reg, s_reg, hr_reg, 4)
+    new_scale_reg = oqh_q._refit_scales(wr_reg, codes_reg, s_reg, hr_reg, 4)
+    mx.eval(new_scale_reg)
+    after_reg = oqh_q._objective(wr_reg, codes_reg, new_scale_reg, hr_reg, 4)
+    assert bool(mx.all(mx.isfinite(new_scale_reg)).item())
+    assert after_reg <= before_reg
+
+    # 3. quantize() rollback when _refine_affine_codes returns None or worse codes
+    mx.random.seed(29)
+    w = mx.random.normal((16, 128), dtype=mx.float32) * 0.1
+    gram = mx.eye(128, dtype=mx.float32)[None]
+    signs = mx.ones((128,), dtype=mx.float32)
+    with patch.object(oq, "_refine_affine_codes", return_value=None):
+        p_none, rs_none, b_none, a_none = oqh_q.quantize(w, gram, 4, signs, 128)
+    assert math.isfinite(a_none) and a_none == b_none
+    assert bool(mx.all(mx.isfinite(rs_none)).item())
+
+    bad_packed = mx.zeros_like(p_none)
+    with patch.object(
+        oq,
+        "_refine_affine_codes",
+        return_value=(bad_packed, b_none, b_none * 10.0 + 1.0),
+    ):
+        p_bad, rs_bad, b_bad, a_bad = oqh_q.quantize(w, gram, 4, signs, 128)
+    assert math.isfinite(a_bad) and a_bad <= b_bad
+    assert bool(mx.array_equal(p_bad, p_none).item())
+    assert bool(mx.array_equal(rs_bad, rs_none).item())
+
+
+def test_live_inv_q33_oqh_fwht4_hadamard_orthogonality_and_involution():
+    """Live conformance for INV-Q33: rotate() orthogonality and involution."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import quantize as oqh_q
+
+    mx.random.seed(30)
+    for block in (128, 256):
+        n_in = block * 2
+        signs = mx.array(fmt.make_signs(f"inv_q33_{block}", n_in)).astype(mx.float32)
+        x = mx.random.normal((4, n_in), dtype=mx.float32)
+        y = mx.random.normal((4, n_in), dtype=mx.float32)
+        rx = oqh_q.rotate(x, signs, block)
+        ry = oqh_q.rotate(y, signs, block)
+        # R^T R = I where R = H_b diag(signs), R^T = diag(signs) H_b
+        inv_x = oqh_q.rotate(rx, mx.ones_like(signs), block) * signs
+        mx.eval(rx, ry, inv_x)
+        assert float(mx.max(mx.abs(inv_x - x)).item()) < 1e-4
+        dot_orig = mx.sum(x * y, axis=-1)
+        dot_rot = mx.sum(rx * ry, axis=-1)
+        mx.eval(dot_orig, dot_rot)
+        assert float(mx.max(mx.abs(dot_rot - dot_orig)).item()) < 1e-3
+
+
+def test_live_inv_q34_oqh_reinvest_budget_and_partner_coupling():
+    """Live conformance for INV-Q34: reinvest obeys byte budget and couples gate/up & w1/w3."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import targets as oqh_targets
+
+    named_shapes = {
+        "model.layers.0.mlp.gate_proj": (256, 256),
+        "model.layers.0.mlp.up_proj": (256, 256),
+        "model.layers.0.mlp.down_proj": (256, 256),
+        "model.layers.1.mlp.w1": (256, 256),
+        "model.layers.1.mlp.w3": (256, 256),
+        "model.layers.1.mlp.w2": (256, 256),
+    }
+    planned = {k: {"bits": 3, "group_size": 64} for k in named_shapes}
+    scores = {"0": 2.0, "1": 1.0}
+
+    for gs in (None, 128):
+        init_cost = sum(
+            oqh_targets.price(named_shapes[p], planned[p]["bits"], gs) for p in planned
+        )
+        affine_budget = sum(
+            oqh_targets._affine_bytes(named_shapes[p], planned[p]) for p in planned
+        )
+        out = oqh_targets.reinvest(named_shapes, planned, scores, group_size=gs)
+        final_cost = sum(
+            oqh_targets.price(named_shapes[p], out[p], gs) for p in planned
+        )
+        assert final_cost <= max(init_cost, affine_budget)
+        assert final_cost > init_cost
+        assert out["model.layers.0.mlp.gate_proj"] == out["model.layers.0.mlp.up_proj"]
+        assert out["model.layers.1.mlp.w1"] == out["model.layers.1.mlp.w3"]
+        for p, b in out.items():
+            assert b in fmt.SUPPORTED_BITS
+            assert b >= planned[p]["bits"]
+
+    # A plan wider than its affine budget has negative slack: nothing is upgraded.
+    tight_shapes = {"model.layers.0.mlp.down_proj": (32, 64)}
+    tight_planned = {"model.layers.0.mlp.down_proj": {"bits": 3, "group_size": 64}}
+    tight_init = sum(
+        oqh_targets.price(tight_shapes[p], tight_planned[p]["bits"])
+        for p in tight_planned
+    )
+    tight_budget = sum(
+        oqh_targets._affine_bytes(tight_shapes[p], tight_planned[p])
+        for p in tight_planned
+    )
+    assert tight_budget < tight_init
+    tight_out = oqh_targets.reinvest(tight_shapes, tight_planned, scores)
+    assert tight_out == {"model.layers.0.mlp.down_proj": 3}
+
+
+def test_live_inv_q35_oqh_block_for_power_of_two_sizing():
+    """Live conformance for INV-Q35: block_for validates positive in_dim and returns power-of-two."""
+    from omlx.oqh import format as fmt
+
+    for bad in (0, -1, -128):
+        with pytest.raises(ValueError, match="positive"):
+            fmt.block_for(bad)
+
+    for in_dim in (1, 2, 3, 64, 128, 256, 384, 512, 768, 1024, 1536, 4096):
+        for row_parallel in (False, True):
+            blk = fmt.block_for(in_dim, row_parallel=row_parallel)
+            assert 1 <= blk <= fmt.MAX_BLOCK
+            assert (blk & (blk - 1)) == 0
+            assert in_dim % blk == 0
+            if row_parallel and in_dim % fmt.TP_BLOCK_RANKS == 0:
+                assert (in_dim // fmt.TP_BLOCK_RANKS) % blk == 0
+
+
+def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
+    """Live conformance for INV-Q36: from_tensors infers bits accurately and rejects malformed tensors."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import modules as oqh_mod
+
+    in_dims, out_dims, block = 256, 64, 128
+    signs = mx.ones((in_dims // block, block), dtype=mx.bfloat16)
+
+    for bits in fmt.SUPPORTED_BITS:
+        packed_cols = (in_dims * bits) // 32
+        w_dense = mx.zeros((out_dims, packed_cols), dtype=mx.uint32)
+        mod = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_dense,
+                "p.oqh_signs": signs,
+                "p.rscale": mx.ones((out_dims,), dtype=mx.bfloat16),
+            },
+        )
+        assert isinstance(mod, oqh_mod.OqhLinear)
+        assert mod.bits == bits
+        assert mod.input_dims == in_dims
+
+        mod_aff = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_dense,
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones((out_dims, in_dims // 128), dtype=mx.bfloat16),
+                "p.oqh_biases": mx.zeros((out_dims, in_dims // 128), dtype=mx.bfloat16),
+            },
+        )
+        assert isinstance(mod_aff, oqh_mod.OqhAffineLinear)
+        assert mod_aff.bits == bits
+        assert mod_aff.group_size == 128
+
+    # Reject in_dims == 0
+    with pytest.raises(ValueError):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, 8), dtype=mx.uint32),
+                "p.oqh_signs": mx.zeros((0, 128), dtype=mx.bfloat16),
+            },
+        )
+
+    # Reject non-divisible packed width
+    with pytest.raises(ValueError, match="not divisible"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, 33), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+            },
+        )
+
+    # Reject unsupported inferred bit width (bits == 7)
+    with pytest.raises(ValueError, match="inferred bits"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, (in_dims * 7) // 32), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+            },
+        )
+
+    # Reject misaligned scale groups (256 % 3 != 0)
+    with pytest.raises(ValueError, match="scale groups"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((out_dims, (in_dims * 4) // 32), dtype=mx.uint32),
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones((out_dims, 3), dtype=mx.bfloat16),
+                "p.oqh_biases": mx.zeros((out_dims, 3), dtype=mx.bfloat16),
+            },
+        )
+
+
+def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
+    """Live conformance for INV-Q29: _StreamingShardReader routes root keys & load_other emits all."""
+    from omlx._sym_streaming import _StreamingShardReader
+
+    src = tmp_path / "src_q29"
+    src.mkdir()
+    tensors = {
+        "layers.0.self_attn.q_proj.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "model.layers.1.mlp.down_proj.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "norm.weight": mx.ones((4,), dtype=mx.bfloat16),
+        "lm_head.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "embed_tokens.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "rotary_emb.inv_freq": mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32),
+    }
+    mx.eval(*tensors.values())
+    mx.save_safetensors(str(src / "model.safetensors"), tensors)
+
+    reader = _StreamingShardReader(src, nn.Module())
+    assert reader._by_layer[0] == ["layers.0.self_attn.q_proj.weight"]
+    assert reader._by_layer[1] == ["model.layers.1.mlp.down_proj.weight"]
+    assert "norm.weight" in reader._tail_keys
+    assert "rotary_emb.inv_freq" in reader._other_keys
+
+    other = reader.load_other()
+    assert set(other.keys()) == {"rotary_emb.inv_freq"}
+
+    all_routed = [
+        *[k for ks in reader._by_layer.values() for k in ks],
+        *reader._ple_shards.values(),
+        *reader._embed_keys,
+        *reader._tail_keys,
+        *reader._vision_keys,
+        *reader._mtp_keys,
+        *reader._other_keys,
+    ]
+    assert len(all_routed) == len(tensors)
+    assert set(all_routed) == set(tensors.keys())
+
+
+def test_live_inv_q30_v4_streaming_shard_finalization(tmp_path):
+    """Live conformance for INV-Q30: Z3 counterexample (prior_flushes=1, cur_shard empty) renames cleanly."""
+    from omlx._sym_streaming import _finalize_output_shards
+
+    s = z3.Solver()
+    prior_flushes = z3.Int("pf_live_q30")
+    s.add(prior_flushes == 1)
+    m = assert_sat_counterexample(s, "INV-Q30-live-synth")
+    assert eval_int(m, prior_flushes) == 1
+
+    out = tmp_path / "out_q30"
+    out.mkdir()
+    arr = mx.array([1.0, 2.0], dtype=mx.float32)
+    mx.eval(arr)
+    tmp_name = "model-00001.tmp.safetensors"
+    mx.save_safetensors(str(out / tmp_name), {"t": arr})
+
+    out_shards = [tmp_name]
+    weight_map = {"t": tmp_name}
+    final = _finalize_output_shards(out, out_shards, weight_map, arr.nbytes)
+    assert final == ["model.safetensors"]
+    assert not list(out.glob("*.tmp.safetensors"))
+    assert (out / "model.safetensors").is_file()
+    assert weight_map["t"] == "model.safetensors"
+
+
+def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
+    """Live conformance for INV-Q31: _pack_batched_experts_v4 rejects non-finite scales & rolls back CD."""
+    from omlx import _sym_streaming as streaming
+    from omlx import _sym_vq
+
+    def _noop_u_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        u_blk = inputs[0]
+        return u_blk, mx.zeros_like(u_blk)
+
+    def _worsen_u_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        u_blk, s_blk = inputs[0], inputs[1]
+        qmax_u = float(dict(template)["QMAX"])
+        new_u = mx.where(
+            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+        )
+        return new_u, (new_u - u_blk) * s_blk[:, None]
+
+    def _noop_vq_kernel(
+        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+    ):
+        q_blk, idx_blk, sgn_blk = inputs[0], inputs[1], inputs[2]
+        return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+
+    mx.random.seed(31)
+    e_cnt, n_out, k_in = 1, 4, 128
+    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32)
+    h_qq = [mx.eye(k_in, dtype=mx.float32)]
+    h_qb_extreme = [mx.full((k_in, k_in), 1e38, dtype=mx.float32)]
+
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_noop_vq_kernel),
+    ):
+        for bits in (4, 22):
+            pw, sc = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qb_extreme,
+                [1],
+                h_sh,
+                hadamard=False,
+                mse_clip=True,
+                alpha=1.0,
+                scale_dtype=mx.float16,
+                batch_experts=1,
+            )
+            mx.eval(pw, sc)
+            assert bool(mx.all(mx.isfinite(sc)).item())
+            assert float(mx.max(sc.astype(mx.float32))) < 10.0
+
+    with patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel):
+        pw_base, _ = streaming._pack_batched_experts_v4(
+            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
+        )
+    with patch.object(oq, "_code_refine_kernel", return_value=_worsen_u_kernel):
+        pw_worsen, _ = streaming._pack_batched_experts_v4(
+            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
+        )
+    mx.eval(pw_base, pw_worsen)
+    assert bool(mx.array_equal(pw_worsen, pw_base).item())
+
+
+# ---------------------------------------------------------------------------
+# API / Streaming / Tool-Calling Live Conformance (INV-A2..A17)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_a2_leading_only_tags_done_monotonicity():
+    """INV-A2 live: ThinkingParser(leading_only=True) latches _tags_done and emits no later thinking."""
+    parser = ThinkingParser(leading_only=True)
+    t1, c1 = parser.feed("<think>first</think>answer")
+    assert t1 == "first"
+    assert c1 == "answer"
+    assert parser._tags_done is True
+
+    t2, c2 = parser.feed("<think>literal</think>tail")
+    t3, c3 = parser.finish()
+    assert t2 == "" and t3 == ""
+    assert c2 + c3 == "<think>literal</think>tail"
+    assert parser._tags_done is True
+
+    p_prose = ThinkingParser(leading_only=True)
+    pt1, pc1 = p_prose.feed("hello <think>not thinking</think>")
+    pt2, pc2 = p_prose.finish()
+    assert pt1 == "" and pt2 == ""
+    assert pc1 + pc2 == "hello <think>not thinking</think>"
+    assert p_prose._tags_done is True
+
+
+def test_live_inv_a3_tool_call_stream_filter_chunk_split_invariance():
+    """INV-A3 live: splitting <tool_call> across arbitrary Z3-synthesized chunk boundaries preserves output."""
+    marker = "<tool_call>"
+    s = z3.Solver()
+    k = z3.Int("k_live_a3")
+    s.add(k >= 1, k < len(marker))
+    m = assert_sat_counterexample(s, "INV-A3-live-synth")
+    k_val = eval_int(m, k)
+
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+    prefix = "prefix "
+    envelope = '<tool_call>{"name":"fn","arguments":{}}</tool_call>'
+    suffix = " suffix"
+    stream = prefix + envelope + suffix
+
+    base_flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    base_content = base_flt.feed(stream) + base_flt.finish()
+    base_envelopes = base_flt.take_completed_envelopes()
+    assert base_content == prefix + suffix
+    assert base_envelopes == [envelope]
+
+    for split_k in sorted({k_val, 1, len(marker) // 2, len(marker) - 1}):
+        cut = len(prefix) + split_k
+        flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+        out1 = flt.feed(stream[:cut])
+        out2 = flt.feed(stream[cut:])
+        out3 = flt.finish()
+        assert out1 + out2 + out3 == base_content
+        assert flt.take_completed_envelopes() == base_envelopes
+
+
+def test_live_inv_a5_bounded_envelope_queue_and_index_bijection():
+    """INV-A5 live: ToolCallStreamFilter bounds completed envelopes by count (16) and bytes (2 MiB)."""
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+    env = '<tool_call>{"name":"fn","arguments":{}}</tool_call>'
+
+    flt = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    for _ in range(flt._COMPLETED_ENVELOPE_MAX_COUNT):
+        flt.feed(env)
+    assert len(flt._completed_envelopes) == flt._COMPLETED_ENVELOPE_MAX_COUNT
+    assert flt._completed_envelope_overflowed is False
+
+    # 17th envelope overflows, clears queued envelopes, and latches overflow permanently.
+    flt.feed(env)
+    assert flt._completed_envelope_overflowed is True
+    assert flt._completed_envelopes == []
+    assert flt._completed_envelope_bytes == 0
+
+    flt.feed(env)
+    assert flt._completed_envelope_overflowed is True
+    assert flt._completed_envelopes == []
+
+    # Byte-cap overflow (> 2 MiB) also clears and latches.
+    flt_bytes = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    big_payload = "x" * (flt_bytes._COMPLETED_ENVELOPE_MAX_BYTES + 16)
+    flt_bytes.feed(
+        f'<tool_call>{{"name":"fn","arguments":{{"s":"{big_payload}"}}}}</tool_call>'
+    )
+    assert flt_bytes._completed_envelope_overflowed is True
+    assert flt_bytes._completed_envelopes == []
+    assert flt_bytes._completed_envelope_bytes == 0
+
+
+def test_live_inv_a6_naked_function_orphan_wrapper_suppression():
+    """INV-A6 live: _after_naked_function suppresses ws + orphan </tool_call> or emits ws before prose."""
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    call_xml = "<function=get_weather><parameter=city>NYC</parameter></function>"
+
+    flt_orphan = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    out_orphan = (
+        flt_orphan.feed(call_xml + "  \n</tool_call>done") + flt_orphan.finish()
+    )
+    assert out_orphan == "done"
+    assert len(flt_orphan.take_completed_envelopes()) == 1
+
+    flt_prose = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    out_prose = flt_prose.feed(call_xml + "  \nprose") + flt_prose.finish()
+    assert out_prose == "  \nprose"
+    assert len(flt_prose.take_completed_envelopes()) == 1
+
+
+def test_live_inv_a7_withheld_recovery_vs_incomplete_failure_mutex():
+    """INV-A7 live: _finalize_withheld_recovery never emits both recovered prose and incomplete_tool_call."""
+    from omlx.server import _finalize_withheld_recovery
+
+    tok = SimpleNamespace(eos_token="<|endoftext|>")
+    tools = [{"type": "function", "function": {"name": "fn"}}]
+
+    # Quoted marker in prose -> recovered as prose, no tool_failure.
+    flt_prose = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    flt_prose.feed("Use <tool_call> in docs")
+    flt_prose.finish()
+    rec_t, rec_c, fail_prose = _finalize_withheld_recovery(
+        flt_prose,
+        None,
+        tool_calls=None,
+        parse_errors=(),
+        tool_failure=None,
+        finish_reason="stop",
+    )
+    assert rec_t == ""
+    assert "<tool_call>" in rec_c
+    assert fail_prose is None
+
+    # Truncated content payload on normal stop -> not recovered, surfaces incomplete_tool_call.
+    flt_payload = ToolCallStreamFilter(tok, tools=tools, capture_ordered_segments=True)
+    flt_payload.feed('<tool_call>{"name":"fn","arguments":{"x":1')
+    flt_payload.finish()
+    rec_t2, rec_c2, fail_payload = _finalize_withheld_recovery(
+        flt_payload,
+        None,
+        tool_calls=None,
+        parse_errors=(),
+        tool_failure=None,
+        finish_reason="stop",
+    )
+    assert rec_t2 == "" and rec_c2 == ""
+    assert fail_payload is not None
+    assert fail_payload["error"]["code"] == "incomplete_tool_call"
+
+
+def test_live_inv_a8_gemma4_arg_transcoder_bounds_and_fallback_isolation():
+    """INV-A8 live: Gemma-4 oversized/deeply-nested args raise _Gemma4ArgsTooComplexError without legacy fallback."""
+    from omlx.api import tool_calling as tc_mod
+
+    with patch.object(
+        tc_mod,
+        "_gemma4_args_to_json_legacy",
+        side_effect=AssertionError("legacy fallback must not run for bound breaches"),
+    ):
+        oversized = "{a:" + ("x" * (tc_mod._GEMMA4_MAX_ARGS_LEN + 1)) + "}"
+        with pytest.raises(tc_mod._Gemma4ArgsTooComplexError):
+            tc_mod._gemma4_args_to_json_robust(oversized)
+
+        deep = "{a:" * 200 + "1" + "}" * 200
+        with pytest.raises(tc_mod._Gemma4ArgsTooComplexError):
+            tc_mod._gemma4_args_to_json_robust(deep)
+
+        assert tc_mod._gemma4_args_to_json_robust("{location: Tokyo}") == {
+            "location": "Tokyo"
+        }
+
+
+def test_live_inv_a11_reasoning_aware_matcher_copy_and_reset():
+    """INV-A11 live: _ReasoningAwareMatcher clone is isolated and post-close resets stop prefix."""
+    import copy
+
+    from omlx.scheduler import _ReasoningAwareStopSequences, _ThinkTracker
+
+    owner = _ReasoningAwareStopSequences(
+        always=[[99]],
+        strings=[[10, 11]],
+        think=_ThinkTracker(start=(10, 1), end=(2,), in_thinking=False),
+    )
+
+    m1 = owner.matcher()
+    assert m1.advance(10) is False
+    clone = copy.copy(m1)
+    assert clone.advance(11) is True
+    # Advancing clone must not mutate m1; m1 still matches on 11 independently.
+    assert m1.advance(11) is True
+
+    # Shared prefix token 10 advances _strings before entering think=(10, 1);
+    # closing think with 2 must reset _strings so 11 does not match [10, 11].
+    m2 = owner.matcher()
+    assert m2.advance(10) is False
+    assert m2.advance(1) is False
+    assert m2.advance(2) is False
+    assert m2.advance(11) is False
+
+
+def test_live_inv_a12_output_collector_conservation_and_stream_interval():
+    """INV-A12 live: RequestOutputCollector merges conserve tokens/text and RequestStreamState enforces interval."""
+    from omlx.output_collector import RequestOutputCollector, RequestStreamState
+    from omlx.request import RequestOutput
+
+    s = z3.Solver()
+    e_n, n_n, iv = z3.Ints("e_n_a12 n_n_a12 iv_a12")
+    s.add(e_n >= 1, e_n <= 8, n_n >= 1, n_n <= 8, iv >= 2, iv <= 6)
+    m = assert_sat_counterexample(s, "INV-A12-live-synth")
+    e_cnt = eval_int(m, e_n)
+    n_cnt = eval_int(m, n_n)
+    interval = eval_int(m, iv)
+
+    collector = RequestOutputCollector(aggregate=True)
+    out1 = RequestOutput(
+        request_id="req-a12",
+        new_token_ids=list(range(e_cnt)),
+        new_text="a" * e_cnt,
+    )
+    out2 = RequestOutput(
+        request_id="req-a12",
+        new_token_ids=list(range(100, 100 + n_cnt)),
+        new_text="b" * n_cnt,
+    )
+    collector.put(out1)
+    collector.put(out2)
+    merged = collector.get_nowait()
+    assert merged is not None
+    assert len(merged.new_token_ids) == e_cnt + n_cnt
+    assert merged.new_text == ("a" * e_cnt) + ("b" * n_cnt)
+
+    state = RequestStreamState(stream_interval=interval)
+    assert state.should_send(1, finished=False) is True
+    state.mark_sent(1)
+    assert state.should_send(1 + interval - 1, finished=False) is False
+    assert state.should_send(1 + interval - 1, finished=True) is True
+    assert state.should_send(1 + interval, finished=False) is True
+
+
+def test_live_inv_a13_token_usage_conservation_and_anthropic_partition():
+    """INV-A13 live: convert_internal_to_anthropic_response conserves prompt tokens and clamps cached."""
+    from omlx.api.anthropic_utils import convert_internal_to_anthropic_response
+
+    s = z3.Solver()
+    p_tok, c_tok, cached = z3.Ints("p_a13 c_a13 cached_a13")
+    s.add(
+        p_tok >= 10,
+        p_tok <= 1000,
+        c_tok >= 1,
+        c_tok <= 200,
+        cached > p_tok,
+        cached <= p_tok + 50,
+    )
+    m = assert_sat_counterexample(s, "INV-A13-live-synth")
+    prompt_v = eval_int(m, p_tok)
+    comp_v = eval_int(m, c_tok)
+    cached_v = eval_int(m, cached)
+
+    resp_ctl = convert_internal_to_anthropic_response(
+        text="ok",
+        model="test-model",
+        prompt_tokens=prompt_v,
+        completion_tokens=comp_v,
+        finish_reason="stop",
+        cached_tokens=cached_v,
+        request_uses_cache_control=True,
+    )
+    u_ctl = resp_ctl.usage
+    assert u_ctl.input_tokens == 0
+    assert 0 <= u_ctl.cache_read_input_tokens <= prompt_v
+    assert u_ctl.cache_creation_input_tokens >= 0
+    assert (
+        u_ctl.input_tokens
+        + u_ctl.cache_creation_input_tokens
+        + u_ctl.cache_read_input_tokens
+        == prompt_v
+    )
+    assert u_ctl.output_tokens == comp_v
+
+    resp_plain = convert_internal_to_anthropic_response(
+        text="ok",
+        model="test-model",
+        prompt_tokens=prompt_v,
+        completion_tokens=comp_v,
+        finish_reason="stop",
+        cached_tokens=cached_v,
+        request_uses_cache_control=False,
+    )
+    u_plain = resp_plain.usage
+    assert u_plain.input_tokens == prompt_v
+    assert u_plain.cache_read_input_tokens == 0
+    assert u_plain.cache_creation_input_tokens == 0
+
+
+def test_live_inv_a16_request_validation_and_body_limit():
+    """INV-A16 live: _resolve_limit covers base64 uploads, middleware rejects oversized, and Pydantic guards hold."""
+    from pydantic import ValidationError
+
+    from omlx.api import body_limit as bl_mod
+    from omlx.api.openai_models import (
+        ChatCompletionRequest,
+        Message,
+        TokenizeChatRequest,
+    )
+
+    mib = 1024 * 1024
+    s = z3.Solver()
+    max_body_mb, max_upload_mb = z3.Ints("max_body_mb max_upload_mb")
+    s.add(max_body_mb == 4, max_upload_mb == 12)
+    m = assert_sat_counterexample(s, "INV-A16-live-synth")
+    body_b = eval_int(m, max_body_mb) * mib
+    upload_b = eval_int(m, max_upload_mb) * mib
+
+    fake_settings = SimpleNamespace(
+        server=SimpleNamespace(
+            max_request_body_bytes=lambda: body_b,
+            max_audio_upload_bytes=lambda: upload_b,
+            max_image_upload_bytes=lambda: 0,
+        ),
+        integrations=SimpleNamespace(
+            markitdown_max_file_size_mb=0,
+            markitdown_max_files_per_request=0,
+        ),
+    )
+    with patch.object(bl_mod, "get_settings", return_value=fake_settings):
+        resolved = bl_mod._resolve_limit()
+    base64_size = (upload_b * 4 + 2) // 3
+    assert resolved >= body_b
+    assert resolved >= base64_size
+
+    # Middleware returns HTTP 413 when Content-Length exceeds limit.
+    sent: list[dict] = []
+
+    async def _noop_app(scope, receive, send):
+        raise AssertionError("downstream app must not run on 413")
+
+    async def _noop_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _capture_send(msg):
+        sent.append(msg)
+
+    mw = bl_mod.RequestBodySizeLimitMiddleware(_noop_app, max_bytes=16)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [(b"content-length", b"64")],
+    }
+    asyncio.run(mw(scope, _noop_receive, _capture_send))
+    assert sent and sent[0]["status"] == 413
+
+    # Request field validation constraints.
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="m",
+            messages=[Message(role="user", content="hi")],
+            logprobs=False,
+            top_logprobs=5,
+        )
+    valid_chat = ChatCompletionRequest(
+        model="m",
+        messages=[Message(role="user", content="hi")],
+        logprobs=True,
+        top_logprobs=5,
+    )
+    assert valid_chat.top_logprobs == 5
+
+    with pytest.raises(ValidationError):
+        TokenizeChatRequest(
+            messages=[Message(role="user", content="hi")],
+            continue_final_message=True,
+            add_generation_prompt=True,
+        )
+    valid_tok = TokenizeChatRequest(
+        messages=[Message(role="user", content="hi")],
+        continue_final_message=True,
+        add_generation_prompt=False,
+    )
+    assert valid_tok.continue_final_message is True
+
+
+def test_live_inv_a17_reasoning_effort_harmony_normalization():
+    """INV-A17 live: _harmony_effort maps aliases into {low, medium, high} and fallback uses <= 3 attempts."""
+    from omlx.reasoning_effort import (
+        _harmony_effort,
+        apply_chat_template_with_reasoning_effort_fallback,
+    )
+
+    for alias in (
+        "off",
+        "none",
+        "minimal",
+        "low",
+        "moderate",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "maximum",
+        "ultra",
+    ):
+        assert _harmony_effort(alias) in {"low", "medium", "high"}
+    assert _harmony_effort("unknown_level") is None
+    assert _harmony_effort(42) is None
+
+    seen_harmony: list[dict] = []
+
+    class _HarmonyTarget:
+        def apply_chat_template(self, messages, **kwargs):
+            seen_harmony.append(dict(kwargs))
+            return "ok"
+
+    apply_chat_template_with_reasoning_effort_fallback(
+        _HarmonyTarget(), [], {"reasoning_effort": "xhigh"}, is_harmony=True
+    )
+    apply_chat_template_with_reasoning_effort_fallback(
+        _HarmonyTarget(), [], {"reasoning_effort": "unknown_level"}, is_harmony=True
+    )
+    assert seen_harmony[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in seen_harmony[1]
+
+    attempts: list[dict] = []
+
+    class _FailingTarget:
+        def apply_chat_template(self, messages, **kwargs):
+            attempts.append(dict(kwargs))
+            raise ValueError(f"bad effort: {kwargs.get('reasoning_effort')}")
+
+    with pytest.raises(ValueError, match="bad effort: xhigh"):
+        apply_chat_template_with_reasoning_effort_fallback(
+            _FailingTarget(), [], {"reasoning_effort": "xhigh"}, is_harmony=False
+        )
+    assert len(attempts) == 3
+    assert attempts[0]["reasoning_effort"] == "xhigh"
+    assert attempts[1]["reasoning_effort"] == "max"
+    assert "reasoning_effort" not in attempts[2]

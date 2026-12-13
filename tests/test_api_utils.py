@@ -9,6 +9,7 @@ text processing, content extraction, and format conversion.
 import base64
 import json
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -26,6 +27,7 @@ from omlx.api.anthropic_models import (
 from omlx.api.anthropic_utils import (
     _extract_system_text,
     convert_anthropic_to_internal,
+    convert_anthropic_to_internal_harmony,
     convert_anthropic_tools_to_internal,
     convert_internal_to_anthropic_response,
     create_content_block_start_event,
@@ -2818,6 +2820,60 @@ class TestExtractHarmonyMessages:
         assert result[0]["role"] == "system"
         assert result[1]["role"] == "user"
 
+    def test_tool_none_content_maps_to_empty_string(self):
+        """None tool content maps to empty string."""
+        messages = [{"role": "tool", "tool_call_id": "call_none", "content": None}]
+
+        result = extract_harmony_messages(messages)
+
+        assert result[0]["content"] == ""
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            [],
+            [1, 2, 3],
+            ["alpha", "beta"],
+            [{"id": 1, "name": "item"}],
+            [{"type": "dog", "name": "Rex"}],
+            [{"type": "text", "id": 1}],
+        ],
+    )
+    def test_tool_parsed_json_arrays_preserved(self, payload):
+        """Parsed JSON arrays are not mistaken for OpenAI ContentPart lists."""
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text: list(range(len(text.split())))
+        tokenizer.decode.side_effect = lambda ids: " ".join(str(i) for i in ids)
+
+        messages = [{"role": "tool", "tool_call_id": "call_arr", "content": payload}]
+
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            result = extract_harmony_messages(
+                messages, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            assert result[0]["content"] == payload
+            assert isinstance(result[0]["content"], list)
+
+    @pytest.mark.parametrize(
+        "scalar",
+        [0, False, 0.0, {}, 42, True, 3.14],
+    )
+    def test_tool_falsy_and_truthy_json_scalars_preserved(self, scalar):
+        """Falsy and truthy JSON scalars stay intact with and without truncation."""
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text: list(range(len(text.split())))
+        tokenizer.decode.side_effect = lambda ids: " ".join(str(i) for i in ids)
+
+        messages = [{"role": "tool", "tool_call_id": "call_val", "content": scalar}]
+
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            result = extract_harmony_messages(
+                messages, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            actual = result[0]["content"]
+            assert actual == scalar
+            assert type(actual) is type(scalar)
+
 
 class TestConsolidateSystemMessages:
     """Tests for system message consolidation."""
@@ -4831,3 +4887,201 @@ class TestFindLoneSurrogate:
             {"type": "text", "text": "mixed ascii \udfff"},
         )
         assert find_lone_surrogate(payload) == "messages[1].content[1].text"
+
+
+class TestConsolidatedApiConversionHelpers:
+    def test_anthropic_harmony_preserves_consecutive_assistant_tool_calls(self):
+        request = MessagesRequest(
+            model="gpt-oss",
+            max_tokens=128,
+            messages=[
+                AnthropicMessage(role="user", content="Run tools"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockText(type="text", text="First call"),
+                        ContentBlockToolUse(
+                            type="tool_use",
+                            id="call_1",
+                            name="lookup",
+                            input={"q": "alpha"},
+                        ),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockText(type="text", text="Second call"),
+                        ContentBlockToolUse(
+                            type="tool_use",
+                            id="call_2",
+                            name="fetch",
+                            input={"id": 2},
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        result = convert_anthropic_to_internal_harmony(request)
+
+        assistant_msgs = [m for m in result if m["role"] == "assistant"]
+        assert len(assistant_msgs) == 2
+        assert assistant_msgs[0]["tool_calls"] == [
+            {
+                "id": "call_1",
+                "function": {"name": "lookup", "arguments": {"q": "alpha"}},
+            }
+        ]
+        assert assistant_msgs[1]["tool_calls"] == [
+            {
+                "id": "call_2",
+                "function": {"name": "fetch", "arguments": {"id": 2}},
+            }
+        ]
+
+    def test_anthropic_harmony_sorts_tool_results_by_call_order(self):
+        request = MessagesRequest(
+            model="gpt-oss",
+            max_tokens=128,
+            messages=[
+                AnthropicMessage(role="user", content="Run both"),
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(
+                            type="tool_use", id="call_a", name="fn_a", input={"x": 1}
+                        ),
+                        ContentBlockToolUse(
+                            type="tool_use", id="call_b", name="fn_b", input={"y": 2}
+                        ),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(
+                            type="tool_result", tool_use_id="call_b", content="res_b"
+                        ),
+                        ContentBlockToolResult(
+                            type="tool_result", tool_use_id="call_a", content="res_a"
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        result = convert_anthropic_to_internal_harmony(request)
+        tool_msgs = [m for m in result if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["call_a", "call_b"]
+        assert [m["content"] for m in tool_msgs] == ["res_a", "res_b"]
+
+    def test_extract_harmony_messages_sorts_tools_and_preserves_metadata(self):
+        from types import SimpleNamespace
+
+        messages = [
+            Message(role="user", content="Check weather", name="alice"),
+            SimpleNamespace(
+                role="assistant",
+                content="Checking",
+                reasoning_content="Need both cities.",
+                name="helper",
+                partial=True,
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        function=FunctionCall(
+                            name="weather", arguments='{"city": "Tokyo"}'
+                        ),
+                    ),
+                    ToolCall(
+                        id="call_2",
+                        function=FunctionCall(
+                            name="weather", arguments='{"city": "Paris"}'
+                        ),
+                    ),
+                ],
+            ),
+            Message(role="tool", tool_call_id="call_2", content='{"temp": 18}'),
+            Message(role="tool", tool_call_id="call_1", content='{"temp": 24}'),
+            Message(role="user", content="Thanks"),
+        ]
+
+        result = extract_harmony_messages(messages)
+
+        assert result[0]["name"] == "alice"
+        assert "reasoning_content" not in result[0]
+        assert "partial" not in result[0]
+
+        assistant_msg = result[1]
+        assert "reasoning_content" not in assistant_msg
+        assert assistant_msg["name"] == "helper"
+        assert assistant_msg["partial"] is True
+
+        tool_msgs = [m for m in result if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_msgs] == ["call_1", "call_2"]
+        assert [m["content"] for m in tool_msgs] == [{"temp": 24}, {"temp": 18}]
+
+        # Ordinary trailing message should not gain empty metadata keys.
+        assert set(result[-1].keys()) == {"role", "content"}
+
+    def test_non_native_tool_calls_fallback_supports_pydantic_tool_call(self):
+        messages = [
+            Message.model_construct(
+                role="assistant",
+                content="Let me check.",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        function=FunctionCall(
+                            name="get_weather", arguments='{"city": "Tokyo"}'
+                        ),
+                    )
+                ],
+            )
+        ]
+
+        result = extract_text_content(messages, tokenizer=None)
+
+        assert len(result) == 1
+        assert result[0]["role"] == "assistant"
+        assert (
+            result[0]["content"]
+            == 'Let me check.\n[Calling tool: get_weather({"city": "Tokyo"})]'
+        )
+
+    def test_extract_multimodal_content_supports_anthropic_url_image_block(self):
+        content = [
+            {"type": "text", "text": "Describe this"},
+            {
+                "type": "image",
+                "source": {
+                    "type": "url",
+                    "url": "https://example.com/photo.png",
+                },
+            },
+        ]
+
+        assert _extract_multimodal_content_list(content) == [
+            {"type": "text", "text": "Describe this"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/photo.png"},
+            },
+        ]
+
+        result = extract_multimodal_content(
+            [Message.model_construct(role="user", content=content)]
+        )
+        assert result == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.com/photo.png"},
+                    },
+                ],
+            }
+        ]

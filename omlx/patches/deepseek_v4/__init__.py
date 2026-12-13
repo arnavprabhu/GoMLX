@@ -34,7 +34,6 @@ single delete (along with the conditional dispatch in
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 from .._shared_layers import register_vendored_module
@@ -77,11 +76,14 @@ def _inject_cache_extras() -> None:
     logger.info("PoolingCache / BatchPoolingCache injected into mlx_lm.models.cache")
 
 
-def _register_module(qualname: str, file_name: str) -> None:
+def _register_module(
+    qualname: str, file_name: str, *, aliases: tuple[str, ...] = ()
+) -> None:
     """Load a local file as if it were ``qualname`` (e.g. mlx_lm.models.deepseek_v4)."""
     register_vendored_module(
         qualname,
         Path(__file__).parent / file_name,
+        aliases=aliases,
         skip_if_present=True,
         rollback_on_error=False,
     )
@@ -108,10 +110,6 @@ def _register_model_type_aliases() -> None:
             remapping.setdefault("deepseek_v4_mtp", "deepseek_v4")
     except Exception as e:
         logger.debug("DeepSeek V4 model_type remapping skipped: %s", e)
-
-    base_module = sys.modules.get("mlx_lm.models.deepseek_v4")
-    if base_module is not None:
-        sys.modules.setdefault("mlx_lm.models.deepseek_v4_mtp", base_module)
 
 
 def _probe_native_indexer_kernels() -> None:
@@ -192,7 +190,11 @@ def apply_deepseek_v4_patch() -> bool:
     _register_module("mlx_lm.models.hyper_connection", "hyper_connection.py")
 
     # 3. Register deepseek_v4 itself and aliases for known variants.
-    _register_module("mlx_lm.models.deepseek_v4", "deepseek_v4_model.py")
+    _register_module(
+        "mlx_lm.models.deepseek_v4",
+        "deepseek_v4_model.py",
+        aliases=("mlx_lm.models.deepseek_v4_mtp",),
+    )
     _register_model_type_aliases()
 
     # 4. Patch utils.load_model (F8_E8M0 fallback + fp8 quant branch).
