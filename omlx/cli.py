@@ -1081,68 +1081,18 @@ def _print_startup_kernel_warning() -> None:
     print()
 
 
-def _probe_metal_toolchain() -> dict[str, object]:
-    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
-    import subprocess
-
-    try:
-        proc = subprocess.run(
-            ["xcrun", "-f", "metal"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except FileNotFoundError:
-        return {
-            "available": False,
-            "path": None,
-            "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "available": False,
-            "path": None,
-            "error": "xcrun -f metal timed out",
-        }
-    except OSError as exc:
-        return {
-            "available": False,
-            "path": None,
-            "error": str(exc),
-        }
-
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode == 0 and stdout:
-        return {
-            "available": True,
-            "path": stdout,
-            "error": None,
-        }
-    return {
-        "available": False,
-        "path": None,
-        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
-    }
-
-
 def diagnose_kernels(as_json: bool = False) -> int:
     """Check native Metal kernel availability, Metal toolchain presence, and print recovery steps."""
     import json
 
-    from .custom_kernels import NATIVE_KERNEL_PACKAGES, native_kernel_health
+    from .custom_kernels import NATIVE_KERNEL_PACKAGES
+    from .diagnostics import collect_kernel_diagnostics
 
-    health = native_kernel_health()
-    metal = _probe_metal_toolchain()
-
-    report = {
-        **health,
-        "metal_toolchain": metal,
-    }
+    health = collect_kernel_diagnostics()
+    metal = health["metal_toolchain"]
 
     if as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(health, indent=2))
         return 0 if health["all_available"] else 1
 
     print("oMLX native Metal kernel diagnostics")

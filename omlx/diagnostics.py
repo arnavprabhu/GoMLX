@@ -259,13 +259,13 @@ def redact_settings_dict(settings_dict: dict[str, Any]) -> dict[str, Any]:
     return _redact_mapping(copy.deepcopy(settings_dict))
 
 
-def _probe_metal_toolchain() -> dict[str, Any]:
+def probe_metal_toolchain() -> dict[str, Any]:
     try:
         proc = subprocess.run(
             ["xcrun", "-f", "metal"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=2,
             check=False,
         )
     except FileNotFoundError:
@@ -300,18 +300,9 @@ def _probe_metal_toolchain() -> dict[str, Any]:
 
 def _collect_memory_bytes() -> int | None:
     if sys.platform == "darwin":
-        try:
-            proc = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip().isdigit():
-                return int(proc.stdout.strip())
-        except OSError:
-            return None
+        from .utils.hardware import get_total_memory_bytes
+
+        return get_total_memory_bytes()
     meminfo = Path("/proc/meminfo")
     if meminfo.exists():
         try:
@@ -372,7 +363,7 @@ def collect_kernel_diagnostics() -> dict[str, Any]:
         }
     return {
         **health,
-        "metal_toolchain": _probe_metal_toolchain(),
+        "metal_toolchain": probe_metal_toolchain(),
     }
 
 

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6585,58 +6585,6 @@ async def test_web_search(
 # =============================================================================
 
 
-def _tail_file(file_path: Path, num_lines: int) -> tuple[str, int]:
-    """
-    Read the last N lines of a file efficiently.
-
-    Uses a deque to efficiently keep only the last N lines in memory.
-
-    Args:
-        file_path: Path to the log file.
-        num_lines: Number of lines to return.
-
-    Returns:
-        Tuple of (content_string, total_line_count)
-    """
-    if not file_path.exists():
-        return "", 0
-
-    # Use deque for efficient tail operation
-    lines = deque(maxlen=num_lines)
-    total_lines = 0
-
-    with open(file_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            lines.append(line)
-            total_lines += 1
-
-    return "".join(lines), total_lines
-
-
-def _get_available_log_files(log_dir: Path) -> list[str]:
-    """
-    Get list of available log files sorted by modification time.
-
-    Args:
-        log_dir: Directory containing log files.
-
-    Returns:
-        List of log file names, newest first.
-    """
-    if not log_dir.exists():
-        return []
-
-    files = []
-    for f in log_dir.iterdir():
-        # Match server.log and server.log.YYYY-MM-DD patterns
-        if f.name.startswith("server") and (f.suffix == ".log" or ".log." in f.name):
-            files.append(f.name)
-
-    # Sort by modification time (newest first)
-    files.sort(key=lambda x: (log_dir / x).stat().st_mtime, reverse=True)
-    return files
-
-
 @router.get("/api/logs")
 async def get_logs(
     lines: int = 100,
@@ -6666,7 +6614,12 @@ async def get_logs(
         HTTPException: 401 if not authenticated, 503 if server not initialized,
                       400 if invalid file name, 404 if log file not found.
     """
-    from ..diagnostics import filter_log_lines, validate_log_filename
+    from ..diagnostics import (
+        filter_log_lines,
+        list_log_files,
+        tail_log_file,
+        validate_log_filename,
+    )
 
     global_settings = _get_global_settings()
 
@@ -6679,7 +6632,7 @@ async def get_logs(
     log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
 
     # Get available log files
-    available_files = await asyncio.to_thread(_get_available_log_files, log_dir)
+    available_files = await asyncio.to_thread(list_log_files, log_dir)
 
     # Determine which file to read
     if file:
@@ -6696,7 +6649,7 @@ async def get_logs(
 
     # Read log content
     if log_file.exists():
-        content, total_lines = await asyncio.to_thread(_tail_file, log_file, lines)
+        content, total_lines = await asyncio.to_thread(tail_log_file, log_file, lines)
     else:
         content = ""
         total_lines = 0

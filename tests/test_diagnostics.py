@@ -157,6 +157,8 @@ class TestDiagnosticBundle:
     ):
         monkeypatch.setenv("OMLX_API_KEY", "env-secret-omlx-key-555")
         settings = _make_settings(tmp_path)
+        settings.network.proxy = f"mirror-{settings.auth.api_key}-suffix"
+        home = Path.home()
         log_dir = settings.logging.get_log_dir(settings.base_path)
         log_dir.mkdir(parents=True, exist_ok=True)
         (log_dir / "server.log").write_text(
@@ -165,6 +167,7 @@ class TestDiagnosticBundle:
                     "2026-12-10 10:00:00,000 - omlx.server - INFO - [-] - Started server",
                     "2026-12-10 10:00:01,000 - omlx.auth - WARNING - [-] - Rejected Authorization: Bearer bearer-secret-xyz999",
                     f"2026-12-10 10:00:02,000 - omlx.server - ERROR - [-] - Leaked {settings.auth.api_key} and OMLX_API_KEY=env-secret-omlx-key-555",
+                    f"2026-12-10 10:00:03,000 - omlx.models - INFO - [-] - Loaded {home}/models/qwen",
                 ]
             )
             + "\n",
@@ -197,6 +200,7 @@ class TestDiagnosticBundle:
                 "BSAsupersecretbravekey123456",
                 "env-secret-omlx-key-555",
                 "bearer-secret-xyz999",
+                str(home),
             ):
                 assert secret not in all_text
 
