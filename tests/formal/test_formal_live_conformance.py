@@ -1070,9 +1070,9 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
         # accounting charged 0 for both 22->25 and 25->23 and planned 23;
         # exact half bits charge elems per step against int(0.7 * elems * 2),
         # so the chain stops at 25 instead of overrunning the budget.
-        assert _solve_bit_knapsack(
-            sens_step, target_bpw=2.825, tiers=(22, 25, 23)
-        ) == {"l0": 25}
+        assert _solve_bit_knapsack(sens_step, target_bpw=2.825, tiers=(22, 25, 23)) == {
+            "l0": 25
+        }
 
     # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
     wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
