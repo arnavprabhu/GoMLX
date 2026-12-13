@@ -22,36 +22,39 @@ METHODS = [
     "saveChatHistory",
     "sortChatHistory",
     "cloneData",
+    "downloadBlob",
     "downloadChats",
     "loadChatHistory",
 ]
 
 
-def _sources():
+def _sources(methods):
     source = CHAT_TEMPLATE.read_text()
     consts = [
         re.search(r"^ *const " + name + r" = [^\n]*;$", source, re.M).group()
         for name in ("MAX_CHAT_HISTORY_SIZE", "CHAT_HISTORY_STORAGE_KEY")
     ]
-    methods = [
-        re.search(
+    method_sources = []
+    for name in methods:
+        match = re.search(
             r"^( +)(?:async )?" + name + r"\(.*?\) \{.*?^\1\},",
             source,
             re.M | re.S,
-        ).group()
-        for name in METHODS
-    ]
-    return "\n".join(consts), "\n".join(methods)
+        )
+        assert match is not None, f"Could not find method {name} in chat.html"
+        method_sources.append(match.group())
+    return "\n".join(consts), "\n".join(method_sources)
 
 
-def _run(body: str):
+def _run(body: str, methods=METHODS):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required to exercise Chat JavaScript")
-    consts, methods = _sources()
+    consts, method_sources = _sources(methods)
     script = (
         consts
         + """
+const resolveChatUntitledLabel = () => 'Untitled Chat';
 const store = new Map();
 const localStorage = {
     quota: Infinity,
@@ -65,18 +68,37 @@ const localStorage = {
         store.set(key, String(value));
     },
 };
+const toasts = [];
+const downloads = [];
+const window = {
+    t: key => ({
+        'chat.new_chat_title': 'New Chat',
+        'chat.no_messages_to_export': 'No messages to export.',
+        'chat.error.export_failed': 'Failed to export chat history.',
+    }[key] || key),
+    omlxToast: (level, message) => toasts.push({level, message}),
+};
 let exported = null;
-const URL = {createObjectURL: blob => { exported = blob; return 'blob:chats'; },
-             revokeObjectURL() {}};
+const URL = {
+    createObjectURL: blob => { exported = blob; return 'blob:download'; },
+    revokeObjectURL() {},
+};
 const document = {
-    createElement: () => ({click() {}}),
+    createElement: () => {
+        const el = {
+            href: '',
+            download: '',
+            click() { downloads.push({href: el.href, download: el.download, blob: exported}); },
+        };
+        return el;
+    },
     body: {appendChild() {}, removeChild() {}},
 };
 console.error = () => {};
 console.warn = () => {};
 """
         + "const app = {"
-        + methods
+        + method_sources
         + "};\n"
         + """
 app.chatHistory = [];
@@ -94,6 +116,26 @@ app.syncSessionModelSettingsFromUi = () => {};
 app.captureSessionModelSettings = () => ({});
 app.saveModelSettingsForModel = () => {};
 app.resolveGatewayModelId = model => model;
+app.messages = [];
+app.sidebarOpen = true;
+app.rightSidebarOpen = false;
+app.drawerOverlay = false;
+app.showShortcutsHelp = false;
+app.newChatCalls = 0;
+app.stopStreamingCalls = 0;
+app.streaming = false;
+app.searchFocused = 0;
+app.searchSelected = 0;
+app.$refs = {
+    chatSearchInput: {
+        focus() { app.searchFocused += 1; },
+        select() { app.searchSelected += 1; },
+    },
+};
+app.$nextTick = fn => fn();
+app.startNewChat = () => { app.newChatCalls += 1; };
+app.isCurrentChatStreaming = () => app.streaming;
+app.stopStreaming = () => { app.stopStreamingCalls += 1; };
 const exportedChats = async () => {
     exported = null;
     await app.downloadChats();
@@ -235,95 +277,15 @@ MARKDOWN_AND_SHORTCUT_METHODS = [
     "extractThinking",
     "sanitizeMarkdownFilename",
     "formatChatAsMarkdown",
+    "downloadBlob",
     "exportChatAsMarkdown",
     "_isTypingTarget",
     "handleGlobalKeydown",
 ]
 
 
-def _run_markdown_and_shortcuts(body: str):
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required to exercise Chat JavaScript")
-    assert node is not None
-    source = CHAT_TEMPLATE.read_text()
-    methods: list[str] = []
-    for name in MARKDOWN_AND_SHORTCUT_METHODS:
-        match = re.search(
-            r"^( +)(?:async )?" + name + r"\(.*?\) \{.*?^\1\},",
-            source,
-            re.M | re.S,
-        )
-        assert match is not None, f"Could not find method {name} in chat.html"
-        methods.append(match.group())
-    script = (
-        """
-const resolveChatUntitledLabel = () => 'Untitled Chat';
-const toasts = [];
-const downloads = [];
-const window = {
-    t: key => ({
-        'chat.new_chat_title': 'New Chat',
-        'chat.no_messages_to_export': 'No messages to export.',
-        'chat.error.export_failed': 'Failed to export chat history.',
-    }[key] || key),
-    omlxToast: (level, message) => toasts.push({level, message}),
-};
-let lastBlob = null;
-const URL = {
-    createObjectURL: blob => { lastBlob = blob; return 'blob:md'; },
-    revokeObjectURL() {},
-};
-const document = {
-    createElement: () => {
-        const el = {
-            href: '',
-            download: '',
-            click() { downloads.push({href: el.href, download: el.download, blob: lastBlob}); },
-        };
-        return el;
-    },
-    body: {appendChild() {}, removeChild() {}},
-};
-console.error = () => {};
-console.warn = () => {};
-const app = {
-"""
-        + "\n".join(methods)
-        + """
-};
-app.chatHistory = [];
-app.messages = [];
-app.currentChatId = null;
-app.sidebarOpen = true;
-app.rightSidebarOpen = false;
-app.drawerOverlay = false;
-app.showShortcutsHelp = false;
-app.newChatCalls = 0;
-app.stopStreamingCalls = 0;
-app.streaming = false;
-app.searchFocused = 0;
-app.searchSelected = 0;
-app.$refs = {
-    chatSearchInput: {
-        focus() { app.searchFocused += 1; },
-        select() { app.searchSelected += 1; },
-    },
-};
-app.$nextTick = fn => fn();
-app.startNewChat = () => { app.newChatCalls += 1; };
-app.isCurrentChatStreaming = () => app.streaming;
-app.stopStreaming = () => { app.stopStreamingCalls += 1; };
-(async () => {
-"""
-        + body
-        + "\n})();\n"
-    )
-    return json.loads(subprocess.check_output([node, "-e", script], text=True))
-
-
 def test_format_chat_as_markdown_strips_thinking_and_formats_roles():
-    result = _run_markdown_and_shortcuts("""
+    result = _run("""
 const chat = {
     id: 'chat_1',
     title: 'MLX Quantization Notes',
@@ -342,7 +304,7 @@ console.log(JSON.stringify({
     formatted: app.formatChatAsMarkdown(chat),
     untitled: app.formatChatAsMarkdown(untitled),
 }));
-""")
+""", MARKDOWN_AND_SHORTCUT_METHODS)
     assert result["formatted"] == (
         "# MLX Quantization Notes\n\n"
         "## User\n\n"
@@ -354,14 +316,14 @@ console.log(JSON.stringify({
 
 
 def test_sanitize_markdown_filename_strips_unsafe_characters():
-    result = _run_markdown_and_shortcuts("""
+    result = _run("""
 console.log(JSON.stringify({
     normal: app.sanitizeMarkdownFilename('MLX Quantization Notes'),
     unsafe: app.sanitizeMarkdownFilename('../Fix: foo/bar? *baz* <script>|"test"'),
     empty: app.sanitizeMarkdownFilename('??? / :::'),
     unicode: app.sanitizeMarkdownFilename('量化 笔记: v2'),
 }));
-""")
+""", MARKDOWN_AND_SHORTCUT_METHODS)
     assert result == {
         "normal": "mlx-quantization-notes.md",
         "unsafe": "fix-foobar-baz-scripttest.md",
@@ -371,7 +333,7 @@ console.log(JSON.stringify({
 
 
 def test_export_chat_as_markdown_downloads_file_and_handles_empty_chat():
-    result = _run_markdown_and_shortcuts("""
+    result = _run("""
 app.exportChatAsMarkdown({id: 'empty', title: 'Empty', messages: []});
 app.exportChatAsMarkdown(null);
 app.exportChatAsMarkdown({
@@ -391,7 +353,7 @@ console.log(JSON.stringify({
     mimeType: downloadedType,
     text: downloadedText,
 }));
-""")
+""", MARKDOWN_AND_SHORTCUT_METHODS)
     assert result["toasts"] == [
         {"level": "info", "message": "No messages to export."},
         {"level": "info", "message": "No messages to export."},
@@ -405,7 +367,7 @@ console.log(JSON.stringify({
 
 
 def test_handle_global_keydown_dispatches_modifier_shortcuts_and_guards_ime():
-    result = _run_markdown_and_shortcuts("""
+    result = _run("""
 const makeEvent = (overrides) => {
     const ev = {
         key: '',
@@ -477,7 +439,7 @@ console.log(JSON.stringify({
     helpOpened,
     helpClosed,
 }));
-""")
+""", MARKDOWN_AND_SHORTCUT_METHODS)
     assert result == {
         "composingPrevented": False,
         "afterCmdK": {
