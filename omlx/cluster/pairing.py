@@ -194,7 +194,10 @@ def unwrap_cluster_key(package: dict[str, Any], code: str) -> bytes:
         tag = base64.b64decode(package["tag"], validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise PairingRequestError("malformed wrapped cluster key") from exc
-    if package.get("kdf") != WRAP_KDF or not 1 <= iterations <= 10_000_000:
+    if (
+        package.get("kdf") != WRAP_KDF
+        or not PBKDF2_ITERATIONS <= iterations <= 10_000_000
+    ):
         raise PairingRequestError("unsupported cluster-key wrap parameters")
     wrap_key = _derive_wrap_key(code, salt, iterations)
     expected = hmac.new(
@@ -675,7 +678,8 @@ def default_revocation_driver(revocation: dict[str, Any]) -> dict[str, Any]:
 
 class _NoPairingRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # A redirected connection failure cannot prove the POST was undelivered.
+        # Keep pairing HTTP requests pinned to the target coordinator address;
+        # a redirected failure also cannot prove a POST was undelivered.
         return None
 
 
@@ -692,7 +696,9 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 
 
 def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    request = urllib.request.Request(url, method="GET")
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
