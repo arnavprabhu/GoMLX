@@ -140,6 +140,34 @@ def test_rel_l2_error_handles_zero_norm_reference() -> None:
     assert diff_err > 1e20
 
 
+def test_cached_kernel_recompiles_when_source_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mlx.core")
+    from omlx_cuda_helper.families import _kernel_base
+
+    compiled: list[str] = []
+
+    def fake_cuda_kernel(*, source: str, **kwargs: object) -> SimpleNamespace:
+        compiled.append(source)
+        return SimpleNamespace(source=source)
+
+    monkeypatch.setattr(
+        _kernel_base,
+        "mx",
+        SimpleNamespace(fast=SimpleNamespace(cuda_kernel=fake_cuda_kernel)),
+    )
+    cache: dict = {}
+    kwargs = {"name": "k", "input_names": ["x"], "output_names": ["y"]}
+    first = _kernel_base.cached_kernel(cache, "key", source="source-a", **kwargs)
+    again = _kernel_base.cached_kernel(cache, "key", source="source-a", **kwargs)
+    changed = _kernel_base.cached_kernel(cache, "key", source="source-b", **kwargs)
+
+    assert first is again
+    assert changed is not first
+    assert compiled == ["source-a", "source-b"]
+
+
 def test_minimax_and_qwen4_verify_handle_zero_norm_reference() -> None:
     mx = pytest.importorskip("mlx.core")
     from omlx_cuda_helper.families.minimax_m3_vl import stage as minimax_stage

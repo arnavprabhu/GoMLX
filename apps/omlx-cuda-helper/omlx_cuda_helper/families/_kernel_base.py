@@ -72,9 +72,10 @@ def cached_kernel(
     **kwargs,
 ):
     """Compile and cache one ``mx.fast.cuda_kernel`` instance."""
-    kernel = cache.get(key)
+    cache_key = (key, source)
+    kernel = cache.get(cache_key)
     if kernel is None:
-        kernel = cache[key] = mx.fast.cuda_kernel(
+        kernel = cache[cache_key] = mx.fast.cuda_kernel(
             name=name,
             input_names=input_names,
             output_names=output_names,
