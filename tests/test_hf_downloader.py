@@ -2076,6 +2076,202 @@ class TestHFDownloaderRoutes:
         assert exc_info.value.status_code == 400
         assert (target / "snapshots" / "abc123" / "model.safetensors").exists()
 
+    @pytest.mark.asyncio
+    async def test_list_hf_models_runs_fs_scan_off_event_loop_thread(self, tmp_path):
+        """list_hf_models offloads filesystem traversal to a worker thread."""
+        models_dir = tmp_path / "models"
+        model_a = models_dir / "model-a"
+        model_a.mkdir(parents=True)
+        (model_a / "config.json").write_text('{"model_type": "llama"}')
+        (model_a / "model.safetensors").write_bytes(b"a" * 256)
+
+        loop_thread = threading.get_ident()
+        scan_threads: list[int] = []
+        real_scandir = os.scandir
+
+        def tracked_scandir(*args, **kwargs):
+            scan_threads.append(threading.get_ident())
+            return real_scandir(*args, **kwargs)
+
+        patcher, _ = self._patch_route_state([models_dir])
+        with (
+            patcher,
+            patch("omlx.admin.routes.os.scandir", side_effect=tracked_scandir),
+        ):
+            result = await admin_routes.list_hf_models(is_admin=True)
+
+        assert [m["name"] for m in result["models"]] == ["model-a"]
+        assert result["models"][0]["size"] == 256 + len('{"model_type": "llama"}')
+        assert scan_threads
+        assert loop_thread not in scan_threads
+
+    @pytest.mark.asyncio
+    async def test_list_hf_models_ignores_vanished_file_during_size_scan(
+        self, tmp_path
+    ):
+        """A file disappearing mid-scan does not fail list_hf_models."""
+        models_dir = tmp_path / "models"
+        model_a = models_dir / "model-a"
+        model_a.mkdir(parents=True)
+        config_text = '{"model_type": "llama"}'
+        (model_a / "config.json").write_text(config_text)
+        (model_a / "vanishing.bin").write_bytes(b"x" * 128)
+
+        real_scandir = os.scandir
+
+        class _VanishingEntry:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.path = wrapped.path
+                self.name = wrapped.name
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return bool(self._wrapped.is_dir(follow_symlinks=follow_symlinks))
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                return bool(self._wrapped.is_file(follow_symlinks=follow_symlinks))
+
+            def stat(self, *, follow_symlinks: bool = True):
+                if self.name == "vanishing.bin":
+                    raise FileNotFoundError(self.path)
+                return self._wrapped.stat(follow_symlinks=follow_symlinks)
+
+        class _ScandirWrapper:
+            def __init__(self, ctx):
+                self._ctx = ctx
+
+            def __enter__(self):
+                return (_VanishingEntry(e) for e in self._ctx.__enter__())
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        patcher, _ = self._patch_route_state([models_dir])
+        with (
+            patcher,
+            patch(
+                "omlx.admin.routes.os.scandir",
+                side_effect=lambda *a, **kw: _ScandirWrapper(real_scandir(*a, **kw)),
+            ),
+        ):
+            result = await admin_routes.list_hf_models(is_admin=True)
+
+        assert [m["name"] for m in result["models"]] == ["model-a"]
+        assert result["models"][0]["size"] == len(config_text)
+
+    @pytest.mark.asyncio
+    async def test_delete_hf_model_runs_fs_io_off_event_loop_thread(self, tmp_path):
+        """delete_hf_model offloads lookup and rmtree while awaiting async steps on loop."""
+        models_dir = tmp_path / "models"
+        target = models_dir / "acme" / "model-a"
+        target.mkdir(parents=True)
+        (target / "config.json").write_text('{"model_type": "llama"}')
+
+        loop_thread = threading.get_ident()
+        lookup_threads: list[int] = []
+        rmtree_threads: list[int] = []
+        async_threads: list[int] = []
+
+        real_is_listed = admin_routes._is_listed_model_folder
+        real_rmtree = admin_routes._rmtree_ignore_apple_double
+
+        def tracked_is_listed(path: Path) -> bool:
+            lookup_threads.append(threading.get_ident())
+            return bool(real_is_listed(path))
+
+        def tracked_rmtree(path: Path) -> None:
+            rmtree_threads.append(threading.get_ident())
+            real_rmtree(path)
+
+        async def tracked_cancel(path: Path) -> None:
+            async_threads.append(threading.get_ident())
+
+        async def tracked_unload(model_id: str) -> None:
+            async_threads.append(threading.get_ident())
+
+        settings = MagicMock()
+        settings.get_effective_model_dirs.return_value = [models_dir]
+        pool = MagicMock()
+        pool.get_entry.return_value = None
+        pool.get_loaded_model_ids.return_value = ["model-a"]
+        pool._unload_engine = AsyncMock(side_effect=tracked_unload)
+        pool._entries = {}
+        downloader = MagicMock()
+        downloader.cancel_download_for_dir = AsyncMock(side_effect=tracked_cancel)
+
+        with patch.multiple(
+            admin_routes,
+            _get_global_settings=lambda: settings,
+            _get_engine_pool=lambda: pool,
+            _get_settings_manager=lambda: None,
+            _hf_downloader=downloader,
+            _is_listed_model_folder=tracked_is_listed,
+            _rmtree_ignore_apple_double=tracked_rmtree,
+        ):
+            result = await admin_routes.delete_hf_model(
+                model_name="model-a", is_admin=True
+            )
+
+        assert result == {"success": True, "message": "Model 'model-a' deleted"}
+        assert not (models_dir / "acme").exists()
+        assert lookup_threads and loop_thread not in lookup_threads
+        assert rmtree_threads and loop_thread not in rmtree_threads
+        assert async_threads == [loop_thread, loop_thread]
+
+    @pytest.mark.asyncio
+    async def test_delete_gguf_model_runs_fs_io_off_event_loop_thread(
+        self, tmp_path, write_gguf
+    ):
+        """_delete_gguf_model offloads GGUF discovery and removal to worker threads."""
+        models_dir = tmp_path / "models"
+        repo = models_dir / "unsloth" / "Q-GGUF"
+        write_gguf(repo / "Q-Q4_K_M.gguf", {"general.architecture": "qwen35"}, size=100)
+
+        pool = EnginePool()
+        settings = MagicMock()
+        settings.get_effective_model_dirs.return_value = [models_dir]
+
+        loop_thread = threading.get_ident()
+        find_threads: list[int] = []
+        rmtree_threads: list[int] = []
+        real_find_models = admin_routes.gguf.find_models
+        real_rmtree = admin_routes.shutil.rmtree
+
+        def tracked_find_models(*args, **kwargs):
+            find_threads.append(threading.get_ident())
+            return real_find_models(*args, **kwargs)
+
+        def tracked_rmtree(*args, **kwargs):
+            rmtree_threads.append(threading.get_ident())
+            return real_rmtree(*args, **kwargs)
+
+        with (
+            patch(
+                "omlx.engine_pool.get_global_settings",
+                return_value=SimpleNamespace(base_path=tmp_path / "base"),
+            ),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+                _hf_downloader=None,
+            ),
+        ):
+            pool.discover_models([str(models_dir)])
+            with (
+                patch.object(
+                    admin_routes.gguf, "find_models", side_effect=tracked_find_models
+                ),
+                patch.object(admin_routes.shutil, "rmtree", side_effect=tracked_rmtree),
+            ):
+                result = await admin_routes.delete_hf_model("Q-Q4_K_M", is_admin=True)
+
+        assert result == {"success": True, "message": "Model 'Q-Q4_K_M' deleted"}
+        assert not (models_dir / "unsloth").exists()
+        assert find_threads and loop_thread not in find_threads
+        assert rmtree_threads and loop_thread not in rmtree_threads
+
 
 # =============================================================================
 # Recommended Models Tests
@@ -2524,7 +2720,6 @@ class TestGetRecommendedModels:
             assert "mlx-community/Llama-3.2-3B-4bit" in repo_ids
             assert "arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4" not in repo_ids
             assert "mlx-community/low-downloads" not in repo_ids
-
 
 
 # =============================================================================
@@ -5668,3 +5863,249 @@ class TestHFModelInfoRoute:
             token="hf_secret_token",
         )
 
+
+class TestHFDownloaderThreadOffloading:
+    """Verify blocking filesystem scans and cleanup run off the event loop."""
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_offloads_scans_and_stale_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        payload = model_dir / "model.safetensors"
+        payload.write_bytes(b"x" * 100)
+        stat = payload.stat()
+        stale = {str(payload): (stat.st_ino, stat.st_size)}
+
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-offload", total_size=200
+        )
+        loop_thread = threading.get_ident()
+        scan_threads: list[int] = []
+        stale_threads: list[int] = []
+
+        real_scan = HFDownloader._get_download_activity
+        real_stale = hf_downloader_mod._stale_bytes
+
+        def tracked_scan(path, only=None):
+            scan_threads.append(threading.get_ident())
+            return real_scan(path, only)
+
+        def tracked_stale(stale_map, files):
+            stale_threads.append(threading.get_ident())
+            return real_stale(stale_map, files)
+
+        monkeypatch.setattr(hf_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        monkeypatch.setattr(hf_downloader_mod, "_stale_bytes", tracked_stale)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=tracked_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir, None, stale)
+            )
+            try:
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while len(scan_threads) < 2:
+                    assert asyncio.get_running_loop().time() < deadline
+                    await asyncio.sleep(0.01)
+            finally:
+                task.status = DownloadStatus.COMPLETED
+                await poll
+
+        assert len(scan_threads) >= 2
+        assert all(tid != loop_thread for tid in scan_threads)
+        assert len(stale_threads) >= 2
+        assert all(tid != loop_thread for tid in stale_threads)
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_cancels_cleanly_during_inflight_scan(self, tmp_path):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-cancel-scan", total_size=100
+        )
+        task.speed_bps = 42.0
+        task.eta_speed_bps = 21.0
+
+        scan_entered = threading.Event()
+        release_scan = threading.Event()
+
+        def blocking_scan(_path, _only=None):
+            scan_entered.set()
+            release_scan.wait(timeout=5.0)
+            return _DownloadActivity()
+
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=blocking_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir)
+            )
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not scan_entered.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            poll.cancel()
+            release_scan.set()
+            await poll
+
+        assert task.speed_bps == 0.0
+        assert task.eta_speed_bps == 0.0
+
+    @pytest.mark.asyncio
+    async def test_poll_progress_skips_update_when_completed_during_scan(
+        self, tmp_path, monkeypatch
+    ):
+        model_dir = tmp_path / "owner" / "model"
+        model_dir.mkdir(parents=True)
+        downloader, task = _downloading_task(
+            tmp_path, task_id="t-race", total_size=1000
+        )
+        scan_count = 0
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def racing_scan(_path, _only=None):
+            nonlocal scan_count
+            scan_count += 1
+            if scan_count == 2:
+                second_entered.set()
+                release_second.wait(timeout=5.0)
+                return _DownloadActivity(
+                    file_count=1,
+                    logical_size=500,
+                    allocated_size=500,
+                    latest_mtime_ns=1,
+                    files={"a": 500},
+                )
+            return _DownloadActivity()
+
+        monkeypatch.setattr(hf_downloader_mod, "_PROGRESS_POLL_INTERVAL", 0.01)
+        with patch.object(
+            downloader, "_get_download_activity", side_effect=racing_scan
+        ):
+            poll = asyncio.create_task(
+                downloader._poll_progress(task.task_id, model_dir)
+            )
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not second_entered.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            task.status = DownloadStatus.COMPLETED
+            task.downloaded_size = 1000
+            task.progress = 100.0
+            release_second.set()
+            await poll
+
+        assert task.downloaded_size == 1000
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_run_download_offloads_dir_size_and_cleanup(self, tmp_path):
+        loop_thread = threading.get_ident()
+
+        # 1. Completion _get_dir_size runs off the event loop thread.
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        size_threads: list[int] = []
+        mock_api = MagicMock()
+        mock_api.model_info.return_value = MagicMock(siblings=[])
+
+        def tracked_dir_size(path, only=None):
+            size_threads.append(threading.get_ident())
+            return 256
+
+        def fake_snapshot_download(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            target = Path(kwargs["local_dir"])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "config.json").write_text("{}")
+            return str(target)
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot_download,
+            ),
+            patch.object(downloader, "_get_dir_size", side_effect=tracked_dir_size),
+        ):
+            task = await downloader.start_download("owner/complete-model")
+            await _wait_for_downloads(downloader)
+
+        assert task.status == DownloadStatus.COMPLETED
+        assert task.downloaded_size == 256
+        assert size_threads
+        assert all(tid != loop_thread for tid in size_threads)
+
+        # 2. Cancelled _cleanup_partial runs off the event loop thread.
+        cancel_cleanup_threads: list[int] = []
+
+        def tracked_cancel_cleanup(t, *, orphans_only=False):
+            if not orphans_only:
+                cancel_cleanup_threads.append(threading.get_ident())
+
+        def cancelling_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            raise _DownloadCancelled()
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=cancelling_snapshot,
+            ),
+            patch.object(
+                downloader, "_cleanup_partial", side_effect=tracked_cancel_cleanup
+            ),
+        ):
+            cancelled_task = await downloader.start_download("owner/cancel-model")
+            await _wait_for_downloads(downloader)
+
+        assert cancelled_task.status == DownloadStatus.CANCELLED
+        assert cancel_cleanup_threads
+        assert all(tid != loop_thread for tid in cancel_cleanup_threads)
+
+        # 3. Failed _cleanup_partial(orphans_only=True) runs off the event loop thread.
+        fail_cleanup_threads: list[int] = []
+        fail_calls = 0
+
+        def tracked_fail_cleanup(t, *, orphans_only=False):
+            nonlocal fail_calls
+            fail_calls += 1
+            # First call is startup cleanup; second call is failure-path cleanup.
+            if fail_calls >= 2:
+                fail_cleanup_threads.append(threading.get_ident())
+
+        def failing_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            raise RuntimeError("network failure")
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api",
+                return_value=(mock_api, None),
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=failing_snapshot,
+            ),
+            patch.object(
+                downloader, "_cleanup_partial", side_effect=tracked_fail_cleanup
+            ),
+        ):
+            failed_task = await downloader.start_download("owner/fail-model")
+            await _wait_for_downloads(downloader)
+
+        assert failed_task.status == DownloadStatus.FAILED
+        assert fail_cleanup_threads
+        assert all(tid != loop_thread for tid in fail_cleanup_threads)
