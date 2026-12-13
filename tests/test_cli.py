@@ -2316,6 +2316,7 @@ class TestCLIModelCommands:
     )
     def test_run_thinking_argument_parsing(self, extra_argv, expected_thinking):
         from omlx import cli
+
         captured = {}
 
         def _capture(args):
@@ -3167,9 +3168,7 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "user", "content": "turn two"},
         ]
 
-    def test_run_forwards_sampling_and_verbose_usage_stats(
-        self, mock_server, capsys
-    ):
+    def test_run_forwards_sampling_and_verbose_usage_stats(self, mock_server, capsys):
         from omlx.cli_models import run_command
 
         port, state = mock_server
