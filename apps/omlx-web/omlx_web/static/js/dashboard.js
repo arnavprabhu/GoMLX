@@ -1099,26 +1099,41 @@
                 const mainTab = params.get('tab');
                 const settingsTab = params.get('settingsTab');
                 const section = window.location.hash.slice(1);
+                if (settingsTab === 'models' && (!mainTab || mainTab === 'settings')) {
+                    return {
+                        mainTab: 'models',
+                        activeTab: 'global',
+                        section: '',
+                        legacySettingsModels: true,
+                    };
+                }
                 // A section anchor opens global settings unless the URL names another tab.
                 if (SETTINGS_SECTION_ID.test(section) && (!mainTab || mainTab === 'settings')) {
-                    return { mainTab: 'settings', activeTab: 'global', section };
+                    return {
+                        mainTab: 'settings',
+                        activeTab: 'global',
+                        section,
+                        legacySettingsModels: false,
+                    };
                 }
                 return {
                     mainTab: DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status',
                     activeTab: DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global',
                     section: '',
+                    legacySettingsModels: false,
                 };
             },
 
             applyTabStateFromUrl() {
                 const params = new URLSearchParams(window.location.search);
+                const target = this.tabTargetFromUrl(params);
                 const modelsTab = params.get('modelsTab');
                 const benchTab = params.get('benchTab');
 
-                if (params.get('settingsTab') === 'models'
-                    && (!params.get('tab') || params.get('tab') === 'settings')) {
-                    this.mainTab = 'models';
-                    this.activeTab = 'global';
+                this.mainTab = target.mainTab;
+                this.activeTab = target.activeTab;
+                if (target.section) this.settingsActiveSection = target.section;
+                if (target.legacySettingsModels) {
                     this.modelsTab = 'manager';
                     this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
                     const source = params.get('source');
@@ -1126,11 +1141,6 @@
                     this.syncTabStateToUrl();
                     return;
                 }
-
-                const target = this.tabTargetFromUrl(params);
-                this.mainTab = target.mainTab;
-                this.activeTab = target.activeTab;
-                if (target.section) this.settingsActiveSection = target.section;
                 if (this.activeTab === 'theme') this.initCustomThemeEditor();
                 this.modelsTab = DASHBOARD_MODELS_TABS.has(modelsTab) ? modelsTab : 'manager';
                 this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
@@ -1180,7 +1190,9 @@
                 if (!DASHBOARD_MAIN_TABS.has(tab)) return;
                 if (tab === 'cluster' && !this.globalSettings.server.distributed_inference_active) return;
                 if (tab === this.mainTab) return;
-                if (!(await this.confirmLeaveGlobalSettings())) return;
+                if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                    if (!(await this.confirmLeaveGlobalSettings())) return;
+                }
                 this.mainTab = tab;
                 this.syncTabStateToUrl();
             },
@@ -1340,12 +1352,17 @@
 
             async setSettingsTab(tab) {
                 if (tab === 'models') {
+                    if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                        if (!(await this.confirmLeaveGlobalSettings())) return;
+                    }
                     this.setModelsTab('manager');
                     return;
                 }
                 if (!DASHBOARD_SETTINGS_TABS.has(tab)) return;
                 if (this.mainTab === 'settings' && this.activeTab === tab) return;
-                if (tab !== 'global' && !(await this.confirmLeaveGlobalSettings())) return;
+                if (tab !== 'global' && this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                    if (!(await this.confirmLeaveGlobalSettings())) return;
+                }
                 this.activeTab = tab;
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
