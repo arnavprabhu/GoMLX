@@ -9,6 +9,7 @@ text processing, content extraction, and format conversion.
 import base64
 import json
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -2817,6 +2818,60 @@ class TestExtractHarmonyMessages:
         assert len(result) == 2
         assert result[0]["role"] == "system"
         assert result[1]["role"] == "user"
+
+    def test_tool_none_content_maps_to_empty_string(self):
+        """None tool content maps to empty string."""
+        messages = [{"role": "tool", "tool_call_id": "call_none", "content": None}]
+
+        result = extract_harmony_messages(messages)
+
+        assert result[0]["content"] == ""
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            [],
+            [1, 2, 3],
+            ["alpha", "beta"],
+            [{"id": 1, "name": "item"}],
+            [{"type": "dog", "name": "Rex"}],
+            [{"type": "text", "id": 1}],
+        ],
+    )
+    def test_tool_parsed_json_arrays_preserved(self, payload):
+        """Parsed JSON arrays are not mistaken for OpenAI ContentPart lists."""
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text: list(range(len(text.split())))
+        tokenizer.decode.side_effect = lambda ids: " ".join(str(i) for i in ids)
+
+        messages = [{"role": "tool", "tool_call_id": "call_arr", "content": payload}]
+
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            result = extract_harmony_messages(
+                messages, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            assert result[0]["content"] == payload
+            assert isinstance(result[0]["content"], list)
+
+    @pytest.mark.parametrize(
+        "scalar",
+        [0, False, 0.0, {}, 42, True, 3.14],
+    )
+    def test_tool_falsy_and_truthy_json_scalars_preserved(self, scalar):
+        """Falsy and truthy JSON scalars stay intact with and without truncation."""
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text: list(range(len(text.split())))
+        tokenizer.decode.side_effect = lambda ids: " ".join(str(i) for i in ids)
+
+        messages = [{"role": "tool", "tool_call_id": "call_val", "content": scalar}]
+
+        for max_tokens, tok in [(None, None), (100, tokenizer)]:
+            result = extract_harmony_messages(
+                messages, max_tool_result_tokens=max_tokens, tokenizer=tok
+            )
+            actual = result[0]["content"]
+            assert actual == scalar
+            assert type(actual) is type(scalar)
 
 
 class TestConsolidateSystemMessages:

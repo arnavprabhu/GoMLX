@@ -1396,5 +1396,16 @@
   "status.scope_label": "Portée des statistiques de service",
   "modal.model_settings.profiles.scope_label": "Portée du profil",
   "chat.response_variants_label": "Variantes de réponse",
-  "chat.settings_tabs_label": "Onglets du panneau de paramètres"
+  "chat.settings_tabs_label": "Onglets du panneau de paramètres",
+  "navbar.update_badge": "Mise à jour",
+  "navbar.theme.custom_active": "Actif",
+  "modal.model_settings.profiles.drift_badge": "Modifié",
+  "status.active_models.state_active": "Actif",
+  "status.active_models.state_slow": "Lent",
+  "status.active_models.state_stalled": "Bloqué",
+  "models.recommend.smarts_meter_value": "{value} sur {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} sur {max}",
+  "chat.image_preview_named": "Image jointe : {name}",
+  "chat.image_preview_numbered": "Image jointe {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} jetons"
 }

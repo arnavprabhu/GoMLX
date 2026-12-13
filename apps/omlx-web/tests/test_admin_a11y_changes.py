@@ -390,6 +390,34 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     drawer_toggle.click()
     drawer = model.locator("#ms-presets-drawer")
     expect(drawer).to_be_visible()
+    drawer_close = drawer.locator('button[\\@click="closePresetsDrawer()"]')
+    expect(drawer_close).to_be_focused()
+    body = model.locator('[x-ref="modelSettingsBody"]')
+    if viewport[0] <= 900:
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer).to_have_attribute("role", "dialog")
+        expect(drawer).to_have_attribute("aria-modal", "true")
+        expect(drawer).to_have_attribute("tabindex", "-1")
+        drawer_controls = drawer.locator("button:visible:enabled")
+        drawer_first = drawer_controls.first
+        drawer_last = drawer_controls.last
+        drawer_last.focus()
+        page.keyboard.press("Tab")
+        expect(drawer_first).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(drawer_last).to_be_focused()
+    else:
+        expect(body).to_have_js_property("inert", False)
+        assert drawer.get_attribute("role") is None
+        assert drawer.get_attribute("aria-modal") is None
+        body_input = body.locator("input:visible:enabled").first
+        body_input.focus()
+        expect(body_input).to_be_focused()
+        page.set_viewport_size({"width": 800, "height": 900})
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer_close).to_be_focused()
+        page.set_viewport_size(dict(zip(("width", "height"), viewport)))
+        expect(body).to_have_js_property("inert", False)
     drawer.locator("button[\\@click=\"setScope('preset')\"]").click()
     drawer.locator('button[\\@click="refreshPresets()"]:visible').hover()
     tooltip = page.locator('[x-ref="floatingTooltip"]')
@@ -415,8 +443,14 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     expect(flow.locator("textarea:not([readonly])")).to_be_visible()
     page.keyboard.press("Escape")
     expect(flow).not_to_be_visible()
+    expect(drawer).to_be_visible()
     expect(model).to_be_visible()
     expect(recipe).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(model).to_be_visible()
+    expect(drawer_toggle).to_be_focused()
+    assert body.get_attribute("inert") is None
     page.keyboard.press("Escape")
     expect(model).not_to_be_visible()
     expect(opener).to_be_focused()
@@ -722,3 +756,227 @@ def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
     ):
         btn = page.locator(selector).first
         expect(btn).to_have_attribute("aria-label", re.compile(r".+"))
+
+
+def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+
+    with pytest.raises(UndefinedError, match="missing_label_on_status_indicator"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.status_indicator(icon='check') }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_visual_cue_on_status_indicator"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.status_indicator(label='Active', show_text=False) }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_rating_meter"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.rating_meter('item.smarts_level', 'recDots(item.smarts_level)') }}"
+        ).render()
+
+    indicator_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.status_indicator(label='Update', icon='arrow-up-circle', show_expr='updateAvailable') }}"
+    ).render()
+    assert 'data-lucide="arrow-up-circle"' in indicator_html
+    assert 'aria-hidden="true"' in indicator_html
+    assert "<span>Update</span>" in indicator_html
+
+    meter_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.rating_meter('item.smarts_level', 'recDots(item.smarts_level)', aria_label='Smarts') }}"
+    ).render()
+    assert 'role="meter"' in meter_html
+    assert 'aria-valuemin="0"' in meter_html
+    assert 'aria-valuemax="5"' in meter_html
+    assert ':aria-valuenow="item.smarts_level"' in meter_html
+    assert 'aria-label="Smarts"' in meter_html
+    assert ":aria-valuetext=" in meter_html
+    assert 'aria-hidden="true"' in meter_html
+
+
+def test_rendered_dashboard_and_chat_images_all_have_alt():
+    from html.parser import HTMLParser
+
+    class _ImgParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.imgs = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "img":
+                self.imgs.append(dict(attrs))
+
+    for template_name, kwargs in (
+        ("dashboard.html", {}),
+        ("chat.html", {"api_key": ""}),
+    ):
+        rendered = _render_template(template_name, **kwargs)
+        parser = _ImgParser()
+        parser.feed(rendered)
+        assert parser.imgs, f"Expected <img> tags in {template_name}"
+        missing = [
+            attrs for attrs in parser.imgs if "alt" not in attrs and ":alt" not in attrs
+        ]
+        assert (
+            not missing
+        ), f"{template_name} has <img> tags without alt/:alt: {missing}"
+
+    chat_rendered = _render_template("chat.html", api_key="")
+    assert ':alt="imagePreviewAlt(img, idx)"' in chat_rendered
+    assert (
+        "const name = typeof file.name === 'string' ? file.name.trim() : '';"
+        in chat_rendered
+    )
+
+
+def test_dashboard_meters_usage_bars_and_status_indicators_markup():
+    from html.parser import HTMLParser
+
+    rendered = _render_template("dashboard.html")
+
+    class _A11yMarkupParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.meters = []
+            self.heat_strips = []
+            self.heat_bars = []
+            self.color_only_dots = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            cls = attr_map.get("class", "")
+            if attr_map.get("role") == "meter":
+                self.meters.append(attr_map)
+            if "heat-strip" in cls.split():
+                self.heat_strips.append(attr_map)
+            if "heat-strip__bar" in cls.split():
+                self.heat_bars.append(attr_map)
+            x_show = attr_map.get("x-show", "")
+            if (
+                tag == "span"
+                and "rounded-full" in cls
+                and (
+                    x_show in {"updateAvailable", "customThemeActive"}
+                    or "profilesDrift" in x_show
+                )
+                and ("w-1.5" in cls or "w-2 h-2" in cls)
+            ):
+                self.color_only_dots.append(attr_map)
+
+    parser = _A11yMarkupParser()
+    parser.feed(rendered)
+
+    assert (
+        not parser.color_only_dots
+    ), f"Color-only dots remain: {parser.color_only_dots}"
+
+    # Smarts and Speed meters in _recommendations.html
+    valuenow_exprs = {m.get(":aria-valuenow", "") for m in parser.meters}
+    assert any("smarts_level" in expr for expr in valuenow_exprs), valuenow_exprs
+    assert any("speed_level" in expr for expr in valuenow_exprs), valuenow_exprs
+    for meter in parser.meters:
+        assert meter.get("aria-valuemin") == "0"
+        assert meter.get("aria-valuemax") == "5"
+        assert meter.get("aria-label") or meter.get(":aria-label")
+        assert meter.get(":aria-valuetext")
+
+    # Hourly usage trend strip and bars in _usage.html
+    assert parser.heat_strips, "Missing .heat-strip container"
+    for strip in parser.heat_strips:
+        assert strip.get("role") == "group"
+        assert strip.get("aria-label")
+    assert parser.heat_bars, "Missing .heat-strip__bar elements"
+    for bar in parser.heat_bars:
+        assert bar.get("role") == "img"
+        assert "usage.hourly_bar_label" in bar.get(":aria-label", "")
+
+    # Active models staleness, navbar update, custom theme active, and profile drift use non-color cues
+    assert "activityStateLabel(activity.last_activity_age_seconds)" in rendered
+    assert "activityState(activity.last_activity_age_seconds)" in rendered
+    assert 'data-lucide="arrow-up-circle"' in rendered
+    assert 'data-lucide="pencil"' in rendered
+    assert 'x-show="customThemeActive"' in rendered
+    assert "activityDotClass(activity.last_activity_age_seconds)" not in rendered
+
+
+def test_new_indicator_and_meter_i18n_keys_exist_in_all_12_locales():
+    required = (
+        "navbar.update_badge",
+        "navbar.theme.custom_active",
+        "modal.model_settings.profiles.drift_badge",
+        "status.active_models.state_active",
+        "status.active_models.state_slow",
+        "status.active_models.state_stalled",
+        "models.recommend.smarts_meter_value",
+        "models.recommend.speed_meter_value",
+        "chat.image_preview_named",
+        "chat.image_preview_numbered",
+        "usage.hourly_bar_label",
+    )
+    locale_files = sorted(I18N.glob("*.json"))
+    assert len(locale_files) == 12
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required:
+            assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+
+def test_activity_state_and_image_preview_alt_js_helpers():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+    en = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+
+    # Extract activityState / activityStateLabel / activityStateClass block from dashboard.js
+    m_act = re.search(
+        r"(activityState\(seconds\)\s*\{.*?activityStateClass\(seconds\)\s*\{.*?\n\s*\},)",
+        dashboard_js,
+        re.S,
+    )
+    assert m_act is not None, "activityState helpers not found in dashboard.js"
+
+    # Extract imagePreviewAlt method from chat.html
+    m_img = re.search(
+        r"(imagePreviewAlt\(img,\s*idx\)\s*\{.*?\n\s*\},)", chat_html, re.S
+    )
+    assert m_img is not None, "imagePreviewAlt helper not found in chat.html"
+
+    script = f"""
+    const dict = {json.dumps(en)};
+    global.window = {{ t: (k) => dict[k] ?? k }};
+    const dash = {{
+        {m_act.group(1)}
+    }};
+    const chat = {{
+        {m_img.group(1)}
+    }};
+    const assert = require('assert');
+    assert.strictEqual(dash.activityState(null), 'active');
+    assert.strictEqual(dash.activityState(5), 'active');
+    assert.strictEqual(dash.activityState(20), 'slow');
+    assert.strictEqual(dash.activityState(45), 'stalled');
+    assert.strictEqual(dash.activityStateLabel(5), 'Active');
+    assert.strictEqual(dash.activityStateLabel(20), 'Slow');
+    assert.strictEqual(dash.activityStateLabel(45), 'Stalled');
+    assert.notStrictEqual(dash.activityStateClass(5), dash.activityStateClass(20));
+    assert.notStrictEqual(dash.activityStateClass(20), dash.activityStateClass(45));
+    assert.strictEqual(chat.imagePreviewAlt({{ name: 'chart.png' }}, 0), 'Attached image: chart.png');
+    assert.strictEqual(chat.imagePreviewAlt({{ name: '  ' }}, 0), 'Attached image 1');
+    assert.strictEqual(chat.imagePreviewAlt({{}}, 2), 'Attached image 3');
+    """
+    res = subprocess.run([node], input=script, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
