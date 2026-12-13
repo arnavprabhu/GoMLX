@@ -9220,6 +9220,7 @@ async def stream_responses_api(
                 part_event = "response.content_part.added"
                 part = {"type": "output_text", "text": "", "annotations": []}
 
+            stream_state.prefilling = False
             output_index = next_output_index
             next_output_index += 1
             delta_prefix = (
@@ -9340,7 +9341,6 @@ async def stream_responses_api(
         engine_stream = engine.stream_chat(messages=messages, **kwargs)
         try:
             async for output in engine_stream:
-                stream_state.prefilling = False
                 if first_token_time is None and (
                     output.new_text
                     or output.tool_calls
