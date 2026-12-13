@@ -396,7 +396,7 @@ test('collapsed streamingThinking performs zero marked.parse, sanitize, and DOM 
     assert.equal(h.parseCalls.length, parsesAfterExpand, 'unchanged thinking text must not re-parse');
 });
 
-test('expanded streamingThinking coalesces updates via rAF and renders incrementally in O(N)', () => {
+test('expanded streamingThinking coalesces updates via rAF and parses each completed block once', () => {
     const h = createStreamingHarness({ manualRaf: true });
     const stream = h.app.getStreamSession('chat-1', true);
     stream.isStreaming = true;
@@ -425,7 +425,7 @@ test('expanded streamingThinking coalesces updates via rAF and renders increment
     assert.equal(h.mathRoots.length, totalParagraphs);
 });
 
-test('main stream promotes stable chunks incrementally in O(N) with single-pass sanitization and post-render helpers', () => {
+test('main stream promotes stable chunks incrementally with single-pass sanitization and post-render helpers', () => {
     const h = createStreamingHarness();
     const stream = h.app.getStreamSession('chat-1', true);
     stream.isStreaming = true;
@@ -447,7 +447,9 @@ test('main stream promotes stable chunks incrementally in O(N) with single-pass 
         assert.ok(!chunk.innerHTML.includes('<script>'), 'DOMPurify must sanitize every promoted chunk');
     }
 
-    // Linear parsed characters: each paragraph is parsed once when promoted (no full-prefix re-parse)
+    // Linear parsed characters for completed blocks: each paragraph is parsed once when
+    // promoted (no full-prefix re-parse). An open block stays in the tail and is re-parsed
+    // on every frame until it closes.
     const totalChars = stream.streamingContent.length;
     const totalParsedChars = h.parseCalls.reduce((sum, s) => sum + s.length, 0);
     assert.equal(totalParsedChars, totalChars, 'each character should be parsed once across promotions');
