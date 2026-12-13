@@ -1569,5 +1569,12 @@
   "chat.open_sidebar": "開啟側邊欄",
   "navbar.mobile_menu": "切換導覽選單",
   "settings.model.remove_directory": "移除目錄",
-  "modal.model_settings.remove_kwarg": "移除參數"
+  "modal.model_settings.remove_kwarg": "移除參數",
+  "models.downloader.source_label": "模型下載來源",
+  "models.detail.tabs_label": "模型詳情分區",
+  "cluster.plan.node_role_label": "節點角色",
+  "status.scope_label": "服務統計範圍",
+  "modal.model_settings.profiles.scope_label": "設定範圍",
+  "chat.response_variants_label": "回覆變體",
+  "chat.settings_tabs_label": "設定面板分頁"
 }
