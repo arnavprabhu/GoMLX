@@ -1868,6 +1868,71 @@ def test_foldable_rmsnorm_scaling_skips_mixed_switch_linear_and_router():
         assert bool(mx.array_equal(y_after, y_before).item())
 
 
+def test_foldable_rmsnorm_scaling_ignores_non_consuming_attention_params():
+    """q/k norm, GDN conv/A_log/dt_bias do not disqualify the attention norm group."""
+    mx.random.seed(13)
+    k_dim = 256
+    x = mx.random.normal((2, 16, k_dim)).astype(mx.bfloat16) * mx.where(
+        mx.arange(k_dim) % 16 == 0, 8.0, 0.5
+    ).astype(mx.bfloat16)
+
+    class _GDNBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, 128, bias=False)
+            self.self_attn.k_proj = nn.Linear(k_dim, 128, bias=False)
+            self.self_attn.q_norm = nn.RMSNorm(128)
+            self.self_attn.k_norm = nn.RMSNorm(128)
+            self.linear_attn = nn.Module()
+            self.linear_attn.in_proj_qkv = nn.Linear(k_dim, 128, bias=False)
+            self.linear_attn.in_proj_z = nn.Linear(k_dim, 128, bias=False)
+            self.linear_attn.conv1d = nn.Conv1d(128, 128, kernel_size=4, padding=1)
+            self.linear_attn.norm = nn.RMSNorm(128)
+            self.linear_attn.A_log = mx.zeros((128,))
+            self.linear_attn.dt_bias = mx.zeros((128,))
+            self.linear_attn.out_proj = nn.Linear(128, k_dim, bias=False)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            a = self.self_attn.q_norm(self.self_attn.q_proj(h)) * self.self_attn.k_norm(
+                self.self_attn.k_proj(h)
+            )
+            g = self.linear_attn.conv1d(self.linear_attn.in_proj_qkv(h)) + (
+                self.linear_attn.in_proj_z(h)
+            )
+            g = self.linear_attn.norm(g) * mx.sigmoid(
+                self.linear_attn.A_log + self.linear_attn.dt_bias
+            )
+            return h_in + self.linear_attn.out_proj(g) + mx.concatenate([a, a], axis=-1)
+
+    blk = _GDNBlock()
+    bits_map = {
+        "self_attn.q_proj": 4,
+        "self_attn.k_proj": 4,
+        "linear_attn.in_proj_qkv": 4,
+        "linear_attn.in_proj_z": 4,
+    }
+    y_before = blk(x)
+    norm_before = mx.array(blk.input_layernorm.weight)
+    mx.eval(y_before, norm_before)
+
+    folded = sbi._apply_foldable_rmsnorm_scaling(
+        blk, [x], (), {}, bits_map, hadamard=False, max_bits=4
+    )
+    y_after = blk(x)
+    mx.eval(y_after, blk.input_layernorm.weight)
+
+    assert folded == 1
+    assert not bool(mx.array_equal(blk.input_layernorm.weight, norm_before).item())
+    rel_err = float(
+        mx.sqrt(mx.mean((y_after.astype(mx.float32) - y_before.astype(mx.float32)) ** 2))
+        / mx.maximum(mx.sqrt(mx.mean(y_before.astype(mx.float32) ** 2)), mx.array(1e-6))
+    )
+    assert rel_err < 0.015
+
+
 @requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""

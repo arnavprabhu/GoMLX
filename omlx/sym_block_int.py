@@ -3425,9 +3425,14 @@ def _apply_foldable_rmsnorm_scaling(
                 continue
             children = mod.children()
             direct_params = {
-                k: v for k, v in mod.parameters().items() if k not in children
+                k: v
+                for k, v in mod.parameters().items()
+                if k not in children and k not in ("A_log", "dt_bias")
             }
             if not tree_flatten(direct_params):
+                continue
+            if isinstance(mod, (nn.RMSNorm, nn.Conv1d)):
+                # q/k norm, gated norm and GDN conv read projected tensors, not the norm output.
                 continue
             if not isinstance(mod, nn.Linear):
                 group_ok = False
