@@ -658,8 +658,8 @@ def launch_command(args, extra_args: list[str] | None = None):
                 models_status_map[m_id] = m
             if model_alias := m.get("model_alias"):
                 models_status_map[model_alias] = m
-    except CLIError:
-        pass
+    except CLIError as exc:
+        print(f"Warning: {exc.message}", file=sys.stderr)
 
     # Determine model. Explicit CLI tier flags bypass the picker; otherwise always
     # prompt interactively so the user's selection is honoured. Integrations

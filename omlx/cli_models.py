@@ -128,7 +128,7 @@ def _extract_error_detail(resp: requests.Response) -> str:
 
 def _raise_for_http_error(resp: requests.Response) -> None:
     code = resp.status_code
-    if not isinstance(code, int) or code < 400:
+    if code < 400:
         return
     detail = _extract_error_detail(resp)
     if code == 401:

@@ -445,6 +445,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -503,6 +504,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -557,6 +559,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -618,6 +621,7 @@ class TestLaunchCommandFunction:
         health_response.json.return_value = {"default_model": "server-default"}
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -664,6 +668,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -719,6 +724,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -768,6 +774,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -824,6 +831,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -883,12 +891,14 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [{"id": "only-32k", "max_context_window": 32768}]
         }
 
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [{"id": "only-32k", "model_type": "llm"}]
@@ -948,10 +958,12 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_map_response = MagicMock()
+        status_map_response.status_code = 200
         status_map_response.ok = True
         status_map_response.json.return_value = {"models": []}
 
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [
@@ -1014,6 +1026,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -1158,10 +1171,12 @@ class TestLaunchCommandFunction:
         health_response.json.return_value = {"status": "ok"}
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.status_code = 401
         status_response.json.return_value = {"detail": "Invalid API key"}
 
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.status_code = 401
         models_response.json.return_value = {"detail": "Invalid API key"}
 
@@ -2295,6 +2310,7 @@ class TestLaunchClaudeTierPrecedence:
         health_response = MagicMock()
         health_response.raise_for_status.return_value = None
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -2312,6 +2328,7 @@ class TestLaunchClaudeTierPrecedence:
 
         # Third request: the interactive path lists /v1/models before the picker.
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [
@@ -2418,7 +2435,7 @@ class TestLaunchClaudeTierPrecedence:
             {"id": model_id, "max_context_window": window, "model_type": "llm"}
             for model_id, window in zip(model_ids, windows)
         ]
-        responses = [MagicMock(), MagicMock(), MagicMock()]
+        responses = [MagicMock(status_code=200) for _ in range(3)]
         responses[1].json.return_value = {"models": models}
         responses[2].json.return_value = {"data": models}
         settings = SimpleNamespace(
