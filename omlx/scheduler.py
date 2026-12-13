@@ -13666,13 +13666,18 @@ class Scheduler:
 
     def _refresh_generation_overflow_recovery_ids(self) -> None:
         """Drop serial-retry markers once the affected requests leave the scheduler."""
-        if not (self._generation_overflow_recovery_ids or self._memory_requeue_ids):
+        if not (
+            self._generation_overflow_recovery_ids
+            or self._memory_requeue_ids
+            or self._failed_memory_requeue_ids
+        ):
             return
         active_ids = set(self.running)
         active_ids.update(request.request_id for request in self.waiting)
         active_ids.update(request.request_id for request in self.prefilling)
         self._generation_overflow_recovery_ids.intersection_update(active_ids)
         self._memory_requeue_ids.intersection_update(active_ids)
+        self._failed_memory_requeue_ids.intersection_update(active_ids)
 
     def _effective_max_num_seqs(self) -> int:
         """Current admission cap, narrowed for models that require serial decode."""

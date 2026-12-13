@@ -1301,6 +1301,11 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     assert len(sched.waiting) == 0
     assert sched.batch_generator is sentinel_bg
 
+    # The failure markers are pruned once the aborted requests leave the scheduler.
+    sched.running.clear()
+    sched._refresh_generation_overflow_recovery_ids()
+    assert sched._failed_memory_requeue_ids == set()
+
 
 # ---------------------------------------------------------------------------
 # Runtime Live Conformance: Cache (INV-CAC-01..05, 07..09)
