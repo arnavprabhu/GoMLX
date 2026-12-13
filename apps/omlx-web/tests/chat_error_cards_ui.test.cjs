@@ -16,7 +16,8 @@ function extractChatScript() {
     const endIdx = html.indexOf('</script>', startIdx);
     assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate main chatApp script');
     let script = html.slice(startIdx + '<script>'.length, endIdx);
-    script = script.replace(/\{\{\s*api_key\s*\|\s*tojson\s*\}\}/g, '""');
+    script = script.replace(/\{\{\s*api_key\s*(?:\|\s*default\([^)]*\)\s*)?\|\s*tojson\s*\}\}/g, '""');
+    script = script.replace(/\{\{\s*(?:api_key_configured|keyless_allowed)\s*(?:\|\s*default\([^)]*\)\s*)?\|\s*tojson\s*\}\}/g, 'false');
     return script;
 }
 
@@ -49,7 +50,11 @@ function createChatHarness(fetchImpl = null) {
         window: windowObj,
         document: documentObj,
         navigator: { clipboard: { writeText: async () => {} } },
-        setTimeout,
+        setTimeout: (fn, ms, ...args) => {
+            const timer = setTimeout(fn, ms, ...args);
+            timer.unref?.();
+            return timer;
+        },
         clearTimeout,
         setInterval: () => 0,
         clearInterval() {},
@@ -401,4 +406,170 @@ test('structured error cards survive localStorage reload without polluting API c
             { role: 'user', content: 'Next prompt' },
         ],
     );
+});
+
+test('openApiKeyModal clears apiKeyDismissed and focuses apiKeyInput', () => {
+    const { app } = createChatHarness();
+    let focused = false;
+    app.apiKeyDismissed = true;
+    app.$nextTick = (cb) => cb();
+    app.$refs = { apiKeyInput: { focus() { focused = true; } } };
+
+    app.openApiKeyModal();
+
+    assert.equal(app.apiKeyDismissed, false);
+    assert.equal(focused, true);
+});
+
+test('handleUnauthorized clears key, reopens modal even when apiKeySet is already false, and preserves chat', () => {
+    const { app, storage } = createChatHarness();
+    storage.set('omlx_chat_api_key', 'expired-key');
+    app.apiKeySet = false;
+    app.apiKeyDismissed = true;
+    app.modelsRefreshError = 'stale warning';
+    app.messages = [{ id: 'u1', role: 'user', content: 'Keep this conversation' }];
+    app.currentChatId = 'chat-42';
+
+    app.handleUnauthorized('Token expired');
+
+    assert.equal(storage.has('omlx_chat_api_key'), false);
+    assert.equal(app.apiKeySet, false);
+    assert.equal(app.apiKeyDismissed, false);
+    assert.equal(app.apiKeyError, 'Token expired');
+    assert.equal(app.modelsRefreshError, '');
+    assert.equal(app.currentChatId, 'chat-42');
+    assert.equal(app.messages.length, 1);
+    assert.equal(app.messages[0].content, 'Keep this conversation');
+});
+
+test('HTTP 401 in loadModels, streamResponse, and streamTranscription invokes handleUnauthorized and preserves messages', async () => {
+    // 1. loadModels() 401
+    {
+        const { app, storage } = createChatHarness(async (url) => {
+            if (url === '/v1/models') {
+                return makeErrorResponse(401, { error: { message: 'Invalid API key' } });
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        });
+        storage.set('omlx_chat_api_key', 'bad-key');
+        app.apiKeySet = true;
+        app.apiKeyDismissed = true;
+        app.messages = [{ id: 'u1', role: 'user', content: 'Active chat turn' }];
+        app.currentChatId = 'chat-1';
+
+        await app.loadModels();
+
+        assert.equal(storage.has('omlx_chat_api_key'), false);
+        assert.equal(app.apiKeySet, false);
+        assert.equal(app.apiKeyDismissed, false);
+        assert.equal(app.apiKeyError, EN_STRINGS['chat.error.incorrect_api_key']);
+        assert.equal(app.currentChatId, 'chat-1');
+        assert.equal(app.messages.length, 1);
+    }
+
+    // 2. streamResponse() 401
+    {
+        const { app, storage } = createChatHarness(async (url) => {
+            if (url === '/v1/chat/completions') {
+                return makeErrorResponse(401, { error: { message: 'Key rotated' } });
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        });
+        storage.set('omlx_chat_api_key', 'rotated-key');
+        app.apiKeySet = true;
+        app.apiKeyDismissed = true;
+        const session = app.getChatSession('chat-1', true);
+        session.messages.push({ id: 'u1', role: 'user', content: 'Hello after rotation' });
+        app.messages = session.messages;
+
+        await app.streamResponse({ chatId: 'chat-1', model: 'Qwen3-32B-4bit', systemPrompt: '' }, 0);
+
+        assert.equal(storage.has('omlx_chat_api_key'), false);
+        assert.equal(app.apiKeySet, false);
+        assert.equal(app.apiKeyDismissed, false);
+        assert.equal(app.apiKeyError, 'Key rotated');
+        assert.equal(app.currentChatId, 'chat-1');
+        assert.equal(session.messages[0].content, 'Hello after rotation');
+    }
+
+    // 3. streamTranscription() 401
+    {
+        const { app, storage } = createChatHarness(async () => {
+            return makeErrorResponse(401, { error: { message: 'Audio key expired' } });
+        });
+        storage.set('omlx_chat_api_key', 'expired-audio-key');
+        app.apiKeySet = true;
+        app.apiKeyDismissed = true;
+        const session = app.getChatSession('chat-1', true);
+        session.messages.push({
+            id: 'u-audio',
+            role: 'user',
+            content: '[audio] clip.wav',
+            _audio: { filename: 'clip.wav', size: 512 },
+        });
+        app.messages = session.messages;
+
+        await app.streamTranscription({
+            chatId: 'chat-1',
+            model: 'whisper-large',
+            file: new Blob(['fake']),
+            filename: 'clip.wav',
+        });
+
+        assert.equal(storage.has('omlx_chat_api_key'), false);
+        assert.equal(app.apiKeySet, false);
+        assert.equal(app.apiKeyDismissed, false);
+        assert.equal(app.apiKeyError, 'Audio key expired');
+        assert.equal(app.currentChatId, 'chat-1');
+        assert.equal(session.messages[0].id, 'u-audio');
+    }
+});
+
+test('background loadModels failure preserves active model and sets modelsRefreshError, and retry clears it', async () => {
+    let shouldFail = true;
+    const { app } = createChatHarness(async (url) => {
+        if (url === '/v1/models') {
+            if (shouldFail) {
+                throw new Error('Network disconnected');
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ data: [{ id: 'Qwen3-32B-4bit', owned_by: 'local' }] }),
+                text: async () => '{}',
+            };
+        }
+        if (url === '/v1/models/status') {
+            return { ok: true, status: 200, json: async () => ({ models: [{ id: 'Qwen3-32B-4bit', model_type: 'llm' }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ models: [], deployments: [], integrations: {} }) };
+    });
+
+    app.apiKeySet = true;
+    app.modelsLoadState = 'ready';
+    app.availableModels = [{ id: 'Qwen3-32B-4bit', name: 'Qwen3-32B-4bit' }];
+    app.currentModel = 'Qwen3-32B-4bit';
+
+    await app.loadModels({ background: true });
+
+    assert.equal(app.currentModel, 'Qwen3-32B-4bit');
+    assert.equal(app.availableModels.length, 1);
+    assert.equal(app.modelsLoadState, 'ready');
+    assert.equal(app.modelsRefreshError, 'Network disconnected');
+
+    // Successful background retry clears modelsRefreshError
+    shouldFail = false;
+    await app.retryLoadModels({ background: true });
+    assert.equal(app.modelsRefreshError, '');
+    assert.equal(app.modelsLoadState, 'ready');
+    assert.equal(app.currentModel, 'Qwen3-32B-4bit');
+
+    // Background failure with no loaded model falls back to foreground error state
+    shouldFail = true;
+    app.availableModels = [];
+    app.currentModel = null;
+    await app.loadModels({ background: true });
+    assert.equal(app.modelsLoadState, 'error');
+    assert.equal(app.modelsLoadError, 'Network disconnected');
+    assert.equal(app.modelsRefreshError, '');
 });
