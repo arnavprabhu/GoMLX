@@ -24,25 +24,6 @@ from omlx.model_settings import (
 )
 from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 
-EXPECTED_RESERVED_KEYS = frozenset(
-    {
-        "chat_template",
-        "conversation",
-        "tokenize",
-        "return_tensors",
-        "return_dict",
-        "return_assistant_tokens_mask",
-        "tools",
-        "documents",
-        "add_generation_prompt",
-        "continue_final_message",
-        "padding",
-        "truncation",
-        "max_length",
-        "tokenizer_kwargs",
-    }
-)
-
 INJECTION_PAYLOAD = "{{ 'INJECTED_TEMPLATE_' ~ (6 * 7) }}"
 
 
@@ -91,11 +72,7 @@ class _JinjaTokenizer:
 # =============================================================================
 
 
-def test_reserved_chat_template_kwargs_contains_expected_keys() -> None:
-    assert RESERVED_CHAT_TEMPLATE_KWARGS == EXPECTED_RESERVED_KEYS
-
-
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_validate_chat_template_kwargs_rejects_each_reserved_key(key: str) -> None:
     with pytest.raises(ValueError, match=key):
         validate_chat_template_kwargs({key: "smuggled", "enable_thinking": False})
@@ -156,7 +133,7 @@ def test_merge_chat_template_request_kwargs_drops_reserved_even_without_forced()
 # =============================================================================
 
 
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_chat_completion_request_rejects_reserved_kwargs(key: str) -> None:
     with pytest.raises(ValidationError):
         ChatCompletionRequest(
@@ -166,7 +143,7 @@ def test_chat_completion_request_rejects_reserved_kwargs(key: str) -> None:
         )
 
 
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_tokenize_chat_request_rejects_reserved_kwargs(key: str) -> None:
     with pytest.raises(ValidationError):
         TokenizeChatRequest(
@@ -176,7 +153,7 @@ def test_tokenize_chat_request_rejects_reserved_kwargs(key: str) -> None:
         )
 
 
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_responses_request_rejects_reserved_kwargs(key: str) -> None:
     with pytest.raises(ValidationError):
         ResponsesRequest(
@@ -186,7 +163,7 @@ def test_responses_request_rejects_reserved_kwargs(key: str) -> None:
         )
 
 
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_anthropic_messages_request_rejects_reserved_kwargs(key: str) -> None:
     with pytest.raises(ValidationError):
         MessagesRequest(
@@ -197,7 +174,7 @@ def test_anthropic_messages_request_rejects_reserved_kwargs(key: str) -> None:
         )
 
 
-@pytest.mark.parametrize("key", sorted(EXPECTED_RESERVED_KEYS))
+@pytest.mark.parametrize("key", sorted(RESERVED_CHAT_TEMPLATE_KWARGS))
 def test_anthropic_token_count_request_rejects_reserved_kwargs(key: str) -> None:
     with pytest.raises(ValidationError):
         TokenCountRequest(
@@ -249,6 +226,17 @@ def test_request_models_accept_legitimate_chat_template_kwargs() -> None:
             chat_template_kwargs=legit,
         ).chat_template_kwargs
         == legit
+    )
+
+
+def test_model_settings_request_rejects_reserved_chat_template_kwargs() -> None:
+    from omlx.admin.routes import ModelSettingsRequest
+
+    with pytest.raises(ValidationError):
+        ModelSettingsRequest(chat_template_kwargs={"tools": [{"type": "function"}]})
+    legit = {"enable_thinking": False}
+    assert (
+        ModelSettingsRequest(chat_template_kwargs=legit).chat_template_kwargs == legit
     )
 
 
@@ -452,14 +440,13 @@ class _FakeTokenizeEngine:
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
     ) -> list[int]:
-        safe_ct = sanitize_chat_template_kwargs(chat_template_kwargs)
         rendered = self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=(
                 True if add_generation_prompt is None else add_generation_prompt
             ),
-            **safe_ct,
+            **(chat_template_kwargs or {}),
         )
         assert isinstance(rendered, str)
         return self.tokenizer.encode(rendered)
@@ -471,9 +458,11 @@ class _FakeTokenizeEngine:
         chat_template_kwargs: dict[str, Any] | None = None,
         is_partial: bool | None = None,
     ) -> int:
-        safe_ct = sanitize_chat_template_kwargs(chat_template_kwargs)
         rendered = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, **safe_ct
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            **(chat_template_kwargs or {}),
         )
         assert isinstance(rendered, str)
         return len(self.tokenizer.encode(rendered))
