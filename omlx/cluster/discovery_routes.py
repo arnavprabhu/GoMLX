@@ -368,19 +368,22 @@ async def cluster_devices(is_admin: bool = Depends(require_admin)):
     # Seam with Module B: a posted pair/request must surface in the device
     # list as an awaiting_approval row so the wizard renders code entry +
     # approve/deny (fixture: tests/ui/.../devices_pending_approval.json).
-    # Pending state wins over a plain discovered record for the same node.
+    # Pending state wins over a plain discovered record for the same node,
+    # and one row is kept per (node, source) so a second requester cannot
+    # hide or overwrite the first.
     try:
         from .pairing import get_pairing_manager
 
         pairing_manager = get_pairing_manager()
     except RuntimeError:
         pairing_manager = None
+    pending_rows: list[dict[str, Any]] = []
     if pairing_manager is not None:
         for pending in pairing_manager.pending_requests():
-            row = dict(discovered_records.get(pending["node_id"], {}))
+            row = dict(discovered_records.pop(pending["node_id"], {}))
             row.update(pending)
             row["state"] = "awaiting_approval"
-            discovered_records[pending["node_id"]] = row
+            pending_rows.append(row)
 
     self_record: dict[str, Any] = {
         "node_id": identity.node_id,
@@ -397,7 +400,7 @@ async def cluster_devices(is_admin: bool = Depends(require_admin)):
     }
     return {
         "paired": paired,
-        "discovered": list(discovered_records.values()),
+        "discovered": list(discovered_records.values()) + pending_rows,
         "self": self_record,
         "multicast_ok": bool(service.multicast_ok) if service else False,
         "mdns_available": bool(service.mdns_available) if service else False,
