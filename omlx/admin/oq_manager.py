@@ -342,9 +342,9 @@ class OQManager:
                                 )
                                 and not is_gomlx_sym,
                                 "is_gomlx_sym": is_gomlx_sym,
-                                "gomlx_sym_preset": qcfg.get("preset", "")
-                                if is_gomlx_sym
-                                else "",
+                                "gomlx_sym_preset": (
+                                    qcfg.get("preset", "") if is_gomlx_sym else ""
+                                ),
                                 "num_experts": num_experts,
                                 # Treat vision_config / vit_config / mm_vision_tower as VLM
                                 # evidence (Molmo / Molmo2 use vit_config; FastVLM uses
