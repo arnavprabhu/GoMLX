@@ -9,3 +9,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  - package-ecosystem: docker
+    directory: /apps/omlx-cuda-helper
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /apps/omlx-cuda-helper
+    schedule:
+      interval: weekly

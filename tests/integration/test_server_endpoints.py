@@ -268,8 +268,17 @@ class RecordingResponsesEngine(MockBaseEngine):
         super().__init__()
         self._outputs = list(outputs or [])
         self.recorded_messages: List[List[Dict[str, Any]]] = []
+        self.recorded_count_messages: list[list[dict[str, Any]]] = []
         self._model_type = model_type
         self.message_extractor = message_extractor
+
+    def count_chat_tokens(
+        self, messages: list[dict], tools=None, chat_template_kwargs=None, **kwargs
+    ) -> int:
+        self.recorded_count_messages.append(messages)
+        return super().count_chat_tokens(
+            messages, tools=tools, chat_template_kwargs=chat_template_kwargs, **kwargs
+        )
 
     async def chat(self, messages: List[Dict], **kwargs) -> MockGenerationOutput:
         self.recorded_messages.append(messages)
@@ -897,6 +906,9 @@ class TestResponsesEndpoint:
                 MockGenerationOutput(text="Done.", finish_reason="stop"),
             ]
         )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         original_pool = _server_state.engine_pool
@@ -983,6 +995,9 @@ class TestResponsesEndpoint:
         from omlx.server import app, _server_state
 
         engine = RecordingResponsesEngine(outputs=[MockGenerationOutput(text="Done.")])
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         def tool_turn(call_id, reasoning, text=None):
@@ -1305,6 +1320,9 @@ class TestResponsesEndpoint:
             outputs=[MockGenerationOutput(text="Done.")],
             message_extractor=None,
             model_type="llama",
+        )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
         )
         pool = MockEnginePool(llm_engine=engine)
         monkeypatch.setattr(
@@ -2182,6 +2200,240 @@ class TestAnthropicMessagesEndpoint:
 
         assert response.status_code == 200
 
+    def test_anthropic_messages_gpt_oss_runs_harmony_conversion_once(self, monkeypatch):
+        """gpt_oss /v1/messages skips duplicate extract_harmony_messages and keeps JSON values."""
+        import omlx.server as srv
+        from omlx.api.utils import extract_harmony_messages
+        from omlx.model_settings import ModelSettings
+        from omlx.server import _server_state, app
+
+        extractor_calls = 0
+
+        def counting_extractor(*args, **kwargs):
+            nonlocal extractor_calls
+            extractor_calls += 1
+            return extract_harmony_messages(*args, **kwargs)
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            message_extractor=counting_extractor,
+            model_type="gpt_oss",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "get_model_settings_for_request",
+            lambda _model: ModelSettings(max_tool_result_tokens=64),
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [
+                        {"role": "user", "content": "Run checks."},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_arr",
+                                    "name": "list_items",
+                                    "input": {},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_zero",
+                                    "name": "count_errors",
+                                    "input": {},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_bool",
+                                    "name": "is_ready",
+                                    "input": {},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_num",
+                                    "name": "get_answer",
+                                    "input": {},
+                                },
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "Report the results."},
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_arr",
+                                    "content": '[{"id": 1}, {"id": 2}]',
+                                },
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_zero",
+                                    "content": "0",
+                                },
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_bool",
+                                    "content": "false",
+                                },
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_num",
+                                    "content": "42",
+                                },
+                            ],
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+            assert extractor_calls == 0
+
+            messages = engine.recorded_messages[-1]
+            assert [m["role"] for m in messages] == [
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "tool",
+                "tool",
+                "user",
+            ]
+            tool_by_id = {
+                m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"
+            }
+            assert tool_by_id["tool_arr"] == [{"id": 1}, {"id": 2}]
+            assert tool_by_id["tool_zero"] == 0
+            assert type(tool_by_id["tool_zero"]) is int
+            assert tool_by_id["tool_bool"] is False
+            assert tool_by_id["tool_num"] == 42
+            assert type(tool_by_id["tool_num"]) is int
+            assert messages[-1]["content"] == "Report the results."
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+
+    def test_anthropic_messages_gpt_oss_drops_thinking_only_assistant_turn(self):
+        """A thinking-only assistant turn does not reach the gpt_oss prompt empty."""
+        from omlx.server import _server_state, app
+
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="Done.")],
+            model_type="gpt_oss",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [
+                        {"role": "user", "content": "Start."},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "Considering the request.",
+                                }
+                            ],
+                        },
+                        {"role": "user", "content": "Continue."},
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+            messages = engine.recorded_messages[-1]
+            assert not [
+                m for m in messages if m["role"] == "assistant" and not m.get("content")
+            ]
+            assert [m["content"] for m in messages if m["role"] == "user"] == [
+                "Start.",
+                "Continue.",
+            ]
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+
+    def test_anthropic_messages_tool_failure_records_route_group(self, monkeypatch):
+        """A non-streaming tool-call failure is counted under the messages route."""
+        import omlx.server as srv
+        from omlx.server import _server_state, app
+        from omlx.server_metrics import get_server_metrics, reset_server_metrics
+
+        reset_server_metrics()
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="<tool_call>{broken")],
+            model_type="llama",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "_tool_call_failure",
+            lambda *args, **kwargs: {
+                "error": {
+                    "message": "malformed tool call",
+                    "type": "server_error",
+                    "code": "tool_call_parse_error",
+                }
+            },
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Run the tool."}],
+                    "tools": [
+                        {
+                            "name": "exec",
+                            "description": "Run a command",
+                            "input_schema": {"type": "object", "properties": {}},
+                        }
+                    ],
+                },
+            )
+
+            assert response.status_code == 500
+            tool_failures = get_server_metrics().get_snapshot()["reliability"][
+                "tool_failures"
+            ]
+            assert tool_failures["total"] == 1
+            assert tool_failures["by_route"]["messages"] == 1
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            reset_server_metrics()
+
     def test_anthropic_messages_sanitize_thinking_tool_call_markup(
         self, client, mock_llm_engine
     ):
@@ -2836,6 +3088,97 @@ class TestTokenCountEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert "input_tokens" in data
+
+    def test_token_count_gpt_oss_runs_harmony_conversion_once(self, monkeypatch):
+        """gpt_oss /v1/messages/count_tokens skips duplicate extractor and preserves tool values."""
+        import omlx.server as srv
+        from omlx.api.utils import extract_harmony_messages
+        from omlx.model_settings import ModelSettings
+        from omlx.server import _server_state, app
+
+        extractor_calls = 0
+
+        def counting_extractor(*args, **kwargs):
+            nonlocal extractor_calls
+            extractor_calls += 1
+            return extract_harmony_messages(*args, **kwargs)
+
+        engine = RecordingResponsesEngine(
+            message_extractor=counting_extractor,
+            model_type="gpt_oss",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "get_model_settings_for_request",
+            lambda _model: ModelSettings(max_tool_result_tokens=64),
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages/count_tokens",
+                json={
+                    "model": "test-model",
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_empty_arr",
+                                    "name": "list_items",
+                                    "input": {},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool_pi",
+                                    "name": "get_pi",
+                                    "input": {},
+                                },
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "Continue."},
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_empty_arr",
+                                    "content": "[]",
+                                },
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "tool_pi",
+                                    "content": "3.14",
+                                },
+                            ],
+                        },
+                    ],
+                },
+            )
+            assert response.status_code == 200
+            assert isinstance(response.json()["input_tokens"], int)
+            assert extractor_calls == 0
+
+            messages = engine.recorded_count_messages[-1]
+            assert [m["role"] for m in messages] == [
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+            ]
+            assert messages[1]["content"] == []
+            assert messages[2]["content"] == 3.14
+            assert messages[3]["content"] == "Continue."
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
 
 
 class TestTokenizeEndpoints:

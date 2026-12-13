@@ -170,9 +170,10 @@ def _loopback_pair(tmp_path):
         assert url.endswith("/api/cluster/pair/request")
         return coordinator.handle_join_request(payload)
 
-    def http_get(url, timeout):
+    def http_get(url, timeout, headers=None):
         node_id = url.rsplit("/", 1)[1]
-        return coordinator.join_status(node_id)
+        token = (headers or {}).get(pairing.PAIR_STATUS_TOKEN_HEADER)
+        return coordinator.join_status(node_id, status_token=token)
 
     joiner._http_post = http_post
     joiner._http_get = http_get
@@ -399,7 +400,12 @@ def test_deny_removes_pending_and_is_audited(tmp_path):
 
     assert coordinator.deny("join-node") is True
     assert coordinator.deny("join-node") is False
-    assert coordinator.join_status("join-node")["state"] == "denied"
+    assert (
+        coordinator.join_status("join-node", status_token=joiner._local_status_token)[
+            "state"
+        ]
+        == "denied"
+    )
     assert coordinator.devices_view()["pending"] == []
     with pytest.raises(PairingStateError, match="denied"):
         coordinator.approve("join-node", "123456")
@@ -428,7 +434,10 @@ def test_unpair_revokes_everything(tmp_path):
             "addrs": ["127.0.0.1"],
         }
     ]
-    assert coordinator.join_status("join-node")["state"] == "unknown"
+    assert (
+        coordinator.join_status("join-node", status_token="0" * 64)["state"]
+        == "unknown"
+    )
     assert "device_unpaired" in coordinator._audit.names()
 
     # The joiner's own copy is revoked independently.
@@ -688,7 +697,9 @@ def test_missing_ssh_host_key_asks_for_remote_login(tmp_path):
     assert coordinator.paired_devices() == []
 
 
-def _agent_request(node_id="helper-node", code="048213", **extra):
+def _agent_request(
+    node_id="helper-node", code="048213", status_token="b" * 64, **extra
+):
     """A join request as a helper daemon builds it: no SSH identities."""
     salt = bytes(range(16))
     return {
@@ -696,6 +707,7 @@ def _agent_request(node_id="helper-node", code="048213", **extra):
         "friendly_name": "nvidia1",
         "caps": {"chip": "2x NVIDIA RTX A6000", "ram_gb": 96.0, "control": "agent"},
         "code_hash": pairing_code_hash(code, node_id, "", "", salt),
+        "status_token_hash": hashlib.sha256(status_token.encode()).hexdigest(),
         "code_salt": base64.b64encode(salt).decode(),
         "addrs": ["192.168.1.230"],
         "http_port": 8765,
@@ -714,12 +726,14 @@ def test_agent_controlled_peer_pairs_without_ssh_enrollment(tmp_path):
     )
     # Remote Login is off on the host: an SSH peer could not pair here.
     coordinator._ssh_host_key_provider = lambda: None
-    coordinator.handle_join_request(_agent_request())
+    agent_token = "b" * 64
+    coordinator.handle_join_request(_agent_request(status_token=agent_token))
 
     approved = coordinator.approve("helper-node", "048213")
 
     assert driver_calls == [] and approved["enrollment"] == {}
-    material = coordinator.join_status("helper-node")["coordinator"]
+    first_poll = coordinator.join_status("helper-node", status_token=agent_token)
+    material = first_poll["coordinator"]
     assert material["ssh_public_key"] is None
     assert material["ssh_host_public_key"] is None
     assert "ssh_user" not in material["caps"]
@@ -730,11 +744,13 @@ def test_agent_controlled_peer_pairs_without_ssh_enrollment(tmp_path):
     )
     assert coordinator.paired_devices()[0]["caps"]["control"] == "agent"
 
-    # The daemon takes its wrapped key right after the approval. Later the
-    # open status route no longer hands it out.
-    assert "cluster_key_package" in coordinator.join_status("helper-node")
+    # A verified poll keeps delivering cluster_key_package until the TTL.
+    assert "cluster_key_package" in first_poll
+    second_poll = coordinator.join_status("helper-node", status_token=agent_token)
+    assert second_poll["state"] == "approved" and "cluster_key_package" in second_poll
+
     coordinator._clock.now += pairing.AGENT_KEY_PACKAGE_SECONDS + 1
-    late = coordinator.join_status("helper-node")
+    late = coordinator.join_status("helper-node", status_token=agent_token)
     assert late["state"] == "approved" and "cluster_key_package" not in late
 
     assert coordinator.unpair("helper-node")["removed_key"] is True
@@ -759,9 +775,12 @@ def test_ssh_keys_must_match_the_control_mode(tmp_path):
     joiner.request_join("coordinator.local:8080")
     coordinator2.approve("join-node", code)
     assert coordinator2.control_key("join-node") is None
-    # Its wrapped key stays on the status route for a joiner that polls late.
-    coordinator2._clock.now += CODE_TTL_SECONDS
-    assert "cluster_key_package" in coordinator2.join_status("join-node")
+    # Uncollected SSH peer packages also expire after AGENT_KEY_PACKAGE_SECONDS.
+    coordinator2._clock.now += pairing.AGENT_KEY_PACKAGE_SECONDS + 1
+    late = coordinator2.join_status(
+        "join-node", status_token=joiner._local_status_token
+    )
+    assert late["state"] == "approved" and "cluster_key_package" not in late
 
 
 def test_default_enrollment_requires_key_and_verified_address(monkeypatch):
@@ -1101,7 +1120,7 @@ def test_an_invite_only_asks_the_other_mac_to_show_its_code(tmp_path, monkeypatc
 
 
 def test_endpoints_full_flow(tmp_path, monkeypatch):
-    client, manager, _ = _client(tmp_path)
+    client, manager, clock = _client(tmp_path)
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     paired_marks: list[str] = []
     monkeypatch.setattr(
@@ -1136,9 +1155,36 @@ def test_endpoints_full_flow(tmp_path, monkeypatch):
     assert response.json()["state"] == "paired"
     assert paired_marks == ["join-node"]
 
-    status = client.get("/api/cluster/pair/status/join-node").json()
+    # Unauthenticated and wrong-token polls are rejected without consuming the package.
+    assert client.get("/api/cluster/pair/status/join-node").status_code == 403
+    assert (
+        client.get(
+            "/api/cluster/pair/status/join-node",
+            headers={pairing.PAIR_STATUS_TOKEN_HEADER: "0" * 64},
+        ).status_code
+        == 403
+    )
+
+    headers = {pairing.PAIR_STATUS_TOKEN_HEADER: joiner._local_status_token}
+    status_resp = client.get("/api/cluster/pair/status/join-node", headers=headers)
+    assert status_resp.status_code == 200
+    status = status_resp.json()
     assert status["state"] == "approved"
     assert status["coordinator"]["node_id"] == "coord-node"
+    assert "cluster_key_package" in status
+
+    # The package stays available to the token holder until its TTL expires.
+    second_resp = client.get("/api/cluster/pair/status/join-node", headers=headers)
+    assert second_resp.status_code == 200
+    assert second_resp.json()["state"] == "approved"
+    assert "cluster_key_package" in second_resp.json()
+
+    clock.now += pairing.AGENT_KEY_PACKAGE_SECONDS + 1
+    third_resp = client.get("/api/cluster/pair/status/join-node", headers=headers)
+    assert third_resp.status_code == 200
+    assert third_resp.json()["state"] == "approved"
+    assert "cluster_key_package" not in third_resp.json()
+
     joined = joiner.complete_join(status, code)
     assert joined["node_id"] == "coord-node"
 
@@ -1180,6 +1226,7 @@ def test_pair_request_binds_enrollment_to_http_source(tmp_path):
         "friendly_name": "Joiner",
         "caps": {},
         "code_hash": "a" * 64,
+        "status_token_hash": "b" * 64,
         "code_salt": base64.b64encode(b"0" * 16).decode(),
         "http_port": 8000,
         "addrs": ["203.0.113.99"],
@@ -1233,7 +1280,14 @@ def test_endpoint_deny_flow(tmp_path):
 
     response = client.post("/api/cluster/pair/deny", json={"node_id": "join-node"})
     assert response.status_code == 200
-    assert client.get("/api/cluster/pair/status/join-node").json()["state"] == "denied"
+    assert client.get("/api/cluster/pair/status/join-node").status_code == 403
+    headers = {pairing.PAIR_STATUS_TOKEN_HEADER: joiner._local_status_token}
+    assert (
+        client.get("/api/cluster/pair/status/join-node", headers=headers).json()[
+            "state"
+        ]
+        == "denied"
+    )
 
 
 def test_request_validation_rejects_bad_payloads(tmp_path):
@@ -1298,7 +1352,9 @@ def test_join_status_carries_coordinator_caps_and_key(tmp_path, monkeypatch):
     _run_as(monkeypatch, "coord_user")
     coordinator.approve("join-node", shown["code"])
 
-    status = coordinator.join_status("join-node")
+    status = coordinator.join_status(
+        "join-node", status_token=joiner._local_status_token
+    )
     assert status["state"] == "approved"
     caps = {"chip": "M4 Max", "ram_gb": 128, "ssh_user": "coord_user"}
     assert status["coordinator"]["caps"] == caps
@@ -1329,7 +1385,9 @@ def test_join_status_rejects_substituted_coordinator_identity(tmp_path):
     shown = joiner.start_join()
     joiner.request_join("coord:8000")
     coordinator.approve("join-node", shown["code"])
-    status = coordinator.join_status("join-node")
+    status = coordinator.join_status(
+        "join-node", status_token=joiner._local_status_token
+    )
     status["coordinator"] = dict(status["coordinator"])
     status["coordinator"]["ssh_host_public_key"] = _test_public_key("attacker-host")
 
@@ -1361,7 +1419,9 @@ def test_pairing_preserves_ports_for_both_nodes_after_restart(
     coordinator.approve("join", code)
     # Reload the coordinator's key store before the joiner polls approval.
     coordinator._key_store = PairingKeyStore(tmp_path / "coord")
-    joiner.complete_join(coordinator.join_status("join"))
+    joiner.complete_join(
+        coordinator.join_status("join", status_token=joiner._local_status_token)
+    )
     for path, remote_port in [
         (coord_registry.path, join_port),
         (join_registry.path, coord_port),
@@ -1388,22 +1448,83 @@ def test_sender_local_ipv6_scope_does_not_block_ipv4_enrollment(tmp_path, monkey
     assert result["authorized_key_installed"]
 
 
-def test_pair_status_survives_source_ip_change(tmp_path):
-    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+def test_pair_status_requires_poll_token_and_expires_key_package(tmp_path):
+    clock = _Clock()
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator", clock=clock)
     pairing_routes.set_pairing_manager_getter(lambda: manager)
     app = FastAPI()
     app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    joiner_client = TestClient(app, client=("198.51.100.10", 50000))
+    other_client = TestClient(app, client=("198.51.100.99", 50001))
 
-    first_client = TestClient(app, client=("198.51.100.40", 50000))
-    moved_client = TestClient(app, client=("198.51.100.41", 50001))
-    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
-    payload = joiner.build_join_request(joiner.start_join()["code"])
-    assert first_client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    agent_token = "c" * 64
+    req = _agent_request(node_id="marker-agent-node-001", status_token=agent_token)
 
-    status = moved_client.get("/api/cluster/pair/status/join-node")
-    assert status.status_code == 200
-    assert status.json()["state"] == "awaiting_approval"
-    assert status.json()["addrs"] == ["198.51.100.40"]
+    # Missing status_token_hash on pair/request is rejected (422).
+    without_hash = {k: v for k, v in req.items() if k != "status_token_hash"}
+    assert (
+        joiner_client.post("/api/cluster/pair/request", json=without_hash).status_code
+        == 422
+    )
+
+    assert joiner_client.post("/api/cluster/pair/request", json=req).status_code == 202
+    assert (
+        joiner_client.post(
+            "/api/cluster/pair/approve",
+            json={"node_id": "marker-agent-node-001", "code": "048213"},
+        ).status_code
+        == 200
+    )
+
+    # Unauthenticated poll returns 403 and never serves cluster_key_package.
+    assert (
+        joiner_client.get("/api/cluster/pair/status/marker-agent-node-001").status_code
+        == 403
+    )
+    # Wrong Bearer token returns 403.
+    assert (
+        joiner_client.get(
+            "/api/cluster/pair/status/marker-agent-node-001",
+            headers={"Authorization": f"Bearer {'d' * 64}"},
+        ).status_code
+        == 403
+    )
+    # Valid token from a different client IP returns 403 (defense in depth).
+    assert (
+        other_client.get(
+            "/api/cluster/pair/status/marker-agent-node-001",
+            headers={"Authorization": f"Bearer {agent_token}"},
+        ).status_code
+        == 403
+    )
+
+    # Valid Bearer token from the originating joiner receives cluster_key_package.
+    poll1 = joiner_client.get(
+        "/api/cluster/pair/status/marker-agent-node-001",
+        headers={"Authorization": f"Bearer {agent_token}"},
+    )
+    assert poll1.status_code == 200
+    assert poll1.headers.get("cache-control") == "no-store"
+    assert "cluster_key_package" in poll1.json()
+
+    # The package stays available to the token holder until its TTL expires.
+    clock.now += pairing.AGENT_KEY_PACKAGE_SECONDS - 1
+    poll2 = joiner_client.get(
+        "/api/cluster/pair/status/marker-agent-node-001",
+        headers={"Authorization": f"Bearer {agent_token}"},
+    )
+    assert poll2.status_code == 200
+    assert "cluster_key_package" in poll2.json()
+
+    clock.now += 2
+    poll3 = joiner_client.get(
+        "/api/cluster/pair/status/marker-agent-node-001",
+        headers={"Authorization": f"Bearer {agent_token}"},
+    )
+    assert poll3.status_code == 200
+    assert poll3.json()["state"] == "approved"
+    assert "cluster_key_package" not in poll3.json()
 
 
 def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
@@ -1452,12 +1573,14 @@ def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
     assert retry_b.json()["addrs"] == ["198.51.100.20"]
 
     # Status poll resolves each caller's own pending request.
-    assert legit_client.get("/api/cluster/pair/status/marker-123").json()["addrs"] == [
-        "198.51.100.20"
-    ]
-    assert attacker_client.get("/api/cluster/pair/status/marker-123").json()[
-        "addrs"
-    ] == ["198.51.100.10"]
+    attacker_headers = {pairing.PAIR_STATUS_TOKEN_HEADER: attacker._local_status_token}
+    legit_headers = {pairing.PAIR_STATUS_TOKEN_HEADER: legit._local_status_token}
+    assert legit_client.get(
+        "/api/cluster/pair/status/marker-123", headers=legit_headers
+    ).json()["addrs"] == ["198.51.100.20"]
+    assert attacker_client.get(
+        "/api/cluster/pair/status/marker-123", headers=attacker_headers
+    ).json()["addrs"] == ["198.51.100.10"]
 
     # Attacker cancelling its own request does not remove the legitimate entry.
     cancel_a = attacker_client.post(
