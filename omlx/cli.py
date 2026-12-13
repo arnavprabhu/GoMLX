@@ -1058,12 +1058,12 @@ def _print_startup_kernel_warning() -> None:
 
 
 def _probe_metal_toolchain() -> dict[str, object]:
-    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
+    """Probe whether the Metal compiler is runnable via `xcrun metal --version`."""
     import subprocess
 
     try:
         proc = subprocess.run(
-            ["xcrun", "-f", "metal"],
+            ["xcrun", "metal", "--version"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -1073,33 +1073,51 @@ def _probe_metal_toolchain() -> dict[str, object]:
         return {
             "available": False,
             "path": None,
+            "version": None,
             "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
         }
     except subprocess.TimeoutExpired:
         return {
             "available": False,
             "path": None,
-            "error": "xcrun -f metal timed out",
+            "version": None,
+            "error": "xcrun metal --version timed out",
         }
     except OSError as exc:
         return {
             "available": False,
             "path": None,
+            "version": None,
             "error": str(exc),
         }
 
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
-    if proc.returncode == 0 and stdout:
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    lines = [line.strip() for line in combined.splitlines() if line.strip()]
+    version = lines[0] if lines else None
+    installed_dir = None
+    for line in lines:
+        if line.startswith("InstalledDir:"):
+            installed_dir = line.split(":", 1)[1].strip() or None
+            break
+
+    if proc.returncode == 0 and version:
         return {
             "available": True,
-            "path": stdout,
+            "path": installed_dir,
+            "version": version,
             "error": None,
         }
     return {
         "available": False,
         "path": None,
-        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
+        "version": None,
+        "error": (
+            stderr
+            or stdout
+            or f"xcrun metal --version exited with code {proc.returncode}"
+        ),
     }
 
 
@@ -1128,9 +1146,12 @@ def diagnose_kernels(as_json: bool = False) -> int:
     )
     print(f"Install method:  {health['install_method']}")
     if metal["available"]:
-        print(f"Metal toolchain: OK ({metal['path']})")
+        detail = metal.get("version") or metal.get("path") or "available"
+        print(f"Metal toolchain: OK ({detail})")
     else:
         print(f"Metal toolchain: MISSING ({metal['error']})")
+        print("  Install Metal toolchain: xcodebuild -downloadComponent MetalToolchain")
+        print('  Clear stale xcrun cache: rm -f "${TMPDIR:-/tmp}/xcrun_db"')
     print()
     print("Kernel packages:")
     packages = health.get("packages") or {}
@@ -2254,6 +2275,24 @@ Example directory structure:
         choices=("auto", "show", "hide", "off"),
         default="auto",
         help="Control model reasoning output (default: auto)",
+    )
+    run_parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature",
+    )
+    run_parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum number of tokens to generate",
+    )
+    run_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Print token usage and generation speed statistics to stderr",
     )
     _add_connection_args(run_parser)
 
