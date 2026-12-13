@@ -2,7 +2,7 @@
 """
 MLX Model wrappers for oMLX.
 
-This module provides wrappers around mlx-lm and mlx-embeddings
+This module provides wrappers around mlx-embeddings
 for integration with oMLX's model execution system.
 """
 
@@ -12,12 +12,11 @@ import importlib
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "MLXLanguageModel": ("omlx.models.llm", "MLXLanguageModel"),
     "MLXEmbeddingModel": ("omlx.models.embedding", "MLXEmbeddingModel"),
     "EmbeddingOutput": ("omlx.models.embedding", "EmbeddingOutput"),
 }
 
-__all__ = ["MLXLanguageModel", "MLXEmbeddingModel", "EmbeddingOutput"]
+__all__ = ["MLXEmbeddingModel", "EmbeddingOutput"]
 
 
 def __getattr__(name: str) -> Any:

@@ -543,7 +543,10 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
             violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
 
     if not violations and proc.returncode not in (0, 1):
-        return [f"mypy failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+        detail = "\n".join(
+            part for part in (proc.stderr.strip(), proc.stdout.strip()) if part
+        )
+        return [f"mypy failed (exit {proc.returncode}): {detail}"]
     return sorted(violations)
 
 
