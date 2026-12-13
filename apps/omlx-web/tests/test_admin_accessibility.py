@@ -5,7 +5,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, TemplateRuntimeError
 
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
@@ -962,12 +962,12 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
 
 
 def test_credential_input_macro_enforces_required_args_and_autocomplete():
-    from jinja2 import TemplateRuntimeError
-
     from omlx_web import routes as webui
 
     env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
-    env.globals["raise_template_error"] = webui.templates.env.globals["raise_template_error"]
+    env.globals["raise_template_error"] = webui.templates.env.globals[
+        "raise_template_error"
+    ]
 
     def render_macro(call: str) -> str:
         return str(
