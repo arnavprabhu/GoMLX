@@ -363,8 +363,12 @@ def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
     expect(floating_tip).to_be_visible()
     page.keyboard.press("Escape")
     expect(floating_tip).not_to_be_visible()
+    expect(drawer).to_be_visible()
     expect(model_dialog).to_be_visible()
     expect(refresh_btn).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(model_dialog).to_be_visible()
     page.keyboard.press("Escape")
     expect(model_dialog).not_to_be_visible()
 
