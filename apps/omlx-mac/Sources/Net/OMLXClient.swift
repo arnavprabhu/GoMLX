@@ -510,6 +510,7 @@ final class OMLXClient: ObservableObject {
         symPreset: String = "w6s",
         symQuantizeExperts: Bool = false,
         symIncludeQuantized: Bool = false,
+        symHessianRefine: Bool = false,
         preserveMtp: Bool = false,
         preserveNgramTable: Bool = false,
         textOnly: Bool = false,
@@ -522,6 +523,7 @@ final class OMLXClient: ObservableObject {
                 URLQueryItem(name: "sym_preset", value: symPreset),
                 URLQueryItem(name: "sym_quantize_experts", value: symQuantizeExperts ? "true" : "false"),
                 URLQueryItem(name: "sym_include_quantized", value: symIncludeQuantized ? "true" : "false"),
+                URLQueryItem(name: "sym_hessian_refine", value: symHessianRefine ? "true" : "false"),
             ])
         }
         // `oq_level` accepts ints and fractional levels. Send it without a

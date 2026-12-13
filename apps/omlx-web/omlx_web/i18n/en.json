@@ -2756,5 +2756,16 @@
   "status.scope_label": "Serving statistics scope",
   "modal.model_settings.profiles.scope_label": "Profile scope",
   "chat.response_variants_label": "Response variants",
-  "chat.settings_tabs_label": "Settings panel tabs"
+  "chat.settings_tabs_label": "Settings panel tabs",
+  "navbar.update_badge": "Update",
+  "navbar.theme.custom_active": "Active",
+  "modal.model_settings.profiles.drift_badge": "Modified",
+  "status.active_models.state_active": "Active",
+  "status.active_models.state_slow": "Slow",
+  "status.active_models.state_stalled": "Stalled",
+  "models.recommend.smarts_meter_value": "{value} out of {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} out of {max}",
+  "chat.image_preview_named": "Attached image: {name}",
+  "chat.image_preview_numbered": "Attached image {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} tokens"
 }

@@ -5588,11 +5588,23 @@
                 return parts.join(' · ');
             },
 
-            activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+            activityState(seconds) {
+                if (seconds == null || !Number.isFinite(seconds)) return 'active';
+                if (seconds < 15) return 'active';
+                if (seconds < 30) return 'slow';
+                return 'stalled';
+            },
+
+            activityStateLabel(seconds) {
+                const state = this.activityState(seconds);
+                return window.t('status.active_models.state_' + state);
+            },
+
+            activityStateClass(seconds) {
+                const state = this.activityState(seconds);
+                if (state === 'stalled') return 'bg-red-50 text-red-700 border-red-200';
+                if (state === 'slow') return 'bg-amber-50 text-amber-700 border-amber-200';
+                return 'bg-green-50 text-green-700 border-green-200';
             },
 
             get runtimeHotCachePercent() {
