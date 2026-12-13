@@ -2,8 +2,8 @@
 
 const CONTRIBUTING_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md';
 const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';
-const POLICY_URL = process.env.TRIAGE_POLICY_URL?.trim() || `${CONTRIBUTING_URL}#issue-and-pr-lifecycle`;
-const TLDR_POLICY_URL = process.env.TRIAGE_TLDR_POLICY_URL?.trim() || `${CONTRIBUTING_URL}#ai-assisted-contributions`;
+const POLICY_URL = `${CONTRIBUTING_URL}#issue-and-pr-lifecycle`;
+const TLDR_POLICY_URL = `${CONTRIBUTING_URL}#ai-assisted-contributions`;
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 const LARGE_PR_LINES = 1000;
