@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import Request, Response
 from pydantic import ValidationError
 
 import omlx.admin.routes as admin_routes
@@ -421,7 +422,12 @@ class TestConcurrentPrioritySetting:
         def post(**fields):
             request = admin_routes.GlobalSettingsRequest(**fields)
             return asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
+                admin_routes.update_global_settings(
+                    request=request,
+                    is_admin=True,
+                    response=Response(),
+                    http_request=Request({"type": "http", "headers": []}),
+                )
             )
 
         post(concurrent_priority="decode")

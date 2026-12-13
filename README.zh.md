@@ -88,11 +88,11 @@ make mcp                    # 可选：添加 MCP 支持，重启 `omlx serve` �
 
 ```bash
 brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
-brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # 包含原生自定义内核（需要完整 Xcode）
-# 没有完整 Xcode 时，用 brew install arnavprabhu/GoMLX/omlx 安装不含内核的版本
+brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # 包含原生自定义内核（需要完整 Xcode）
+# 没有完整 Xcode 时，用 brew install --HEAD arnavprabhu/GoMLX/omlx 安装不含内核的版本
 
 # 升级到最新版本
-brew update && brew upgrade omlx
+brew update && brew upgrade --fetch-HEAD omlx
 
 # 作为后台服务运行（崩溃时自动重启）
 brew services start omlx

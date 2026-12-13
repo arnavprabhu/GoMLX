@@ -32,7 +32,7 @@ from omlx.scheduler import Scheduler
 def _make_fixture(monkeypatch, drafter_returns_uid):
     calls = {"route": 0, "bg_insert": 0, "events": []}
 
-    def fake_route(request, cache, last_tokens, sampler, sm, logits_processors=None):
+    def fake_route(request, cache, last_tokens, sampler, logits_processors=None):
         calls["route"] += 1
         calls["events"].append("route")
         calls["route_lps"] = logits_processors
@@ -67,7 +67,6 @@ def _make_fixture(monkeypatch, drafter_returns_uid):
         num_prompt_tokens=32768,  # long enough to have been chunk-prefilled
         rope_deltas=0.0,
         cached_tokens=0,
-        batch_uid=None,
         status=None,
         generation_started_at=None,
         last_activity_at=None,
@@ -96,7 +95,6 @@ def test_chunked_prefilled_request_routes_to_vlm_mtp_when_eligible(monkeypatch):
         calls["bg_insert"] == 0
     ), "request went to BatchGenerator despite eligible vlm_mtp"
     # negative-uid bookkeeping mirrors the non-chunked routing path
-    assert request.batch_uid == -7
     assert request.status == RequestStatus.RUNNING
     assert sched.request_id_to_uid["req-long-text"] == -7
     assert sched.uid_to_request_id[-7] == "req-long-text"
@@ -134,7 +132,7 @@ def test_falls_back_to_batch_generator_when_drafter_ineligible(monkeypatch):
 
     assert calls["route"] == 1  # routing was considered
     assert calls["bg_insert"] == 1  # but fell back to BatchGenerator
-    assert request.batch_uid == 101  # got the BatchGenerator uid
+    assert sched.request_id_to_uid["req-long-text"] == 101  # got the BatchGenerator uid
     assert request in scheduled
 
 
@@ -193,7 +191,6 @@ def test_route_declines_per_request_processors(caplog):
             [object()],
             [42],
             lambda x: x,
-            object(),
             logits_processors=[lambda toks, logits: logits],
         )
 
@@ -222,7 +219,6 @@ def test_route_passes_gate_with_suppress_only_processors(caplog):
             [object()],
             [42],
             lambda x: x,
-            object(),
             logits_processors=[suppress],
         )
 
@@ -247,7 +243,6 @@ def test_route_passes_gate_with_empty_processors(caplog):
                 [object()],
                 [42],
                 lambda x: x,
-                object(),
                 logits_processors=lps,
             )
         assert uid is None
@@ -290,7 +285,6 @@ def test_route_declines_before_model_forward_under_contention(caplog, peer_state
             [SimpleNamespace(state=mx.zeros(1))],
             [42],
             lambda logits: mx.argmax(logits, axis=-1),
-            object(),
         )
 
     assert uid is None
@@ -317,7 +311,6 @@ def test_route_does_not_count_current_prefilling_request_as_contention(caplog):
             [object()],
             [42],
             lambda logits: logits,
-            object(),
         )
 
     assert uid is None

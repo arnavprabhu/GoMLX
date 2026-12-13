@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     Bundle,
@@ -24,6 +24,7 @@ from hypothesis.stateful import (
     precondition,
     rule,
 )
+from .conftest import profile_settings
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
@@ -561,7 +562,7 @@ def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=15, deadline=None)
+@profile_settings(ci_max_examples=15)
 @given(
     num_blocks=st.integers(min_value=2, max_value=20),
     fail_slot=st.integers(min_value=0, max_value=19),
@@ -734,7 +735,7 @@ def test_batched_ssd_save_and_split_gdn_failure_rollback(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=12, stateful_step_count=8, deadline=None)
+@profile_settings(ci_max_examples=12, ci_stateful_step_count=8)
 class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
     """Stateful fuzzing of repeated multi-block store_cache flushes with injected SSD/GDN failures."""
 

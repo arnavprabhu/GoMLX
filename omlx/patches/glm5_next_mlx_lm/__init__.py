@@ -10,9 +10,9 @@ tree. A rank holds one pipeline stage, or the tensor-parallel slice that
 
 from __future__ import annotations
 
-import importlib
 import logging
-import sys
+
+from .._shared_layers import register_module_alias
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +27,7 @@ def apply_glm5_next_mlx_lm_patch() -> bool:
     except Exception as exc:  # noqa: BLE001 - a missing vendor tree must not abort
         logger.warning("Could not register %s: %s", _QUALNAME, exc)
         return False
-    sys.modules[_QUALNAME] = model
-    # ``from mlx_lm.models import glm5_next`` reads the package attribute.
-    importlib.import_module("mlx_lm.models").glm5_next = model
+    register_module_alias(_QUALNAME, model)
     return True
 
 

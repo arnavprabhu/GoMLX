@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from hypothesis import assume, given
+from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from omlx.cluster.control_plane import (
@@ -44,7 +45,6 @@ from omlx.cluster.jaccl_lease import (
 )
 from omlx.cluster.launch import DistributedJobSupervisor
 from omlx.cluster.liveness import check_peers
-from omlx.engine.distributed import DistributedBatchedEngine
 from omlx.cluster.planner import (
     ModelLayout,
     NodeBudget,
@@ -55,6 +55,7 @@ from omlx.cluster.planner import (
     tensor_split_to_dict,
 )
 from omlx.cluster.ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options
+from omlx.engine.distributed import DistributedBatchedEngine
 from omlx.prefill_helper.manager import (
     _DISK_SPARE_BYTES,
     copy_plan,
@@ -65,17 +66,22 @@ from omlx.prefill_helper.manager import (
 from omlx.prefill_helper.wire import (
     ProtocolError,
     authenticate,
+)
+from omlx.prefill_helper.wire import (
     recv as wire_recv,
+)
+from omlx.prefill_helper.wire import (
     send as wire_send,
 )
 
+from .conftest import profile_settings
 
 # ---------------------------------------------------------------------------
 # Family 9.1: Distributed Control Plane, Rank Auth, Liveness & Collective Sync
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     world_size=st.integers(min_value=2, max_value=8),
     rank_idx=st.integers(min_value=1, max_value=7),
@@ -89,7 +95,9 @@ from omlx.prefill_helper.wire import (
         min_size=1,
         max_size=32,
     ),
-    heartbeat_age=st.floats(min_value=0.0, max_value=120.0, allow_nan=False, allow_infinity=False),
+    heartbeat_age=st.floats(
+        min_value=0.0, max_value=120.0, allow_nan=False, allow_infinity=False
+    ),
     reachable=st.booleans(),
 )
 def test_rank_control_plane_auth_and_liveness_invariants(
@@ -240,7 +248,6 @@ class JacclLeaseStateMachine(RuleBasedStateMachine):
 TestJacclLeaseStateMachine = JacclLeaseStateMachine.TestCase
 
 
-@settings(max_examples=25)
 @given(
     phase=st.sampled_from(["ready", "starting", "stopping", "stopped", "failed"]),
     returncode=st.one_of(
@@ -299,7 +306,6 @@ def test_distributed_supervisor_and_engine_ignore_exit_during_stopping(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     budgets_gb=st.lists(st.integers(min_value=4, max_value=128), min_size=1, max_size=4),
     reserve_gb=st.integers(min_value=1, max_value=4),
@@ -366,7 +372,7 @@ def test_prefill_helper_budget_fit_layers_and_copy_plan_invariants(
         assert deleted_used == sorted(deleted_used)
 
 
-@settings(max_examples=15)
+@profile_settings(ci_max_examples=15)
 @given(
     token=st.binary(min_size=16, max_size=32),
     wrong_token=st.binary(min_size=16, max_size=32),
@@ -437,7 +443,6 @@ def test_prefill_helper_wire_auth_and_array_roundtrip(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=30)
 @given(
     nonce=st.integers(min_value=0, max_value=(1 << 64) - 1),
     cluster_name=st.text(min_size=1, max_size=64),
@@ -502,7 +507,7 @@ def test_discovery_wire_roundtrip_backoff_and_ssh_policy(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     num_layers=st.integers(min_value=4, max_value=32),
     layer_gib=st.integers(min_value=1, max_value=3),
