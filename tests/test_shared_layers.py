@@ -375,6 +375,27 @@ def test_gather_sparse_mla_decode_kv_clamp_bounds_and_masks():
     assert pe_scores2.shape == (1, 2, 1, 2)
 
 
+def test_gather_sparse_mla_decode_kv_masked_fill_values():
+    mx = pytest.importorskip("mlx.core")
+
+    q_pe = mx.ones((1, 1, 1, 2), dtype=mx.float32)
+    k_pe = mx.ones((1, 1, 2, 2), dtype=mx.float32)
+    kv_latent = mx.ones((1, 1, 2, 2), dtype=mx.float32)
+    mask = mx.array([[[[True, False]]]])
+
+    _, default_scores, _ = gather_sparse_mla_decode_kv(
+        q_pe, k_pe, kv_latent, mask, None, scale=1.0
+    )
+    assert default_scores[0, 0, 0, 0].item() == pytest.approx(2.0)
+    assert default_scores[0, 0, 0, 1].item() == mx.finfo(mx.float32).min
+
+    _, inf_scores, _ = gather_sparse_mla_decode_kv(
+        q_pe, k_pe, kv_latent, mask, None, scale=1.0, masked_fill=float("-inf")
+    )
+    assert inf_scores[0, 0, 0, 0].item() == pytest.approx(2.0)
+    assert inf_scores[0, 0, 0, 1].item() == float("-inf")
+
+
 def test_no_non_vendor_patch_bypasses_shared_layers():
     violations: list[str] = []
     for path in sorted(_PATCHES_DIR.rglob("*.py")):

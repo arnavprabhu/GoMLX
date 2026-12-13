@@ -342,6 +342,7 @@ def gather_sparse_mla_decode_kv(
     scale: float,
     *,
     clamp_bounds: bool = False,
+    masked_fill: float | None = None,
 ):
     """Gather top-k latent/RoPE KV slices and compute masked decode PE scores."""
     import mlx.core as mx
@@ -377,7 +378,6 @@ def gather_sparse_mla_decode_kv(
             mask = mx.take_along_axis(mask, topk, axis=-1)
     pe_scores = (q_pe * scale) @ k_pe.swapaxes(-1, -2)
     if mask is not None:
-        pe_scores = mx.where(
-            mask, pe_scores, mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype)
-        )
+        fill = mx.finfo(pe_scores.dtype).min if masked_fill is None else masked_fill
+        pe_scores = mx.where(mask, pe_scores, mx.array(fill, pe_scores.dtype))
     return kv_latent, pe_scores, mask

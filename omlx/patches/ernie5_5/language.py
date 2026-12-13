@@ -861,7 +861,7 @@ class MLAAttention(nn.Module):
         decode = x.shape[1] == 1
         mask, indices = self.indexer(x, qr, mask, index_cache)
         kv, pe_scores, mask = gather_sparse_mla_decode_kv(
-            q_pe, k_pe, kv, mask, indices, self.scale
+            q_pe, k_pe, kv, mask, indices, self.scale, masked_fill=float("-inf")
         )
         if decode:
             q_nope = self.embed_q(q_nope)
