@@ -232,7 +232,7 @@
                     <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-neutral-500">
                         <div class="flex items-center gap-4">
                             <span x-show="logLastUpdated" x-text="window.t('logs.last_updated').replace('{time}', logLastUpdated)"></span>
-                            <span x-show="logError" class="text-red-500" x-text="logError"></span>
+                            {% call ui.status_banner('logError', kind='alert', cls='text-red-500', attrs='x-text="logError"', tag='span') %}{% endcall %}
                         </div>
                         <span class="text-xs text-neutral-400">{{ t('logs.redaction_notice') }}</span>
                     </div>
