@@ -267,6 +267,125 @@ def test_diff_scoped_ruff_and_mypy_catch_new_errors(tmp_path: Path) -> None:
     )
 
 
+@_REQUIRES_RUFF
+@_REQUIRES_MYPY
+def test_diff_scoped_mypy_handles_namespace_test_imports(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/helper_mod.py": "def value() -> int:\n    return 1\n",
+            "tests/consumer_mod.py": (
+                "from tests.helper_mod import value\n\n"
+                "def check() -> int:\n"
+                "    return value()\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/helper_mod.py").write_text(
+        "def value() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/consumer_mod.py").write_text(
+        "from tests.helper_mod import value\n\n"
+        "def check() -> int:\n"
+        "    return value() + 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "update namespace test modules")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
+@_REQUIRES_MYPY
+def test_mypy_handles_tests_formal_and_tests_files_together(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "tests/formal/__init__.py": "",
+            "tests/formal/test_sample.py": "def sample() -> int:\n    return 1\n",
+            "tests/test_unit.py": "def unit() -> int:\n    return 1\n",
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tests/formal/test_sample.py").write_text(
+        "def sample() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/test_unit.py").write_text(
+        "def unit() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "edit tests/formal and tests together")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=False
+    )
+
+    assert not result.failed
+    assert result.mypy_violations == []
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout", "expected"),
+    [
+        (
+            "",
+            "tests/formal/test_sample.py: error: Duplicate module named 'formal'\n",
+            "mypy failed (exit 2): tests/formal/test_sample.py: error: Duplicate module named 'formal'",
+        ),
+        (
+            "fatal stderr\n",
+            "fatal stdout\n",
+            "mypy failed (exit 2): fatal stderr\nfatal stdout",
+        ),
+        (
+            "",
+            "",
+            "mypy failed (exit 2): ",
+        ),
+    ],
+)
+def test_mypy_fatal_exit_reports_stderr_and_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+    stdout: str,
+    expected: str,
+) -> None:
+    mod_path = tmp_path / "omlx" / "sample.py"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("VALUE = 1\n", encoding="utf-8")
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["mypy"],
+            returncode=2,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    monkeypatch.setattr(_GUARDRAILS, "_tool_argv", lambda name: [name])
+    monkeypatch.setattr(_GUARDRAILS.subprocess, "run", fake_run)
+
+    diff_data = _GUARDRAILS.DiffData(
+        changed_files={"omlx/sample.py": "modified"},
+        added_lines={"omlx/sample.py": {1: "VALUE = 1"}},
+    )
+    assert _GUARDRAILS._check_mypy(tmp_path, diff_data) == [expected]
+
+
 def test_ratchet_blocks_expanded_suppressions_and_allows_fmt_on_and_strings(
     tmp_path: Path,
 ) -> None:
