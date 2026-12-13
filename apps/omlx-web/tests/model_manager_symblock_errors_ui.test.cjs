@@ -122,9 +122,20 @@ test('templates wire interactive status, LoRA/virtual guards, inline errors, and
     assert.match(modelsHtml, /ui\.icon_button\('settings-2', 'openModelSettingsFromManager\(model\.name\)'/);
     assert.match(modelsHtml, /ui\.sym_block_badge\('managerModelInfo\(model\.name\)\?\.sym_block'\)/);
     assert.match(modelsHtml, /ui\.model_action_error\('model\.name'\)/);
+    assert.match(modelsHtml, /modelSizeLabel\(model\)/);
+    assert.match(modelsHtml, /min-h-\[36px\]/);
+    assert.match(modelsHtml, /role="switch"/);
 
-    assert.match(settingsHtml, /ui\.sym_block_badge\('model\.sym_block'\)/);
-    assert.match(settingsHtml, /ui\.model_action_error\('model\.id'/);
+    const navbarHtml = fs.readFileSync(path.join(WEB_DIR, 'templates/dashboard/_navbar.html'), 'utf8');
+    const modalHtml = fs.readFileSync(path.join(WEB_DIR, 'templates/dashboard/_modal_model_settings.html'), 'utf8');
+    assert.doesNotMatch(settingsHtml, /activeTab === 'models'/);
+    assert.doesNotMatch(settingsHtml, /settings\.tab\.models/);
+    assert.doesNotMatch(navbarHtml, /navbar\.dropdown\.model_settings/);
+    assert.match(modalHtml, /id="ms-state"/);
+    assert.match(modalHtml, /updateModelSetting\(selectedModel\.id, 'is_favorite'/);
+    assert.match(modalHtml, /updateModelSetting\(selectedModel\.id, 'is_pinned'/);
+    assert.match(modalHtml, /updateModelSetting\(selectedModel\.id, 'is_hidden'/);
+    assert.match(modalHtml, /updateModelSetting\(selectedModel\.id, 'is_default'/);
 
     assert.match(activeHtml, /ui\.sym_block_badge\('m\.sym_block'\)/);
     assert.match(activeHtml, /ui\.model_action_error\('m\.id'/);
@@ -132,4 +143,99 @@ test('templates wire interactive status, LoRA/virtual guards, inline errors, and
     assert.match(uiHtml, /role="alert"/);
     assert.match(uiHtml, /retryModelAction/);
     assert.match(uiHtml, /clearModelActionError/);
+});
+
+test('unifiedManagerModels merges local, HF cache, virtual, and LoRA entries and sorts with favorites first', () => {
+    const { app } = loadDashboard();
+    app.hfModels = [
+        { name: 'qwen-local', model_type: 'llm', model_format: 'mlx', size_bytes: 4000, size_formatted: '4.0 GB', location: 'local' },
+        { name: 'gemma-hf', model_type: 'llm', model_format: 'mlx', size_bytes: 8000, size_formatted: '8.0 GB', location: 'hf_cache' },
+        { name: 'my-lora', model_type: 'llm', model_format: 'lora', size_bytes: 200, size_formatted: '200 MB', location: 'local' },
+    ];
+    app.models = [
+        { id: 'qwen-local', display_name: 'Qwen Local', settings: { model_alias: 'fast-qwen' }, type: 'llm', loaded: true, is_favorite: false, pinned: true, is_hidden: false, is_default: false, actual_size_formatted: '4.2 GB' },
+        { id: 'gemma-hf', display_name: 'Gemma HF', type: 'llm', loaded: false, is_favorite: true, pinned: false, is_hidden: true, is_default: true },
+        { id: 'virtual-router', display_name: 'Virtual Router', type: 'llm', virtual: true, loaded: false, is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+    ];
+
+    const unified = app.unifiedManagerModels;
+    assert.equal(unified.length, 4);
+    assert.ok(unified.some(m => m.name === 'qwen-local' && m.has_disk_entry === true));
+    assert.ok(unified.some(m => m.name === 'gemma-hf' && m.location === 'hf_cache'));
+    assert.ok(unified.some(m => m.name === 'my-lora' && m.model_format === 'lora'));
+    assert.ok(unified.some(m => m.name === 'virtual-router' && m.virtual === true && m.has_disk_entry === false));
+
+    // Favorites always come first regardless of sort column.
+    app.managerSortBy = 'pinned';
+    app.managerSortOrder = 'desc';
+    const byPinned = app.sortedManagerModels.map(m => m.name);
+    assert.equal(byPinned[0], 'gemma-hf');
+    assert.equal(byPinned[1], 'qwen-local');
+
+    // Search filters by alias and display name.
+    app.managerSearch = 'fast-qwen';
+    assert.deepEqual(Array.from(app.sortedManagerModels, m => m.name), ['qwen-local']);
+    app.managerSearch = 'Virtual Router';
+    assert.deepEqual(Array.from(app.sortedManagerModels, m => m.name), ['virtual-router']);
+});
+
+test('legacy ?tab=settings&settingsTab=models URL and setSettingsTab redirect to Models -> Manager', () => {
+    const replacedUrls = [];
+    const context = {
+        localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        window: {
+            t: key => EN_STRINGS[key] || key,
+            location: {
+                href: 'http://localhost:8000/admin/dashboard?tab=settings&settingsTab=models',
+                pathname: '/admin/dashboard',
+                search: '?tab=settings&settingsTab=models',
+                hash: '',
+            },
+            history: {
+                replaceState: (_state, _title, url) => replacedUrls.push(url),
+            },
+        },
+        URL,
+        URLSearchParams,
+        console,
+    };
+    vm.createContext(context);
+    vm.runInContext(
+        fs.readFileSync(path.join(WEB_DIR, 'static/js/dashboard.js'), 'utf8'),
+        context,
+    );
+    const app = context.dashboard();
+    app.applyTabStateFromUrl();
+
+    assert.equal(app.mainTab, 'models');
+    assert.equal(app.modelsTab, 'manager');
+    assert.equal(String(replacedUrls.at(-1)), 'http://localhost:8000/admin/dashboard?tab=models&modelsTab=manager');
+
+    // Programmatic setSettingsTab('models') also redirects to Models -> Manager.
+    app.mainTab = 'settings';
+    app.activeTab = 'global';
+    app.setSettingsTab('models');
+    assert.equal(app.mainTab, 'models');
+    assert.equal(app.modelsTab, 'manager');
+    assert.equal(String(replacedUrls.at(-1)), 'http://localhost:8000/admin/dashboard?tab=models&modelsTab=manager');
+});
+
+test('updateModelSetting syncs both models list and selectedModel', async () => {
+    const { app, context } = loadDashboard();
+    app.models = [
+        { id: 'model-a', is_favorite: false, pinned: false, is_hidden: false, is_default: true },
+        { id: 'model-b', is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+    ];
+    app.selectedModel = { ...app.models[1] };
+
+    context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: 'ok' }) });
+
+    await app.updateModelSetting('model-b', 'is_default', true);
+    assert.equal(app.models[0].is_default, false);
+    assert.equal(app.models[1].is_default, true);
+    assert.equal(app.selectedModel.is_default, true);
+
+    await app.updateModelSetting('model-b', 'is_favorite', true);
+    assert.equal(app.models[1].is_favorite, true);
+    assert.equal(app.selectedModel.is_favorite, true);
 });

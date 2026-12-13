@@ -14,6 +14,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from jinja2 import TemplateRuntimeError
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,13 @@ def _static_version(path: str) -> str:
 
 
 templates.env.globals["static"] = _static_version
+
+
+def _raise_template_error(message: str) -> None:
+    raise TemplateRuntimeError(message)
+
+
+templates.env.globals["raise_template_error"] = _raise_template_error
 
 # i18n defaults (English). _sync_locale() switches them per render.
 _i18n_dir = Path(__file__).parent / "i18n"
