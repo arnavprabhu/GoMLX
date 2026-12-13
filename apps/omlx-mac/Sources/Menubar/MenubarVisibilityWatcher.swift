@@ -126,7 +126,7 @@ final class MenubarVisibilityWatcher {
         guard !didAlertOnce else { return }
 
         // Bring our process forward so the alert isn't behind another window.
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         if MenubarIconRecovery.isTahoeOrNewer, let manager = runningMenuBarManager() {
             MenubarLog.write("hidden alert suppressed: menu bar manager running (\(manager))")
@@ -384,7 +384,7 @@ enum MenubarIconRecovery {
     /// bundle id, then hands the caller the rebuild, then reports back with a
     /// way into System Settings (which owns the final say on Tahoe).
     static func restore(rebuild: () -> Void) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         MenubarLog.write("restore requested from Appearance settings")
 
         guard isTahoeOrNewer else {
@@ -828,7 +828,7 @@ enum MenubarIconRecovery {
     }
 
     private static func showStatusKitAccessDeniedAlert() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         let alert = NSAlert()
         alert.messageText = "Full Disk Access Required"
@@ -856,7 +856,7 @@ enum MenubarIconRecovery {
     }
 
     private static func showAutofixResultAlert(success: Bool, message: String) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         let alert = NSAlert()
         alert.messageText = success ? "Auto-Fix Succeeded" : "Auto-Fix Failed"
@@ -867,7 +867,7 @@ enum MenubarIconRecovery {
     }
 
     private static func showRestoreResultAlert(message: String, offerSettings: Bool) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         let alert = NSAlert()
         alert.messageText = "Restore Menu Bar Icon"

@@ -3111,11 +3111,6 @@ async def _with_sse_keepalive(
                     next_disconnect_check = time.monotonic() + disconnect_poll
                     if await client_disconnected():
                         get_server_metrics().record_stream_abort("client_disconnect")
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
                         return
                 # Send keepalive at the configured interval
                 keepalive_elapsed += wait_time
@@ -3130,8 +3125,10 @@ async def _with_sse_keepalive(
                         if chunk is not None:
                             yield chunk
             if task.done():
+                finished_task = task
+                task = None
                 try:
-                    result = task.result()
+                    result = finished_task.result()
                 except Exception as e:
                     _record_stream_exception(e)
                     if isinstance(e, PrefillMemoryExceededError):
@@ -3152,14 +3149,31 @@ async def _with_sse_keepalive(
         # Starlette's cancelled response scope would cancel this cleanup again
         # and cut it short, e.g. closing an upstream connection.
         with anyio.CancelScope(shield=True):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
-            if hasattr(ait, "aclose"):
-                await ait.aclose()
+            try:
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (
+                            asyncio.CancelledError,
+                            StopAsyncIteration,
+                            RequestAbortedError,
+                        ):
+                            pass
+                        except Exception as e:
+                            logger.debug(f"SSE generator raised during teardown: {e}")
+                    elif not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None and not isinstance(
+                            exc, (StopAsyncIteration, RequestAbortedError)
+                        ):
+                            if not isinstance(exc, Exception):
+                                raise exc
+                            logger.debug(f"SSE generator failed before teardown: {exc}")
+            finally:
+                if hasattr(ait, "aclose"):
+                    await ait.aclose()
 
 
 async def _run_with_disconnect_guard(
@@ -9228,6 +9242,7 @@ async def stream_responses_api(
                 part_event = "response.content_part.added"
                 part = {"type": "output_text", "text": "", "annotations": []}
 
+            stream_state.prefilling = False
             output_index = next_output_index
             next_output_index += 1
             delta_prefix = (
@@ -9348,7 +9363,6 @@ async def stream_responses_api(
         engine_stream = engine.stream_chat(messages=messages, **kwargs)
         try:
             async for output in engine_stream:
-                stream_state.prefilling = False
                 if first_token_time is None and (
                     output.new_text
                     or output.tool_calls
