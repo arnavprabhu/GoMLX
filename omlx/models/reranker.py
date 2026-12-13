@@ -142,7 +142,7 @@ class MLXRerankerModel:
                 config = json.load(f)
             architectures = config.get("architectures", [])
             return architectures[0] if architectures else None
-        except (json.JSONDecodeError, IOError):
+        except (json.JSONDecodeError, OSError):
             return None
 
     def _detect_jina_v35(self) -> bool:
@@ -1490,7 +1490,7 @@ class MLXRerankerModel:
         try:
             with open(config_path) as f:
                 config = json.load(f)
-        except (json.JSONDecodeError, IOError) as e:
+        except (json.JSONDecodeError, OSError) as e:
             logger.warning(f"Failed to read config.json: {e}")
             return
 

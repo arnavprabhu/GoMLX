@@ -13,7 +13,7 @@
                         <h4 id="model-settings-modal-title" tabindex="-1" autofocus class="text-xl font-bold tracking-tight text-neutral-900 break-words focus:outline-none" x-text="selectedModel?.display_name || selectedModel?.name || selectedModel?.id"></h4>
                     </div>
                     <div class="flex items-center gap-2 flex-shrink-0 max-sm:flex-shrink max-sm:min-w-0 max-sm:max-w-full max-sm:justify-end max-sm:ml-auto max-sm:pr-9">
-                        <button type="button" @click="togglePresetsDrawer()"
+                        <button type="button" x-ref="presetsDrawerToggle" @click="togglePresetsDrawer()"
                                 :aria-expanded="presetsDrawerOpen ? 'true' : 'false'"
                                 aria-controls="ms-presets-drawer"
                                 :class="presetsDrawerOpen
@@ -93,6 +93,7 @@
                 <div class="flex flex-1 min-h-0 relative">
                 <div class="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5"
                      x-ref="modelSettingsBody"
+                     :inert="presetsDrawerOpen && presetsDrawerOverlay"
                      @input="clearModelSettingsValidation()"
                      @change="clearModelSettingsValidation()">
 
@@ -1282,8 +1283,13 @@
 
                 <!-- Right Inline Slide-Over Drawer: Presets & Snapshots -->
                 <aside id="ms-presets-drawer"
+                       x-init="initPresetsDrawerOverlay()"
                        x-show="presetsDrawerOpen" x-cloak
+                       :role="presetsDrawerOverlay ? 'dialog' : null"
+                       :aria-modal="presetsDrawerOverlay ? 'true' : null"
+                       :tabindex="presetsDrawerOverlay ? -1 : null"
                        aria-label="{{ t('modal.model_settings.presets_drawer_title') }}"
+                       @keydown.tab="if (presetsDrawerOverlay) { $event.stopPropagation(); trapDialogFocus($event); }"
                        class="ms-drawer p-5 flex flex-col gap-5">
                     <!-- Drawer Header -->
                     <div class="flex items-center justify-between gap-2">
@@ -1312,6 +1318,8 @@
                                     :disabled="refreshingPresets"
                                     @mouseenter="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
                                     @mouseleave="hideTip()"
+                                    @focus="showTip($event.currentTarget, window.t('modal.model_settings.profiles.refresh_tooltip'))"
+                                    @blur="hideTip(true)"
                                     class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-all disabled:opacity-50 flex-shrink-0">
                                 <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
                                      :class="refreshingPresets ? 'animate-spin' : ''" class="w-3.5 h-3.5">
@@ -1337,6 +1345,8 @@
                                     <button type="button" @click="applyPresetToForm(p)"
                                             @mouseenter="showTip($event.currentTarget, p.description)"
                                             @mouseleave="hideTip()"
+                                            @focus="showTip($event.currentTarget, p.description)"
+                                            @blur="hideTip(true)"
                                             class="px-3 py-1 text-xs font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-all"
                                             x-text="p.display_name || p.name"></button>
                                 </template>
@@ -1428,6 +1438,8 @@
                                         <button type="button" @click="applyProfileToForm(p)"
                                                 @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                                 @mouseleave="hideTip()"
+                                                @focus="showTip($event.currentTarget, profileTooltip(p))"
+                                                @blur="hideTip(true)"
                                                 :class="activeProfileName === p.name
                                                     ? 'bg-emerald-500 text-white border border-emerald-500'
                                                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'"
@@ -1436,9 +1448,14 @@
                                                   class="badge bg-white/70"
                                                   :class="p.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                             <span x-text="p.display_name || p.name"></span>
-                                            <span x-show="activeProfileName === p.name && profilesDrift"
-                                                  class="w-1.5 h-1.5 rounded-full bg-white"
-                                                  :title="t('modal.model_settings.profiles.drift_hint')"></span>
+                                            {{ ui.status_indicator(
+                                                label=t('modal.model_settings.profiles.drift_badge'),
+                                                icon='pencil',
+                                                show_expr='activeProfileName === p.name && profilesDrift',
+                                                cls='inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-white/20 text-white border border-white/30 whitespace-nowrap',
+                                                icon_cls='w-3 h-3 flex-shrink-0',
+                                                title_expr="t('modal.model_settings.profiles.drift_hint')"
+                                            ) }}
                                         </button>
                                         <button type="button"
                                                 @click="editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''"

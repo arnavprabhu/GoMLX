@@ -88,11 +88,11 @@ make mcp                    # オプション: MCP サポートを追加。`omlx
 
 ```bash
 brew tap arnavprabhu/GoMLX https://github.com/arnavprabhu/GoMLX
-brew install arnavprabhu/GoMLX/omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
-# フルXcodeがない場合は brew install arnavprabhu/GoMLX/omlx でカーネルなしでインストール
+brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # ネイティブカスタムカーネル込み（フルXcodeが必要）
+# フルXcodeがない場合は brew install --HEAD arnavprabhu/GoMLX/omlx でカーネルなしでインストール
 
 # 最新バージョンへアップグレード
-brew update && brew upgrade omlx
+brew update && brew upgrade --fetch-HEAD omlx
 
 # バックグラウンドサービスとして実行（クラッシュ時に自動再起動）
 brew services start omlx

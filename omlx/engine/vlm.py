@@ -3679,6 +3679,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         chat_template_kwargs: dict[str, Any] | None = None,
         tools: list[dict] | None = None,
         is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
     ) -> Tuple[
@@ -3853,7 +3854,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         template_kwargs = {
             "tokenize": False,
-            "add_generation_prompt": not is_partial,
+            "add_generation_prompt": (
+                not is_partial
+                if add_generation_prompt is None
+                else add_generation_prompt
+            ),
         }
         if is_partial:
             template_kwargs["continue_final_message"] = True
@@ -3863,8 +3868,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # reasoning_effort).  This mirrors the text-only _apply_chat_template().
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -3880,8 +3888,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 )
             except TypeError:
                 # Fallback: template doesn't support some kwargs
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("enable_thinking", None)
                 prompt = template_target.apply_chat_template(
@@ -5104,6 +5112,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
+        add_generation_prompt = kwargs.pop("add_generation_prompt", None)
         # The ids below come from mlx-vlm's own render; the prepared prompt only
         # covers the checks made before generation.
         kwargs.pop("_prepared_prompt", None)
@@ -5152,6 +5161,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 chat_template_kwargs=ct_kwargs,
                 tools=template_tools,
                 is_partial=partial,
+                add_generation_prompt=add_generation_prompt,
                 **video_kwargs,
             )
         finally:
@@ -5260,8 +5270,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             template_kwargs["enable_thinking"] = self._enable_thinking
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -5270,8 +5283,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 formatted_messages, **template_kwargs
             )
         except TypeError:
-            if chat_template_kwargs:
-                for key in chat_template_kwargs:
+            if safe_ct_kwargs:
+                for key in safe_ct_kwargs:
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)
@@ -5287,8 +5300,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     formatted_messages, **template_kwargs
                 )
             except TypeError:
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("tools", None)
                 template_kwargs.pop("enable_thinking", None)
@@ -5609,10 +5622,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "chat prompt is encoded without extra special tokens.",
                 field="add_special_tokens",
             )
-        ct_kwargs = dict(chat_template_kwargs or {})
-        if add_generation_prompt is not None:
-            ct_kwargs["add_generation_prompt"] = add_generation_prompt
-        kwargs = {"chat_template_kwargs": ct_kwargs or None, "is_partial": is_partial}
+        kwargs = {
+            "chat_template_kwargs": dict(chat_template_kwargs or {}) or None,
+            "is_partial": is_partial,
+            "add_generation_prompt": add_generation_prompt,
+        }
         loop = asyncio.get_running_loop()
         token_ids, *_ = await loop.run_in_executor(
             self._engine._mlx_executor,

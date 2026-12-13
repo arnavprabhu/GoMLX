@@ -11,26 +11,22 @@ from __future__ import annotations
 
 import logging
 from functools import cache
-from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
+from .._kernel_base import (
+    CUDA_SCALAR_HEADER,
+    cached_kernel,
+    cuda_available,
+    rel_l2_error,
+    third_party_text,
+)
 from . import ops, quant
 
 logger = logging.getLogger(__name__)
 
-_HEADER = r"""
-// Values in the activation dtype T (float or __nv_bfloat16) as fp32.
-inline float v41_float(float x) { return x; }
-inline float v41_float(__nv_bfloat16 x) { return __bfloat162float(x); }
-// fp32 rounded to the activation dtype.
-inline float v41_round(float x, float) { return x; }
-inline float v41_round(float x, __nv_bfloat16) {
-  return __bfloat162float(__float2bfloat16(x));
-}
-inline void v41_store(float v, float* out) { *out = v; }
-inline void v41_store(float v, __nv_bfloat16* out) { *out = __float2bfloat16(v); }
+_HEADER = CUDA_SCALAR_HEADER + r"""
 // Activation round trip of the 32 values of one group, scale 2**ceil(log2(amax / limit)).
 // BITS 8: E4M3 values, ties to even. BITS 4: E2M1 values, ties to the even code.
 template <int BITS, unsigned FLOOR, unsigned INV_LIMIT>
@@ -189,10 +185,10 @@ _INDEX_SCORES = r"""
     const float* w = weights + size_t(q) * H;
     float total = 0.0f;
     for (int h = 0; h < H; ++h) {
-      const float s = fmaxf(v41_float(d[h]), 0.0f);
-      total += v41_round(s * w[h], T());
+      const float s = fmaxf(to_float(d[h]), 0.0f);
+      total += rounded<T>(s * w[h], nullptr);
     }
-    result = v41_round(total, T());
+    result = rounded<T>(total, nullptr);
   }
   scores[size_t(q) * N + n] = result;
 """
@@ -265,10 +261,10 @@ _INDEX_TC = r"""
       float s0 = 0.0f, s1 = 0.0f;
       #pragma unroll
       for (int m = 0; m < HM; ++m) {
-        s0 += v41_round(fmaxf(v41_round(c[m][0], T()), 0.0f) * hw[m][0], T());
-        s0 += v41_round(fmaxf(v41_round(c[m][2], T()), 0.0f) * hw[m][1], T());
-        s1 += v41_round(fmaxf(v41_round(c[m][1], T()), 0.0f) * hw[m][0], T());
-        s1 += v41_round(fmaxf(v41_round(c[m][3], T()), 0.0f) * hw[m][1], T());
+        s0 += rounded<T>(fmaxf(rounded<T>(c[m][0], nullptr), 0.0f) * hw[m][0], nullptr);
+        s0 += rounded<T>(fmaxf(rounded<T>(c[m][2], nullptr), 0.0f) * hw[m][1], nullptr);
+        s1 += rounded<T>(fmaxf(rounded<T>(c[m][1], nullptr), 0.0f) * hw[m][0], nullptr);
+        s1 += rounded<T>(fmaxf(rounded<T>(c[m][3], nullptr), 0.0f) * hw[m][1], nullptr);
       }
       #pragma unroll
       for (int off = 4; off < 32; off <<= 1) {
@@ -277,8 +273,8 @@ _INDEX_TC = r"""
       }
       const int n = k0 + 8 * j + 2 * t;
       if (live && g == 0) {
-        if (n < N) out[n] = n < seen ? v41_round(s0, T()) : hidden;
-        if (n + 1 < N) out[n + 1] = n + 1 < seen ? v41_round(s1, T()) : hidden;
+        if (n < N) out[n] = n < seen ? rounded<T>(s0, nullptr) : hidden;
+        if (n + 1 < N) out[n + 1] = n + 1 < seen ? rounded<T>(s1, nullptr) : hidden;
       }
     }
   }
@@ -390,8 +386,8 @@ _TRANSFORM = r"""
       if (d < 0) continue;
       const float cs = c[d / 2], sn = INVERSE ? -s[d / 2] : s[d / 2];
       const float a = v[i], b = v[i + 1];
-      v[i] = v41_round(fmaf(a, cs, -__fmul_rn(b, sn)), T());
-      v[i + 1] = v41_round(fmaf(a, sn, __fmul_rn(b, cs)), T());
+      v[i] = rounded<T>(fmaf(a, cs, -__fmul_rn(b, sn)), nullptr);
+      v[i + 1] = rounded<T>(fmaf(a, sn, __fmul_rn(b, cs)), nullptr);
     }
   }
   if (BITS) v41_quantize<BITS ? BITS : 8, FLOOR, INV_LIMIT>(v);
@@ -417,7 +413,7 @@ _SWIGLU = r"""
   const float weight = WEIGHTED ? weights[group / meta[1]] : 1.0f;
   float v[32];
   for (int i = 0; i < 32; ++i) {
-    float g = v41_float(gate[base + i]), u = v41_float(up[base + i]);
+    float g = to_float(gate[base + i]), u = to_float(up[base + i]);
     if (LIMIT) {
       g = fminf(g, limit);
       u = fminf(fmaxf(u, -limit), limit);
@@ -425,10 +421,10 @@ _SWIGLU = r"""
     const float e = 1.0f / (1.0f + expf(fabsf(g)));
     float value = __fmul_rn(__fmul_rn(g, g < 0.0f ? e : 1.0f - e), u);
     if (WEIGHTED) value = __fmul_rn(value, weight);
-    v[i] = v41_round(value, T());
+    v[i] = rounded<T>(value, nullptr);
   }
   if (BITS) v41_quantize<8, FLOOR, INV_LIMIT>(v);
-  for (int i = 0; i < 32; ++i) v41_store(v[i], y + base + i);
+  for (int i = 0; i < 32; ++i) from_float(v[i], y + base + i);
 """
 
 # One thread per (position, d). Streams accumulate by fused multiply-add from
@@ -438,13 +434,13 @@ _HC_POST = r"""
   if (z >= size_t(meta[0]) * D) return;
   const size_t row = z / D, d = z % D;
   float r[N];
-  for (int i = 0; i < N; ++i) r[i] = v41_float(residual[(row * N + i) * D + d]);
-  const float value = v41_float(x[z]);
+  for (int i = 0; i < N; ++i) r[i] = to_float(residual[(row * N + i) * D + d]);
+  const float value = to_float(x[z]);
   for (int j = 0; j < N; ++j) {
     float sum = 0.0f;
     for (int i = 0; i < N; ++i) sum = fmaf(comb[(row * N + i) * N + j], r[i], sum);
     sum = __fadd_rn(__fmul_rn(post[row * N + j], value), sum);
-    v41_store(sum, y + (row * N + j) * D + d);
+    from_float(sum, y + (row * N + j) * D + d);
   }
 """
 
@@ -465,8 +461,8 @@ _HC_PRE_NORM = r"""
     if (d < D) {
       #pragma unroll
       for (int i = 0; i < N; ++i)
-        value = __fadd_rn(__fmul_rn(v41_float(x[(size_t(row) * N + i) * D + d]), p[i]), value);
-      value = v41_round(value, T());
+        value = __fadd_rn(__fmul_rn(to_float(x[(size_t(row) * N + i) * D + d]), p[i]), value);
+      value = rounded<T>(value, nullptr);
     }
     values[t] = value;
     total = __fadd_rn(total, __fmul_rn(value, value));
@@ -484,7 +480,7 @@ _HC_PRE_NORM = r"""
   #pragma unroll
   for (int t = 0; t < PER; ++t) {
     const int d = tid + 256 * t;
-    if (d < D) v41_store(__fmul_rn(__fmul_rn(values[t], r), v41_float(weight[d])), y + size_t(row) * D + d);
+    if (d < D) from_float(__fmul_rn(__fmul_rn(values[t], r), to_float(weight[d])), y + size_t(row) * D + d);
   }
 """
 
@@ -504,7 +500,7 @@ _HC_PROJECTION = r"""
     __syncthreads();
     for (int i = tid; i < R * KT; i += R) {
       const int r = i / KT, k = i % KT;
-      xs[r][k] = row0 + r < rows ? v41_float(x[size_t(row0 + r) * K + k0 + k]) : 0.0f;
+      xs[r][k] = row0 + r < rows ? to_float(x[size_t(row0 + r) * K + k0 + k]) : 0.0f;
     }
     for (int i = tid; i < KT * M; i += R) fs[i / M][i % M] = fn[size_t(k0) * M + i];
     __syncthreads();
@@ -582,8 +578,8 @@ _COMBINE = r"""
   const size_t row = z / D, d = z % D;
   float sum = 0.0f;
   for (int j = 0; j < K; ++j)
-    sum += v41_float(routed[size_t(inverse[row * K + j]) * D + d]);
-  v41_store(sum + v41_float(shared[z]), y + z);
+    sum += to_float(routed[size_t(inverse[row * K + j]) * D + d]);
+  from_float(sum + to_float(shared[z]), y + z);
 """
 
 # Rows of a value table as fp32 keys [B, S, D], one thread per 8 values; a
@@ -634,7 +630,7 @@ _ATTENTION_WEIGHTS = r"""
     for (int s = tile * 64; s < end; ++s) {
       const float p = expf(out[s] - maxima[tile]);
       sum += p;
-      out[s] = v41_round(p, T()) * carry;
+      out[s] = rounded<T>(p, nullptr) * carry;
     }
     total += sum * carry;
   }
@@ -865,17 +861,19 @@ _TILE_MX_PASS = 2
 _TILE_STAGES, _TILE_PREFETCH = 2, 4
 _TILE_MX_SHARED = _TILE_STAGES * _TILE_MX_PASS * 64 * (128 + 4) + 128 * (128 + 4)
 _TILE_BUDGET = 16384
-_BORROWED = Path(__file__).resolve().parents[2] / "third_party/mlx-serve/deepseek_v41"
 
 
 def available() -> bool:
-    cuda = getattr(mx, "cuda", None)
-    return cuda is not None and cuda.is_available()
+    return cuda_available()
 
 
-@cache
+_KERNELS: dict[tuple[object, ...], object] = {}
+
+
 def _kernel(name: str, source: str, inputs: tuple[str, ...], outputs: tuple[str, ...]):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("kernel", name, inputs, outputs),
         name="deepseek_v41_" + name,
         input_names=list(inputs),
         output_names=list(outputs),
@@ -884,7 +882,6 @@ def _kernel(name: str, source: str, inputs: tuple[str, ...], outputs: tuple[str,
     )
 
 
-@cache
 def _tile_kernel(
     name: str,
     body: str,
@@ -892,12 +889,15 @@ def _tile_kernel(
     outputs: tuple[str, ...],
     shared: int = _TILE_SHARED,
 ):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("tile", name, body, inputs, outputs, shared),
         name="deepseek_v41_" + name,
         input_names=list(inputs),
         output_names=list(outputs),
-        source=(_BORROWED / body).read_text(),
-        header=(_BORROWED / "moe_prefill_header.cu").read_text() + _HEADER,
+        source=third_party_text("mlx-serve", "deepseek_v41", body),
+        header=third_party_text("mlx-serve", "deepseek_v41", "moe_prefill_header.cu")
+        + _HEADER,
         shared_memory=shared,
     )
 
@@ -1378,9 +1378,10 @@ def _attention_tc_shared(width: int) -> int:
     return 64 * width * 2 + 3 * 64 * 64 * 2 + 64 * 64 * 2 + 4 * 64 * 4
 
 
-@cache
 def _attention_tc_kernel(width: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("attention_tc", width),
         name="deepseek_v41_attention_tc",
         input_names=["q", "table", "ids", "sink", "scale", "meta"],
         output_names=["o"],
@@ -1467,12 +1468,6 @@ def sparse_attention(q, window, pooled, wi, ci, sink, scale):
     return mx.concatenate(out, 0)[None]
 
 
-def relative_error(got: mx.array, want: mx.array) -> float:
-    """Relative L2 distance of ``got`` from ``want``."""
-    got, want = got.astype(mx.float32), want.astype(mx.float32)
-    return (mx.linalg.norm(got - want) / mx.maximum(mx.linalg.norm(want), 1e-30)).item()
-
-
 def _differ(got: mx.array, want: mx.array) -> float:
     """Share of values that differ by more than fp32 summation noise."""
     got, want = got.astype(mx.float32), want.astype(mx.float32)
@@ -1519,7 +1514,7 @@ def _attention_tc_check(dtype: mx.Dtype, heads: int, width: int) -> bool:
     for top, rows in ((None, None), (ci, pooled)):
         want = ops.sparse_attention(q, window, rows, wi, top, sink, scale)
         got = sparse_attention_tc(q, window, rows, wi, top, sink, scale)
-        error = relative_error(got, want)
+        error = rel_l2_error(got, want)
         if not error <= _ATTENTION_TC_ERROR:
             logger.warning("DeepSeek V4.1 tensor-core attention differs by %.2e", error)
             return False
@@ -1615,7 +1610,7 @@ def _hc_mixes_check(config, width: int) -> bool:
     want = ops.hc_mixes(x, fn_t, scale, base, config)
     got = hc_mixes(x, fn_t, scale, base, config)
     # Float32 sums over the width in another order.
-    return all(relative_error(a, b) < 1e-5 for a, b in zip(got, want))
+    return all(rel_l2_error(a, b) < 1e-5 for a, b in zip(got, want))
 
 
 _HC_MIXES_CHECKED: dict[tuple, bool] = {}
