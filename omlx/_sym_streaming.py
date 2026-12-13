@@ -12,8 +12,10 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,7 +28,7 @@ from .custom_kernels.quant_matmul import fast
 
 logger = logging.getLogger(__name__)
 
-_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _PLE_SHARD_RE = re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
 
 
@@ -124,6 +126,7 @@ class _StreamingShardReader:
             elif (
                 key.endswith(("lm_head.weight", "lm_head.bias"))
                 or ".norm." in key
+                or key.startswith("norm.")
                 or "hyper_connection_mixer" in key
             ):
                 self._tail_keys.append(key)
@@ -193,6 +196,9 @@ class _StreamingShardReader:
     def load_mtp_raw(self) -> dict[str, mx.array]:
         return self._load_raw_keys(self._mtp_keys)
 
+    def load_other(self) -> dict[str, mx.array]:
+        return self._sanitize(self._load_raw_keys(self._other_keys))
+
     @property
     def num_ple_shards(self) -> int:
         return len(self._ple_shards)
@@ -205,6 +211,16 @@ def _strip_prefix(weights: dict[str, mx.array], prefix: str) -> list[tuple[str, 
         if k.startswith(pfx):
             out.append((k[len(pfx) :], v))
     return out
+
+
+def _norm_source_prefix(weights: dict[str, mx.array], canonical: str) -> str:
+    """Prefix the checkpoint uses for the final norm, which may be a suffix of ``canonical``."""
+    parts = canonical.split(".")
+    for i in range(len(parts)):
+        pfx = ".".join(parts[i:])
+        if any(k.startswith(pfx + ".") for k in weights):
+            return pfx
+    return canonical
 
 
 def _reset_module_to_empty(mod: nn.Module) -> None:
@@ -375,7 +391,7 @@ def compute_streaming_teacher_and_fisher(
     src_path = Path(src_dir)
     model, _, _ = _build_model_shell(src_path)
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
 
@@ -471,7 +487,9 @@ def compute_streaming_teacher_and_fisher(
         mx.eval(lm_model.hyper_connection_mixer.parameters())
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
     head_pfx = "language_model.lm_head" if "language_model.lm_head.weight" in tail_w else "lm_head"
     lm.lm_head.load_weights(_strip_prefix(tail_w, head_pfx), strict=True)
@@ -666,6 +684,53 @@ def compute_streaming_teacher_and_fisher(
     return teacher_logits, sens
 
 
+def _prepare_expert_batch_gram(
+    w_all: mx.array,
+    e0: int,
+    e1: int,
+    h_qq_list: list[mx.array],
+    h_qb_list: list[mx.array],
+    counts_list: Sequence[int | float],
+    h_sh: mx.array,
+    *,
+    hadamard: bool,
+    alpha: float,
+    shrink: float,
+    prior_n: float = 64.0,
+) -> tuple[mx.array, mx.array, mx.array | None, mx.array]:
+    batch_e = e1 - e0
+    n_out, k_in = int(w_all.shape[1]), int(w_all.shape[2])
+    n_groups = k_in // sbi.SYM_GROUP_SIZE
+    w_sub = w_all[e0:e1].astype(mx.float32)
+    wf = w_sub.reshape(batch_e * n_out, n_groups, sbi.SYM_GROUP_SIZE)
+    if hadamard:
+        wf = mx.hadamard_transform(wf)
+    wf_b = wf.reshape(batch_e, n_out, n_groups, sbi.SYM_GROUP_SIZE)
+
+    h_list: list[mx.array] = []
+    rhs_list: list[mx.array] = []
+    for idx_local, e in enumerate(range(e0, e1)):
+        ne = float(counts_list[e])
+        if ne > 0.0:
+            raw_qq = (h_qq_list[e] + prior_n * h_sh) / (ne + prior_n)
+            raw_qb = (h_qb_list[e] + prior_n * h_sh) / (ne + prior_n)
+        else:
+            raw_qq = h_sh
+            raw_qb = h_sh
+        h_list.append(sbi._shrink_sym_gram(raw_qq, shrink)[0])
+        if alpha > 0.0 and ne > 0.0:
+            diff_bq = raw_qb.astype(mx.float32).T - raw_qq.astype(mx.float32)
+            rhs_list.append(alpha * (wf_b[idx_local].reshape(n_out, k_in) @ diff_bq))
+        else:
+            rhs_list.append(mx.zeros((n_out, k_in), dtype=mx.float32))
+    h_b = mx.stack(h_list, axis=0)
+    rhs_b = mx.stack(rhs_list, axis=0) if alpha > 0.0 else None
+    h_diag = mx.maximum(mx.diagonal(h_b, axis1=-2, axis2=-1), 1e-12).reshape(
+        batch_e, 1, n_groups, sbi.SYM_GROUP_SIZE
+    )
+    return wf_b, h_b, rhs_b, h_diag
+
+
 def _pack_batched_experts_v4(
     w_all: mx.array,
     bits: int,
@@ -707,32 +772,18 @@ def _pack_batched_experts_v4(
         for e0 in range(0, E, batch_experts):
             e1 = min(E, e0 + batch_experts)
             B_e = e1 - e0
-            w_sub = w_all[e0:e1].astype(mx.float32)
-            wf = w_sub.reshape(B_e * N, G, sbi.SYM_GROUP_SIZE)
-            if hadamard:
-                wf = mx.hadamard_transform(wf)
-            wf_b = wf.reshape(B_e, N, G, sbi.SYM_GROUP_SIZE)
-
-            H_list: list[mx.array] = []
-            rhs_list: list[mx.array] = []
-            for idx_local, e in enumerate(range(e0, e1)):
-                ne = float(counts_list[e])
-                if ne > 0.0:
-                    raw_qq = (h_qq_list[e] + prior_n * h_sh) / (ne + prior_n)
-                    raw_qb = (h_qb_list[e] + prior_n * h_sh) / (ne + prior_n)
-                else:
-                    raw_qq = h_sh
-                    raw_qb = h_sh
-                H_list.append(sbi._shrink_sym_gram(raw_qq, shrink)[0])
-                if alpha > 0.0 and ne > 0.0:
-                    diff_bq = raw_qb.astype(mx.float32).T - raw_qq.astype(mx.float32)
-                    rhs_list.append(alpha * (wf_b[idx_local].reshape(N, K) @ diff_bq))
-                else:
-                    rhs_list.append(mx.zeros((N, K), dtype=mx.float32))
-            H_b = mx.stack(H_list, axis=0)
-            rhs_b = mx.stack(rhs_list, axis=0) if alpha > 0.0 else None
-            h_diag = mx.maximum(mx.diagonal(H_b, axis1=-2, axis2=-1), 1e-12).reshape(
-                B_e, 1, G, sbi.SYM_GROUP_SIZE
+            wf_b, h_b, rhs_b, h_diag = _prepare_expert_batch_gram(
+                w_all,
+                e0,
+                e1,
+                h_qq_list,
+                h_qb_list,
+                counts_list,
+                h_sh,
+                hadamard=hadamard,
+                alpha=alpha,
+                shrink=shrink,
+                prior_n=prior_n,
             )
 
             rms = mx.sqrt(mx.mean(wf_b * wf_b, axis=-1))
@@ -774,9 +825,13 @@ def _pack_batched_experts_v4(
                 s64 = mx.repeat(cur_s, 2, axis=-1)
                 s_full = mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
                 err = s_full * q3 - w3
-                r = mx.matmul(err, H_b)
+                r = mx.matmul(err, h_b)
                 if rhs_b is not None:
                     r = r - rhs_b
+                before = last = float(
+                    mx.sum(err * (r - rhs_b if rhs_b is not None else r))
+                )
+                base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
                 for _ in range(n_sweeps):
                     q_blks, i_blks, s_blks = [], [], []
                     for g in range(n_cd_groups):
@@ -789,7 +844,7 @@ def _pack_batched_experts_v4(
                                 sgn_f[:, :, v0:v1].reshape(total_rows, nvec_cd),
                                 s64[:, :, g].reshape(total_rows),
                                 r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                H_b[:, c0:c1, c0:c1],
+                                h_b[:, c0:c1, c0:c1],
                                 cb,
                                 cb_norm2,
                             ],
@@ -809,40 +864,41 @@ def _pack_batched_experts_v4(
                                 (total_rows, nvec_cd),
                                 (total_rows, nvec_cd),
                             ],
-                            output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
+                            output_dtypes=[
+                                mx.float32,
+                                mx.float32,
+                                mx.float32,
+                                mx.float32,
+                            ],
                         )
-                        r = r + mx.matmul(delta.reshape(B_e, N, gs_cd), H_b[:, c0:c1, :])
+                        r = r + mx.matmul(
+                            delta.reshape(B_e, N, gs_cd), h_b[:, c0:c1, :]
+                        )
                         q_blks.append(nq.reshape(B_e, N, gs_cd))
                         i_blks.append(ni.reshape(B_e, N, nvec_cd))
                         s_blks.append(ns.reshape(B_e, N, nvec_cd))
                         if g % 8 == 7:
                             mx.eval(r, q_blks, i_blks, s_blks)
-                    q3 = mx.concatenate(q_blks, axis=-1)
-                    idx_f = mx.concatenate(i_blks, axis=-1)
-                    sgn_f = mx.concatenate(s_blks, axis=-1)
+                    q3_cand = mx.concatenate(q_blks, axis=-1)
+                    idx_f_cand = mx.concatenate(i_blks, axis=-1)
+                    sgn_f_cand = mx.concatenate(s_blks, axis=-1)
+                    err_now = s_full * q3_cand - w3
+                    obj = float(
+                        mx.sum(err_now * (r - rhs_b if rhs_b is not None else r))
+                    )
+                    if not math.isfinite(obj) or obj > last:
+                        break
+                    q3 = q3_cand
+                    idx_f = idx_f_cand
+                    sgn_f = sgn_f_cand
+                    if last - obj <= 1e-4 * base_scale:
+                        break
+                    last = obj
                 mx.eval(q3, idx_f, sgn_f)
                 if mse_clip:
-                    err2 = w3 - q3 * mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
-                    grad = mx.matmul(err2, H_b)
-                    if rhs_b is not None:
-                        grad = grad + rhs_b
-                    new_s_cols: list[mx.array] = []
-                    for g in range(G):
-                        c0, c1 = g * sbi.SYM_GROUP_SIZE, (g + 1) * sbi.SYM_GROUP_SIZE
-                        qg = q3[:, :, c0:c1]
-                        Hgg = H_b[:, c0:c1, c0:c1]
-                        den = mx.sum(mx.matmul(qg, Hgg) * qg, axis=-1)
-                        num = mx.sum(grad[:, :, c0:c1] * qg, axis=-1)
-                        ds = mx.where(den > 1e-12, num / mx.maximum(den, 1e-12), 0.0)
-                        sg = cur_s[:, :, g]
-                        s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
-                        eff_ds = s_cand - sg
-                        d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-                        eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
-                        new_s_cols.append(sg + eff_ds)
-                        grad = grad - mx.matmul(eff_ds[:, :, None] * qg, H_b[:, c0:c1, :])
-                    cur_s = mx.stack(new_s_cols, axis=-1)
-                    mx.eval(cur_s)
+                    cur_s = sbi._refit_block_scales_full_h(
+                        w3, q3, cur_s, h_b, scale_dtype, rhs=rhs_b
+                    )
             pw = _sym_vq.pack_vq_words(
                 mx.round(idx_f).astype(mx.int32).reshape(B_e * N, K // vdim),
                 mx.round(sgn_f).astype(mx.uint32).reshape(B_e * N, K // vdim),
@@ -852,7 +908,7 @@ def _pack_batched_experts_v4(
             mx.eval(pw, sc)
             pw_chunks.append(pw)
             sc_chunks.append(sc)
-            del H_b, rhs_b, wf, wf_b, w_sub, q3, idx_f, sgn_f, cur_s
+            del h_b, rhs_b, h_diag, wf_b, q3, idx_f, sgn_f, cur_s
             mx.clear_cache()
         return (
             mx.contiguous(mx.concatenate(pw_chunks, axis=0)),
@@ -883,32 +939,18 @@ def _pack_batched_experts_v4(
     for e0 in range(0, E, batch_experts):
         e1 = min(E, e0 + batch_experts)
         B_e = e1 - e0
-        w_sub = w_all[e0:e1].astype(mx.float32)  # [B_e, N, K]
-        wf = w_sub.reshape(B_e * N, G, sbi.SYM_GROUP_SIZE)
-        if hadamard:
-            wf = mx.hadamard_transform(wf)
-        wf_b = wf.reshape(B_e, N, G, sbi.SYM_GROUP_SIZE)
-
-        H_list: list[mx.array] = []
-        rhs_list: list[mx.array] = []
-        for idx_local, e in enumerate(range(e0, e1)):
-            ne = float(counts_list[e])
-            if ne > 0.0:
-                raw_qq = (h_qq_list[e] + prior_n * h_sh) / (ne + prior_n)
-                raw_qb = (h_qb_list[e] + prior_n * h_sh) / (ne + prior_n)
-            else:
-                raw_qq = h_sh
-                raw_qb = h_sh
-            H_list.append(sbi._shrink_sym_gram(raw_qq, shrink)[0])
-            if alpha > 0.0 and ne > 0.0:
-                diff_bq = raw_qb.astype(mx.float32).T - raw_qq.astype(mx.float32)
-                rhs_list.append(alpha * (wf_b[idx_local].reshape(N, K) @ diff_bq))
-            else:
-                rhs_list.append(mx.zeros((N, K), dtype=mx.float32))
-        H_b = mx.stack(H_list, axis=0)  # [B_e, K, K]
-        rhs_b = mx.stack(rhs_list, axis=0) if alpha > 0.0 else None  # [B_e, N, K]
-        h_diag = mx.maximum(mx.diagonal(H_b, axis1=-2, axis2=-1), 1e-12).reshape(
-            B_e, 1, G, sbi.SYM_GROUP_SIZE
+        wf_b, h_b, rhs_b, h_diag = _prepare_expert_batch_gram(
+            w_all,
+            e0,
+            e1,
+            h_qq_list,
+            h_qb_list,
+            counts_list,
+            h_sh,
+            hadamard=hadamard,
+            alpha=alpha,
+            shrink=shrink,
+            prior_n=prior_n,
         )
 
         # Initial scale + WLS per expert in one vectorized batch
@@ -994,9 +1036,11 @@ def _pack_batched_experts_v4(
             s_full = mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
             q_val = lut[u_b.astype(mx.int32)] if (is_nu and lut is not None) else (u_b + qmin)
             err = s_full * q_val - w3
-            r = mx.matmul(err, H_b)
+            r = mx.matmul(err, h_b)
             if rhs_b is not None:
                 r = r - rhs_b
+            before = last = float(mx.sum(err * (r - rhs_b if rhs_b is not None else r)))
+            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
             for _ in range(n_sweeps):
                 blocks: list[mx.array] = []
                 for g in range(n_cd_groups):
@@ -1007,7 +1051,7 @@ def _pack_batched_experts_v4(
                                 u_b[:, :, c0:c1].reshape(total_rows, gs_cd),
                                 s64[:, :, g].reshape(total_rows),
                                 r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                H_b[:, c0:c1, c0:c1],
+                                h_b[:, c0:c1, c0:c1],
                                 lut,
                             ],
                             template=[
@@ -1028,7 +1072,7 @@ def _pack_batched_experts_v4(
                                 u_b[:, :, c0:c1].reshape(total_rows, gs_cd),
                                 s64[:, :, g].reshape(total_rows),
                                 r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                H_b[:, c0:c1, c0:c1],
+                                h_b[:, c0:c1, c0:c1],
                             ],
                             template=[
                                 ("T", total_rows),
@@ -1042,36 +1086,35 @@ def _pack_batched_experts_v4(
                             output_shapes=[(total_rows, gs_cd)] * 2,
                             output_dtypes=[mx.float32, mx.float32],
                         )
-                    r = r + mx.matmul(delta.reshape(B_e, N, gs_cd), H_b[:, c0:c1, :])
+                    r = r + mx.matmul(delta.reshape(B_e, N, gs_cd), h_b[:, c0:c1, :])
                     blocks.append(new_c.reshape(B_e, N, gs_cd))
                     if g % 8 == 7:
                         mx.eval(r, blocks)
-                u_b = mx.concatenate(blocks, axis=-1)
+                u_b_cand = mx.concatenate(blocks, axis=-1)
+                q_cand = (
+                    lut[u_b_cand.astype(mx.int32)]
+                    if (is_nu and lut is not None)
+                    else (u_b_cand + qmin)
+                )
+                err_now = s_full * q_cand - w3
+                obj = float(mx.sum(err_now * (r - rhs_b if rhs_b is not None else r)))
+                if not math.isfinite(obj) or obj > last:
+                    break
+                u_b = u_b_cand
+                if last - obj <= 1e-4 * base_scale:
+                    break
+                last = obj
             mx.eval(u_b)
 
             if mse_clip:
-                q_cur = lut[u_b.astype(mx.int32)] if (is_nu and lut is not None) else (u_b + qmin)
-                err2 = w3 - q_cur * mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
-                grad = mx.matmul(err2, H_b)
-                if rhs_b is not None:
-                    grad = grad + rhs_b
-                new_s_cols: list[mx.array] = []
-                for g in range(G):
-                    c0, c1 = g * sbi.SYM_GROUP_SIZE, (g + 1) * sbi.SYM_GROUP_SIZE
-                    qg = q_cur[:, :, c0:c1]
-                    Hgg = H_b[:, c0:c1, c0:c1]
-                    den = mx.sum(mx.matmul(qg, Hgg) * qg, axis=-1)
-                    num = mx.sum(grad[:, :, c0:c1] * qg, axis=-1)
-                    ds = mx.where(den > 1e-12, num / mx.maximum(den, 1e-12), 0.0)
-                    sg = cur_s[:, :, g]
-                    s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
-                    eff_ds = s_cand - sg
-                    d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-                    eff_ds = mx.where(d_obj < 0.0, eff_ds, 0.0)
-                    new_s_cols.append(sg + eff_ds)
-                    grad = grad - mx.matmul(eff_ds[:, :, None] * qg, H_b[:, c0:c1, :])
-                cur_s = mx.stack(new_s_cols, axis=-1)
-                mx.eval(cur_s)
+                q_cur = (
+                    lut[u_b.astype(mx.int32)]
+                    if (is_nu and lut is not None)
+                    else (u_b + qmin)
+                )
+                cur_s = sbi._refit_block_scales_full_h(
+                    w3, q_cur, cur_s, h_b, scale_dtype, rhs=rhs_b
+                )
 
         # Bit-pack chunk [B_e, N, K]
         if bits == 8:
@@ -1085,13 +1128,38 @@ def _pack_batched_experts_v4(
         mx.eval(pw, sc)
         pw_chunks.append(pw)
         sc_chunks.append(sc)
-        del H_b, rhs_b, wf, wf_b, w_sub, u_b, cur_s
+        del h_b, rhs_b, h_diag, wf_b, u_b, cur_s
         mx.clear_cache()
 
     return (
         mx.contiguous(mx.concatenate(pw_chunks, axis=0)),
         mx.contiguous(mx.concatenate(sc_chunks, axis=0)),
     )
+
+
+def _finalize_output_shards(
+    out_path: Path,
+    out_shards: list[str],
+    weight_map: dict[str, str],
+    total_size: int,
+) -> list[str]:
+    """Rename temporary output shards to final safetensors filenames and write index if sharded."""
+    writer = sbi._ShardedSafetensorsWriter(out_path, max_shard_bytes=1)
+    writer.out_shards = list(out_shards)
+    writer.weight_map = dict(weight_map)
+    writer.total_size = total_size
+    writer.finalize()
+    if len(writer.out_shards) > 1:
+        final_shards = [
+            f"model-{idx:05d}-of-{len(writer.out_shards):05d}.safetensors"
+            for idx in range(1, len(writer.out_shards) + 1)
+        ]
+    else:
+        final_shards = list(writer.out_shards)
+    out_shards[:] = final_shards
+    weight_map.clear()
+    weight_map.update(writer.weight_map)
+    return final_shards
 
 
 def quantize_checkpoint_v4_streaming(
@@ -1131,7 +1199,7 @@ def quantize_checkpoint_v4_streaming(
             tok, num_samples=64, seq_length=512, batch_size=4
         )
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
     dense_bits, mlp_bits = sbi.PRESETS[preset]
@@ -1139,41 +1207,11 @@ def quantize_checkpoint_v4_streaming(
     s_map = shrink_by_bits if shrink_by_bits is not None else sbi._DEFAULT_GPTAQ_SHRINK
 
     # Output shard writer
-    out_shards: list[str] = []
-    cur_shard: dict[str, mx.array] = {}
-    cur_bytes = 0
-    weight_map: dict[str, str] = {}
-    total_size = 0
+    writer = sbi._ShardedSafetensorsWriter(out_path, max_shard_bytes)
+    _emit = writer.emit
     mlx_quant_meta: dict[str, Any] = {"group_size": 64, "bits": 6, "mode": "affine"}
     layer_specs: dict[str, dict[str, Any]] = {}
     switch_specs: dict[str, dict[str, Any]] = {}
-
-    def _flush_shard(force_single: bool = False) -> None:
-        nonlocal cur_shard, cur_bytes, total_size
-        if not cur_shard:
-            return
-        idx = len(out_shards) + 1
-        fname = (
-            "model.safetensors"
-            if (force_single and idx == 1)
-            else f"model-{idx:05d}.tmp.safetensors"
-        )
-        mx.eval(*cur_shard.values())
-        mx.save_safetensors(str(out_path / fname), cur_shard)
-        out_shards.append(fname)
-        for k, arr in cur_shard.items():
-            weight_map[k] = fname
-            total_size += arr.nbytes
-        cur_shard = {}
-        cur_bytes = 0
-        mx.clear_cache()
-
-    def _emit(key: str, arr: mx.array) -> None:
-        nonlocal cur_bytes
-        if cur_bytes > 0 and cur_bytes + arr.nbytes > max_shard_bytes:
-            _flush_shard(force_single=False)
-        cur_shard[key] = arr
-        cur_bytes += arr.nbytes
 
     def _emit_mlx_q(pfx: str, w: mx.array, bits: int, gs: int) -> mx.array:
         wq, sc, bi = mx.quantize(w, group_size=gs, bits=bits, mode="affine")
@@ -1244,7 +1282,7 @@ def quantize_checkpoint_v4_streaming(
             )
             ple_bf16_by_layer[l_idx] = pb
             ple_q_by_layer[l_idx] = pq if pq is not None else pb
-            _flush_shard(force_single=False)
+            writer.flush(force_single=False)
             _reset_module_to_empty(layers[l_idx])
             del w_ple_meta
             mx.clear_cache()
@@ -1719,7 +1757,9 @@ def quantize_checkpoint_v4_streaming(
         _reset_module_to_empty(lm_model.hyper_connection_mixer)
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
         for sp_k, arr in tree_flatten(lm_model.norm.parameters()):
             _emit(f"{norm_pfx}.{sp_k}", arr)
@@ -1832,23 +1872,14 @@ def quantize_checkpoint_v4_streaming(
         del mtp_w
         mx.clear_cache()
 
-    _flush_shard(force_single=(len(out_shards) == 0))
-    if len(out_shards) > 1:
-        final_map: dict[str, str] = {}
-        rename_map: dict[str, str] = {}
-        for idx, tmp_name in enumerate(out_shards, start=1):
-            final_name = f"model-{idx:05d}-of-{len(out_shards):05d}.safetensors"
-            (out_path / tmp_name).rename(out_path / final_name)
-            rename_map[tmp_name] = final_name
-        for k, tmp_name in weight_map.items():
-            final_map[k] = rename_map[tmp_name]
-        (out_path / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {"metadata": {"total_size": total_size}, "weight_map": final_map},
-                indent=2,
-            )
-            + "\n"
-        )
+    # 7. Remaining non-layer / auxiliary tensors
+    other_w = reader.load_other()
+    for k, arr in other_w.items():
+        _emit(k, arr)
+    del other_w
+    mx.clear_cache()
+
+    writer.finalize()
 
     has_mlx_q = len(mlx_quant_meta) > 3
     quant_config: dict[str, Any] = {
