@@ -12114,9 +12114,7 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
-        precomputed_lookup = self._pending_prefix_lookups.pop(
-            request.request_id, None
-        )
+        precomputed_lookup = self._pending_prefix_lookups.pop(request.request_id, None)
 
         # Check support before lookup, including partial prefix hits.
         if (
