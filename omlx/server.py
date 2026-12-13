@@ -219,6 +219,7 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    _drop_void_assistant_messages,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -8181,6 +8182,7 @@ async def _prepare_anthropic_prompt(
             engine.tokenizer,
             consolidate_system_messages=False,
         )
+        messages = _drop_void_assistant_messages(messages)
     else:
         messages = convert_anthropic_to_internal(
             request,
