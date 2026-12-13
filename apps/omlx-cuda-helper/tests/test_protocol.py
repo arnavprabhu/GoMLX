@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -22,11 +26,17 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus
+from omlx_cuda_helper import cli, families, gpus, wire
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
-from omlx_cuda_helper.pairing import Joiner, PairingError, _http
+from omlx_cuda_helper.pairing import (
+    PBKDF2_ITERATIONS,
+    Joiner,
+    PairingError,
+    _http,
+    unwrap_cluster_key,
+)
 from omlx_cuda_helper.state import State
 from omlx_cuda_helper.supervisor import RESERVE_BYTES, Supervisor
 from omlx_cuda_helper.worker import Upstream
@@ -400,6 +410,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -470,6 +481,7 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -494,6 +506,111 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
     finally:
         release.set()
         discovery.stop()
+
+
+def test_invite_endpoint_rejects_unauthenticated_invites_by_default(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    invoked: list[tuple[str, str, int | None]] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, addr, port: invoked.append((node_id, addr, port)),
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status, _ = _post_json(
+            invite_url, {"node_id": "unauth-peer-marker", "http_port": 18002}
+        )
+        assert status == 403
+        assert invoked == []
+    finally:
+        discovery.stop()
+
+
+def test_invite_endpoint_closes_when_pairing_window_expires(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    window_open = True
+    invoked: list[str] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, _addr, _port: invoked.append(node_id),
+        allow_invites=lambda: window_open,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status_open, _ = _post_json(
+            invite_url, {"node_id": "host-1", "http_port": 8000}
+        )
+        assert status_open == 202
+        _wait(lambda: invoked == ["host-1"] and not discovery._invite_lock.locked())
+
+        window_open = False
+        status_closed, _ = _post_json(
+            invite_url, {"node_id": "host-2", "http_port": 8001}
+        )
+        assert status_closed == 403
+        assert invoked == ["host-1"]
+    finally:
+        discovery.stop()
+
+
+def test_unwrap_cluster_key_enforces_pbkdf2_iteration_floor():
+    key = bytes(range(32))
+    code = "123456"
+    salt = b"0123456789abcdef"
+
+    def make_package(iterations: int) -> dict[str, object]:
+        wrap_key = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), salt, iterations, dklen=32
+        )
+        ciphertext = bytes(a ^ b for a, b in zip(key, wrap_key))
+        tag = hmac.new(
+            wrap_key, b"omlx-cluster-key-v1" + ciphertext, hashlib.sha256
+        ).digest()
+        return {
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": iterations,
+            "salt": base64.b64encode(salt).decode(),
+            "ciphertext": base64.b64encode(ciphertext).decode(),
+            "tag": base64.b64encode(tag).decode(),
+        }
+
+    assert unwrap_cluster_key(make_package(PBKDF2_ITERATIONS), code) == key
+    for low_iterations in (1, 1000, PBKDF2_ITERATIONS - 1):
+        with pytest.raises(PairingError, match="unsupported cluster-key wrap"):
+            unwrap_cluster_key(make_package(low_iterations), code)
+
+
+def test_cli_allow_pair_flag_defaults_closed_and_validates_window(monkeypatch):
+    seen: list[int | None] = []
+
+    def fake_serve(args):
+        seen.append(args.allow_pair)
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve"]) == 0
+    assert cli.main(["serve", "--allow-pair"]) == 0
+    assert cli.main(["serve", "--allow-pair", "120"]) == 0
+    assert seen == [None, cli.DEFAULT_PAIR_WINDOW_SECONDS, 120]
+
+    for bad in ("0", "-10"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["serve", "--allow-pair", bad])
+        assert exc.value.code == 2
 
 
 def test_invite_rate_limiter_bounds_ip_table():
@@ -617,6 +734,7 @@ def test_pairing_invite_does_not_follow_redirects_to_internal_targets(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -755,3 +873,125 @@ def test_pairing_http_allows_direct_http_200_json():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _send_framed_header(sock: socket.socket, payload: dict) -> None:
+    header = json.dumps(payload).encode()
+    sock.sendall(struct.pack("<I", len(header)) + header)
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [-1]}],
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [True]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [False]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.0]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.5]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": 4}],
+        {"not": "a list"},
+    ],
+)
+def test_wire_recv_rejects_malformed_shapes(arrays):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+        )
+        with pytest.raises(wire.ProtocolError, match="malformed frame header"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        [1 << 32, 1 << 32],
+        [],
+    ],
+)
+def test_wire_recv_enforces_max_bytes_for_overflow_and_scalar_shapes(shape):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "control", "v": 1},
+                "arrays": [{"name": "a", "dtype": "u8", "np": "u1", "shape": shape}],
+            },
+        )
+        with pytest.raises(wire.ProtocolError, match="frame payload too large"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_wire_recv_accepts_valid_empty_zero_scalar_and_positive_shapes():
+    client, server = socket.socketpair()
+    try:
+        wire.send(client, {"op": "empty"}, {})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "empty"} and arrays == {}
+
+        zero = np.empty((0,), dtype=np.uint8)
+        wire.send(client, {"op": "zero"}, {"z": (zero, "uint8")})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "zero"} and arrays["z"][0].shape == (0,)
+
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "scalar"},
+                "arrays": [{"name": "s", "dtype": "uint8", "np": "|u1", "shape": []}],
+            },
+        )
+        client.sendall(b"\x07")
+        meta, arrays = wire.recv(server, max_bytes=1)
+        assert meta == {"op": "scalar"}
+        assert arrays["s"][0].shape == () and int(arrays["s"][0]) == 7
+
+        positive = np.arange(6, dtype=np.int32).reshape(2, 3)
+        wire.send(client, {"op": "pos"}, {"p": (positive, "int32")})
+        meta, arrays = wire.recv(server, max_bytes=positive.nbytes)
+        assert meta == {"op": "pos"}
+        np.testing.assert_array_equal(arrays["p"][0], positive)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1 << 32, 1 << 32]}],
+    ],
+)
+def test_control_server_rejects_unauthenticated_invalid_shapes_immediately(
+    tmp_path, arrays
+):
+    state = State(tmp_path / "state", name="nvidia1")
+    supervisor = Supervisor(None, tmp_path / "run")
+    control = ControlServer(
+        state, ModelStore(tmp_path / "models"), supervisor, {}, bind="127.0.0.1"
+    )
+    control.start()
+    try:
+        with socket.create_connection(("127.0.0.1", control.port), timeout=5.0) as sock:
+            _send_framed_header(
+                sock, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+            )
+            sock.settimeout(0.8)
+            assert sock.recv(1) == b""
+    finally:
+        control.stop()
