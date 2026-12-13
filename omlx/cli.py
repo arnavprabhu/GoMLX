@@ -22,6 +22,7 @@ import faulthandler
 import math
 import os
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -578,10 +579,10 @@ def launch_command(args, extra_args: list[str] | None = None):
     extra_args are unknown CLI tokens forwarded to the underlying tool binary
     (e.g. ``-r`` / ``--resume <id>`` for Claude Code).
     """
-    import requests
+    from urllib.parse import urlparse
 
+    from .cli_models import CLIError, CLIModelClient, resolve_connection
     from .integrations import IntegrationContext, get_integration, list_integrations
-    from .integrations.base import bracket_host
     from .settings import GlobalSettings
 
     def _optional_str(value) -> str | None:
@@ -602,20 +603,7 @@ def launch_command(args, extra_args: list[str] | None = None):
         print("Available: " + ", ".join(i.name for i in list_integrations()))
         sys.exit(1)
 
-    # Resolve host/port: CLI args > env vars > settings.json > defaults
     settings = GlobalSettings.load()
-    host = args.host or settings.server.host
-    port = args.port or settings.server.port
-
-    # host may be a comma-separated list of bind addresses; pick the first one
-    # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
-    # but not connectable — fall back to localhost in that case.
-    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    if settings.tls.enabled or first_bind in ("", "0.0.0.0", "::"):
-        connect_host = "127.0.0.1"
-    else:
-        connect_host = first_bind
-    base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
     # launch-time model — but it does need the desktop switch. The toggle
@@ -630,21 +618,23 @@ def launch_command(args, extra_args: list[str] | None = None):
         )
         sys.exit(1)
 
-    # Check if oMLX server is running
-    try:
-        resp = requests.get(f"{base_url}/health", timeout=3)
-        resp.raise_for_status()
-    except Exception:
-        print(f"oMLX server is not running at {base_url}")
-        print("Start the server first: omlx start")
+    if not integration.is_installed():
+        print(f"{integration.display_name} is not installed.")
+        print(f"Install: {integration.install_hint}")
         sys.exit(1)
-    try:
-        default_model = _optional_str(resp.json().get("default_model")) or ""
-    except (ValueError, AttributeError):
-        default_model = ""
 
-    # Get API key: CLI args > settings.json > empty
-    api_key = getattr(args, "api_key", None) or settings.auth.api_key or ""
+    base_url, api_key = resolve_connection(args, settings=settings)
+    parsed_url = urlparse(base_url)
+    connect_host = parsed_url.hostname or "127.0.0.1"
+    port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+    client = CLIModelClient(base_url, api_key=api_key)
+
+    try:
+        health_data = client.check_health()
+    except CLIError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        sys.exit(exc.exit_code)
+    default_model = _optional_str(health_data.get("default_model")) or ""
 
     claude_settings = getattr(settings, "claude_code", None)
     cli_opus_model = _optional_str(getattr(args, "opus_model", None))
@@ -659,23 +649,17 @@ def launch_command(args, extra_args: list[str] | None = None):
     sonnet_model = cli_sonnet_model or settings_sonnet_model
     haiku_model = cli_haiku_model or settings_haiku_model
 
-    # Build headers for authenticated requests
-    headers = {}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
     # Pre-fetch model status (context_window, max_tokens, model_type per model)
     models_status_map: dict[str, dict] = {}
     try:
-        resp = requests.get(f"{base_url}/v1/models/status", headers=headers, timeout=5)
-        if resp.ok:
-            for m in resp.json().get("models", []):
-                if m_id := m.get("id"):
-                    models_status_map[m_id] = m
-                if model_alias := m.get("model_alias"):
-                    models_status_map[model_alias] = m
-    except Exception:
-        pass
+        _, status_data = client.request_json("GET", "/v1/models/status", timeout=5)
+        for m in status_data.get("models", []):
+            if m_id := m.get("id"):
+                models_status_map[m_id] = m
+            if model_alias := m.get("model_alias"):
+                models_status_map[model_alias] = m
+    except CLIError as exc:
+        print(f"Warning: {exc.message}", file=sys.stderr)
 
     # Determine model. Explicit CLI tier flags bypass the picker; otherwise always
     # prompt interactively so the user's selection is honoured. Integrations
@@ -694,18 +678,16 @@ def launch_command(args, extra_args: list[str] | None = None):
     if not model and (cli_opus_model or cli_sonnet_model or cli_haiku_model):
         model = cli_sonnet_model or cli_opus_model or cli_haiku_model or ""
     elif not model and integration.requires_model_selection:
-        # Fetch available models from server
         try:
-            resp = requests.get(f"{base_url}/v1/models", headers=headers, timeout=5)
-            resp.raise_for_status()
-            data = resp.json()
-            models = [
-                m["id"]
-                for m in data.get("data", [])
-                if m.get("model_type") in ("llm", "vlm", None)
-            ]
-        except Exception:
-            models = []
+            _, data = client.request_json("GET", "/v1/models", timeout=5)
+        except CLIError as exc:
+            print(f"Error: {exc.message}", file=sys.stderr)
+            sys.exit(exc.exit_code)
+        models = [
+            m["id"]
+            for m in data.get("data", [])
+            if m.get("model_type") in ("llm", "vlm", None)
+        ]
 
         if not models:
             print("No models available. Load a model first.")
@@ -719,12 +701,6 @@ def launch_command(args, extra_args: list[str] | None = None):
                 {"id": m_id, **models_status_map.get(m_id, {})} for m_id in models
             ]
             model = integration.select_model(models_info_list, integration.display_name)
-
-    # Check if tool is installed
-    if not integration.is_installed():
-        print(f"{integration.display_name} is not installed.")
-        print(f"Install: {integration.install_hint}")
-        sys.exit(1)
 
     # Tier precedence: explicit tier flag > saved claude_code tier setting >
     # the model picked (or auto-selected) above. The picker only chooses the
@@ -797,6 +773,7 @@ def launch_command(args, extra_args: list[str] | None = None):
         tools_profile=getattr(args, "tools_profile", "coding"),
         extra_args=tuple(extra_args or ()),
         cross_session=getattr(args, "cross_session", False),
+        base_url=base_url,
     )
 
     # Launch
@@ -1400,6 +1377,12 @@ def quantize_command(args: argparse.Namespace) -> int:
     is_tty = sys.stdout.isatty()
     wrote_tty_line = False
 
+    def _finish_tty_line() -> None:
+        nonlocal wrote_tty_line
+        if wrote_tty_line:
+            print(flush=True)
+            wrote_tty_line = False
+
     def _progress_cb(phase: str, pct: float, detail: str = "") -> None:
         nonlocal wrote_tty_line
         text = f"[{pct:5.1f}%] {phase}: {detail}" if detail else f"[{pct:5.1f}%] {phase}"
@@ -1410,8 +1393,60 @@ def quantize_command(args: argparse.Namespace) -> int:
         else:
             print(text, flush=True)
 
+    from .quant_preflight import PreflightError, format_size, validate_quant_preflight
+
+    target_bpw = getattr(args, "target_bpw", None)
+    allow_low_memory = getattr(args, "allow_low_memory", False)
+    can_stream = False
+
     try:
-        from .sym_block_int import quantize_checkpoint
+        from .sym_block_int import (
+            estimate_sym_block_int,
+            preset_uses_auto_budget,
+            quantize_checkpoint,
+        )
+
+        can_stream = (
+            not args.streaming
+            and not args.hessian_refine
+            and target_bpw is None
+            and not preset_uses_auto_budget(args.preset)
+        )
+
+        est = None
+        try:
+            est = estimate_sym_block_int(
+                args.model_path,
+                args.preset,
+                quantize_experts=args.quantize_experts,
+                include_quantized=args.include_quantized,
+                hessian_refine=args.hessian_refine,
+                preserve_mtp=not args.no_preserve_mtp,
+                streaming=args.streaming,
+                target_bpw=target_bpw,
+            )
+        except (ValueError, KeyError, OSError, struct.error):
+            est = None
+
+        if est is not None:
+            est_output_bytes = int(est.get("estimated_size_bytes") or 0)
+            est_ram_bytes = int(est.get("memory_streaming") or 0)
+            mem_mode = str(est.get("memory_mode") or "full_model")
+            mode_label = "full-model" if mem_mode == "full_model" else "streaming"
+            print(
+                f"Preflight: estimated output {format_size(est_output_bytes)} "
+                f"(~{est['effective_bpw']} bpw), {mode_label} RAM ~{format_size(est_ram_bytes)}",
+                flush=True,
+            )
+            validate_quant_preflight(
+                args.output_dir,
+                est_output_bytes,
+                est_ram_bytes,
+                allow_low_memory=allow_low_memory,
+                memory_mode=mem_mode,
+                surface="cli",
+                can_stream=can_stream,
+            )
 
         qcfg = quantize_checkpoint(
             args.model_path,
@@ -1422,19 +1457,37 @@ def quantize_command(args: argparse.Namespace) -> int:
             include_quantized=args.include_quantized,
             quantize_experts=args.quantize_experts,
             hessian_refine=args.hessian_refine,
-            target_bpw=getattr(args, "target_bpw", None),
+            target_bpw=target_bpw,
             streaming=args.streaming,
             preserve_mtp=not args.no_preserve_mtp,
             progress_cb=_progress_cb,
         )
-    except (FileNotFoundError, ValueError, OSError) as exc:
-        if wrote_tty_line:
-            print(flush=True)
+    except PreflightError as exc:
+        _finish_tty_line()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        _finish_tty_line()
+        print(
+            f"Quantization cancelled. Partial output may remain in {args.output_dir}.",
+            file=sys.stderr,
+        )
+        return 130
+    except MemoryError:
+        _finish_tty_line()
+        hint = (
+            "Try re-running with --streaming or choosing a smaller preset."
+            if can_stream
+            else "Try closing other memory-intensive apps or choosing a smaller preset."
+        )
+        print(f"Error: Out of memory during quantization. {hint}", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+        _finish_tty_line()
         print(f"Error: Quantization failed: {exc}", file=sys.stderr)
         return 1
 
-    if wrote_tty_line:
-        print(flush=True)
+    _finish_tty_line()
     sw_count = len(qcfg.get("switch_layers") or {})
     print(
         f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
@@ -1759,30 +1812,33 @@ Example directory structure:
             "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
         ),
     )
+    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--host",
+            type=str,
+            default=None,
+            help="oMLX server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+        )
+        subparser.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help="oMLX server port (default: OMLX_PORT, settings, or 8000)",
+        )
+        subparser.add_argument(
+            "--api-key",
+            type=str,
+            default=None,
+            help="API key for oMLX server authentication (default: OMLX_API_KEY or settings)",
+        )
+
     launch_parser.add_argument(
         "--model",
         type=str,
         default=None,
         help="Model to use (interactive selection if not specified)",
     )
-    launch_parser.add_argument(
-        "--host",
-        type=str,
-        default=None,
-        help="oMLX server host (default: from settings or 127.0.0.1)",
-    )
-    launch_parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help="oMLX server port (default: from settings or 8000)",
-    )
-    launch_parser.add_argument(
-        "--api-key",
-        type=str,
-        default=None,
-        help="API key for oMLX server authentication",
-    )
+    _add_connection_args(launch_parser)
     launch_parser.add_argument(
         "--tools-profile",
         type=str,
@@ -1987,30 +2043,8 @@ Example directory structure:
         "output_dir",
         help="Directory where the quantized checkpoint will be written",
     )
-    quantize_parser.add_argument(
+    quantize_preset_action = quantize_parser.add_argument(
         "--preset",
-        choices=(
-            "w8s",
-            "w6s",
-            "w5n",
-            "w4s",
-            "w4n",
-            "w3n",
-            "w2n",
-            "hybrid_w6_w4",
-            "hybrid_w8_w4",
-            "moe_w6_w4",
-            "moe_w8_w4",
-            "dense_w6s",
-            "dense_w8s",
-            "auto_45",
-            "auto_47",
-            "auto_50",
-            "auto_60",
-            "v4_2bpw",
-            "v4_4bpw",
-            "v4_8bpw",
-        ),
         default="w6s",
         help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
     )
@@ -2055,26 +2089,11 @@ Example directory structure:
         action="store_true",
         help="Drop multi-token prediction (MTP) head weights instead of keeping them",
     )
-
-    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument(
-            "--host",
-            type=str,
-            default=None,
-            help="oMLX server host (default: OMLX_HOST, settings, or 127.0.0.1)",
-        )
-        subparser.add_argument(
-            "--port",
-            type=int,
-            default=None,
-            help="oMLX server port (default: OMLX_PORT, settings, or 8000)",
-        )
-        subparser.add_argument(
-            "--api-key",
-            type=str,
-            default=None,
-            help="API key for oMLX server authentication (default: OMLX_API_KEY or settings)",
-        )
+    quantize_parser.add_argument(
+        "--allow-low-memory",
+        action="store_true",
+        help="Proceed even when estimated peak RAM exceeds currently available host memory",
+    )
 
     ls_parser = subparsers.add_parser(
         "ls",
@@ -2225,6 +2244,9 @@ Example directory structure:
     # afterward cannot distinguish it from a separator intended for the tool.
     argv = sys.argv[1:]
     if argv[:1] == ["quantize"]:
+        from .sym_block_int import PRESETS
+
+        quantize_preset_action.choices = tuple(PRESETS)
         quantize_parser.epilog = _format_quantize_preset_epilog()
     if argv[:1] == ["launch"] and "--" in argv[2:]:
         separator_index = argv.index("--", 2)
