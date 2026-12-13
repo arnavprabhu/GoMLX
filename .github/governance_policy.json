@@ -129,5 +129,6 @@
       "omlx/sym_block_int.py",
       "omlx/admin/**"
     ]
-  }
+  },
+  "duplicate_window_lines": 16
 }
