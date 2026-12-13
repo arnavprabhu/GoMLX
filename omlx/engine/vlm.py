@@ -1445,6 +1445,35 @@ def _grid_image_token_starts(
     return starts
 
 
+def _image_token_run_starts(
+    token_ids: list[int],
+    image_token_id: int,
+    image_break_token_id: int | None = None,
+) -> list[int]:
+    starts: list[int] = []
+    in_run = False
+    for i, token in enumerate(token_ids):
+        if token == image_token_id:
+            if not in_run:
+                starts.append(i)
+                in_run = True
+        elif not (
+            in_run
+            and image_break_token_id is not None
+            and token == image_break_token_id
+        ):
+            in_run = False
+    return starts
+
+
+def _first_int_attr(candidates: tuple[tuple[object, str], ...]) -> int | None:
+    for obj, attr in candidates:
+        val = getattr(obj, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
 def _splice_media_token_ids(
     token_ids: tuple[int, ...],
     media_ids: list[int],
@@ -3650,6 +3679,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         chat_template_kwargs: dict[str, Any] | None = None,
         tools: list[dict] | None = None,
         is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
     ) -> Tuple[
@@ -3824,7 +3854,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         template_kwargs = {
             "tokenize": False,
-            "add_generation_prompt": not is_partial,
+            "add_generation_prompt": (
+                not is_partial
+                if add_generation_prompt is None
+                else add_generation_prompt
+            ),
         }
         if is_partial:
             template_kwargs["continue_final_message"] = True
@@ -3834,8 +3868,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # reasoning_effort).  This mirrors the text-only _apply_chat_template().
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -3851,8 +3888,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 )
             except TypeError:
                 # Fallback: template doesn't support some kwargs
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("enable_thinking", None)
                 prompt = template_target.apply_chat_template(
@@ -4016,81 +4053,64 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         or sum(count for _, count in image_message_ranges) != num_images
                     ):
                         raise ValueError("Image boundary count does not match images")
-                prefix_template_kwargs = {
-                    "tokenize": False,
-                    "add_generation_prompt": False,
-                }
-                if self._enable_thinking is not None:
-                    prefix_template_kwargs["enable_thinking"] = self._enable_thinking
-                if tools:
-                    prefix_template_kwargs["tools"] = tools
-                if chat_template_kwargs:
-                    prefix_template_kwargs.update(chat_template_kwargs)
-                _apply_template_thinking_mode(model_type, prefix_template_kwargs)
+                else:
+                    config = getattr(self._vlm_model, "config", None)
+                    image_token_id = _first_int_attr(
+                        (
+                            (config, "image_token_id"),
+                            (config, "image_token_index"),
+                            (self._processor, "image_token_id"),
+                        )
+                    )
+                    image_break_token_id = _first_int_attr(
+                        (
+                            (config, "image_break_token_id"),
+                            (self._processor, "image_break_token_id"),
+                        )
+                    )
+                    run_starts: list[int] = []
+                    if image_token_id is not None:
+                        run_starts = _image_token_run_starts(
+                            token_ids, image_token_id, image_break_token_id
+                        )
+                    else:
+                        mm_types = inputs.get("mm_token_type_ids")
+                        if mm_types is not None:
+                            mm_list = (
+                                mm_types.tolist()
+                                if hasattr(mm_types, "tolist")
+                                else list(mm_types)
+                            )
+                            if mm_list and isinstance(mm_list[0], list):
+                                mm_list = mm_list[0]
+                            if len(mm_list) == len(token_ids):
+                                run_starts = [
+                                    i
+                                    for i, val in enumerate(mm_list)
+                                    if val and (i == 0 or not mm_list[i - 1])
+                                ]
+                    if (
+                        len(run_starts) == num_images
+                        and sum(count for _, count in image_message_ranges)
+                        == num_images
+                    ):
+                        image_starts = run_starts
+                    elif run_starts:
+                        image_cache_key_ranges = [
+                            (run_starts[0], cumulative_hashes[-1])
+                        ]
+                        image_cache_key_start = run_starts[0]
 
-                images_consumed = 0
-                for msg_idx, msg_num_images in image_message_ranges:
-                    prefix_messages = formatted_messages[:msg_idx]
-                    boundary_tokens = 0
-                    if image_starts is not None:
+                if image_starts is not None:
+                    images_consumed = 0
+                    for _, msg_num_images in image_message_ranges:
                         boundary_tokens = image_starts[images_consumed]
-                    elif prefix_messages:
-                        try:
-                            prefix_prompt = (
-                                apply_chat_template_with_reasoning_effort_fallback(
-                                    template_target,
-                                    prefix_messages,
-                                    prefix_template_kwargs,
-                                    is_harmony=model_type == "gpt_oss",
-                                )
-                            )
-                        except TypeError:
-                            local_kwargs = dict(prefix_template_kwargs)
-                            if chat_template_kwargs:
-                                for key in chat_template_kwargs:
-                                    local_kwargs.pop(key, None)
-                            local_kwargs.pop("enable_thinking", None)
-                            prefix_prompt = template_target.apply_chat_template(
-                                prefix_messages, **local_kwargs
-                            )
-                        prefix_inputs = prepare_inputs(
-                            self._processor,
-                            images=(
-                                images[:images_consumed]
-                                if images_consumed > 0
-                                else None
-                            ),
-                            prompts=(
-                                [prefix_prompt]
-                                if isinstance(prefix_prompt, str)
-                                else prefix_prompt
-                            ),
+                        images_consumed += msg_num_images
+                        cumulative_hash = cumulative_hashes[images_consumed - 1]
+                        image_cache_key_ranges.append(
+                            (boundary_tokens, cumulative_hash)
                         )
-                        prefix_ids = prefix_inputs["input_ids"]
-                        prefix_tokens = (
-                            prefix_ids[0].tolist()
-                            if prefix_ids.ndim > 1
-                            else prefix_ids.tolist()
-                        )
-                        # Rendering a shorter conversation can retain reasoning
-                        # that the full template removes. Only a matching token
-                        # prefix is a valid position in the final model input.
-                        for actual, prefix in zip(token_ids, prefix_tokens):
-                            if actual != prefix:
-                                break
-                            boundary_tokens += 1
-
-                    images_consumed += msg_num_images
-                    cumulative_hash = cumulative_hashes[images_consumed - 1]
-                    image_cache_key_ranges.append((boundary_tokens, cumulative_hash))
-
-                # A later image's prefix can diverge earlier. Its cumulative
-                # hash must apply there, including all preceding images.
-                for i in range(len(image_cache_key_ranges) - 2, -1, -1):
-                    start, image_key = image_cache_key_ranges[i]
-                    next_start = image_cache_key_ranges[i + 1][0]
-                    image_cache_key_ranges[i] = (min(start, next_start), image_key)
-                image_cache_key_start = image_cache_key_ranges[0][0]
+                    image_cache_key_start = image_cache_key_ranges[0][0]
             except Exception:
                 logger.debug(
                     "Failed to compute segmented VLM cache boundaries, "
@@ -4734,47 +4754,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
             **kwargs,
         )
 
-    async def preflight_chat(
+    def _compute_preflight_prompt_tokens(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
-        request_id: str | None = None,
-        **kwargs,
-    ) -> None:
-        """Early prefill memory check for chat completions (VLM path).
-
-        The actual VLM prompt is built by ``_process_chat_messages`` →
-        ``_prepare_vision_inputs``, which expands each image content-part
-        into 256–1280 model-specific image-placeholder tokens before the
-        chat template runs. Doing that work here would require image
-        decoding + the heavy preprocessor pipeline; for preflight we only
-        need a conservative upper bound on the prompt size, so we instead:
-
-          1. Apply the *text-only* chat template (cheap).
-          2. Count its tokens.
-          3. Add a per-image upper-bound budget (``_IMAGE_TOKEN_UPPER_BOUND``)
-             for each image-bearing content part — over-counts somewhat
-             on small images (false-positive 400s for borderline-and-image
-             cases) but never under-counts, which is the property the
-             guard needs to stay safe against the Apple IOGPUFamily
-             panic path.
-
-        Tools (when supplied as Pydantic ``ToolDefinition`` objects by
-        direct API callers) must be converted to dict form for the
-        template — ``BatchedEngine.preflight_chat`` does this and we
-        mirror it here. Without conversion the template's ``TypeError``
-        retry path silently drops tools entirely, which not only
-        miscalibrates the token count but also bypasses the actual
-        tool-prompt rendering on the real chat path.
-
-        Raises ``PrefillMemoryExceededError`` if the conservative estimate
-        would exceed the configured memory ceiling. See
-        ``BatchedEngine.preflight_chat`` for the upstream rationale
-        (avoiding the ``StreamingResponse`` 200 commit so HTTP 400
-        actually reaches the client).
-        """
-        if not self._loaded:
-            await self.start()
+        tools: list[dict] | None,
+        kwargs: dict[str, Any],
+    ) -> int | None:
         if self.is_diffusion_model:
             _, _, audio = extract_images_from_messages(messages)
             self._validate_diffusion_request(
@@ -4783,7 +4768,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 stop=kwargs.get("stop"),
                 kwargs=kwargs,
             )
-            return
+            return None
         template_tools = convert_tools_for_template(tools) if tools else None
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -4833,7 +4818,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     "surface the error",
                     type(e).__name__,
                 )
-                return
+                return None
         # Use the decoded dimensions, including resizing and EXIF orientation,
         # so the memory estimate matches the images passed to the processor.
         image_tokens = _count_image_tokens_real(
@@ -4852,6 +4837,57 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 estimate_native_video_tokens(uri, video_processor) for uri in videos
             )
         num_tokens += video_tokens
+        return num_tokens
+
+    async def preflight_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        request_id: str | None = None,
+        **kwargs,
+    ) -> None:
+        """Early prefill memory check for chat completions (VLM path).
+
+        The actual VLM prompt is built by ``_process_chat_messages`` →
+        ``_prepare_vision_inputs``, which expands each image content-part
+        into 256–1280 model-specific image-placeholder tokens before the
+        chat template runs. Doing that work here would require image
+        decoding + the heavy preprocessor pipeline; for preflight we only
+        need a conservative upper bound on the prompt size, so we instead:
+
+          1. Apply the *text-only* chat template (cheap).
+          2. Count its tokens.
+          3. Add a per-image upper-bound budget (``_IMAGE_TOKEN_UPPER_BOUND``)
+             for each image-bearing content part — over-counts somewhat
+             on small images (false-positive 400s for borderline-and-image
+             cases) but never under-counts, which is the property the
+             guard needs to stay safe against the Apple IOGPUFamily
+             panic path.
+
+        Tools (when supplied as Pydantic ``ToolDefinition`` objects by
+        direct API callers) must be converted to dict form for the
+        template — ``BatchedEngine.preflight_chat`` does this and we
+        mirror it here. Without conversion the template's ``TypeError``
+        retry path silently drops tools entirely, which not only
+        miscalibrates the token count but also bypasses the actual
+        tool-prompt rendering on the real chat path.
+
+        Raises ``PrefillMemoryExceededError`` if the conservative estimate
+        would exceed the configured memory ceiling. See
+        ``BatchedEngine.preflight_chat`` for the upstream rationale
+        (avoiding the ``StreamingResponse`` 200 commit so HTTP 400
+        actually reaches the client).
+        """
+        if not self._loaded:
+            await self.start()
+        num_tokens = await asyncio.to_thread(
+            self._compute_preflight_prompt_tokens,
+            messages,
+            tools,
+            kwargs,
+        )
+        if num_tokens is None:
+            return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_chat")
@@ -5070,6 +5106,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
+        add_generation_prompt = kwargs.pop("add_generation_prompt", None)
         # The ids below come from mlx-vlm's own render; the prepared prompt only
         # covers the checks made before generation.
         kwargs.pop("_prepared_prompt", None)
@@ -5118,6 +5155,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 chat_template_kwargs=ct_kwargs,
                 tools=template_tools,
                 is_partial=partial,
+                add_generation_prompt=add_generation_prompt,
                 **video_kwargs,
             )
         finally:
@@ -5226,8 +5264,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             template_kwargs["enable_thinking"] = self._enable_thinking
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from ..model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
@@ -5236,8 +5277,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 formatted_messages, **template_kwargs
             )
         except TypeError:
-            if chat_template_kwargs:
-                for key in chat_template_kwargs:
+            if safe_ct_kwargs:
+                for key in safe_ct_kwargs:
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)
@@ -5253,8 +5294,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     formatted_messages, **template_kwargs
                 )
             except TypeError:
-                if chat_template_kwargs:
-                    for key in chat_template_kwargs:
+                if safe_ct_kwargs:
+                    for key in safe_ct_kwargs:
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("tools", None)
                 template_kwargs.pop("enable_thinking", None)
@@ -5575,10 +5616,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "chat prompt is encoded without extra special tokens.",
                 field="add_special_tokens",
             )
-        ct_kwargs = dict(chat_template_kwargs or {})
-        if add_generation_prompt is not None:
-            ct_kwargs["add_generation_prompt"] = add_generation_prompt
-        kwargs = {"chat_template_kwargs": ct_kwargs or None, "is_partial": is_partial}
+        kwargs = {
+            "chat_template_kwargs": dict(chat_template_kwargs or {}) or None,
+            "is_partial": is_partial,
+            "add_generation_prompt": add_generation_prompt,
+        }
         loop = asyncio.get_running_loop()
         token_ids, *_ = await loop.run_in_executor(
             self._engine._mlx_executor,

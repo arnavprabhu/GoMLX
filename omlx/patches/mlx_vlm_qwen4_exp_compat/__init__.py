@@ -11,7 +11,10 @@ import mlx.core as mx
 
 from ..._torch_stub import install as install_torch_stub
 from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
-from .._shared_layers import register_vendored_package
+from .._shared_layers import (
+    patch_prompt_utils_get_message_json,
+    register_vendored_package,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,18 +162,13 @@ def _patch_prompt_utils() -> None:
     """Teach the pinned formatter Qwen4's Qwen3.5-compatible media layout."""
     import mlx_vlm.prompt_utils as prompt_utils
 
-    current = prompt_utils.get_message_json
-    if getattr(current, "_omlx_qwen4_exp", False):
-        return
-
-    def get_message_json(model_type, *args, **kwargs):
-        if is_qwen4_exp_model_type(model_type):
-            model_type = "qwen3_5_moe"
-        return current(model_type, *args, **kwargs)
-
-    get_message_json._omlx_qwen4_exp = True
-    prompt_utils.get_message_json = get_message_json
-
+    patch_prompt_utils_get_message_json(
+        prompt_utils,
+        "_omlx_qwen4_exp",
+        rewrite_model_name=lambda model_name: (
+            "qwen3_5_moe" if is_qwen4_exp_model_type(model_name) else model_name
+        ),
+    )
 
 
 def _ple_prefetch_hook(model):

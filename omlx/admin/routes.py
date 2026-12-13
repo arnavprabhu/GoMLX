@@ -104,6 +104,7 @@ from ..model_settings import (
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
+    validate_chat_template_kwargs,
     validate_kv_compression_settings,
     validate_moe_expert_offload,
 )
@@ -167,7 +168,6 @@ from .auth import (
     is_local_origin,
     require_admin,
     validate_api_key,
-    verify_any_api_key,
     verify_api_key,
     verify_session,
     web_ui_enabled,
@@ -603,6 +603,11 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def validate_ct_kwargs(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(value)
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -3292,39 +3297,73 @@ async def abort_model_request(
     return {"status": "ok", "model_id": model_id, "request_id": request_id}
 
 
-async def _require_admin_or_bearer(request: Request) -> bool:
-    """Allow admin session OR a valid Bearer API key (for CLI use)."""
-    gs = _get_global_settings() if _get_global_settings else None
+class LoadModelRequest(BaseModel):
+    """Optional ephemeral runtime overrides for POST /api/models/{model_id}/load."""
 
-    if gs is not None and gs.auth.skip_api_key_verification:
-        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
-            return True
+    max_context_window: int | None = None
+    ttl_seconds: int | None = None
+    turboquant_kv_bits: float | None = None
+    is_pinned: bool | None = None
 
-    if verify_session(request):
-        return True
 
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and gs is not None:
-        token = auth_header[7:]
-        if check_api_key(
-            request,
-            lambda: verify_any_api_key(
-                token, gs.auth.api_key or "", gs.auth.sub_keys or []
-            ),
-        ):
-            return True
+@router.post("/api/models/unload-all")
+async def unload_all_models(
+    is_admin: bool = Depends(require_admin),
+):
+    """Unload all currently loaded models from memory."""
+    assert _get_engine_pool is not None
+    engine_pool = _get_engine_pool()
+    if engine_pool is None:
+        raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    raise HTTPException(
-        status_code=401,
-        detail="Admin authentication required",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    unloaded: list[str] = []
+    queued: list[str] = []
+    skipped: list[str] = []
+
+    for model_id in sorted(list(engine_pool._entries.keys())):
+        entry = engine_pool.get_entry(model_id)
+        if entry is None:
+            continue
+        if entry.is_loading:
+            skipped.append(model_id)
+            continue
+        if entry.engine is None:
+            continue
+        try:
+            unloaded_now = await engine_pool.request_unload(
+                model_id, reason="manual admin unload-all"
+            )
+        except ModelLoadingError:
+            skipped.append(model_id)
+            continue
+        if unloaded_now:
+            unloaded.append(model_id)
+        else:
+            queued.append(model_id)
+
+    parts: list[str] = []
+    if unloaded:
+        parts.append(f"Unloaded {len(unloaded)}: {', '.join(unloaded)}")
+    if queued:
+        parts.append(f"Queued {len(queued)}: {', '.join(queued)}")
+    if skipped:
+        parts.append(f"Skipped {len(skipped)}: {', '.join(skipped)}")
+    message = "; ".join(parts) if parts else "No models currently loaded."
+    logger.info("Bulk unload result: %s", message)
+    return {
+        "status": "ok",
+        "unloaded": unloaded,
+        "queued": queued,
+        "skipped": skipped,
+        "message": message,
+    }
 
 
 @router.post("/api/models/{model_id}/load")
 async def load_model(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    request: LoadModelRequest | None = None,
+    is_admin: bool = Depends(require_admin),
 ):
     """Manually load a model into memory."""
     engine_pool = _get_engine_pool()
@@ -3334,7 +3373,19 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None and not entry.pending_unload_reason:
+
+    has_overrides = request is not None and (
+        request.max_context_window is not None
+        or request.ttl_seconds is not None
+        or request.turboquant_kv_bits is not None
+        or request.is_pinned is not None
+    )
+
+    if (
+        not has_overrides
+        and entry.engine is not None
+        and not entry.pending_unload_reason
+    ):
         return {
             "status": "ok",
             "model_id": model_id,
@@ -3345,8 +3396,49 @@ async def load_model(
             status_code=409, detail=f"Model is already loading: {model_id}"
         )
 
+    runtime_settings: ModelSettings | None = None
+    if has_overrides and request is not None:
+        if request.max_context_window is not None and request.max_context_window <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="max_context_window must be a positive integer",
+            )
+        if request.ttl_seconds is not None and request.ttl_seconds < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="ttl_seconds must be a non-negative integer",
+            )
+        settings_manager = _get_settings_manager() if _get_settings_manager else None
+        base_settings = (
+            settings_manager.get_settings(model_id)
+            if settings_manager is not None
+            else ModelSettings()
+        )
+        override_data = base_settings.to_dict()
+        if request.turboquant_kv_bits is not None:
+            kv_scheme = override_data.get("turboquant_kv_scheme", "turboquant")
+            try:
+                validate_kv_compression_settings(kv_scheme, request.turboquant_kv_bits)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            override_data["turboquant_kv_enabled"] = True
+            override_data["turboquant_kv_bits"] = request.turboquant_kv_bits
+        if request.max_context_window is not None:
+            override_data["max_context_window"] = request.max_context_window
+        if request.ttl_seconds is not None:
+            override_data["ttl_seconds"] = request.ttl_seconds
+        if request.is_pinned is not None:
+            override_data["is_pinned"] = request.is_pinned
+        try:
+            runtime_settings = ModelSettings.from_dict(override_data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     try:
-        await engine_pool.get_engine(model_id)
+        if runtime_settings is not None:
+            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+        else:
+            await engine_pool.get_engine(model_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3358,6 +3450,15 @@ async def load_model(
     except Exception as e:
         # Some load failures are not EnginePoolError; keep their reason.
         raise HTTPException(status_code=500, detail=str(e))
+
+    if has_overrides and request is not None:
+        loaded_entry = engine_pool.get_entry(model_id) or entry
+        if request.ttl_seconds is not None:
+            loaded_entry.runtime_ttl_seconds = request.ttl_seconds
+        if request.is_pinned is not None:
+            loaded_entry.runtime_pin_override = request.is_pinned
+        if request.max_context_window is not None:
+            loaded_entry.runtime_max_context_window = request.max_context_window
 
     logger.info(f"Manually loaded model: {model_id}")
     return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
@@ -3402,7 +3503,7 @@ async def get_moe_offload_fit(
 @router.post("/api/models/{model_id}/import-mtplx")
 async def import_mtplx(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    is_admin: bool = Depends(require_admin),
 ):
     """Import an MTPLX side-car MTP head into the model's checkpoint index."""
     from ..oq import import_mtplx_sidecar
@@ -7667,10 +7768,16 @@ def _build_active_models_data() -> dict:
             elif last_access is not None and last_access > 0:
                 idle_seconds = max(0.0, time.time() - last_access)
 
-        # Determine effective TTL: per-model ttl_seconds first, then global idle_timeout.
+        # Determine effective TTL: transient override, then per-model ttl_seconds, then global idle_timeout.
         effective_ttl: int | None = None
+        if (
+            is_loaded
+            and entry is not None
+            and getattr(entry, "runtime_ttl_seconds", None) is not None
+        ):
+            effective_ttl = entry.runtime_ttl_seconds
         settings_manager = _get_settings_manager()
-        if is_loaded and settings_manager is not None:
+        if effective_ttl is None and is_loaded and settings_manager is not None:
             model_settings = settings_manager.get_settings(model_id)
             if (
                 model_settings is not None
@@ -8637,152 +8744,175 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 
     model_dirs = global_settings.get_effective_model_dirs()
 
-    def _add_model(
-        model_path: Path,
-        model_name: str,
-        *,
-        source_repo_id: str | None = None,
-        repo_id: str | None = None,
-        source_type: str = "local",
-    ) -> None:
-        if model_name in seen_names:
-            return
-        seen_names.add(model_name)
-        total_size = sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
-        models.append(
-            {
-                "name": model_name,
-                "path": str(model_path),
-                "display_name": _model_display_name(
-                    model_name,
-                    model_path,
-                    model_dirs,
-                    source_repo_id=source_repo_id,
-                ),
-                "size": total_size,
-                "size_formatted": format_size(total_size),
-                # Hub repo the folder came from, when its location reveals it.
-                "repo_id": repo_id or source_repo_id,
-                "source_type": source_type,
-            }
-        )
-
-    def _add_adapter(model_path: Path, model_name: str, **kwargs) -> None:
-        # Listed so it can be deleted; it is applied from a model's settings.
-        count = len(models)
-        _add_model(model_path, model_name, **kwargs)
-        if len(models) > count:
-            models[-1]["model_format"] = "lora"
-
-    models = []
-    seen_names: set[str] = set()
-    # (folder, row name, source type) of folders of GGUF models.
-    gguf_folders: list[tuple[Path, str, str]] = []
-    for model_dir in model_dirs:
-        if not model_dir.exists():
-            continue
-        for subdir in sorted(model_dir.iterdir()):
-            if not subdir.is_dir() or subdir.name.startswith("."):
-                continue
-
-            if gguf.is_gguf_folder(subdir):
-                gguf_folders.append((subdir, subdir.name, "local"))
-            elif is_adapter_dir(subdir):
-                _add_adapter(subdir, subdir.name)
-            elif (subdir / "config.json").exists():
-                # Level 1: direct model folder
-                _add_model(subdir, subdir.name)
-            else:
-                # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
-                hf_resolved = _resolve_hf_cache_entry(subdir)
-                if hf_resolved is not None:
-                    if gguf.is_gguf_folder(hf_resolved.snapshot_path):
-                        folder, name = hf_resolved.snapshot_path, hf_resolved.model_id
-                        gguf_folders.append((folder, name, "hf_cache"))
-                    elif is_adapter_dir(hf_resolved.snapshot_path):
-                        _add_adapter(
-                            hf_resolved.snapshot_path,
-                            hf_resolved.model_id,
-                            source_repo_id=hf_resolved.source_repo_id,
-                            source_type="hf_cache",
-                        )
-                    elif _is_hf_cache_mlx_compatible(
-                        hf_resolved.snapshot_path, hf_resolved.source_repo_id
-                    ):
-                        _add_model(
-                            hf_resolved.snapshot_path,
-                            hf_resolved.model_id,
-                            source_repo_id=hf_resolved.source_repo_id,
-                            source_type="hf_cache",
-                        )
-                    continue
-
-                # Level 2: organization folder — scan children
-                for child in sorted(subdir.iterdir()):
-                    if not child.is_dir() or child.name.startswith("."):
-                        continue
-                    if gguf.is_gguf_folder(child):
-                        gguf_folders.append((child, child.name, "local"))
-                    elif is_adapter_dir(child):
-                        _add_adapter(
-                            child, child.name, repo_id=f"{subdir.name}/{child.name}"
-                        )
-                    elif (child / "config.json").exists():
-                        _add_model(
-                            child, child.name, repo_id=f"{subdir.name}/{child.name}"
-                        )
-
     # One row per GGUF model, as discovery found them. No repo_id: a repo
     # holds several GGUFs, so one of them does not make the repo downloaded.
     try:
         engine_pool = _get_engine_pool() if _get_engine_pool else None
     except HTTPException:  # the server has not created the pool yet
         engine_pool = None
-    registered: set[Path] = set()
-    for info in engine_pool.get_status()["models"] if engine_pool else []:
-        if info.get("model_format") != "gguf" or info["id"] in seen_names:
-            continue
-        seen_names.add(info["id"])
-        source = Path(info.get("source_path") or "")
-        gguf_info = gguf.source_info(info["model_path"]) or {}
-        folder = Path(gguf_info.get("directory") or source.parent)
-        parts = gguf_info.get("source_parts") or []
-        registered.update((folder / name).resolve() for name in parts)
-        models.append(
-            {
-                "name": info["id"],
-                "path": info.get("source_path"),
-                "display_name": _model_display_name(
-                    info["id"],
-                    None,
-                    model_dirs,
-                    source_repo_id=info.get("source_repo_id"),
-                    source_path=info.get("source_path"),
-                ),
-                "size": info.get("estimated_size", 0),
-                "size_formatted": format_size(info.get("estimated_size", 0)),
-                "repo_id": None,
-                "source_type": info.get("source_type", "local"),
-                "model_format": "gguf",
-            }
-        )
+    pool_models = list(engine_pool.get_status()["models"]) if engine_pool else []
 
-    # A folder with GGUFs no model stands for (an unfinished split, an
-    # unreadable file, subfolder copies) is listed whole so it can be deleted.
-    for folder, name, source_type in gguf_folders:
-        stranded = [
-            path
-            for path in folder.rglob("*.gguf")
-            if path.resolve() not in registered
-            and not (path.parent == folder and gguf.file_kind(path.name) != "gguf")
-        ]
-        if stranded and name not in seen_names:
-            _add_model(folder, name, source_type=source_type)
-            models[-1]["model_format"] = "gguf"
+    def _scan_models() -> list[dict]:
+        def _add_model(
+            model_path: Path,
+            model_name: str,
+            *,
+            source_repo_id: str | None = None,
+            repo_id: str | None = None,
+            source_type: str = "local",
+        ) -> None:
+            if model_name in seen_names:
+                return
+            seen_names.add(model_name)
+            total_size = 0
+            stack: list[Path | str] = [model_path]
+            while stack:
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                elif entry.is_file():
+                                    total_size += entry.stat().st_size
+                            except FileNotFoundError:
+                                continue
+                except (FileNotFoundError, NotADirectoryError, PermissionError):
+                    continue
+            models.append(
+                {
+                    "name": model_name,
+                    "path": str(model_path),
+                    "display_name": _model_display_name(
+                        model_name,
+                        model_path,
+                        model_dirs,
+                        source_repo_id=source_repo_id,
+                    ),
+                    "size": total_size,
+                    "size_formatted": format_size(total_size),
+                    # Hub repo the folder came from, when its location reveals it.
+                    "repo_id": repo_id or source_repo_id,
+                    "source_type": source_type,
+                }
+            )
 
-    # Sort by the UI display name so organization prefixes group together.
-    models.sort(key=lambda m: m["display_name"].lower())
-    return {"models": models}
+        def _add_adapter(model_path: Path, model_name: str, **kwargs) -> None:
+            # Listed so it can be deleted; it is applied from a model's settings.
+            count = len(models)
+            _add_model(model_path, model_name, **kwargs)
+            if len(models) > count:
+                models[-1]["model_format"] = "lora"
+
+        models: list[dict] = []
+        seen_names: set[str] = set()
+        # (folder, row name, source type) of folders of GGUF models.
+        gguf_folders: list[tuple[Path, str, str]] = []
+        for model_dir in model_dirs:
+            if not model_dir.exists():
+                continue
+            for subdir in sorted(model_dir.iterdir()):
+                if not subdir.is_dir() or subdir.name.startswith("."):
+                    continue
+
+                if gguf.is_gguf_folder(subdir):
+                    gguf_folders.append((subdir, subdir.name, "local"))
+                elif is_adapter_dir(subdir):
+                    _add_adapter(subdir, subdir.name)
+                elif (subdir / "config.json").exists():
+                    # Level 1: direct model folder
+                    _add_model(subdir, subdir.name)
+                else:
+                    # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
+                    hf_resolved = _resolve_hf_cache_entry(subdir)
+                    if hf_resolved is not None:
+                        if gguf.is_gguf_folder(hf_resolved.snapshot_path):
+                            folder, name = (
+                                hf_resolved.snapshot_path,
+                                hf_resolved.model_id,
+                            )
+                            gguf_folders.append((folder, name, "hf_cache"))
+                        elif is_adapter_dir(hf_resolved.snapshot_path):
+                            _add_adapter(
+                                hf_resolved.snapshot_path,
+                                hf_resolved.model_id,
+                                source_repo_id=hf_resolved.source_repo_id,
+                                source_type="hf_cache",
+                            )
+                        elif _is_hf_cache_mlx_compatible(
+                            hf_resolved.snapshot_path, hf_resolved.source_repo_id
+                        ):
+                            _add_model(
+                                hf_resolved.snapshot_path,
+                                hf_resolved.model_id,
+                                source_repo_id=hf_resolved.source_repo_id,
+                                source_type="hf_cache",
+                            )
+                        continue
+
+                    # Level 2: organization folder - scan children
+                    for child in sorted(subdir.iterdir()):
+                        if not child.is_dir() or child.name.startswith("."):
+                            continue
+                        if gguf.is_gguf_folder(child):
+                            gguf_folders.append((child, child.name, "local"))
+                        elif is_adapter_dir(child):
+                            _add_adapter(
+                                child, child.name, repo_id=f"{subdir.name}/{child.name}"
+                            )
+                        elif (child / "config.json").exists():
+                            _add_model(
+                                child, child.name, repo_id=f"{subdir.name}/{child.name}"
+                            )
+
+        registered: set[Path] = set()
+        for info in pool_models:
+            if info.get("model_format") != "gguf" or info["id"] in seen_names:
+                continue
+            seen_names.add(info["id"])
+            source = Path(info.get("source_path") or "")
+            gguf_info = gguf.source_info(info["model_path"]) or {}
+            folder = Path(gguf_info.get("directory") or source.parent)
+            parts = gguf_info.get("source_parts") or []
+            registered.update((folder / name).resolve() for name in parts)
+            models.append(
+                {
+                    "name": info["id"],
+                    "path": info.get("source_path"),
+                    "display_name": _model_display_name(
+                        info["id"],
+                        None,
+                        model_dirs,
+                        source_repo_id=info.get("source_repo_id"),
+                        source_path=info.get("source_path"),
+                    ),
+                    "size": info.get("estimated_size", 0),
+                    "size_formatted": format_size(info.get("estimated_size", 0)),
+                    "repo_id": None,
+                    "source_type": info.get("source_type", "local"),
+                    "model_format": "gguf",
+                }
+            )
+
+        # A folder with GGUFs no model stands for (an unfinished split, an
+        # unreadable file, subfolder copies) is listed whole so it can be deleted.
+        for folder, name, source_type in gguf_folders:
+            stranded = [
+                path
+                for path in folder.rglob("*.gguf")
+                if path.resolve() not in registered
+                and not (path.parent == folder and gguf.file_kind(path.name) != "gguf")
+            ]
+            if stranded and name not in seen_names:
+                _add_model(folder, name, source_type=source_type)
+                models[-1]["model_format"] = "gguf"
+
+        # Sort by the UI display name so organization prefixes group together.
+        models.sort(key=lambda m: m["display_name"].lower())
+        return models
+
+    return {"models": await asyncio.to_thread(_scan_models)}
 
 
 def _is_listed_model_folder(path: Path) -> bool:
@@ -8844,50 +8974,58 @@ async def delete_hf_model(
         )
         return {"success": True, "message": f"Model '{model_name}' deleted"}
 
-    # Search the discovery directories in flat, HF cache and org-folder layouts
-    model_path = None
-    parent_model_dir = None
-    for model_dir in model_dirs:
-        if not model_dir.exists():
-            continue
-        candidate = model_dir / model_name
-        if candidate.is_dir() and _is_listed_model_folder(candidate):
-            model_path = candidate
-            parent_model_dir = model_dir
-            break
-        for subdir in model_dir.iterdir():
-            if not subdir.is_dir() or subdir.name.startswith("."):
+    def _find_model_to_delete() -> tuple[Path, Path]:
+        # Search the discovery directories in flat, HF cache and org-folder layouts
+        found_path: Path | None = None
+        found_parent: Path | None = None
+        for model_dir in model_dirs:
+            if not model_dir.exists():
                 continue
-            hf_resolved = _resolve_hf_cache_entry(subdir)
-            if hf_resolved is not None:
-                # The repo dir owns the snapshot symlinks and their blobs, so
-                # it is removed as one unit.
-                if hf_resolved.model_id == model_name and _is_compatible_hf_cache_snapshot(hf_resolved):
-                    model_path = subdir
-                    parent_model_dir = model_dir
-                    break
-                continue
-            candidate = subdir / model_name
+            candidate = model_dir / model_name
             if candidate.is_dir() and _is_listed_model_folder(candidate):
-                model_path = candidate
-                parent_model_dir = model_dir
+                found_path = candidate
+                found_parent = model_dir
                 break
-        if model_path is not None:
-            break
+            for subdir in model_dir.iterdir():
+                if not subdir.is_dir() or subdir.name.startswith("."):
+                    continue
+                hf_resolved = _resolve_hf_cache_entry(subdir)
+                if hf_resolved is not None:
+                    # The repo dir owns the snapshot symlinks and their blobs, so
+                    # it is removed as one unit.
+                    if (
+                        hf_resolved.model_id == model_name
+                        and _is_compatible_hf_cache_snapshot(hf_resolved)
+                    ):
+                        found_path = subdir
+                        found_parent = model_dir
+                        break
+                    continue
+                candidate = subdir / model_name
+                if candidate.is_dir() and _is_listed_model_folder(candidate):
+                    found_path = candidate
+                    found_parent = model_dir
+                    break
+            if found_path is not None:
+                break
 
-    if model_path is None:
-        raise HTTPException(status_code=404, detail="Model not found")
+        if found_path is None or found_parent is None:
+            raise HTTPException(status_code=404, detail="Model not found")
 
-    # Validate path traversal against parent model directory
-    try:
-        if not model_path.resolve().is_relative_to(parent_model_dir.resolve()):
+        # Validate path traversal against parent model directory
+        try:
+            if not found_path.resolve().is_relative_to(found_parent.resolve()):
+                raise HTTPException(status_code=400, detail="Invalid model name")
+        except ValueError:
             raise HTTPException(status_code=400, detail="Invalid model name")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid model name")
 
-    # rmtree refuses a symlinked root, and the link target is not ours to delete.
-    if model_path.is_symlink() or not model_path.is_dir():
-        raise HTTPException(status_code=400, detail="Not a model directory")
+        # rmtree refuses a symlinked root, and the link target is not ours to delete.
+        if found_path.is_symlink() or not found_path.is_dir():
+            raise HTTPException(status_code=400, detail="Not a model directory")
+
+        return found_path, found_parent
+
+    model_path, parent_model_dir = await asyncio.to_thread(_find_model_to_delete)
 
     # A download still writing here would recreate the tree.
     if _hf_downloader is not None:
@@ -8903,22 +9041,27 @@ async def delete_hf_model(
             except Exception as e:
                 logger.warning(f"Failed to unload model '{model_name}': {e}")
 
-    try:
-        _rmtree_ignore_apple_double(model_path)
-        logger.info(f"Deleted model directory: {model_path}")
-    except Exception as e:
-        logger.error(f"Failed to delete model directory {model_path}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete model: {e}")
-
-    # If the model was inside an org folder (organized layout) and that
-    # folder is now empty, drop it so the listing stays tidy.
-    parent = model_path.parent
-    if parent != parent_model_dir and parent.exists() and not any(parent.iterdir()):
+    def _remove_model_dir() -> None:
         try:
-            parent.rmdir()
-            logger.info(f"Removed empty org folder: {parent}")
-        except OSError as e:
-            logger.debug(f"Could not remove empty org folder {parent}: {e}")
+            _rmtree_ignore_apple_double(model_path)
+            logger.info(f"Deleted model directory: {model_path}")
+        except Exception as e:
+            logger.error(f"Failed to delete model directory {model_path}: {e}")
+            raise HTTPException(
+                status_code=500, detail=f"Failed to delete model: {e}"
+            ) from e
+
+        # If the model was inside an org folder (organized layout) and that
+        # folder is now empty, drop it so the listing stays tidy.
+        parent = model_path.parent
+        if parent != parent_model_dir and parent.exists() and not any(parent.iterdir()):
+            try:
+                parent.rmdir()
+                logger.info(f"Removed empty org folder: {parent}")
+            except OSError as e:
+                logger.debug(f"Could not remove empty org folder {parent}: {e}")
+
+    await asyncio.to_thread(_remove_model_dir)
 
     await _refresh_pool_after_delete_async(model_name, engine_pool, global_settings)
     return {"success": True, "message": f"Model '{model_name}' deleted"}
@@ -8992,24 +9135,30 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
 
     Vision projectors stay while another GGUF in the folder pairs with them.
     """
-    info = gguf.source_info(entry.model_path) or {}
-    folder = Path(info.get("directory") or Path(entry.source_path).parent)
-    if not any(
-        folder.resolve().is_relative_to(model_dir.resolve())
-        for model_dir in model_dirs
-    ):
-        raise HTTPException(status_code=400, detail="Invalid model name")
-    names = info.get("source_parts") or [Path(entry.source_path).name]
-    parts = [folder / name for name in names]
+    def _resolve_gguf_delete_plan():
+        info = gguf.source_info(entry.model_path) or {}
+        folder = Path(info.get("directory") or Path(entry.source_path).parent)
+        if not any(
+            folder.resolve().is_relative_to(model_dir.resolve())
+            for model_dir in model_dirs
+        ):
+            raise HTTPException(status_code=400, detail="Invalid model name")
+        names = info.get("source_parts") or [Path(entry.source_path).name]
+        parts = [folder / name for name in names]
 
-    hf_cache = entry.source_type == "hf_cache"
-    # snapshots/<revision>/ inside models--Org--Name/
-    repo_dir = folder.parent.parent if hf_cache else folder
-    remaining = [
-        model
-        for model in gguf.find_models(folder)
-        if model.path not in parts and model.model_id != entry.model_id
-    ]
+        hf_cache = entry.source_type == "hf_cache"
+        # snapshots/<revision>/ inside models--Org--Name/
+        repo_dir = folder.parent.parent if hf_cache else folder
+        remaining = [
+            model
+            for model in gguf.find_models(folder)
+            if model.path not in parts and model.model_id != entry.model_id
+        ]
+        return folder, parts, hf_cache, repo_dir, remaining
+
+    folder, parts, hf_cache, repo_dir, remaining = await asyncio.to_thread(
+        _resolve_gguf_delete_plan
+    )
     if _hf_downloader is not None and not hf_cache:
         # The folder goes with its last GGUF, and with it every download
         # into it; otherwise only a download of these files stops.
@@ -9028,41 +9177,47 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
         except Exception as e:
             logger.warning(f"Failed to unload model '{entry.model_id}': {e}")
 
-    try:
-        if hf_cache and not remaining:
-            shutil.rmtree(repo_dir)
-        elif hf_cache:
-            for part in parts:
-                _unlink_hf_cache_file(part, repo_dir)
-        else:
-            for part in parts:
-                part.unlink(missing_ok=True)
-            if not remaining:
-                for projector in folder.glob("*.gguf"):
-                    if gguf.file_kind(projector.name) == "mmproj":
-                        projector.unlink(missing_ok=True)
-                is_model_dir = any(
-                    folder.resolve() == model_dir.resolve() for model_dir in model_dirs
-                )
-                if (
-                    not is_model_dir
-                    and not gguf.holds_checkpoint(folder)
-                    and not any(folder.rglob("*.gguf"))
-                ):
-                    shutil.rmtree(folder)
-                    parent = folder.parent
+    def _delete_gguf_files() -> None:
+        try:
+            if hf_cache and not remaining:
+                shutil.rmtree(repo_dir)
+            elif hf_cache:
+                for part in parts:
+                    _unlink_hf_cache_file(part, repo_dir)
+            else:
+                for part in parts:
+                    part.unlink(missing_ok=True)
+                if not remaining:
+                    for projector in folder.glob("*.gguf"):
+                        if gguf.file_kind(projector.name) == "mmproj":
+                            projector.unlink(missing_ok=True)
+                    is_model_dir = any(
+                        folder.resolve() == model_dir.resolve()
+                        for model_dir in model_dirs
+                    )
                     if (
-                        all(parent.resolve() != d.resolve() for d in model_dirs)
-                        and parent.exists()
-                        and not any(parent.iterdir())
+                        not is_model_dir
+                        and not gguf.holds_checkpoint(folder)
+                        and not any(folder.rglob("*.gguf"))
                     ):
-                        parent.rmdir()
-        deleted = ", ".join(map(str, parts))
-        logger.info(f"Deleted GGUF model {entry.model_id}: {deleted}")
-    except OSError as e:
-        logger.error(f"Failed to delete GGUF model {entry.model_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete model: {e}")
-    shutil.rmtree(entry.model_path, ignore_errors=True)
+                        shutil.rmtree(folder)
+                        parent = folder.parent
+                        if (
+                            all(parent.resolve() != d.resolve() for d in model_dirs)
+                            and parent.exists()
+                            and not any(parent.iterdir())
+                        ):
+                            parent.rmdir()
+            deleted = ", ".join(map(str, parts))
+            logger.info(f"Deleted GGUF model {entry.model_id}: {deleted}")
+        except OSError as e:
+            logger.error(f"Failed to delete GGUF model {entry.model_id}: {e}")
+            raise HTTPException(
+                status_code=500, detail=f"Failed to delete model: {e}"
+            ) from e
+        shutil.rmtree(entry.model_path, ignore_errors=True)
+
+    await asyncio.to_thread(_delete_gguf_files)
 
 
 # =============================================================================
@@ -10040,7 +10195,7 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
-    from .oq_manager import _format_size, build_hardware_fit
+    from ..quant_preflight import build_hardware_fit, format_size
 
     model_dirs = _get_configured_model_dirs()
     try:
@@ -10089,8 +10244,8 @@ async def estimate_oq(
             return {
                 **est,
                 "output_size_bytes": est["estimated_size_bytes"],
-                "output_size_formatted": _format_size(est["estimated_size_bytes"]),
-                "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+                "output_size_formatted": format_size(est["estimated_size_bytes"]),
+                "memory_streaming_formatted": format_size(est["memory_streaming"]),
                 **fit,
             }
         except Exception as e:

@@ -360,6 +360,32 @@ final class AskAIController {
         attachments.removeAll { images.contains($0) }
     }
 
+    func retryTurn(_ turnID: UUID) {
+        guard !conversation.isStreaming, !isSubmitting,
+              let profile = conversation.profile,
+              conversation.turns.contains(where: { $0.id == turnID && $0.error != nil })
+        else { return }
+        guard let endpoint = currentEndpoint(),
+              let url = endpoint.httpURL(path: "/v1/chat/completions")
+        else {
+            if store.prefs.serverMode == .remote { notice = Self.noServerAddressNotice }
+            return
+        }
+        notice = nil
+        let latestProfile = currentProfile(command: conversation.command, fallback: profile)
+        conversation.updateProfile(latestProfile, context: PromptContext(app: sourceApp))
+        let tools = AskAITool.tools(for: latestProfile.tools,
+                                    vision: modelTypes[latestProfile.model] == "vlm")
+        let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
+        conversation.retry(
+            turnID,
+            gpuPowerLimitW: store.prefs.requestGPUPowerLimit,
+            tools: tools,
+            using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+            runner: runner
+        )
+    }
+
     /// Nil for a vision model, otherwise the notice that explains why images
     /// cannot go to `model`.
     private func imageRefusal(model: String) async -> Notice? {

@@ -166,6 +166,11 @@
             // Model settings modal navigation, drawer, validation, and banners
             modelSettingsTab: 'essentials',
             presetsDrawerOpen: false,
+            presetsDrawerOverlay: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                ? window.matchMedia('(max-width: 900px)').matches
+                : false,
+            _presetsDrawerOpener: null,
+            _presetsDrawerMediaBound: false,
             modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
             modelSettingsSaveError: '',
             modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
@@ -1263,24 +1268,87 @@
                 tabs[next].click();
             },
 
+            initPresetsDrawerOverlay() {
+                if (this._presetsDrawerMediaBound || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+                this._presetsDrawerMediaBound = true;
+                const mql = window.matchMedia('(max-width: 900px)');
+                const sync = () => {
+                    this.presetsDrawerOverlay = mql.matches;
+                    if (mql.matches && this.presetsDrawerOpen) {
+                        const body = this.$refs?.modelSettingsBody;
+                        const active = typeof document !== 'undefined' ? document.activeElement : null;
+                        if (body && active && typeof body.contains === 'function' && body.contains(active)) {
+                            this._focusPresetsDrawer();
+                        }
+                    }
+                };
+                mql.addEventListener('change', sync);
+                sync();
+            },
+
+            _focusPresetsDrawer() {
+                if (typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const drawer = typeof document !== 'undefined' ? document.getElementById('ms-presets-drawer') : null;
+                    if (!drawer) return;
+                    let target = null;
+                    if (typeof drawer.querySelectorAll === 'function') {
+                        const controls = Array.from(drawer.querySelectorAll(
+                            'button, a[href], input, select, textarea, [tabindex]'
+                        )).filter(el => !el.disabled
+                            && el.tabIndex !== -1
+                            && (typeof el.matches !== 'function' || !el.matches(':disabled'))
+                            && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0)
+                            && (typeof getComputedStyle !== 'function' || getComputedStyle(el).visibility !== 'hidden'));
+                        target = controls[0] || null;
+                    }
+                    if (!target && typeof drawer.focus === 'function') {
+                        target = drawer;
+                    }
+                    if (target && typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                });
+            },
+
             togglePresetsDrawer() {
                 if (this.presetsDrawerOpen) {
                     this.closePresetsDrawer();
-                } else {
-                    this.presetsDrawerOpen = true;
+                    return;
                 }
+                const active = typeof document !== 'undefined' ? document.activeElement : null;
+                const validActive = active && active !== document.body && typeof active.focus === 'function'
+                    ? active
+                    : null;
+                this._presetsDrawerOpener = validActive || this.$refs?.presetsDrawerToggle || null;
+                this.presetsDrawerOpen = true;
+                this._focusPresetsDrawer();
             },
 
             closePresetsDrawer() {
                 if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                this._settingsApplyOpener = null;
                 this.presetsDrawerOpen = false;
+                const opener = this._presetsDrawerOpener || this.$refs?.presetsDrawerToggle || null;
+                this._presetsDrawerOpener = null;
+                if (this.showModelSettingsModal && opener && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (this.showModelSettingsModal && opener.isConnected !== false && typeof opener.focus === 'function') {
+                            opener.focus();
+                        }
+                    });
+                }
             },
 
             handleModelSettingsEscape() {
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
+                    return;
+                }
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
                     return;
                 }
                 this.closeModelSettings();
@@ -3474,6 +3542,7 @@
             closeModelSettings() {
                 this.showModelSettingsModal = false;
                 this.presetsDrawerOpen = false;
+                this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
@@ -4074,6 +4143,7 @@
                         const data = await response.json();
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
+                        this._presetsDrawerOpener = null;
                         this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
                         this.notifyModelReloadStatus(data, { inModal: false });
@@ -5515,11 +5585,23 @@
                 return parts.join(' · ');
             },
 
-            activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+            activityState(seconds) {
+                if (seconds == null || !Number.isFinite(seconds)) return 'active';
+                if (seconds < 15) return 'active';
+                if (seconds < 30) return 'slow';
+                return 'stalled';
+            },
+
+            activityStateLabel(seconds) {
+                const state = this.activityState(seconds);
+                return window.t('status.active_models.state_' + state);
+            },
+
+            activityStateClass(seconds) {
+                const state = this.activityState(seconds);
+                if (state === 'stalled') return 'bg-red-50 text-red-700 border-red-200';
+                if (state === 'slow') return 'bg-amber-50 text-amber-700 border-amber-200';
+                return 'bg-green-50 text-green-700 border-green-200';
             },
 
             get runtimeHotCachePercent() {
@@ -5640,20 +5722,9 @@
             },
 
             copyToClipboard(text) {
-                const announce = () => {
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-                    }
-                };
-                if (navigator.clipboard && window.isSecureContext) {
-                    navigator.clipboard.writeText(text).then(announce).catch(() => {
-                        this._copyFallback(text);
-                        announce();
-                    });
-                } else {
-                    this._copyFallback(text);
-                    announce();
-                }
+                return window.omlxCommon.copyText(text, {
+                    announceKey: 'cluster.common.copied',
+                });
             },
 
             copyKernelRecoveryCommand() {
@@ -5669,10 +5740,6 @@
             // Name clients send for a model: its alias when set, as /v1/models lists it.
             apiModelName(id) {
                 return this.managerModelInfo(id)?.settings?.model_alias || id;
-            },
-
-            _copyFallback(text) {
-                window.omlxCommon.copyFallback(text);
             },
 
             async logout() {
@@ -6372,22 +6439,12 @@
             },
 
             benchCopyText(text = this.benchBuildText(), key = true) {
-                const onSuccess = () => {
+                return window.omlxCommon.copyText(text, {
+                    announceKey: 'bench.results.text_export.copied',
+                }).then(() => {
                     this.benchCopied = key;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
-                    }
                     setTimeout(() => { this.benchCopied = false; }, 2000);
-                };
-                if (navigator.clipboard && window.isSecureContext) {
-                    navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
-                        this._copyFallback(text);
-                        onSuccess();
-                    });
-                } else {
-                    this._copyFallback(text);
-                    onSuccess();
-                }
+                });
             },
 
             async loadBenchDeviceInfo() {
@@ -6961,22 +7018,20 @@
 
             accCopyText() {
                 const text = this.accBuildText();
-                const onSuccess = () => {
-                    this.accCopied = true;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('bench.results.text_export.copied'), 'polite');
-                    }
-                    setTimeout(() => { this.accCopied = false; }, 2000);
-                };
-                if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
+                return window.omlxCommon.copyText(text, {
+                    announceKey: 'bench.results.text_export.copied',
+                    fallback: () => {
                         const ta = document.getElementById('accTextarea');
-                        if (ta) { ta.select(); document.execCommand('copy'); onSuccess(); }
-                    });
-                } else {
-                    const ta = document.getElementById('accTextarea');
-                    if (ta) { ta.select(); document.execCommand('copy'); onSuccess(); }
-                }
+                        if (!ta) return false;
+                        ta.select();
+                        document.execCommand('copy');
+                        return true;
+                    },
+                }).then((copied) => {
+                    if (!copied) return;
+                    this.accCopied = true;
+                    setTimeout(() => { this.accCopied = false; }, 2000);
+                });
             },
 
             accDownloadResult(r, format) {
@@ -7447,20 +7502,12 @@
 
             copyWiredLimitCommand(text = this.memoryGuardWiredLimitCommand) {
                 if (!text) return;
-                const onSuccess = () => {
+                return window.omlxCommon.copyText(text, {
+                    announceKey: 'cluster.common.copied',
+                }).then(() => {
                     this.wiredLimitCopied = true;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-                    }
                     setTimeout(() => { this.wiredLimitCopied = false; }, 2000);
-                };
-                if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
-                        onSuccess();
-                    });
-                } else {
-                    onSuccess();
-                }
+                });
             },
 
             // Description text shown next to the Memory guard tier dropdown.
@@ -8227,50 +8274,40 @@
             },
 
             async saveHfToken(token) {
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_token: token }),
-                    });
-                    if (response.ok) {
-                        this.globalSettings.huggingface.token_set = !!token;
-                        this.hfTokenInput = '';
-                        this.uploadTokenValidated = false;
-                        window.omlxToast?.('success', window.t('js.success.hf_token_saved'));
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
-                    }
-                } catch (err) {
-                    console.error('Failed to save HF token:', err);
-                    window.omlxToast?.('error', window.t('js.error.save_failed'));
+                const { ok } = await this._postGlobalSetting(
+                    { hf_token: token },
+                    {
+                        redirectOn401: true,
+                        formatError: true,
+                        fallbackErrorKey: 'js.error.save_failed',
+                        alertError: true,
+                    },
+                );
+                if (ok) {
+                    this.globalSettings.huggingface.token_set = !!token;
+                    this.hfTokenInput = '';
+                    this.uploadTokenValidated = false;
+                    window.omlxToast?.('success', window.t('js.success.hf_token_saved'));
                 }
             },
 
             async saveHfMirrorEndpoint() {
                 this.hfMirrorSaving = true;
                 try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_endpoint: this.hfMirrorEndpoint }),
-                    });
-                    if (response.ok) {
+                    const { ok } = await this._postGlobalSetting(
+                        { hf_endpoint: this.hfMirrorEndpoint },
+                        {
+                            redirectOn401: true,
+                            formatError: true,
+                            fallbackErrorKey: 'js.error.save_failed',
+                            alertError: true,
+                        },
+                    );
+                    if (ok) {
                         this.globalSettings.huggingface.endpoint = this.hfMirrorEndpoint;
                         this.showHfMirrorModal = false;
                         window.omlxToast?.('success', window.t('js.success.hf_mirror_saved'));
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.save_failed'));
                     }
-                } catch (err) {
-                    console.error('Failed to save HF mirror endpoint:', err);
-                    window.omlxToast?.('error', window.t('js.error.save_failed'));
                 } finally {
                     this.hfMirrorSaving = false;
                 }
@@ -8319,50 +8356,66 @@
             async submitHFDownload(files) {
                 const repoId = this.hfModelDetail?.repo_id;
                 if (!repoId) return;
+                await this._submitHubDownload('hf', {
+                    repoId,
+                    timeoutMs: 15000,
+                    body: {
+                        repo_id: repoId,
+                        hf_token: this.hfToken.trim(),
+                        files,
+                    },
+                    onSuccess: () => {
+                        const { [repoId.toLowerCase()]: _done, ...updates } = this.hfUpdates;
+                        this.hfUpdates = updates;
+                        if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
+                        this.closeModelDetail();
+                    },
+                });
+            },
 
-                this.hfError = '';
-                this.hfSuccess = '';
-                this.hfDownloading = true;
+            async _submitHubDownload(kind, { repoId, body, timeoutMs, onSuccess } = {}) {
+                const errorKey = `${kind}Error`;
+                const successKey = `${kind}Success`;
+                const downloadingKey = `${kind}Downloading`;
+                const loadTasksFn = kind === 'hf' ? 'loadHFTasks' : 'loadMSTasks';
+                const startRefreshFn = kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh';
+
+                this[errorKey] = '';
+                this[successKey] = '';
+                this[downloadingKey] = true;
                 const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 15000);
+                const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
                 try {
-                    const response = await fetch('/admin/api/hf/download', {
+                    const response = await fetch(`/admin/api/${kind}/download`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            repo_id: repoId,
-                            hf_token: this.hfToken.trim(),
-                            files,
-                        }),
+                        body: JSON.stringify(body),
                         signal: controller.signal,
                     });
 
                     if (response.ok) {
-                        const { [repoId.toLowerCase()]: _done, ...updates } = this.hfUpdates;
-                        this.hfUpdates = updates;
-                        this.hfSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
-                        if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
-                        this.closeModelDetail();
-                        await this.loadHFTasks();
-                        this.startHFRefresh();
-                        setTimeout(() => { this.hfSuccess = ''; }, 5000);
+                        if (typeof onSuccess === 'function') onSuccess();
+                        this[successKey] = window.t('js.success.download_started').replace('{repo_id}', repoId);
+                        await this[loadTasksFn]();
+                        this[startRefreshFn]();
+                        setTimeout(() => { this[successKey] = ''; }, 5000);
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('js.error.start_download_failed');
+                        this[errorKey] = data.detail || window.t('js.error.start_download_failed');
                     }
                 } catch (err) {
                     if (err.name === 'AbortError') {
-                        this.hfError = window.t('js.error.hf_timeout');
+                        this[errorKey] = window.t(`js.error.${kind}_timeout`);
                     } else {
-                        this.hfError = window.t('js.error.start_download_connection');
+                        this[errorKey] = window.t('js.error.start_download_connection');
                     }
-                    console.error('Failed to start download:', err);
+                    console.error(`Failed to start ${kind} download:`, err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfDownloading = false;
+                    this[downloadingKey] = false;
                 }
             },
 
@@ -9822,46 +9875,17 @@
                     repoId = 'mlx-community/' + repoId;
                 }
 
-                this.msError = '';
-                this.msSuccess = '';
-                this.msDownloading = true;
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 20000);
-
-                try {
-                    const response = await fetch('/admin/api/ms/download', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model_id: repoId,
-                            ms_token: this.msToken || '',
-                        }),
-                        signal: controller.signal,
-                    });
-
-                    if (response.ok) {
-                        this.msSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
+                await this._submitHubDownload('ms', {
+                    repoId,
+                    timeoutMs: 20000,
+                    body: {
+                        model_id: repoId,
+                        ms_token: this.msToken || '',
+                    },
+                    onSuccess: () => {
                         this.msRepoId = '';
-                        await this.loadMSTasks();
-                        this.startMSRefresh();
-                        setTimeout(() => { this.msSuccess = ''; }, 5000);
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.msError = data.detail || window.t('js.error.start_download_failed');
-                    }
-                } catch (err) {
-                    if (err.name === 'AbortError') {
-                        this.msError = window.t('js.error.ms_timeout');
-                    } else {
-                        this.msError = window.t('js.error.start_download_connection');
-                    }
-                    console.error('Failed to start MS download:', err);
-                } finally {
-                    clearTimeout(timeoutId);
-                    this.msDownloading = false;
-                }
+                    },
+                });
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
