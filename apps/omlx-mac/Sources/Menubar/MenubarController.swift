@@ -73,6 +73,7 @@ final class MenubarController: NSObject {
     private var models: [ModelDTO] = []
     private var unloadingIDs: Set<String> = []
     private var loadingIDs: Set<String> = []
+    private var modelActionErrors: [String: ModelActionError] = [:]
     /// False until the first successful model-list fetch after a server start,
     /// so the empty submenu can say "Loading…" instead of "No models available"
     /// while the initial fetch is still in flight.
@@ -825,6 +826,7 @@ final class MenubarController: NSObject {
             models = []
             unloadingIDs.removeAll()
             loadingIDs.removeAll()
+            modelActionErrors.removeAll()
             modelsFetched = false
             metricsStore.markServerStopped()
         default:
@@ -1188,15 +1190,74 @@ final class MenubarController: NSObject {
         }
         // Native checkmark marks loaded models; the raw id lives in the
         // tooltip since the title shows the (possibly aliased) display name.
+        let actionError = modelActionErrors[m.id]
         parentItem.state = m.loaded ? .on : .off
-        parentItem.toolTip = m.id
+        if let actionError {
+            if let warnImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) {
+                warnImg.isTemplate = true
+                parentItem.image = warnImg
+            }
+            parentItem.toolTip = "\(m.id)\n\(actionError.message)"
+        } else {
+            parentItem.toolTip = m.id
+        }
         parentItem.isEnabled = true
 
         let sub = NSMenu()
         sub.autoenablesItems = false
 
+        let state = MenubarController.toggleState(for: m, unloading: unloadingIDs, loading: loadingIDs)
+
+        if let actionError {
+            let errorItem = item(
+                MenubarController.formattedErrorMenuTitle(for: actionError),
+                action: nil,
+                symbol: "exclamationmark.triangle.fill"
+            )
+            errorItem.toolTip = actionError.message
+            errorItem.isEnabled = false
+            sub.addItem(errorItem)
+
+            let retryTitle: String
+            let retrySelector: Selector
+            switch actionError.action {
+            case .load:
+                retryTitle = String(
+                    localized: "menubar.models.retry_load",
+                    defaultValue: "Retry Load",
+                    comment: "Menu item to retry a failed model load from the menubar"
+                )
+                retrySelector = #selector(loadModelAction(_:))
+            case .unload:
+                retryTitle = String(
+                    localized: "menubar.models.retry_unload",
+                    defaultValue: "Retry Unload",
+                    comment: "Menu item to retry a failed model unload from the menubar"
+                )
+                retrySelector = #selector(unloadModelAction(_:))
+            }
+            let retryItem = item(retryTitle, action: retrySelector, symbol: "arrow.clockwise")
+            retryItem.representedObject = m.id
+            retryItem.isEnabled = (state == .load || state == .unload)
+            sub.addItem(retryItem)
+
+            let clearItem = item(
+                String(
+                    localized: "menubar.models.clear_error",
+                    defaultValue: "Clear Error",
+                    comment: "Menu item to dismiss a model load or unload error in the menubar"
+                ),
+                action: #selector(clearModelErrorAction(_:)),
+                symbol: "xmark.circle"
+            )
+            clearItem.representedObject = m.id
+            clearItem.isEnabled = true
+            sub.addItem(clearItem)
+            sub.addItem(.separator())
+        }
+
         let toggleItem: NSMenuItem
-        switch MenubarController.toggleState(for: m, unloading: unloadingIDs, loading: loadingIDs) {
+        switch state {
         case .unloading:
             toggleItem = item(String(localized: "menubar.models.unloading",
                                      defaultValue: "Unloading model…",
@@ -1268,6 +1329,7 @@ final class MenubarController: NSObject {
         modelsFetched = true
         unloadingIDs = MenubarController.reconcileUnloading(unloadingIDs, against: models)
         loadingIDs = MenubarController.reconcileLoading(loadingIDs, against: models)
+        modelActionErrors = MenubarController.reconcileActionErrors(modelActionErrors, against: models)
         rebuildModelsSubmenu()
     }
 
@@ -1275,6 +1337,7 @@ final class MenubarController: NSObject {
 
     @objc private func loadModelAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
         loadingIDs.insert(id)
         rebuildModelsSubmenu()
         // The load POST runs in its own task so it isn't cancelled when the menu
@@ -1282,24 +1345,43 @@ final class MenubarController: NSObject {
         Task {
             // A failed load must drop the pending id so the entry falls back
             // to "Load model" instead of sticking on the in-progress state.
-            do { _ = try await client?.loadModel(id: id) }
-            catch { loadingIDs.remove(id) }
+            do {
+                _ = try await client?.loadModel(id: id)
+                modelActionErrors.removeValue(forKey: id)
+            } catch {
+                loadingIDs.remove(id)
+                modelActionErrors[id] = ModelActionError(action: .load, message: error.omlxDescription)
+                rebuildModelsSubmenu()
+            }
             scheduleModelsRefresh()
         }
     }
 
     @objc private func unloadModelAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
         unloadingIDs.insert(id)
         rebuildModelsSubmenu()
         Task {
             // A failed unload (500, timeout) must drop the pending id, or
             // reconcileUnloading keeps the entry wedged on "Unloading model…"
             // for as long as the server still reports the model loaded.
-            do { _ = try await client?.unloadModel(id: id) }
-            catch { unloadingIDs.remove(id) }
+            do {
+                _ = try await client?.unloadModel(id: id)
+                modelActionErrors.removeValue(forKey: id)
+            } catch {
+                unloadingIDs.remove(id)
+                modelActionErrors[id] = ModelActionError(action: .unload, message: error.omlxDescription)
+                rebuildModelsSubmenu()
+            }
             scheduleModelsRefresh()
         }
+    }
+
+    @objc private func clearModelErrorAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
+        rebuildModelsSubmenu()
     }
 
     @objc private func openModelSettingsAction(_ sender: NSMenuItem) {
@@ -1344,6 +1426,44 @@ final class MenubarController: NSObject {
             guard let m = models.first(where: { $0.id == id }) else { return false }
             return !m.loaded && !m.isLoading
         }
+    }
+
+    /// Drops menubar model action errors once the model disappears or reaches
+    /// its target state (`loaded` for load errors, unloaded for unload errors).
+    nonisolated static func reconcileActionErrors(
+        _ errors: [String: ModelActionError],
+        against models: [ModelDTO]
+    ) -> [String: ModelActionError] {
+        ModelActionError.reconcile(errors, against: models)
+    }
+
+    /// Formats a single-line error summary for a model's menubar submenu.
+    nonisolated static func formattedErrorMenuTitle(
+        for error: ModelActionError,
+        maxLength: Int = 64
+    ) -> String {
+        let prefix: String
+        switch error.action {
+        case .load:
+            prefix = String(
+                localized: "menubar.models.error_prefix.load",
+                defaultValue: "Load failed",
+                comment: "Prefix for a load error summary item in the menubar model submenu"
+            )
+        case .unload:
+            prefix = String(
+                localized: "menubar.models.error_prefix.unload",
+                defaultValue: "Unload failed",
+                comment: "Prefix for an unload error summary item in the menubar model submenu"
+            )
+        }
+        let compact = error.message
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let full = compact.isEmpty ? prefix : "\(prefix): \(compact)"
+        guard maxLength > 1, full.count > maxLength else { return full }
+        return String(full.prefix(maxLength - 1)) + "…"
     }
 
     /// Menu-visible models: virtual builtin entries (e.g. the MarkItDown

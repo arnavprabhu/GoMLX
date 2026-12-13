@@ -90,10 +90,110 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var sourceType: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
+    /// GoMLX symmetric block-integer quantization metadata when the model uses SymBlock.
+    var symBlock: SymBlockMetadataDTO? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
     /// converter) that have no real load/unload lifecycle.
     let virtual: Bool?
     let settings: ModelSettingsDTO?
+}
+
+/// Compact GoMLX SymBlock quantization metadata returned in `sym_block` by GET /admin/api/models.
+struct SymBlockMetadataDTO: Codable, Equatable, Sendable {
+    let preset: String?
+    let hadamard: Bool
+    let groupSize: Int
+
+    init(preset: String? = nil, hadamard: Bool = false, groupSize: Int = 128) {
+        self.preset = preset
+        self.hadamard = hadamard
+        self.groupSize = groupSize
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try container.decodeIfPresent(String.self, forKey: .preset)
+        hadamard = try container.decodeIfPresent(Bool.self, forKey: .hadamard) ?? false
+        groupSize = try container.decodeIfPresent(Int.self, forKey: .groupSize) ?? 128
+    }
+
+    var effectiveGroupSize: Int {
+        groupSize > 0 ? groupSize : 128
+    }
+
+    var formattedPreset: String? {
+        guard let trimmed = preset?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.range(of: "^w\\d+s$", options: [.regularExpression, .caseInsensitive]) != nil {
+            return trimmed.uppercased()
+        }
+        return trimmed
+    }
+
+    var badgeLabel: String {
+        let prefix = String(
+            localized: "models.sym_block.badge_prefix",
+            defaultValue: "SymBlock",
+            comment: "Badge prefix for GoMLX SymBlock quantized models"
+        )
+        guard let formattedPreset else { return prefix }
+        return "\(prefix) \(formattedPreset)"
+    }
+
+    var hadamardLabel: String? {
+        hadamard ? "FWHT-\(effectiveGroupSize)" : nil
+    }
+
+    var tooltip: String {
+        let prefix = String(
+            localized: "models.sym_block.tooltip_prefix",
+            defaultValue: "GoMLX SymBlock",
+            comment: "Tooltip prefix for GoMLX SymBlock quantized models"
+        )
+        let header = formattedPreset.map { "\(prefix) \($0)" } ?? prefix
+        var parts = [header]
+        if let hadamardLabel {
+            parts.append(hadamardLabel)
+        }
+        parts.append("GS=\(effectiveGroupSize)")
+        parts.append(String(
+            localized: "models.sym_block.nax_prefill",
+            defaultValue: "NAX prefill",
+            comment: "Tooltip tag indicating NAX prefill kernel support for SymBlock models"
+        ))
+        return parts.joined(separator: " · ")
+    }
+}
+
+enum ModelActionKind: Equatable, Sendable {
+    case load
+    case unload
+}
+
+struct ModelActionError: Equatable, Sendable {
+    let action: ModelActionKind
+    let message: String
+
+    /// Drops errors for models that disappeared or reached their target state
+    /// (`loaded` for load failures, unloaded for unload failures).
+    static func reconcile(
+        _ errors: [String: ModelActionError],
+        against models: [ModelDTO]
+    ) -> [String: ModelActionError] {
+        guard !errors.isEmpty else { return [:] }
+        let byID = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        return errors.filter { id, error in
+            guard let model = byID[id] else { return false }
+            switch error.action {
+            case .load:
+                return !model.loaded
+            case .unload:
+                return model.loaded || model.isLoading
+            }
+        }
+    }
 }
 
 extension ModelDTO {

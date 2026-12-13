@@ -88,6 +88,7 @@ function createChatHarness(fetchImpl = null) {
     app.currentChatId = 'chat-1';
     app.startPrefillPolling = () => {};
     app.stopPrefillPolling = () => {};
+    app.startStatsPolling = () => {};
     app.stopStatsPollingIfIdle = () => {};
     app.ensureStatsPollingForCurrentChat = () => {};
     app.scheduleEnhanceMessages = () => {};

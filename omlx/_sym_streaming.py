@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Sequence
@@ -27,7 +28,7 @@ from .custom_kernels.quant_matmul import fast
 
 logger = logging.getLogger(__name__)
 
-_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _PLE_SHARD_RE = re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
 
 
@@ -125,6 +126,7 @@ class _StreamingShardReader:
             elif (
                 key.endswith(("lm_head.weight", "lm_head.bias"))
                 or ".norm." in key
+                or key.startswith("norm.")
                 or "hyper_connection_mixer" in key
             ):
                 self._tail_keys.append(key)
@@ -194,6 +196,9 @@ class _StreamingShardReader:
     def load_mtp_raw(self) -> dict[str, mx.array]:
         return self._load_raw_keys(self._mtp_keys)
 
+    def load_other(self) -> dict[str, mx.array]:
+        return self._sanitize(self._load_raw_keys(self._other_keys))
+
     @property
     def num_ple_shards(self) -> int:
         return len(self._ple_shards)
@@ -206,6 +211,16 @@ def _strip_prefix(weights: dict[str, mx.array], prefix: str) -> list[tuple[str, 
         if k.startswith(pfx):
             out.append((k[len(pfx) :], v))
     return out
+
+
+def _norm_source_prefix(weights: dict[str, mx.array], canonical: str) -> str:
+    """Prefix the checkpoint uses for the final norm, which may be a suffix of ``canonical``."""
+    parts = canonical.split(".")
+    for i in range(len(parts)):
+        pfx = ".".join(parts[i:])
+        if any(k.startswith(pfx + ".") for k in weights):
+            return pfx
+    return canonical
 
 
 def _reset_module_to_empty(mod: nn.Module) -> None:
@@ -376,7 +391,7 @@ def compute_streaming_teacher_and_fisher(
     src_path = Path(src_dir)
     model, _, _ = _build_model_shell(src_path)
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
 
@@ -472,7 +487,9 @@ def compute_streaming_teacher_and_fisher(
         mx.eval(lm_model.hyper_connection_mixer.parameters())
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
     head_pfx = "language_model.lm_head" if "language_model.lm_head.weight" in tail_w else "lm_head"
     lm.lm_head.load_weights(_strip_prefix(tail_w, head_pfx), strict=True)
@@ -811,6 +828,10 @@ def _pack_batched_experts_v4(
                 r = mx.matmul(err, h_b)
                 if rhs_b is not None:
                     r = r - rhs_b
+                before = last = float(
+                    mx.sum(err * (r - rhs_b if rhs_b is not None else r))
+                )
+                base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
                 for _ in range(n_sweeps):
                     q_blks, i_blks, s_blks = [], [], []
                     for g in range(n_cd_groups):
@@ -858,9 +879,21 @@ def _pack_batched_experts_v4(
                         s_blks.append(ns.reshape(B_e, N, nvec_cd))
                         if g % 8 == 7:
                             mx.eval(r, q_blks, i_blks, s_blks)
-                    q3 = mx.concatenate(q_blks, axis=-1)
-                    idx_f = mx.concatenate(i_blks, axis=-1)
-                    sgn_f = mx.concatenate(s_blks, axis=-1)
+                    q3_cand = mx.concatenate(q_blks, axis=-1)
+                    idx_f_cand = mx.concatenate(i_blks, axis=-1)
+                    sgn_f_cand = mx.concatenate(s_blks, axis=-1)
+                    err_now = s_full * q3_cand - w3
+                    obj = float(
+                        mx.sum(err_now * (r - rhs_b if rhs_b is not None else r))
+                    )
+                    if not math.isfinite(obj) or obj > last:
+                        break
+                    q3 = q3_cand
+                    idx_f = idx_f_cand
+                    sgn_f = sgn_f_cand
+                    if last - obj <= 1e-4 * base_scale:
+                        break
+                    last = obj
                 mx.eval(q3, idx_f, sgn_f)
                 if mse_clip:
                     cur_s = sbi._refit_block_scales_full_h(
@@ -1006,6 +1039,8 @@ def _pack_batched_experts_v4(
             r = mx.matmul(err, h_b)
             if rhs_b is not None:
                 r = r - rhs_b
+            before = last = float(mx.sum(err * (r - rhs_b if rhs_b is not None else r)))
+            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
             for _ in range(n_sweeps):
                 blocks: list[mx.array] = []
                 for g in range(n_cd_groups):
@@ -1055,7 +1090,20 @@ def _pack_batched_experts_v4(
                     blocks.append(new_c.reshape(B_e, N, gs_cd))
                     if g % 8 == 7:
                         mx.eval(r, blocks)
-                u_b = mx.concatenate(blocks, axis=-1)
+                u_b_cand = mx.concatenate(blocks, axis=-1)
+                q_cand = (
+                    lut[u_b_cand.astype(mx.int32)]
+                    if (is_nu and lut is not None)
+                    else (u_b_cand + qmin)
+                )
+                err_now = s_full * q_cand - w3
+                obj = float(mx.sum(err_now * (r - rhs_b if rhs_b is not None else r)))
+                if not math.isfinite(obj) or obj > last:
+                    break
+                u_b = u_b_cand
+                if last - obj <= 1e-4 * base_scale:
+                    break
+                last = obj
             mx.eval(u_b)
 
             if mse_clip:
@@ -1087,6 +1135,31 @@ def _pack_batched_experts_v4(
         mx.contiguous(mx.concatenate(pw_chunks, axis=0)),
         mx.contiguous(mx.concatenate(sc_chunks, axis=0)),
     )
+
+
+def _finalize_output_shards(
+    out_path: Path,
+    out_shards: list[str],
+    weight_map: dict[str, str],
+    total_size: int,
+) -> list[str]:
+    """Rename temporary output shards to final safetensors filenames and write index if sharded."""
+    writer = sbi._ShardedSafetensorsWriter(out_path, max_shard_bytes=1)
+    writer.out_shards = list(out_shards)
+    writer.weight_map = dict(weight_map)
+    writer.total_size = total_size
+    writer.finalize()
+    if len(writer.out_shards) > 1:
+        final_shards = [
+            f"model-{idx:05d}-of-{len(writer.out_shards):05d}.safetensors"
+            for idx in range(1, len(writer.out_shards) + 1)
+        ]
+    else:
+        final_shards = list(writer.out_shards)
+    out_shards[:] = final_shards
+    weight_map.clear()
+    weight_map.update(writer.weight_map)
+    return final_shards
 
 
 def quantize_checkpoint_v4_streaming(
@@ -1126,7 +1199,7 @@ def quantize_checkpoint_v4_streaming(
             tok, num_samples=64, seq_length=512, batch_size=4
         )
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
     dense_bits, mlp_bits = sbi.PRESETS[preset]
@@ -1684,7 +1757,9 @@ def quantize_checkpoint_v4_streaming(
         _reset_module_to_empty(lm_model.hyper_connection_mixer)
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
         for sp_k, arr in tree_flatten(lm_model.norm.parameters()):
             _emit(f"{norm_pfx}.{sp_k}", arr)
@@ -1796,6 +1871,13 @@ def quantize_checkpoint_v4_streaming(
                 _emit(k, arr)
         del mtp_w
         mx.clear_cache()
+
+    # 7. Remaining non-layer / auxiliary tensors
+    other_w = reader.load_other()
+    for k, arr in other_w.items():
+        _emit(k, arr)
+    del other_w
+    mx.clear_cache()
 
     writer.finalize()
 

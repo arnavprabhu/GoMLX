@@ -17,7 +17,7 @@ import pytest
 
 _HYPOTHESIS_AVAILABLE = True
 try:
-    from hypothesis import is_hypothesis_test
+    from hypothesis import is_hypothesis_test, settings
     from hypothesis.stateful import RuleBasedStateMachine
 except ImportError:
     _HYPOTHESIS_AVAILABLE = False
@@ -25,11 +25,35 @@ except ImportError:
 _PROP_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PROP_DIR.parents[1]
 _MANIFEST_PATH = _PROP_DIR / "bug_catalog_manifest.json"
+_FORMAL_CONFORMANCE_PATH = (
+    _REPO_ROOT / "tests" / "formal" / "test_formal_live_conformance.py"
+)
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
 _PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
 _GITHUB_PR_REF_RE = re.compile(r"^refs/pull/([1-9][0-9]*)/merge$")
 _FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?[:\s]", re.IGNORECASE)
+_HARDCODED_SETTING_KWARGS = frozenset({"max_examples", "stateful_step_count"})
+_NATIVE_KERNEL_MODULES = frozenset({"fast", "qmm_fast"})
+_REPO_ROOT_NAMES = frozenset({"_REPO_ROOT", "REPO_ROOT", "PROJECT_ROOT", "__file__"})
+_SOURCE_FILE_SUFFIXES = (
+    ".py",
+    ".swift",
+    ".rb",
+    ".toml",
+    ".js",
+    ".ts",
+    ".html",
+    ".css",
+    ".yml",
+    ".yaml",
+    ".metal",
+    ".cpp",
+    ".h",
+    ".mm",
+    ".c",
+    ".sh",
+)
 
 
 def _git_stdout(*args: str) -> str:
@@ -141,6 +165,185 @@ def _resolve_node_target(node_id: str) -> tuple[object, object]:
     if len(parts) == 3:
         return mod, getattr(obj, parts[2])
     return mod, obj
+
+
+def _decorator_name(dec: ast.expr) -> str | None:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return None
+
+
+def _find_given_decorator(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> ast.Call | None:
+    for dec in func.decorator_list:
+        if isinstance(dec, ast.Call) and _decorator_name(dec) == "given":
+            return dec
+    return None
+
+
+def _given_bound_parameters(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    given_call: ast.Call,
+) -> list[str]:
+    kw_names = [kw.arg for kw in given_call.keywords if kw.arg is not None]
+    kw_set = set(kw_names)
+    pos_args = [
+        arg.arg
+        for arg in (*func.args.posonlyargs, *func.args.args)
+        if arg.arg != "self" and arg.arg not in kw_set
+    ]
+    n_pos = len(given_call.args)
+    bound_pos = pos_args[-n_pos:] if n_pos > 0 else []
+    return [*bound_pos, *kw_names]
+
+
+def _is_throwaway_stmt(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assign):
+        return all(isinstance(t, ast.Name) and t.id == "_" for t in stmt.targets)
+    if isinstance(stmt, ast.AnnAssign):
+        return isinstance(stmt.target, ast.Name) and stmt.target.id == "_"
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Name)
+
+
+def _collect_non_throwaway_loads(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    throwaway_ids: set[int] = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.stmt) and _is_throwaway_stmt(node):
+            for child in ast.walk(node):
+                throwaway_ids.add(id(child))
+
+    loaded: set[str] = set()
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and id(node) not in throwaway_ids
+        ):
+            loaded.add(node.id)
+    return loaded
+
+
+def _is_repo_source_read_text(call: ast.Call) -> bool:
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "read_text"):
+        return False
+    receiver = call.func.value
+    for node in ast.walk(receiver):
+        if isinstance(node, ast.Name) and node.id in _REPO_ROOT_NAMES:
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            lower = node.value.lower()
+            if lower.endswith(_SOURCE_FILE_SUFFIXES):
+                return True
+    return False
+
+
+def _is_state_machine_class(cls: ast.ClassDef) -> bool:
+    for base in cls.bases:
+        if isinstance(base, ast.Name) and base.id == "RuleBasedStateMachine":
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == "RuleBasedStateMachine":
+            return True
+    return False
+
+
+def _validate_hypothesis_function_ast(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    label: str,
+) -> list[str]:
+    violations: list[str] = []
+    given_call = _find_given_decorator(func)
+    if given_call is None:
+        violations.append(
+            f"{label}:{func.lineno} {func.name} is missing @given decorator"
+        )
+    else:
+        bound_params = _given_bound_parameters(func, given_call)
+        real_loads = _collect_non_throwaway_loads(func)
+        for param in bound_params:
+            if param not in real_loads:
+                violations.append(
+                    f"{label}:{func.lineno} {func.name} has unused or discarded "
+                    f"@given parameter '{param}'"
+                )
+
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call) and _is_repo_source_read_text(node):
+            violations.append(
+                f"{label}:{node.lineno} {func.name} calls .read_text() on a "
+                f"repository source file: {ast.unparse(node)}"
+            )
+    return violations
+
+
+def _validate_property_source_ast(source: str, filename: str) -> list[str]:
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+    for node in tree.body:
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            violations.extend(_validate_hypothesis_function_ast(node, filename))
+        elif isinstance(node, ast.ClassDef) and _is_state_machine_class(node):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for sub in ast.walk(item):
+                        if isinstance(sub, ast.Call) and _is_repo_source_read_text(sub):
+                            violations.append(
+                                f"{filename}:{sub.lineno} {node.name}.{item.name} "
+                                f"calls .read_text() on a repository source file: "
+                                f"{ast.unparse(sub)}"
+                            )
+    return violations
+
+
+def _validate_mapped_node_ast(
+    node_id: str,
+    ast_cache: dict[Path, ast.Module],
+) -> list[str]:
+    parts = node_id.split("::")
+    rel_file = Path(parts[0])
+    file_path = _REPO_ROOT / rel_file
+    tree = ast_cache.get(file_path)
+    if tree is None:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(rel_file))
+        ast_cache[file_path] = tree
+
+    target_name = parts[1]
+    if len(parts) == 3:
+        sm_name = target_name.removeprefix("Test")
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == sm_name:
+                if not _is_state_machine_class(node):
+                    return [
+                        f"{node_id} class {sm_name} is not a RuleBasedStateMachine subclass"
+                    ]
+                violations: list[str] = []
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for sub in ast.walk(item):
+                            if isinstance(sub, ast.Call) and _is_repo_source_read_text(
+                                sub
+                            ):
+                                violations.append(
+                                    f"{rel_file}:{sub.lineno} {sm_name}.{item.name} "
+                                    f"calls .read_text() on a repository source file"
+                                )
+                return violations
+        return [f"{node_id} state machine class {sm_name} not found in AST"]
+
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == target_name
+        ):
+            return _validate_hypothesis_function_ast(node, str(rel_file))
+    return [f"{node_id} function {target_name} not found in AST"]
 
 
 def _is_real_hypothesis_target(mod: object, obj: object, node_id: str) -> bool:
@@ -425,6 +628,7 @@ def verify_bug_catalog_manifest(*, ast_only: bool = False) -> None:
     ), f"Unrepresented families: {sorted(set(families.keys()) - seen_families)}"
 
     ast_cache: dict[Path, ast.Module] = {}
+    ast_violations: list[str] = []
     for family_id, fam_spec in families.items():
         assert fam_spec["node_ids"], f"Family {family_id} has no mapped property tests"
         for node_id in fam_spec["node_ids"]:
@@ -440,6 +644,13 @@ def verify_bug_catalog_manifest(*, ast_only: bool = False) -> None:
                 assert _is_real_hypothesis_target(
                     mod, target, node_id
                 ), f"{node_id} is not a Hypothesis test or RuleBasedStateMachine"
+            ast_violations.extend(_validate_mapped_node_ast(node_id, ast_cache))
+
+    assert (
+        not ast_violations
+    ), "AST quality violations in mapped property tests:\n" + "\n".join(
+        f"  {v}" for v in ast_violations
+    )
 
 
 def test_bug_catalog_manifest_covers_all_fix_commits_and_families() -> None:
@@ -490,6 +701,67 @@ def test_ast_target_verification_rejects_non_hypothesis_targets(tmp_path: Path) 
         "tests/property/test_prop_sample.py::TestPlainClass::runTest",
         repo_root=tmp_path,
     )
+def test_property_suite_ast_quality_checks() -> None:
+    violations: list[str] = []
+    for prop_file in sorted(_PROP_DIR.glob("test_prop_*.py")):
+        rel = str(prop_file.relative_to(_REPO_ROOT))
+        violations.extend(
+            _validate_property_source_ast(prop_file.read_text(encoding="utf-8"), rel)
+        )
+    assert (
+        not violations
+    ), "AST quality violations in tests/property/test_prop_*.py:\n" + "\n".join(
+        f"  {v}" for v in violations
+    )
+
+
+def test_ast_gate_rejects_unused_given_parameter() -> None:
+    source = """
+from hypothesis import given, strategies as st
+
+@given(x=st.integers(), unused_flag=st.booleans())
+def test_sample(x: int, unused_flag: bool) -> None:
+    assert x == x
+"""
+    violations = _validate_property_source_ast(source, "test_prop_fake.py")
+    assert any("unused_flag" in v for v in violations)
+
+
+def test_ast_gate_rejects_throwaway_discard_assignment() -> None:
+    source = """
+from hypothesis import given, strategies as st
+
+@given(dep_idx=st.integers(0, 10))
+def test_sample(dep_idx: int) -> None:
+    deps = ["a", "b"]
+    _ = deps[dep_idx % len(deps)]
+    assert len(deps) == 2
+"""
+    violations = _validate_property_source_ast(source, "test_prop_fake.py")
+    assert any("dep_idx" in v for v in violations)
+
+
+def test_ast_gate_rejects_top_level_test_without_given() -> None:
+    source = """
+def test_plain_unit_test() -> None:
+    assert 1 + 1 == 2
+"""
+    violations = _validate_property_source_ast(source, "test_prop_fake.py")
+    assert any("missing @given" in v for v in violations)
+
+
+def test_ast_gate_rejects_repo_source_read_text_grep() -> None:
+    source = """
+from hypothesis import given, strategies as st
+
+@given(x=st.integers())
+def test_source_grep(x: int) -> None:
+    src = (_REPO_ROOT / "apps/omlx-mac/Sources/Updater/AppUpdater.swift").read_text(encoding="utf-8")
+    assert "diskutil" in src
+    assert isinstance(x, int)
+"""
+    violations = _validate_property_source_ast(source, "test_prop_fake.py")
+    assert any(".read_text()" in v for v in violations)
 
 
 def test_catalog_coverage_fails_on_shallow_checkout(monkeypatch) -> None:
@@ -506,6 +778,217 @@ def test_catalog_coverage_fails_on_shallow_checkout(monkeypatch) -> None:
         assert "git fetch --unshallow" in str(exc)
     else:
         raise AssertionError("Expected shallow repository check to fail")
+
+
+def _is_unconditional_skip_decorator(decorator: ast.expr) -> bool:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return (isinstance(target, ast.Attribute) and target.attr == "skip") or (
+        isinstance(target, ast.Name) and target.id == "skip"
+    )
+
+
+def test_property_suite_has_zero_xfails_or_unconditional_skips() -> None:
+    """No test file in tests/property/ may use xfail or unconditional skip decorators."""
+    for test_file in sorted(_PROP_DIR.glob("test_*.py")):
+        tree = ast.parse(test_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "xfail":
+                raise AssertionError(
+                    f"Forbidden xfail reference in {test_file.name}:{node.lineno}"
+                )
+            if isinstance(node, ast.Name) and node.id == "xfail":
+                raise AssertionError(
+                    f"Forbidden xfail reference in {test_file.name}:{node.lineno}"
+                )
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    if _is_unconditional_skip_decorator(dec):
+                        raise AssertionError(
+                            f"Forbidden unconditional skip decorator in "
+                            f"{test_file.name}:{dec.lineno}"
+                        )
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                is_pytestmark = any(
+                    isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets
+                )
+                if is_pytestmark and node.value is not None:
+                    marks = (
+                        node.value.elts
+                        if isinstance(node.value, (ast.List, ast.Tuple))
+                        else [node.value]
+                    )
+                    for mark in marks:
+                        if _is_unconditional_skip_decorator(mark):
+                            raise AssertionError(
+                                f"Forbidden unconditional skip pytestmark in "
+                                f"{test_file.name}:{mark.lineno}"
+                            )
+
+
+def _find_hardcoded_hypothesis_settings(source: str, filename: str) -> list[str]:
+    """Return violations for hardcoded max_examples/stateful_step_count in settings(...)."""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_settings_call = (isinstance(func, ast.Name) and func.id == "settings") or (
+            isinstance(func, ast.Attribute) and func.attr == "settings"
+        )
+        if not is_settings_call:
+            continue
+        for kw in node.keywords:
+            if kw.arg in _HARDCODED_SETTING_KWARGS:
+                violations.append(
+                    f"{filename}:{node.lineno}: hardcoded {kw.arg} in settings(...); "
+                    "use profile defaults or profile_settings() from tests.property.conftest"
+                )
+    return violations
+
+
+def _node_references_sym_int_available(node: ast.AST) -> bool:
+    return any(
+        (isinstance(sub, ast.Attribute) and sub.attr == "sym_int_available")
+        or (isinstance(sub, ast.Name) and sub.id == "sym_int_available")
+        for sub in ast.walk(node)
+    )
+
+
+def _node_calls_skip(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        if (isinstance(func, ast.Name) and func.id == "skip") or (
+            isinstance(func, ast.Attribute) and func.attr == "skip"
+        ):
+            return True
+    return False
+
+
+def _find_pure_python_sym_int_skips(source: str, filename: str) -> list[str]:
+    """Return violations for tests that skip on sym_int_available() without native kernel calls."""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        has_decorator_skip = any(
+            isinstance(dec, ast.Call)
+            and (
+                (isinstance(dec.func, ast.Attribute) and dec.func.attr == "skipif")
+                or (isinstance(dec.func, ast.Name) and dec.func.id == "skipif")
+            )
+            and _node_references_sym_int_available(dec)
+            for dec in node.decorator_list
+        )
+        has_body_skip = any(
+            isinstance(stmt, ast.If)
+            and _node_references_sym_int_available(stmt.test)
+            and any(_node_calls_skip(body_stmt) for body_stmt in stmt.body)
+            for stmt in ast.walk(node)
+        )
+        if not (has_decorator_skip or has_body_skip):
+            continue
+
+        calls_native_kernel = any(
+            isinstance(sub, ast.Attribute)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id in _NATIVE_KERNEL_MODULES
+            and sub.attr != "sym_int_available"
+            for sub in ast.walk(node)
+        )
+        if not calls_native_kernel:
+            violations.append(
+                f"{filename}:{node.lineno}: {node.name} skips on sym_int_available() "
+                "without calling any native kernel"
+            )
+    return violations
+
+
+def test_property_tests_have_no_hardcoded_max_examples_overrides() -> None:
+    violations: list[str] = []
+    for path in sorted(_PROP_DIR.glob("test_prop_*.py")):
+        rel = str(path.relative_to(_REPO_ROOT))
+        violations.extend(
+            _find_hardcoded_hypothesis_settings(path.read_text(encoding="utf-8"), rel)
+        )
+    assert (
+        not violations
+    ), "Hardcoded Hypothesis setting overrides found:\n" + "\n".join(
+        f"  {v}" for v in violations
+    )
+
+
+def test_formal_conformance_has_no_pure_python_sym_int_skips() -> None:
+    rel = str(_FORMAL_CONFORMANCE_PATH.relative_to(_REPO_ROOT))
+    violations = _find_pure_python_sym_int_skips(
+        _FORMAL_CONFORMANCE_PATH.read_text(encoding="utf-8"), rel
+    )
+    assert not violations, "Pure-Python sym_int_available() skips found:\n" + "\n".join(
+        f"  {v}" for v in violations
+    )
+
+
+def test_ast_guardrails_reject_hardcoded_settings_and_pure_python_skips() -> None:
+    bad_prop = (
+        "from hypothesis import given, settings, strategies as st\n"
+        "@given(x=st.integers())\n"
+        "@settings(max_examples=10)\n"
+        "def test_bad(x): pass\n"
+        "Machine.TestCase.settings = settings(max_examples=12, stateful_step_count=5)\n"
+    )
+    bad_hits = _find_hardcoded_hypothesis_settings(bad_prop, "synthetic_prop.py")
+    assert len(bad_hits) == 3
+
+    good_prop = (
+        "from .conftest import profile_settings\n"
+        "@profile_settings(ci_max_examples=10)\n"
+        "def test_good(x): pass\n"
+    )
+    assert _find_hardcoded_hypothesis_settings(good_prop, "synthetic_prop.py") == []
+
+    bad_skip = (
+        "def test_pure_python_with_skip():\n"
+        "    if not fast.sym_int_available():\n"
+        "        pytest.skip('unavailable')\n"
+        "    assert 1 + 1 == 2\n"
+    )
+    assert len(_find_pure_python_sym_int_skips(bad_skip, "synthetic_formal.py")) == 1
+
+    good_skip = (
+        "def test_native_kernel_with_skip():\n"
+        "    if not fast.sym_int_available():\n"
+        "        pytest.skip('unavailable')\n"
+        "    fast.sym_dequant(pw, sc, 4)\n"
+    )
+    assert _find_pure_python_sym_int_skips(good_skip, "synthetic_formal.py") == []
+
+
+def test_profile_settings_scales_with_deep_profile() -> None:
+    from .conftest import profile_settings
+
+    prev_profile = settings._current_profile
+    try:
+        settings.load_profile("ci")
+        ci_cfg = profile_settings(ci_max_examples=12, ci_stateful_step_count=5)
+        assert ci_cfg.max_examples == 12
+        assert ci_cfg.stateful_step_count == 5
+
+        settings.load_profile("deep")
+        deep_cfg = profile_settings(ci_max_examples=12, ci_stateful_step_count=5)
+        assert deep_cfg.max_examples > ci_cfg.max_examples
+        assert deep_cfg.stateful_step_count > ci_cfg.stateful_step_count
+        assert (
+            settings.default.stateful_step_count
+            > settings.get_profile("ci").stateful_step_count
+        )
+    finally:
+        settings.load_profile(prev_profile)
 
 
 def test_fix_subject_regex_matches_conventional_and_capitalized_prefixes() -> None:
