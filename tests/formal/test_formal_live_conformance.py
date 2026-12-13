@@ -473,7 +473,6 @@ def test_live_bug_a4_stop_string_on_closing_think_token():
         prompt_token_ids=[1],
         num_prompt_tokens=1,
         status=RequestStatus.RUNNING,
-        batch_uid=1,
     )
     sched._build_state_machine(req)
     sched.running[req.request_id] = req
@@ -1215,7 +1214,6 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
         prompt_token_ids=[1, 2, 3],
         num_prompt_tokens=3,
         status=RequestStatus.RUNNING,
-        batch_uid=1,
     )
     # Without ready storage, memory requeue storage must report not ready (blocks detach)
     assert sched._memory_requeue_storage_ready() is False
