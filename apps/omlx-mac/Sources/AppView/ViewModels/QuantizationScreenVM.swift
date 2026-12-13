@@ -28,7 +28,6 @@ final class QuantizationScreenVM {
     var imatrixCachePath: String = ""
     var imatrixStrict: Bool = false
     var advancedOpen: Bool = false
-    var allowLowMemory: Bool = false
 
     // Server state
     private(set) var models: [OQModelInfo] = []
@@ -89,43 +88,8 @@ final class QuantizationScreenVM {
         currentSymPresetInfo?.supportsExperts ?? true
     }
 
-    var symExpertsLockedOn: Bool {
-        symPreset == "moe_w6_w4" || symPreset == "moe_w8_w4"
-    }
-
     var effectiveSymQuantizeExperts: Bool {
-        symQuantizeExperts || symExpertsLockedOn || (currentSymPresetInfo?.defaults.quantizeExperts ?? false)
-    }
-
-    var fitsDisk: Bool {
-        estimate?.fitsDisk ?? true
-    }
-
-    var fitsRam: Bool {
-        estimate?.fitsRam ?? true
-    }
-
-    var canStart: Bool {
-        guard !isStarting, !selectedModelPath.isEmpty else { return false }
-        if !fitsDisk { return false }
-        if !fitsRam && !allowLowMemory { return false }
-        return true
-    }
-
-    var memoryModeLabel: String? {
-        guard let mode = estimate?.memoryMode, !mode.isEmpty else { return nil }
-        if mode == "full_model" {
-            return String(localized: "quant.estimate.memory_mode.full",
-                          defaultValue: "Full-model",
-                          comment: "Badge indicating quantization loads the full model in memory")
-        }
-        return String(localized: "quant.estimate.memory_mode.streaming",
-                      defaultValue: "Streaming",
-                      comment: "Badge indicating quantization streams layers through memory")
-    }
-
-    func applyEstimate(_ est: OQEstimateResponse?) {
-        estimate = est
+        symQuantizeExperts || (currentSymPresetInfo?.defaults.quantizeExperts ?? false)
     }
 
     func symPresetLabel(for preset: OQSymPresetInfo) -> String {
@@ -219,12 +183,10 @@ final class QuantizationScreenVM {
         selectedModelPath = ""
         sensitivityModelPath = ""
         estimate = nil
-        allowLowMemory = false
     }
 
     func handleSymPresetChange() {
-        symQuantizeExperts = symExpertsLockedOn || (currentSymPresetInfo?.defaults.quantizeExperts ?? false)
-        allowLowMemory = false
+        symQuantizeExperts = currentSymPresetInfo?.defaults.quantizeExperts ?? false
         if !activeSourceModels.contains(where: { $0.path == selectedModelPath }) {
             selectedModelPath = ""
             estimate = nil
@@ -420,7 +382,6 @@ final class QuantizationScreenVM {
     func scheduleEstimateRefresh(client: OMLXClient) {
         estimateDebounceTask?.cancel()
         estimate = nil
-        allowLowMemory = false
         guard !selectedModelPath.isEmpty else { return }
         let path = selectedModelPath
         let format = quantFormat
@@ -465,7 +426,7 @@ final class QuantizationScreenVM {
     // MARK: Actions
 
     func startQuantization(client: OMLXClient) {
-        guard canStart else { return }
+        guard !selectedModelPath.isEmpty, !isStarting else { return }
         isStarting = true
         lastError = nil
         lastSuccess = nil
@@ -489,8 +450,7 @@ final class QuantizationScreenVM {
             symMseClip: symMseClip,
             symQuantizeExperts: effectiveSymQuantizeExperts,
             symHessianRefine: symHessianRefine,
-            symIncludeQuantized: symIsHybridPreset,
-            allowLowMemory: allowLowMemory
+            symIncludeQuantized: symIsHybridPreset
         )
         let displayName = activeSourceModels.first(where: { $0.path == selectedModelPath })?.name
             ?? selectedModelPath

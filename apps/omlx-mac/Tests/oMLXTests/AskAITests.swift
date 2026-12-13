@@ -604,7 +604,8 @@ final class AskAITests: XCTestCase {
             bitsPerPixel: 0
         ))
         let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-        let image = try XCTUnwrap(await AskAIImage.make(from: .data(pngData)))
+        let madeImage = await AskAIImage.make(from: .data(pngData))
+        let image = try XCTUnwrap(madeImage)
 
         XCTAssertTrue(conversation.send("Describe this image", images: [image], using: chat))
         try await waitUntilDone(conversation)
