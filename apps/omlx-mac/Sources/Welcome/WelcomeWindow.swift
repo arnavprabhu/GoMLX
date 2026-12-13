@@ -721,6 +721,7 @@ private struct WelcomeSetupBody: View {
                                          defaultValue: "Allow keyless local requests on 127.0.0.1. An API key is still required for LAN access.",
                                          comment: "Sublabel explaining localhost-only keyless mode")
                     ) {
+                        // Safe because beginSetup() always binds the server to 127.0.0.1.
                         Toggle("", isOn: $vm.keylessLocalMode)
                             .labelsHidden()
                             .toggleStyle(.switch)
