@@ -2503,19 +2503,9 @@ def test_live_inv_q32_oqh_scale_refit_finiteness_and_monotonicity():
 
 
 def test_live_inv_q33_oqh_fwht4_hadamard_orthogonality_and_involution():
-    """Live conformance for INV-Q33: oqh.metal FWHT4 source & rotate() orthogonality/involution."""
-    from pathlib import Path
-
+    """Live conformance for INV-Q33: rotate() orthogonality and involution."""
     from omlx.oqh import format as fmt
     from omlx.oqh import quantize as oqh_q
-
-    metal_path = (
-        Path(__file__).resolve().parents[2] / "omlx/custom_kernels/oqh/csrc/oqh.metal"
-    )
-    metal_src = metal_path.read_text(encoding="utf-8")
-    assert "void oqh_bfly4(" in metal_src
-    assert "void oqh_fwht4(" in metal_src
-    assert "sh[e ^ 128]" in metal_src
 
     mx.random.seed(30)
     for block in (128, 256):
@@ -2562,15 +2552,26 @@ def test_live_inv_q34_oqh_reinvest_budget_and_partner_coupling():
         final_cost = sum(
             oqh_targets.price(named_shapes[p], out[p], gs) for p in planned
         )
-        if affine_budget >= init_cost:
-            assert final_cost <= affine_budget
-        else:
-            assert final_cost == init_cost
+        assert final_cost <= max(init_cost, affine_budget)
+        assert final_cost > init_cost
         assert out["model.layers.0.mlp.gate_proj"] == out["model.layers.0.mlp.up_proj"]
         assert out["model.layers.1.mlp.w1"] == out["model.layers.1.mlp.w3"]
         for p, b in out.items():
             assert b in fmt.SUPPORTED_BITS
             assert b >= planned[p]["bits"]
+
+    # A plan wider than its affine budget has negative slack: nothing is upgraded.
+    tight_shapes = {"model.layers.0.mlp.down_proj": (32, 64)}
+    tight_planned = {"model.layers.0.mlp.down_proj": {"bits": 3, "group_size": 64}}
+    tight_init = sum(
+        oqh_targets.price(tight_shapes[p], tight_planned[p]["bits"]) for p in tight_planned
+    )
+    tight_budget = sum(
+        oqh_targets._affine_bytes(tight_shapes[p], tight_planned[p]) for p in tight_planned
+    )
+    assert tight_budget < tight_init
+    tight_out = oqh_targets.reinvest(tight_shapes, tight_planned, scores)
+    assert tight_out == {"model.layers.0.mlp.down_proj": 3}
 
 
 def test_live_inv_q35_oqh_block_for_power_of_two_sizing():

@@ -2697,7 +2697,6 @@ def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
         premises=premises,
         violation=build_loader_violation(strict_validation=True),
         mutated_violation=build_loader_violation(strict_validation=False),
-
     )
 
 

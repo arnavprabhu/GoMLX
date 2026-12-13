@@ -22,15 +22,7 @@ _RTN_FACTORS = np.linspace(0.6, 1.4, 41)
 _REFIT_ROW_ELEMS = 1 << 25
 _GROUP = 64
 
-# Precomputed level_step(bits) values for SUPPORTED_BITS (default_rng(0), 1M draws).
-_LEVEL_STEPS: dict[int, float] = {
-    2: 0.996,
-    3: 0.587,
-    4: 0.336,
-    5: 0.189,
-    6: 0.104,
-    8: 0.05,
-}
+_LEVEL_STEPS: dict[int, float] = {}
 
 
 def rotate(x: mx.array, signs: mx.array, block: int) -> mx.array:
