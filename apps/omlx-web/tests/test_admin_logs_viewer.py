@@ -151,3 +151,43 @@ console.log(JSON.stringify([chips({json.dumps(abort)}), chips({json.dumps(prefil
         ["U 29.1 GB", "C 40.00 GB", "P 41.20 GB"],
         [],
     ]
+
+
+def test_keyword_search_filters_table_and_raw_views():
+    text = "\n".join(
+        [
+            _line(1, "INFO", "server booted"),
+            _line(2, "WARNING", "memory_guard: high watermark reached"),
+            _line(3, "ERROR", "Memory_Guard: allocation failed"),
+            "Traceback (most recent call last):",
+            '  File "scheduler.py", line 42',
+            _line(4, "INFO", "health check ok"),
+        ]
+    )
+    script = f"""
+const text = {json.dumps(text + chr(10))};
+const records = L.parseLogText(text, 6);
+const tableMatches = L.aggregateLogRows(records, 'TRACE', [], 'memory_guard');
+const tableLevelAndSearch = L.aggregateLogRows(records, 'ERROR', [], 'memory_guard');
+const rawMatches = L.filterRawText(text, 'TRACE', 'MEMORY_GUARD');
+const rawTracebackMatch = L.filterRawText(text, 'TRACE', 'scheduler.py');
+console.log(JSON.stringify({{
+    tableKeys: tableMatches.map(r => r.key),
+    tableLevelKeys: tableLevelAndSearch.map(r => r.key),
+    rawHasBoot: rawMatches.includes('server booted'),
+    rawHasWarn: rawMatches.includes('high watermark'),
+    rawHasTraceback: rawMatches.includes('scheduler.py'),
+    rawHasHealth: rawMatches.includes('health check ok'),
+    rawTracebackHasErrorHeader: rawTracebackMatch.includes('allocation failed'),
+}}));
+"""
+    result = _run(script)
+    assert result == {
+        "tableKeys": ["L1", "L2"],
+        "tableLevelKeys": ["L2"],
+        "rawHasBoot": False,
+        "rawHasWarn": True,
+        "rawHasTraceback": True,
+        "rawHasHealth": False,
+        "rawTracebackHasErrorHeader": True,
+    }

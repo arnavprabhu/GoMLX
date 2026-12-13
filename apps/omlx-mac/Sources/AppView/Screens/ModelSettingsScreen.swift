@@ -84,11 +84,13 @@ struct ModelSettingsScreen: View {
                         PrefillAcceleratorGroup(vm: vm, client: services.client) {
                             // Pairing lives in the web dashboard's Cluster tab.
                             let config = services.config
-                            if let url = MenubarController.webAdminURL(
-                                host: config.host, port: config.port, apiKey: config.apiKey,
-                                redirect: "/admin/dashboard?tab=cluster"
-                            ) {
-                                NSWorkspace.shared.open(url)
+                            Task { @MainActor in
+                                if let url = await MenubarController.webAdminURL(
+                                    host: config.host, port: config.port, apiKey: config.apiKey,
+                                    redirect: "/admin/dashboard?tab=cluster"
+                                ) {
+                                    NSWorkspace.shared.open(url)
+                                }
                             }
                         }
                     }
@@ -135,7 +137,7 @@ private struct Header: View {
         HStack(spacing: 12) {
             ModelIconTile(modelType: model?.modelType, size: 44)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(model?.displayTitle ?? "—")
                         .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                         .foregroundStyle(theme.text)
@@ -143,6 +145,9 @@ private struct Header: View {
                         .truncationMode(.tail)
                     if let id = model?.id {
                         CopyIconButton(value: id)
+                    }
+                    if let symBlock = model?.symBlock {
+                        SymBlockBadgeView(symBlock: symBlock)
                     }
                 }
                 if let m = model {

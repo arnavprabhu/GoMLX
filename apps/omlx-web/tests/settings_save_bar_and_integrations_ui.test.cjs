@@ -346,18 +346,24 @@ test('setMainTab and setSettingsTab prompt with omlxConfirm when dirty and respe
     assert.equal(state.activeTab, 'global');
     assert.equal(state.globalSettings.server.port, 8123);
 
-    await state.setSettingsTab('models');
+    await state.setSettingsTab('integrations');
     assert.equal(confirms.length, 2);
     assert.equal(state.activeTab, 'global');
     assert.equal(state.globalSettings.server.port, 8123);
 
     // Confirm discards edits and switches sub-tab.
     setConfirmResult(true);
-    await state.setSettingsTab('models');
+    await state.setSettingsTab('integrations');
     assert.equal(confirms.length, 3);
-    assert.equal(state.activeTab, 'models');
+    assert.equal(state.activeTab, 'integrations');
     assert.equal(state.globalSettings.server.port, 8000);
     assert.equal(state.globalSettingsDirty, false);
+
+    // Models is no longer a settings sub-tab: it redirects to Models -> Manager without prompting.
+    await state.setSettingsTab('models');
+    assert.equal(confirms.length, 3);
+    assert.equal(state.mainTab, 'models');
+    assert.equal(state.modelsTab, 'manager');
 
     // Confirm on main tab switch discards edits and switches main tab.
     await state.setSettingsTab('global');

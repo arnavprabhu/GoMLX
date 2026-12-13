@@ -56,12 +56,11 @@ def test_gdn_cache_policy_i18n_keys_exist_in_every_locale():
 
 def test_dashboard_posts_canonical_gdn_fields_only():
     script = (ROOT / "omlx_web/static/js/dashboard.js").read_text()
-    payload_start = script.index("async saveGlobalSettings()")
-    payload_end = script.index("async saveModelSettings()", payload_start)
-    payload = script[payload_start:payload_end]
+    fields_start = script.index("const GLOBAL_SETTINGS_FIELDS = [")
+    fields = script[fields_start:script.index("];", fields_start)]
 
-    assert "gdn_snapshot_storage:" in payload
-    assert "gdn_sidecar_precision:" in payload
-    assert "gdn_sidecar_state_dtype:" not in payload
-    assert "gdn_ssd_pending_max_size:" in payload
-    assert "gdn_ssd_split_enabled:" not in payload
+    assert "'gdn_snapshot_storage'" in fields
+    assert "'gdn_sidecar_precision'" in fields
+    assert "gdn_sidecar_state_dtype" not in fields
+    assert "'gdn_ssd_pending_max_size'" in fields
+    assert "gdn_ssd_split_enabled" not in fields
