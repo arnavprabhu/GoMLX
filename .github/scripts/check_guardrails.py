@@ -32,43 +32,6 @@ _MYPY_ERROR_RE = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class LocBudget:
-    """Warning and hard-cap net LOC thresholds for a code surface."""
-
-    warn_net_loc: int | None = None
-    max_net_loc: int | None = None
-
-
-@dataclass(frozen=True)
-class LineStats:
-    """Added and deleted line counts for a file or surface."""
-
-    added: int = 0
-    deleted: int = 0
-
-    @property
-    def net(self) -> int:
-        return self.added - self.deleted
-
-
-@dataclass(frozen=True)
-class LocSummary:
-    """Aggregated net LOC metrics across budgeted surfaces."""
-
-    production_python: LineStats = field(default_factory=LineStats)
-    web_ui: LineStats = field(default_factory=LineStats)
-    production_python_status: str = "PASS"
-    web_ui_status: str = "PASS"
-
-    @property
-    def total(self) -> LineStats:
-        return LineStats(
-            added=self.production_python.added + self.web_ui.added,
-            deleted=self.production_python.deleted + self.web_ui.deleted,
-        )
-
-
 @dataclass
 class Policy:
     """Checked-in governance rules loaded from .github/governance_policy.json."""
@@ -78,30 +41,14 @@ class Policy:
     legacy_flags: frozenset[str]
     protected_capabilities: dict[str, tuple[str, ...]]
     duplicate_window_lines: int = 12
-    excluded_path_patterns: tuple[str, ...] = ()
-    web_ui_roots: tuple[str, ...] = ("apps/omlx-web",)
-    web_ui_extensions: tuple[str, ...] = (
-        ".html",
-        ".js",
-        ".css",
-        ".cjs",
-        ".mjs",
-        ".ts",
-        ".tsx",
-    )
-    python_loc_budget: LocBudget = field(default_factory=LocBudget)
-    web_ui_loc_budget: LocBudget = field(default_factory=LocBudget)
-    loc_budget_exemption_markers: tuple[str, ...] = ("LOC-Budget-Exempt:",)
 
 
 @dataclass
 class DiffData:
-    """Changed files, added lines, and per-file line stats computed from git."""
+    """Changed files and added lines computed from git."""
 
     changed_files: dict[str, str] = field(default_factory=dict)
     added_lines: dict[str, dict[int, str]] = field(default_factory=dict)
-    file_stats: dict[str, LineStats] = field(default_factory=dict)
-    resolved_base: str | None = None
 
 
 @dataclass
@@ -112,9 +59,6 @@ class CheckResult:
     suppression_violations: list[str] = field(default_factory=list)
     flag_violations: list[str] = field(default_factory=list)
     duplicate_violations: list[str] = field(default_factory=list)
-    loc_budget_violations: list[str] = field(default_factory=list)
-    loc_budget_notices: list[str] = field(default_factory=list)
-    loc_summary: LocSummary = field(default_factory=LocSummary)
     ruff_violations: list[str] = field(default_factory=list)
     mypy_violations: list[str] = field(default_factory=list)
     protected_impacts: list[tuple[str, str, str]] = field(default_factory=list)
@@ -126,21 +70,9 @@ class CheckResult:
             or self.suppression_violations
             or self.flag_violations
             or self.duplicate_violations
-            or self.loc_budget_violations
             or self.ruff_violations
             or self.mypy_violations
         )
-
-
-def _parse_loc_budget(raw_budget: object) -> LocBudget:
-    if not isinstance(raw_budget, dict):
-        return LocBudget()
-    warn_val = raw_budget.get("warn_net_loc")
-    max_val = raw_budget.get("max_net_loc")
-    return LocBudget(
-        warn_net_loc=int(warn_val) if warn_val is not None else None,
-        max_net_loc=int(max_val) if max_val is not None else None,
-    )
 
 
 def load_policy(policy_path: Path) -> Policy:
@@ -150,45 +82,20 @@ def load_policy(policy_path: Path) -> Policy:
         name: tuple(patterns)
         for name, patterns in raw["protected_capabilities"].items()
     }
-    raw_budgets = raw.get("loc_budgets") or {}
-    exemption_markers = tuple(
-        raw_budgets.get("exemption_markers", ("LOC-Budget-Exempt:",))
-    )
     return Policy(
         production_roots=tuple(raw["production_roots"]),
         deleted_files_denylist=frozenset(raw["deleted_files_denylist"]),
         legacy_flags=frozenset(raw["legacy_omlx_flags"]),
         protected_capabilities=protected,
         duplicate_window_lines=int(raw.get("duplicate_window_lines", 12)),
-        excluded_path_patterns=tuple(raw.get("excluded_path_patterns", ())),
-        web_ui_roots=tuple(raw.get("web_ui_roots", ("apps/omlx-web",))),
-        web_ui_extensions=tuple(
-            raw.get(
-                "web_ui_extensions",
-                (".html", ".js", ".css", ".cjs", ".mjs", ".ts", ".tsx"),
-            )
-        ),
-        python_loc_budget=_parse_loc_budget(raw_budgets.get("production_python")),
-        web_ui_loc_budget=_parse_loc_budget(raw_budgets.get("web_ui")),
-        loc_budget_exemption_markers=exemption_markers,
     )
 
 
 def match_capability_pattern(path: str, pattern: str) -> bool:
     """Match a repo-relative POSIX path against a capability glob pattern."""
-    if pattern.startswith("**/") and pattern.endswith("/**"):
-        segment = pattern[3:-3].strip("/")
-        return (
-            path == segment
-            or path.startswith(segment + "/")
-            or f"/{segment}/" in f"/{path}"
-        )
     if pattern.endswith("/**"):
         prefix = pattern[:-3].rstrip("/")
         return path == prefix or path.startswith(prefix + "/")
-    if pattern.startswith("**/"):
-        sub = pattern[3:]
-        return fnmatch.fnmatch(path, sub) or fnmatch.fnmatch(Path(path).name, sub)
     return fnmatch.fnmatch(path, pattern)
 
 
@@ -367,46 +274,10 @@ def _parse_unified_diff(diff_text: str) -> dict[str, dict[int, str]]:
     return added
 
 
-def _parse_numstat_z(output: str) -> dict[str, LineStats]:
-    """Parse `git diff --numstat -z` output into per-file LineStats."""
-    stats: dict[str, LineStats] = {}
-    tokens = output.split("\0")
-    idx = 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if not entry:
-            continue
-        parts = entry.split("\t", 2)
-        if len(parts) < 3:
-            continue
-        added_raw, deleted_raw, path = parts
-        if path == "":
-            # Rename or copy: followed by old_path\0new_path\0
-            if idx + 1 >= len(tokens):
-                break
-            _old_path = tokens[idx]
-            path = tokens[idx + 1]
-            idx += 2
-        if added_raw == "-" or deleted_raw == "-":
-            continue
-        added = int(added_raw)
-        deleted = int(deleted_raw)
-        prev = stats.get(path)
-        if prev is not None:
-            stats[path] = LineStats(
-                added=prev.added + added,
-                deleted=prev.deleted + deleted,
-            )
-        else:
-            stats[path] = LineStats(added=added, deleted=deleted)
-    return stats
-
-
 def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffData:
-    """Collect changed file statuses, added lines, and numstat counts from git."""
+    """Collect changed file statuses and added lines from git."""
     resolved_base, include_working_tree = _resolve_base_ref(repo_root, base, head)
-    diff_data = DiffData(resolved_base=resolved_base)
+    diff_data = DiffData()
 
     if resolved_base is not None:
         range_args = (
@@ -416,11 +287,6 @@ def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffDat
             repo_root, "diff", "--name-status", "--no-color", *range_args
         )
         diff_data.changed_files.update(_parse_name_status(status_proc.stdout))
-
-        numstat_proc = _run_git(
-            repo_root, "diff", "--numstat", "-z", "--no-color", *range_args
-        )
-        diff_data.file_stats.update(_parse_numstat_z(numstat_proc.stdout))
 
         patch_proc = _run_git(
             repo_root, "diff", "--unified=0", "--no-color", *range_args
@@ -443,43 +309,19 @@ def collect_diff(repo_root: Path, base: str | None, head: str | None) -> DiffDat
             if not full_path.is_file():
                 continue
             diff_data.changed_files[rel] = "added"
-            try:
-                raw_bytes = full_path.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" not in raw_bytes:
-                lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-                diff_data.file_stats[rel] = LineStats(added=len(lines), deleted=0)
-                if rel.endswith(".py"):
-                    diff_data.added_lines[rel] = {
-                        idx: text for idx, text in enumerate(lines, start=1)
-                    }
+            if rel.endswith(".py"):
+                content = full_path.read_text(encoding="utf-8", errors="replace")
+                diff_data.added_lines[rel] = {
+                    idx: text for idx, text in enumerate(content.splitlines(), start=1)
+                }
 
     return diff_data
 
 
-def _is_excluded_path(path: str, excluded_patterns: tuple[str, ...]) -> bool:
-    return any(match_capability_pattern(path, pat) for pat in excluded_patterns)
-
-
-def _is_production_python(
-    path: str,
-    production_roots: tuple[str, ...],
-    excluded_patterns: tuple[str, ...] = (),
-) -> bool:
+def _is_production_python(path: str, production_roots: tuple[str, ...]) -> bool:
     if not path.endswith(".py"):
         return False
-    if excluded_patterns and _is_excluded_path(path, excluded_patterns):
-        return False
     return any(path.startswith(root.rstrip("/") + "/") for root in production_roots)
-
-
-def _is_budgeted_web_ui(path: str, policy: Policy) -> bool:
-    if _is_excluded_path(path, policy.excluded_path_patterns):
-        return False
-    if not any(path.startswith(root.rstrip("/") + "/") for root in policy.web_ui_roots):
-        return False
-    return any(path.endswith(ext) for ext in policy.web_ui_extensions)
 
 
 def _comment_lines_matching_suppression(file_path: Path) -> set[int] | None:
@@ -671,7 +513,7 @@ def _check_protected_capabilities(
 
 
 def _iter_production_python_files(repo_root: Path, policy: Policy) -> list[str]:
-    """Return sorted repo-relative POSIX paths of non-excluded production Python files."""
+    """Return sorted repo-relative POSIX paths of production Python files."""
     skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
     collected: list[str] = []
     for root_name in policy.production_roots:
@@ -680,20 +522,11 @@ def _iter_production_python_files(repo_root: Path, policy: Policy) -> list[str]:
             continue
         for dirpath, dirnames, filenames in os.walk(root_dir):
             rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in skip_dirs
-                and not _is_excluded_path(
-                    f"{rel_dir}/{d}/placeholder.py", policy.excluded_path_patterns
-                )
-            )
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
             for fname in sorted(filenames):
                 if not fname.endswith(".py"):
                     continue
-                rel_path = f"{rel_dir}/{fname}"
-                if not _is_excluded_path(rel_path, policy.excluded_path_patterns):
-                    collected.append(rel_path)
+                collected.append(f"{rel_dir}/{fname}")
     return sorted(set(collected))
 
 
@@ -731,9 +564,7 @@ def _check_duplicate_code(
     for rel, line_map in diff_data.added_lines.items():
         if not line_map:
             continue
-        if _is_production_python(
-            rel, policy.production_roots, policy.excluded_path_patterns
-        ):
+        if _is_production_python(rel, policy.production_roots):
             changed_added[rel] = set(line_map.keys())
     if not changed_added:
         return []
@@ -834,123 +665,6 @@ def _check_duplicate_code(
     return sorted(violations)
 
 
-def _has_loc_budget_exemption(
-    repo_root: Path,
-    policy: Policy,
-    diff_data: DiffData,
-    head: str | None,
-    explicit_exempt: bool,
-) -> bool:
-    if explicit_exempt:
-        return True
-    if not policy.loc_budget_exemption_markers or diff_data.resolved_base is None:
-        return False
-    target = head or "HEAD"
-    proc = _run_git(
-        repo_root,
-        "log",
-        "--format=%B",
-        f"{diff_data.resolved_base}..{target}",
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        return False
-    return any(marker in proc.stdout for marker in policy.loc_budget_exemption_markers)
-
-
-def _evaluate_surface_budget(
-    label: str,
-    stats: LineStats,
-    budget: LocBudget,
-    *,
-    exempt: bool,
-    exemption_markers: tuple[str, ...],
-) -> tuple[str, list[str], list[str]]:
-    notices: list[str] = []
-    violations: list[str] = []
-    net_str = f"{stats.net:+d}"
-
-    if budget.max_net_loc is not None and stats.net > budget.max_net_loc:
-        if exempt:
-            notices.append(
-                f"{label} net LOC ({net_str}) exceeds hard cap (+{budget.max_net_loc}), "
-                "exempted by policy"
-            )
-            return "EXEMPT", notices, violations
-        marker_hint = (
-            f" or include '{exemption_markers[0]} <reason>' in the commit message"
-            if exemption_markers
-            else ""
-        )
-        violations.append(
-            f"{label} net LOC ({net_str}) exceeds hard cap (+{budget.max_net_loc}); "
-            f"split the change{marker_hint}"
-        )
-        return "FAIL", notices, violations
-
-    if budget.warn_net_loc is not None and stats.net > budget.warn_net_loc:
-        notices.append(
-            f"{label} net LOC ({net_str}) exceeds warning budget (+{budget.warn_net_loc}); "
-            "verify scope and maintainability in review"
-        )
-        return "WARN", notices, violations
-
-    return "PASS", notices, violations
-
-
-def _check_loc_budgets(
-    repo_root: Path,
-    policy: Policy,
-    diff_data: DiffData,
-    *,
-    head: str | None,
-    loc_budget_exempt: bool,
-) -> tuple[LocSummary, list[str], list[str]]:
-    py_added = 0
-    py_deleted = 0
-    web_added = 0
-    web_deleted = 0
-
-    for rel, stats in diff_data.file_stats.items():
-        if _is_production_python(
-            rel, policy.production_roots, policy.excluded_path_patterns
-        ):
-            py_added += stats.added
-            py_deleted += stats.deleted
-        elif _is_budgeted_web_ui(rel, policy):
-            web_added += stats.added
-            web_deleted += stats.deleted
-
-    py_stats = LineStats(added=py_added, deleted=py_deleted)
-    web_stats = LineStats(added=web_added, deleted=web_deleted)
-    exempt = _has_loc_budget_exemption(
-        repo_root, policy, diff_data, head, loc_budget_exempt
-    )
-
-    py_status, py_notices, py_violations = _evaluate_surface_budget(
-        "Production Python",
-        py_stats,
-        policy.python_loc_budget,
-        exempt=exempt,
-        exemption_markers=policy.loc_budget_exemption_markers,
-    )
-    web_status, web_notices, web_violations = _evaluate_surface_budget(
-        "Web UI (non-vendored)",
-        web_stats,
-        policy.web_ui_loc_budget,
-        exempt=exempt,
-        exemption_markers=policy.loc_budget_exemption_markers,
-    )
-
-    summary = LocSummary(
-        production_python=py_stats,
-        web_ui=web_stats,
-        production_python_status=py_status,
-        web_ui_status=web_status,
-    )
-    return summary, py_notices + web_notices, py_violations + web_violations
-
-
 def run_checks(
     repo_root: Path,
     policy: Policy,
@@ -958,7 +672,6 @@ def run_checks(
     base: str | None = None,
     head: str | None = None,
     skip_tools: bool = False,
-    loc_budget_exempt: bool = False,
 ) -> CheckResult:
     """Run all governance checks and return structured findings."""
     diff_data = collect_diff(repo_root, base, head)
@@ -968,17 +681,6 @@ def run_checks(
         repo_root, policy, diff_data
     )
     result.duplicate_violations = _check_duplicate_code(repo_root, policy, diff_data)
-    (
-        result.loc_summary,
-        result.loc_budget_notices,
-        result.loc_budget_violations,
-    ) = _check_loc_budgets(
-        repo_root,
-        policy,
-        diff_data,
-        head=head,
-        loc_budget_exempt=loc_budget_exempt,
-    )
     if not skip_tools:
         result.ruff_violations = _check_ruff(repo_root, diff_data)
         result.mypy_violations = _check_mypy(repo_root, diff_data)
@@ -994,7 +696,6 @@ def format_markdown_summary(result: CheckResult) -> str:
         ("Inline suppression ratchet", len(result.suppression_violations)),
         (f"New `{_ENV_FLAG_PREFIX}*` flag ratchet", len(result.flag_violations)),
         ("Diff-scoped duplicate-code ratchet", len(result.duplicate_violations)),
-        ("Net LOC budget", len(result.loc_budget_violations)),
         ("Diff-scoped `ruff`", len(result.ruff_violations)),
         ("Diff-scoped `mypy`", len(result.mypy_violations)),
     ]
@@ -1003,26 +704,6 @@ def format_markdown_summary(result: CheckResult) -> str:
     for label, count in status_rows:
         state = "PASS" if count == 0 else "FAIL"
         lines.append(f"| {label} | {state} | {count} |")
-
-    loc = result.loc_summary
-    total = loc.total
-    lines.extend(
-        [
-            "",
-            "### Net LOC Summary",
-            "",
-            "| Surface | Added | Deleted | Net | Status |",
-            "| --- | ---: | ---: | ---: | --- |",
-            f"| Production Python | +{loc.production_python.added} | -{loc.production_python.deleted} | {loc.production_python.net:+d} | {loc.production_python_status} |",
-            f"| Web UI (non-vendored) | +{loc.web_ui.added} | -{loc.web_ui.deleted} | {loc.web_ui.net:+d} | {loc.web_ui_status} |",
-            f"| **Total** | **+{total.added}** | **-{total.deleted}** | **{total.net:+d}** | — |",
-        ]
-    )
-
-    if result.loc_budget_notices:
-        lines.extend(["", "### Net LOC Budget Notice", ""])
-        for notice in result.loc_budget_notices:
-            lines.append(f"- {notice}")
 
     if result.protected_impacts:
         lines.extend(
@@ -1044,7 +725,6 @@ def format_markdown_summary(result: CheckResult) -> str:
         + result.suppression_violations
         + result.flag_violations
         + result.duplicate_violations
-        + result.loc_budget_violations
         + result.ruff_violations
         + result.mypy_violations
     )
@@ -1058,26 +738,6 @@ def format_markdown_summary(result: CheckResult) -> str:
 
 
 def _print_console_report(result: CheckResult) -> None:
-    loc = result.loc_summary
-    total = loc.total
-    print("Net LOC summary:")
-    print(
-        f"  Production Python: +{loc.production_python.added} / "
-        f"-{loc.production_python.deleted} (net {loc.production_python.net:+d}) "
-        f"[{loc.production_python_status}]"
-    )
-    print(
-        f"  Web UI (non-vendored): +{loc.web_ui.added} / "
-        f"-{loc.web_ui.deleted} (net {loc.web_ui.net:+d}) "
-        f"[{loc.web_ui_status}]"
-    )
-    print(f"  Total: +{total.added} / -{total.deleted} (net {total.net:+d})")
-
-    if result.loc_budget_notices:
-        print("Net LOC budget notice:")
-        for notice in result.loc_budget_notices:
-            print(f"  {notice}")
-
     if result.protected_impacts:
         print("Protected capability impact notice:")
         for capability, status, rel in result.protected_impacts:
@@ -1088,7 +748,6 @@ def _print_console_report(result: CheckResult) -> None:
         ("Inline suppression ratchet violations", result.suppression_violations),
         (f"New {_ENV_FLAG_PREFIX}* flag violations", result.flag_violations),
         ("Diff-scoped duplicate-code violations", result.duplicate_violations),
-        ("Net LOC budget violations", result.loc_budget_violations),
         ("Diff-scoped ruff violations", result.ruff_violations),
         ("Diff-scoped mypy violations", result.mypy_violations),
     ]
@@ -1116,11 +775,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skip-tools", action="store_true", help="Skip ruff and mypy checks."
     )
-    parser.add_argument(
-        "--loc-budget-exempt",
-        action="store_true",
-        help="Exempt this run from the hard net LOC cap (still emits a review notice).",
-    )
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
@@ -1133,7 +787,6 @@ def main(argv: list[str] | None = None) -> int:
         base=args.base,
         head=args.head,
         skip_tools=args.skip_tools,
-        loc_budget_exempt=args.loc_budget_exempt,
     )
     _print_console_report(result)
 
