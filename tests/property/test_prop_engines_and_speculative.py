@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from PIL import Image
@@ -31,6 +31,12 @@ from omlx.engine.stt import (
     RealtimeTranscriptionSession,
     STTEngine,
     _WhisperRealtimeBackend,
+)
+from omlx.engine.vlm import (
+    _apply_template_thinking_mode,
+    _is_audio_weight_key,
+    _is_vision_tensor_key,
+    _is_vision_tower_key,
 )
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
@@ -65,9 +71,17 @@ from omlx.utils.image import (
     validate_image_data_uri,
 )
 
+from .conftest import profile_settings
 
-def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode: str = "RGB") -> str:
-    img = Image.new(mode, (width, height), rgb if mode == "RGB" else (*rgb, 255) if mode == "RGBA" else rgb[0])
+
+def _make_png_data_uri(
+    width: int, height: int, rgb: tuple[int, int, int], mode: str = "RGB"
+) -> str:
+    img = Image.new(
+        mode,
+        (width, height),
+        rgb if mode == "RGB" else (*rgb, 255) if mode == "RGBA" else rgb[0],
+    )
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -79,7 +93,7 @@ def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     specs=st.lists(
         st.tuples(
@@ -95,12 +109,14 @@ def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode:
         min_size=1,
         max_size=4,
     ),
-    bad_uri=st.sampled_from([
-        "https://example.com/a.png",
-        "/etc/passwd",
-        "data:text/plain;base64,AAAA",
-        "data:image/png;base64,!!!not-b64!!!",
-    ]),
+    bad_uri=st.sampled_from(
+        [
+            "https://example.com/a.png",
+            "/etc/passwd",
+            "data:text/plain;base64,AAAA",
+            "data:image/png;base64,!!!not-b64!!!",
+        ]
+    ),
 )
 def test_vlm_image_data_uri_validation_and_per_image_hashes(
     specs: list[tuple[int, int, tuple[int, int, int], str]],
@@ -141,6 +157,85 @@ def test_vlm_image_data_uri_validation_and_per_image_hashes(
 
     clear_image_decode_cache()
     assert image_utils._image_decode_cache_bytes == 0
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    model_type=st.sampled_from(
+        [
+            "minimax_m3",
+            "hy_v4_vl",
+            "hy_v4_flash",
+            "inkling2",
+            "ernie5_5_moe",
+            "qwen4_moe",
+            "llama",
+        ]
+    ),
+    enable_thinking=st.sampled_from([None, True, False]),
+    effort=st.sampled_from([None, "none", "off", "low", "medium", "high", "max"]),
+    prefix=st.sampled_from(["", "model."]),
+    component=st.sampled_from(
+        [
+            "vision_tower.encoder.weight",
+            "audio_tower.conv1.weight",
+            "language_model.layers.0.weight",
+        ]
+    ),
+)
+def test_vlm_multimodal_thinking_mode_and_weight_key_routing(
+    model_type: str,
+    enable_thinking: bool | None,
+    effort: str | None,
+    prefix: str,
+    component: str,
+) -> None:
+    kwargs: dict[str, object] = {}
+    if enable_thinking is not None:
+        kwargs["enable_thinking"] = enable_thinking
+    if effort is not None:
+        kwargs["reasoning_effort"] = effort
+
+    _apply_template_thinking_mode(model_type, kwargs)
+
+    if model_type == "minimax_m3":
+        assert "enable_thinking" not in kwargs
+        if enable_thinking is True:
+            assert kwargs.get("thinking_mode") == "enabled"
+        elif enable_thinking is False or effort == "none":
+            assert kwargs.get("thinking_mode") == "disabled"
+    elif model_type in ("hy_v4_vl", "hy_v4_flash"):
+        assert "enable_thinking" not in kwargs
+        if effort in ("none", "off") or (effort is None and enable_thinking is False):
+            assert kwargs.get("reasoning_effort") == "no_think"
+    elif model_type == "inkling2":
+        if effort == "off" or (effort is None and enable_thinking is False):
+            assert kwargs.get("reasoning_effort") == "none"
+    elif model_type == "ernie5_5_moe":
+        if effort in ("none", "off"):
+            assert kwargs.get("enable_thinking") is False
+            assert "reasoning_effort" not in kwargs
+    elif model_type == "qwen4_moe" and effort is not None:
+        assert "enable_thinking" not in kwargs
+        assert kwargs.get("reasoning_effort") in {"off", "low", "high", "xhigh"}
+    elif model_type == "llama":
+        if enable_thinking is not None:
+            assert kwargs.get("enable_thinking") is enable_thinking
+        if effort is not None:
+            assert kwargs.get("reasoning_effort") == effort
+
+    full_key = f"{prefix}{component}"
+    if component.startswith("vision_tower"):
+        assert _is_vision_tensor_key(full_key)
+        assert _is_vision_tower_key(full_key)
+        assert not _is_audio_weight_key(full_key)
+    elif component.startswith("audio_tower"):
+        assert _is_audio_weight_key(full_key)
+        assert not _is_vision_tower_key(full_key)
+    else:
+        assert not _is_vision_tensor_key(full_key)
+        assert not _is_vision_tower_key(full_key)
+        assert not _is_audio_weight_key(full_key)
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +851,7 @@ def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
     assert all(isinstance(arr, mx.array) for arr in collected)
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     initial_dirs=st.lists(
         st.text(alphabet="abcdef0123456789", min_size=1, max_size=6),
@@ -806,7 +901,7 @@ def test_engine_pool_discover_models_rescans_current_directories(
         assert scanned_calls == [expected_first, expected_updated, expected_updated]
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     n_rows=st.integers(min_value=2, max_value=4),
     n_active_jobs=st.integers(min_value=0, max_value=4),
@@ -897,7 +992,6 @@ def test_mtp_fused_batch_skips_batched_draft_when_no_row_has_draft_job(
             assert len(draft_calls[0]) == active_jobs
 
 
-@settings(max_examples=25)
 @given(
     with_vocabulary=st.booleans(),
     with_argmax=st.booleans(),
@@ -950,7 +1044,6 @@ def test_dflash_detach_releases_target_references_for_gc(
     assert lm_ref() is None
 
 
-@settings(max_examples=25)
 @given(
     latin_blocks=st.integers(min_value=8, max_value=14),
     cjk_blocks=st.integers(min_value=8, max_value=12),
@@ -1035,7 +1128,6 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
     assert vocabulary.DraftVocabulary.build(biased_head, None) is None
 
 
-@settings(max_examples=40)
 @given(
     cfg_scale=st.one_of(
         st.none(),

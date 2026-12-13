@@ -906,6 +906,9 @@ class TestResponsesEndpoint:
                 MockGenerationOutput(text="Done.", finish_reason="stop"),
             ]
         )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         original_pool = _server_state.engine_pool
@@ -992,6 +995,9 @@ class TestResponsesEndpoint:
         from omlx.server import app, _server_state
 
         engine = RecordingResponsesEngine(outputs=[MockGenerationOutput(text="Done.")])
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         def tool_turn(call_id, reasoning, text=None):
@@ -1314,6 +1320,9 @@ class TestResponsesEndpoint:
             outputs=[MockGenerationOutput(text="Done.")],
             message_extractor=None,
             model_type="llama",
+        )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
         )
         pool = MockEnginePool(llm_engine=engine)
         monkeypatch.setattr(
@@ -2346,6 +2355,64 @@ class TestAnthropicMessagesEndpoint:
         finally:
             _server_state.engine_pool = original_pool
             _server_state.default_model = original_default
+
+    def test_anthropic_messages_tool_failure_records_route_group(self, monkeypatch):
+        """A non-streaming tool-call failure is counted under the messages route."""
+        import omlx.server as srv
+        from omlx.server import _server_state, app
+        from omlx.server_metrics import get_server_metrics, reset_server_metrics
+
+        reset_server_metrics()
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="<tool_call>{broken")],
+            model_type="llama",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "_tool_call_failure",
+            lambda *args, **kwargs: {
+                "error": {
+                    "message": "malformed tool call",
+                    "type": "server_error",
+                    "code": "tool_call_parse_error",
+                }
+            },
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Run the tool."}],
+                    "tools": [
+                        {
+                            "name": "exec",
+                            "description": "Run a command",
+                            "input_schema": {"type": "object", "properties": {}},
+                        }
+                    ],
+                },
+            )
+
+            assert response.status_code == 500
+            tool_failures = get_server_metrics().get_snapshot()["reliability"][
+                "tool_failures"
+            ]
+            assert tool_failures["total"] == 1
+            assert tool_failures["by_route"]["messages"] == 1
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            reset_server_metrics()
 
     def test_anthropic_messages_sanitize_thinking_tool_call_markup(
         self, client, mock_llm_engine

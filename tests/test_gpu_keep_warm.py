@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 
 from omlx import engine_pool as ep
 from omlx.admin import routes as admin_routes
@@ -151,7 +151,12 @@ async def test_non_finite_idle_window_is_rejected(monkeypatch, tmp_path):
     monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
     request = admin_routes.GlobalSettingsRequest(gpu_keep_warm_idle_window=1e999)
     with pytest.raises(HTTPException) as exc_info:
-        await admin_routes.update_global_settings(request, is_admin=True)
+        await admin_routes.update_global_settings(
+            request,
+            is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
+        )
     assert exc_info.value.status_code == 400
     assert settings.server.gpu_keep_warm_idle_window == 300.0
 
@@ -182,6 +187,8 @@ async def test_admin_update_applies_idle_window(monkeypatch, tmp_path):
     result = await admin_routes.update_global_settings(
         admin_routes.GlobalSettingsRequest(gpu_keep_warm_idle_window=3600),
         is_admin=True,
+        response=Response(),
+        http_request=Request({"type": "http", "headers": []}),
     )
 
     assert settings.server.gpu_keep_warm_idle_window == 3600.0

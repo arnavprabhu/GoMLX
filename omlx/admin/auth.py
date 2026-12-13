@@ -6,6 +6,7 @@ and API key verification for admin panel access.
 """
 
 import hashlib
+import hmac
 import ipaddress
 import logging
 import math
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
@@ -30,6 +31,11 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "omlx_admin_session"
 SESSION_MAX_AGE = 86400  # 24 hours in seconds
 REMEMBER_ME_MAX_AGE = 2592000  # 30 days in seconds
+AUTO_LOGIN_CODE_TTL_SECONDS = 30
+_MAX_AUTO_LOGIN_CODES = 128
+
+_auto_login_codes: dict[str, float] = {}
+_auto_login_codes_lock = threading.Lock()
 
 # Secret key for signing session tokens
 # Use environment variable if set, otherwise generate a random key
@@ -77,12 +83,34 @@ def web_ui_enabled() -> bool:
     return _web_ui_enabled
 
 
-def create_session_token(remember: bool = False) -> str:
+def _current_api_key() -> str:
+    """Return the active main API key string, or empty string if unset."""
+    if _get_global_settings is None:
+        return ""
+    gs = _get_global_settings()
+    if gs is None:
+        return ""
+    api_key = getattr(getattr(gs, "auth", None), "api_key", None)
+    return api_key if isinstance(api_key, str) else ""
+
+
+def _api_key_tag(api_key: str) -> str:
+    """Derive a non-reversible HMAC-SHA256 tag binding a session to an API key."""
+    return hmac.new(
+        SECRET_KEY.encode("utf-8", "surrogatepass"),
+        api_key.encode("utf-8", "surrogatepass"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def create_session_token(remember: bool = False, api_key: str | None = None) -> str:
     """Create a signed session token for admin authentication.
 
     Args:
         remember: If True, the token payload includes a remember flag
                   for extended session duration (30 days).
+        api_key: Optional API key to bind the session token to. Defaults to
+                 the currently configured main API key.
 
     Returns:
         A URL-safe signed token string containing admin session data.
@@ -92,8 +120,44 @@ def create_session_token(remember: bool = False) -> str:
         >>> verify_session_token(token)
         True
     """
-    payload = {"admin": True, "remember": remember}
+    active_key = _current_api_key() if api_key is None else api_key
+    payload = {
+        "admin": True,
+        "remember": remember,
+        "key_tag": _api_key_tag(active_key),
+    }
     return _serializer.dumps(payload)
+
+
+def _verify_session_token_payload(
+    token: str, max_age: int = SESSION_MAX_AGE
+) -> dict[str, object] | None:
+    """Verify a session token and return its decoded payload, or None if invalid."""
+    try:
+        # First load without max_age check to read the remember flag
+        data = _serializer.loads(token, max_age=None)
+        if not isinstance(data, dict) or data.get("admin", False) is not True:
+            return None
+
+        # Determine the appropriate max_age based on remember flag
+        effective_max_age = (
+            REMEMBER_ME_MAX_AGE if data.get("remember", False) else max_age
+        )
+
+        # Re-validate with the correct max_age
+        data = _serializer.loads(token, max_age=effective_max_age)
+        if not isinstance(data, dict) or data.get("admin", False) is not True:
+            return None
+
+        token_tag = data.get("key_tag")
+        if not isinstance(token_tag, str):
+            return None
+        expected_tag = _api_key_tag(_current_api_key())
+        if not secrets.compare_digest(token_tag, expected_tag):
+            return None
+        return data
+    except (BadSignature, SignatureExpired):
+        return None
 
 
 def verify_session_token(token: str, max_age: int = SESSION_MAX_AGE) -> bool:
@@ -118,22 +182,7 @@ def verify_session_token(token: str, max_age: int = SESSION_MAX_AGE) -> bool:
         >>> verify_session_token("invalid_token")
         False
     """
-    try:
-        # First load without max_age check to read the remember flag
-        data = _serializer.loads(token, max_age=None)
-        if data.get("admin", False) is not True:
-            return False
-
-        # Determine the appropriate max_age based on remember flag
-        effective_max_age = (
-            REMEMBER_ME_MAX_AGE if data.get("remember", False) else max_age
-        )
-
-        # Re-validate with the correct max_age
-        data = _serializer.loads(token, max_age=effective_max_age)
-        return data.get("admin", False) is True
-    except (BadSignature, SignatureExpired):
-        return False
+    return _verify_session_token_payload(token, max_age=max_age) is not None
 
 
 def compare_keys(provided_key: str, expected_key: str) -> bool:
@@ -357,6 +406,90 @@ def validate_api_key(api_key: str) -> tuple[bool, str]:
     if not api_key.isascii():
         return False, "API key must contain only ASCII characters"
     return True, ""
+
+
+def is_https_request(request: HTTPConnection) -> bool:
+    """Return whether a request arrived over HTTPS directly or via proxy."""
+    url = getattr(request, "url", None)
+    scheme = getattr(url, "scheme", "")
+    if isinstance(scheme, str) and scheme.lower() == "https":
+        return True
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    forwarded_proto = headers.get("x-forwarded-proto") or headers.get(
+        "X-Forwarded-Proto"
+    )
+    if isinstance(forwarded_proto, str):
+        return forwarded_proto.split(",", 1)[0].strip().lower() == "https"
+    return False
+
+
+def set_session_cookie(
+    response: Response,
+    token: str,
+    request: HTTPConnection,
+    *,
+    max_age: int = SESSION_MAX_AGE,
+) -> None:
+    """Set the admin session cookie with consistent security attributes."""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        max_age=max_age,
+    )
+
+
+def clear_session_cookie(response: Response, request: HTTPConnection) -> None:
+    """Clear the admin session cookie using matching security attributes."""
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+    )
+
+
+def create_auto_login_code(ttl_seconds: float = AUTO_LOGIN_CODE_TTL_SECONDS) -> str:
+    """Issue a short-lived, single-use opaque code for browser auto-login."""
+    code = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with _auto_login_codes_lock:
+        expired = [k for k, exp in _auto_login_codes.items() if exp <= now]
+        for k in expired:
+            del _auto_login_codes[k]
+        if len(_auto_login_codes) >= _MAX_AUTO_LOGIN_CODES:
+            oldest = next(iter(_auto_login_codes))
+            del _auto_login_codes[oldest]
+        _auto_login_codes[code] = now + ttl_seconds
+    return code
+
+
+def consume_auto_login_code(code: str) -> bool:
+    """Redeem and immediately invalidate a one-time auto-login code."""
+    if not code or not isinstance(code, str):
+        return False
+    now = time.monotonic()
+    with _auto_login_codes_lock:
+        expired = [k for k, exp in _auto_login_codes.items() if exp <= now]
+        for k in expired:
+            del _auto_login_codes[k]
+        expires_at = _auto_login_codes.pop(code, None)
+    return expires_at is not None and expires_at > now
+
+
+def get_session_remember(request: Request) -> bool | None:
+    """Return the remember flag for a valid admin session cookie, or None."""
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        return None
+    payload = _verify_session_token_payload(token)
+    if payload is None:
+        return None
+    return bool(payload.get("remember", False))
 
 
 def verify_session(request: Request) -> bool:

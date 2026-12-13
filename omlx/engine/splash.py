@@ -1871,8 +1871,10 @@ class SplashEngine(BaseEngine):
     ) -> int:
         # The local template can reject a later system message that Splash
         # renders in place; the folded form has the same text.
+        from ..model_settings import sanitize_chat_template_kwargs
+
         messages = _consolidate_system_messages(messages)
-        template = dict(chat_template_kwargs or {})
+        template = sanitize_chat_template_kwargs(chat_template_kwargs)
         attempts = (
             template,
             {k: v for k, v in template.items() if k != "reasoning_effort"},

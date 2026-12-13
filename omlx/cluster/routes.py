@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..exceptions import ModelBusyError, ModelNotFoundError
+from . import transport as _transport
 from .autoconfigure import (
     STRATEGIES,
     build_rdma_matrix,
@@ -45,6 +46,7 @@ from .deployment import (
     validate_model_path_map,
     validate_ssh_target,
 )
+from .identity import get_node_identity
 from .launch import (
     DistributedLaunchError,
     DistributedTeardownError,
@@ -80,13 +82,13 @@ from .planner import (
     plan_proportional_pipeline,
     plan_unequal_pipeline,
     remote_model_layout,
+    remote_model_layouts_batch,
     synthetic_model_layout,
     tensor_split_from_dict,
     tensor_split_to_dict,
     with_mtp_head,
 )
 from .registry import get_cluster_registry, get_device_registry
-from .identity import get_node_identity
 from .replan import (
     hosts_from_deployment,
     nodes_from_deployment,
@@ -108,7 +110,6 @@ from .staging import (
     stage_files_from_source,
     stage_manifest,
 )
-from . import transport as _transport
 from .strategy_benchmarks import get_strategy_benchmark_store
 from .transport import (
     _candidate_links,
@@ -2397,21 +2398,70 @@ def _catalogue_for_candidates(
     workload_profile: str,
     prefer_tensor: bool = False,
 ) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for candidate in candidates:
+    validation_errors: dict[int, ValueError] = {}
+    candidate_remote_keys: dict[int, tuple[str, str]] = {}
+    host_groups: dict[tuple[str, str], list[str]] = {}
+    host_group_seen: dict[tuple[str, str], set[str]] = {}
+
+    for index, candidate in enumerate(candidates):
         source = candidate.model_source.strip()
+        if _local_ssh_target(source):
+            continue
         try:
-            layout = (
-                complete_model_layout(candidate.model_path)
-                if _local_ssh_target(source)
-                else remote_model_layout(
-                    validate_ssh_target(source),
-                    candidate.model_path,
-                    python_executable=(
-                        candidate.model_source_python or DEFAULT_REMOTE_PYTHON
-                    ),
-                )
+            validated_target = validate_ssh_target(source)
+        except ValueError as exc:
+            validation_errors[index] = exc
+            continue
+        group_key = (
+            validated_target,
+            candidate.model_source_python or DEFAULT_REMOTE_PYTHON,
+        )
+        candidate_remote_keys[index] = group_key
+        seen_paths = host_group_seen.setdefault(group_key, set())
+        if candidate.model_path not in seen_paths:
+            seen_paths.add(candidate.model_path)
+            host_groups.setdefault(group_key, []).append(candidate.model_path)
+
+    remote_layouts: dict[tuple[str, str], dict[str, ModelLayout | PlanningError]] = {}
+    if host_groups:
+
+        def _fetch_group(
+            item: tuple[tuple[str, str], list[str]],
+        ) -> tuple[tuple[str, str], dict[str, ModelLayout | PlanningError]]:
+            (target, python_exec), paths = item
+            outcomes = remote_model_layouts_batch(
+                target,
+                paths,
+                python_executable=python_exec,
             )
+            return (target, python_exec), outcomes
+
+        remote_layouts = dict(
+            _map_bounded(
+                _fetch_group,
+                list(host_groups.items()),
+                max_workers=_MAX_CLUSTER_PROBE_WORKERS,
+            )
+        )
+
+    rows: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates):
+        source = candidate.model_source.strip()
+        is_local = _local_ssh_target(source)
+        try:
+            if is_local:
+                layout = complete_model_layout(candidate.model_path)
+            else:
+                if index in validation_errors:
+                    raise validation_errors[index]
+                group_key = candidate_remote_keys[index]
+                outcome = remote_layouts.get(group_key, {}).get(candidate.model_path)
+                if isinstance(outcome, ModelLayout):
+                    layout = outcome
+                elif isinstance(outcome, Exception):
+                    raise outcome
+                else:
+                    raise PlanningError(f"missing layout for {candidate.model_path}")
             fit = assess_model(
                 layout,
                 nodes,
@@ -2433,9 +2483,7 @@ def _catalogue_for_candidates(
             fit.to_dict()
             | {
                 "model_path": candidate.model_path,
-                "model_source": (
-                    "127.0.0.1" if _local_ssh_target(source) else source
-                ),
+                "model_source": "127.0.0.1" if is_local else source,
                 "source_node_id": candidate.source_node_id,
             }
         )

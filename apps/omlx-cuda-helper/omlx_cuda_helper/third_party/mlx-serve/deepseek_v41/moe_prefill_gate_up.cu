@@ -46,20 +46,20 @@ for (int r0 = begin + (int)blockIdx.z * 64; r0 < end; r0 += (int)gridDim.z * 64)
     float v[32];
     #pragma unroll
     for (int i = 0; i < 32; ++i) {
-      float g = v41_float(tile[row * 128 + c0 + i]);
-      float u = v41_float(tile[row * 128 + 64 + c0 + i]);
+      float g = to_float(tile[row * 128 + c0 + i]);
+      float u = to_float(tile[row * 128 + 64 + c0 + i]);
       if (LIMIT) {
         g = fminf(g, limit);
         u = fminf(fmaxf(u, -limit), limit);
       }
       const float ex = 1.0f / (1.0f + expf(fabsf(g)));
       const float value = __fmul_rn(__fmul_rn(g, g < 0.0f ? ex : 1.0f - ex), u);
-      v[i] = v41_round(__fmul_rn(value, weight), T());
+      v[i] = rounded<T>(__fmul_rn(value, weight), nullptr);
     }
     if (QBITS) v41_quantize<8, FLOOR, INV_LIMIT>(v);
     T* dst = act + (long)(r0 + row) * I + blockIdx.x * 64 + c0;
     #pragma unroll
-    for (int i = 0; i < 32; ++i) v41_store(v[i], dst + i);
+    for (int i = 0; i < 32; ++i) from_float(v[i], dst + i);
   }
   __syncthreads();
 }
