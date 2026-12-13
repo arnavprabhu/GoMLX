@@ -147,12 +147,12 @@ def test_rejected_rejoin_does_not_claim_ownership_of_old_request(tmp_path):
     coordinator, joiner, *_ = _loopback_pair(tmp_path)
     joiner.start_join()  # An older process did not persist its UI session.
     coordinator.handle_join_request(joiner.build_join_request())
-    old_request = coordinator._pending[joiner.node_id]
+    old_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     with pytest.raises(PairingRequestError, match="deny it on that Mac"):
         joiner.ui_session.begin("coordinator:8000")
     assert "cancel_token" not in joiner.ui_session.attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
-    assert coordinator._pending[joiner.node_id] is old_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is old_request
     assert coordinator.deny(joiner.node_id)
     assert joiner.ui_session.begin("coordinator:8000")["state"] == "awaiting_approval"
 
@@ -247,12 +247,12 @@ def test_superseded_proof_cannot_remove_new_peer_request(tmp_path):
     old_attempt = dict(joiner.ui_session.attempt)
     joiner.ui_session.cancel()
     joiner.ui_session.begin("coordinator:8000")
-    new_request = coordinator._pending[joiner.node_id]
+    new_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     # Simulate an old saved proof meeting a peer that has a newer request.
     joiner.ui_session.attempt = old_attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
     assert not joiner.ui_session.withdrawals
-    assert coordinator._pending[joiner.node_id] is new_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is new_request
 
 
 @pytest.mark.parametrize(
@@ -342,6 +342,84 @@ def test_redirect_after_delivered_request_keeps_cancellation_proof(tmp_path):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_poll_join_blocks_http_redirects(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from omlx.cluster.pairing import _default_http_get, _default_http_post
+
+    coordinator, joiner, *_ = _loopback_pair(tmp_path)
+    peer_status_hits: list[str] = []
+    canary_hits: list[str] = []
+
+    class LoopbackServer(HTTPServer):
+        def server_bind(self):
+            # Skip HTTPServer's reverse DNS lookup; it can stall CI runners.
+            super(HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+
+    class CanaryHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            canary_hits.append(self.path)
+            body = json.dumps({"state": "pending"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    canary_server = LoopbackServer(("127.0.0.1", 0), CanaryHandler)
+    canary_url = (
+        f"http://127.0.0.1:{canary_server.server_port}/canary-internal-endpoint"
+    )
+
+    class RedirectingPeerHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            result = coordinator.handle_join_request(payload)
+            body = json.dumps(result).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            peer_status_hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", canary_url)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    peer_server = LoopbackServer(("127.0.0.1", 0), RedirectingPeerHandler)
+    canary_thread = Thread(target=canary_server.serve_forever, daemon=True)
+    peer_thread = Thread(target=peer_server.serve_forever, daemon=True)
+    canary_thread.start()
+    peer_thread.start()
+    joiner._http_post = _default_http_post
+    joiner._http_get = _default_http_get
+    try:
+        started = joiner.ui_session.begin(f"127.0.0.1:{peer_server.server_port}")
+        assert started["state"] == "awaiting_approval"
+        polled = joiner.ui_session.poll()
+        assert peer_status_hits == [f"/api/cluster/pair/status/{joiner.node_id}"]
+        assert canary_hits == []
+        assert polled["state"] == "awaiting_approval"
+        assert polled["error"] == "Coordinator status is temporarily unavailable."
+    finally:
+        peer_server.shutdown()
+        peer_thread.join()
+        peer_server.server_close()
+        canary_server.shutdown()
+        canary_thread.join()
+        canary_server.server_close()
 
 
 @pytest.mark.parametrize(

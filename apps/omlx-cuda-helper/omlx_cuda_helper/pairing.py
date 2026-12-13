@@ -17,6 +17,7 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from contextlib import suppress
@@ -27,7 +28,7 @@ from .state import State
 logger = logging.getLogger("omlx_cuda_helper.pairing")
 
 PBKDF2_ITERATIONS = 210_000
-CODE_TTL_SECONDS = 600.0
+CODE_TTL_SECONDS = 300.0
 _POLL_SECONDS = 2.0
 _WRAP_TAG_DOMAIN = b"omlx-cluster-key-v1"
 _WRAP_KDF = "PBKDF2-HMAC-SHA256"
@@ -62,7 +63,10 @@ def unwrap_cluster_key(package: dict[str, Any], code: str) -> bytes:
         tag = base64.b64decode(package["tag"], validate=True)
     except (KeyError, TypeError, ValueError) as error:
         raise PairingError("malformed wrapped cluster key") from error
-    if package.get("kdf") != _WRAP_KDF or not 1 <= iterations <= 10_000_000:
+    if (
+        package.get("kdf") != _WRAP_KDF
+        or not PBKDF2_ITERATIONS <= iterations <= 10_000_000
+    ):
         raise PairingError("unsupported cluster-key wrap parameters")
     wrap_key = hashlib.pbkdf2_hmac("sha256", code.encode(), salt, iterations, dklen=32)
     expected = hmac.new(
@@ -81,18 +85,27 @@ def identity_tag(cluster_key: bytes, coordinator: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _http(
     url: str,
     body: dict[str, Any] | None = None,
     timeout: float = 5.0,
     headers: dict[str, str] | None = None,
 ) -> dict:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or not parsed.netloc:
+        raise ValueError(f"unsupported pairing URL: {url!r}")
     data = None if body is None else json.dumps(body).encode()
     request_headers = {"Content-Type": "application/json"}
     if headers:
         request_headers.update(headers)
     request = urllib.request.Request(url, data=data, headers=request_headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoRedirects())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read(1 << 20))
 
 
@@ -214,9 +227,10 @@ class Joiner:
             self._attempt = attempt
         logger.info(
             "PAIRING CODE %s  enter it on the Cluster tab of the oMLX at %s "
-            "(expires in 10 min)",
+            "(expires in %d min)",
             code,
             address,
+            max(1, round(CODE_TTL_SECONDS / 60)),
         )
         threading.Thread(
             target=self._wait, args=(attempt,), name="omlx-helper-join", daemon=True
@@ -234,6 +248,7 @@ class Joiner:
         while not stop.wait(self._poll_seconds):
             if time.monotonic() > attempt["expires"]:
                 logger.info("PAIRING expired: the code was not entered in time")
+                self._cancel_attempt(attempt)
                 break
             try:
                 status = self._http(

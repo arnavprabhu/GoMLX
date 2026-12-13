@@ -73,6 +73,7 @@ CLUSTER_KEY_BYTES = 32
 WRAP_KDF = "PBKDF2-HMAC-SHA256"
 _WRAP_TAG_DOMAIN = b"omlx-cluster-key-v1"
 MAX_PENDING_REQUESTS = 32
+MAX_PENDING_REQUESTS_PER_IP = 1
 
 DEFAULT_BASE_PATH = Path.home() / ".omlx"
 IDENTITY_SCHEMA_VERSION = 1
@@ -194,7 +195,10 @@ def unwrap_cluster_key(package: dict[str, Any], code: str) -> bytes:
         tag = base64.b64decode(package["tag"], validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise PairingRequestError("malformed wrapped cluster key") from exc
-    if package.get("kdf") != WRAP_KDF or not 1 <= iterations <= 10_000_000:
+    if (
+        package.get("kdf") != WRAP_KDF
+        or not PBKDF2_ITERATIONS <= iterations <= 10_000_000
+    ):
         raise PairingRequestError("unsupported cluster-key wrap parameters")
     wrap_key = _derive_wrap_key(code, salt, iterations)
     expected = hmac.new(
@@ -571,6 +575,7 @@ class _PendingRequest:
     approving: bool = False
     cancel_token_hash: str | None = None
     status_token_hash: str = ""
+    source_ip: str = ""
 
     def to_dict(self, now: float) -> dict[str, Any]:
         locked = self.locked_until is not None and self.locked_until > now
@@ -580,6 +585,7 @@ class _PendingRequest:
             "caps": self.caps,
             "addrs": list(self.addrs),
             "http_port": self.http_port,
+            "source_ip": self.source_ip,
             "state": "awaiting_approval",
             "created_at": self.created_at,
             "expires_at": self.expires_at,
@@ -676,7 +682,8 @@ def default_revocation_driver(revocation: dict[str, Any]) -> dict[str, Any]:
 
 class _NoPairingRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # A redirected connection failure cannot prove the POST was undelivered.
+        # Keep pairing HTTP requests pinned to the target coordinator address;
+        # a redirected failure also cannot prove a POST was undelivered.
         return None
 
 
@@ -695,7 +702,7 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 def _default_http_get(
     url: str, timeout: float, headers: dict[str, str] | None = None
 ) -> Any:
-    request = urllib.request.Request(url, headers=headers or {})
+    request = urllib.request.Request(url, headers=headers or {}, method="GET")
     opener = urllib.request.build_opener(_NoPairingRedirects())
     with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
@@ -809,6 +816,21 @@ def _advertised_ssh_user(caps: Any) -> str | None:
     return None
 
 
+def _normalize_source_ip(raw: str | None) -> str:
+    if not raw:
+        return ""
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    try:
+        parsed = ipaddress.ip_address(stripped.split("%", 1)[0])
+    except ValueError:
+        return stripped
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return str(parsed.ipv4_mapped)
+    return str(parsed)
+
+
 def ssh_host_target(address: str) -> str:
     """Format one validated IP for the existing known_hosts API."""
 
@@ -898,8 +920,8 @@ class PairingManager:
             audit = PairingAuditLog(self.base_path / "cluster" / "pairing-audit.jsonl")
         self._audit = audit
         self._lock = threading.RLock()
-        self._pending: dict[str, _PendingRequest] = {}
-        self._denied: dict[str, tuple[float, str]] = {}
+        self._pending: dict[tuple[str, str], _PendingRequest] = {}
+        self._denied: dict[str, list[tuple[float, str]]] = {}
         self._local_code: dict[str, Any] | None = None
         self._local_status_token: str | None = None
         from .pairing_session import PairingSession
@@ -994,18 +1016,30 @@ class PairingManager:
 
     def _prune_pending(self, now: float, keep: str | None = None) -> None:
         expired = [
-            node_id
-            for node_id, pending in self._pending.items()
-            if pending.expires_at < now and node_id != keep
+            key
+            for key, pending in self._pending.items()
+            if pending.expires_at < now and key[0] != keep
         ]
-        for node_id in expired:
-            del self._pending[node_id]
-            self._record_audit("join_request_expired", node_id=node_id)
-        self._denied = {
-            node_id: entry
-            for node_id, entry in self._denied.items()
-            if entry[0] + 3600 > now
-        }
+        for key in expired:
+            del self._pending[key]
+            self._record_audit("join_request_expired", node_id=key[0])
+        for node_id in list(self._denied):
+            live = [
+                entry for entry in self._denied[node_id] if entry[0] + 3600 > now
+            ]
+            if live:
+                self._denied[node_id] = live
+            else:
+                del self._denied[node_id]
+
+    def _pending_for_node(
+        self, node_id: str
+    ) -> list[tuple[tuple[str, str], _PendingRequest]]:
+        return [
+            (key, pending)
+            for key, pending in self._pending.items()
+            if key[0] == node_id
+        ]
 
     # -- joiner side ----------------------------------------------------------
 
@@ -1316,10 +1350,19 @@ class PairingManager:
             ssh_public_key = normalize_ssh_public_key(ssh_public_key or "")
             ssh_host_public_key = normalize_ssh_public_key(ssh_host_public_key or "")
 
+        raw_source_ip = payload.get("source_ip")
+        if isinstance(raw_source_ip, str) and raw_source_ip.strip():
+            source_ip = _normalize_source_ip(raw_source_ip)
+        elif normalized_addrs:
+            source_ip = _normalize_source_ip(normalized_addrs[0])
+        else:
+            source_ip = ""
+
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
-            existing = self._pending.get(node_id)
+            key = (node_id, source_ip)
+            existing = self._pending.get(key)
             if existing is not None:
                 same_request = (
                     hmac.compare_digest(existing.code_hash, code_hash)
@@ -1337,8 +1380,16 @@ class PairingManager:
                 raise PairingStateError(
                     "a different join request is already pending for this node_id"
                 )
-            live = [p for p in self._pending.values() if p.node_id != node_id]
-            if len(live) >= MAX_PENDING_REQUESTS:
+            if source_ip:
+                same_source = [
+                    p for p in self._pending.values() if p.source_ip == source_ip
+                ]
+                if len(same_source) >= MAX_PENDING_REQUESTS_PER_IP:
+                    raise PairingRequestError(
+                        "too many pending join requests from this address; "
+                        "approve, deny, or cancel the existing one first"
+                    )
+            if len(self._pending) >= MAX_PENDING_REQUESTS:
                 raise PairingRequestError(
                     "too many pending join requests; approve or deny one first"
                 )
@@ -1356,8 +1407,9 @@ class PairingManager:
                 ssh_host_public_key=ssh_host_public_key,
                 created_at=now,
                 expires_at=now + CODE_TTL_SECONDS,
+                source_ip=source_ip,
             )
-            self._pending[node_id] = request
+            self._pending[key] = request
             self._denied.pop(node_id, None)
         self._record_audit(
             "join_request_received",
@@ -1388,58 +1440,90 @@ class PairingManager:
             # Expire *other* pending requests, but keep this one long enough
             # to report a precise "expired" instead of a generic "no pending".
             self._prune_pending(now, keep=node_id)
-            pending = self._pending.get(node_id)
-            if pending is None:
+            entries = self._pending_for_node(node_id)
+            if not entries:
                 if node_id in self._denied:
                     raise PairingStateError("this join request was denied")
                 raise PairingStateError("no pending join request for this node_id")
-            if pending.expires_at < now:
-                del self._pending[node_id]
-                self._record_audit("join_request_expired", node_id=node_id)
+            live_entries: list[tuple[tuple[str, str], _PendingRequest]] = []
+            for key, entry in entries:
+                if entry.expires_at < now:
+                    del self._pending[key]
+                    self._record_audit("join_request_expired", node_id=node_id)
+                else:
+                    live_entries.append((key, entry))
+            if not live_entries:
                 raise PairingExpiredError("the pairing code has expired")
-            if pending.approving:
+            if any(entry.approving for _, entry in live_entries):
                 raise PairingStateError("approval is already in progress")
-            if pending.locked_until is not None and pending.locked_until > now:
+            unlocked_entries: list[tuple[tuple[str, str], _PendingRequest]] = []
+            latest_locked_until: float | None = None
+            for key, entry in live_entries:
+                if entry.locked_until is not None and entry.locked_until > now:
+                    if (
+                        latest_locked_until is None
+                        or entry.locked_until > latest_locked_until
+                    ):
+                        latest_locked_until = entry.locked_until
+                    continue
+                if entry.locked_until is not None and entry.locked_until <= now:
+                    # Lockout served: fresh set of attempts, code still valid by TTL.
+                    entry.locked_until = None
+                    entry.attempts = 0
+                unlocked_entries.append((key, entry))
+            if not unlocked_entries:
+                assert latest_locked_until is not None
                 self._record_audit(
                     "approve_locked_out",
                     node_id=node_id,
-                    detail={"retry_after": pending.locked_until},
+                    detail={"retry_after": latest_locked_until},
                 )
                 raise PairingLockoutError(
-                    f"too many wrong codes; locked until {pending.locked_until:.0f}"
+                    f"too many wrong codes; locked until {latest_locked_until:.0f}"
                 )
-            if pending.locked_until is not None and pending.locked_until <= now:
-                # Lockout served: fresh set of attempts, code still valid by TTL.
-                pending.locked_until = None
-                pending.attempts = 0
-            expected = pairing_code_hash(
-                code,
-                node_id,
-                pending.ssh_public_key or "",
-                pending.ssh_host_public_key,
-                pending.code_salt,
-            )
-            if not hmac.compare_digest(expected, pending.code_hash):
-                pending.attempts += 1
-                detail = {"attempts": pending.attempts}
-                if pending.attempts >= MAX_CODE_ATTEMPTS:
-                    pending.locked_until = now + LOCKOUT_SECONDS
-                    detail["locked_until"] = pending.locked_until
+            matched_key: tuple[str, str] | None = None
+            matched_pending: _PendingRequest | None = None
+            for key, entry in unlocked_entries:
+                expected = pairing_code_hash(
+                    code,
+                    node_id,
+                    entry.ssh_public_key or "",
+                    entry.ssh_host_public_key,
+                    entry.code_salt,
+                )
+                if hmac.compare_digest(expected, entry.code_hash):
+                    matched_key = key
+                    matched_pending = entry
+                    break
+            if matched_pending is None or matched_key is None:
+                locked_until: float | None = None
+                max_attempts = 0
+                for _, entry in unlocked_entries:
+                    entry.attempts += 1
+                    max_attempts = max(max_attempts, entry.attempts)
+                    if entry.attempts >= MAX_CODE_ATTEMPTS:
+                        entry.locked_until = now + LOCKOUT_SECONDS
+                        locked_until = entry.locked_until
+                detail: dict[str, Any] = {"attempts": max_attempts}
+                if locked_until is not None:
+                    detail["locked_until"] = locked_until
                     self._record_audit(
                         "approve_lockout", node_id=node_id, detail=detail
                     )
                     raise PairingLockoutError(
-                        f"too many wrong codes; locked until {pending.locked_until:.0f}"
+                        f"too many wrong codes; locked until {locked_until:.0f}"
                     )
                 self._record_audit("approve_wrong_code", node_id=node_id, detail=detail)
                 raise PairingCodeError(
-                    f"code does not match ({MAX_CODE_ATTEMPTS - pending.attempts} "
+                    f"code does not match ({MAX_CODE_ATTEMPTS - max_attempts} "
                     "attempts left)"
                 )
             # Reserve this exact pending request before leaving the manager
             # lock for SSH I/O. Deny, unpair, and duplicate approval must not
             # race an enrollment that has already passed code verification.
-            pending.approving = True
+            matched_pending.approving = True
+            pending = matched_pending
+            pending_key = matched_key
 
         agent = _agent_controlled(pending.caps)
         try:
@@ -1451,7 +1535,7 @@ class PairingManager:
                 detail={"error": str(exc)},
             )
             with self._lock:
-                if self._pending.get(node_id) is pending:
+                if self._pending.get(pending_key) is pending:
                     pending.approving = False
             raise EnrollmentDriveError(
                 f"SSH enrollment failed; peer was not paired: {exc}"
@@ -1480,7 +1564,7 @@ class PairingManager:
                 "approve_enrollment_failed", node_id=node_id, detail={"error": str(exc)}
             )
             with self._lock:
-                if self._pending.get(node_id) is pending:
+                if self._pending.get(pending_key) is pending:
                     pending.approving = False
             raise EnrollmentDriveError(
                 f"SSH enrollment failed; peer was not paired: {exc}"
@@ -1521,14 +1605,18 @@ class PairingManager:
         key_written = False
         try:
             with self._lock:
-                if self._pending.get(node_id) is not pending or not pending.approving:
+                if (
+                    self._pending.get(pending_key) is not pending
+                    or not pending.approving
+                ):
                     raise PairingStateError(
                         "join request changed while approval was in progress"
                     )
                 self._key_store.set(pending.node_id, key_record)
                 key_written = True
                 self._devices.put_paired(record)
-                self._pending.pop(node_id, None)
+                for key, _ in self._pending_for_node(node_id):
+                    self._pending.pop(key, None)
         except Exception as exc:
             rollback_errors: list[str] = []
             if key_written:
@@ -1547,7 +1635,7 @@ class PairingManager:
             except Exception as rollback_exc:
                 rollback_errors.append(f"SSH enrollment: {rollback_exc}")
             with self._lock:
-                if self._pending.get(node_id) is pending:
+                if self._pending.get(pending_key) is pending:
                     pending.approving = False
             detail = {"error": str(exc), "rollback_errors": rollback_errors}
             self._record_audit(
@@ -1584,33 +1672,54 @@ class PairingManager:
         """Withdraw only the pending attempt that owns this cancellation token."""
         with self._lock:
             self._prune_pending(self._clock())
-            pending = self._pending.get(node_id)
-            if pending is None:
+            entries = self._pending_for_node(node_id)
+            if not entries:
                 return {"ok": True}
             proof = hashlib.sha256(token.encode()).hexdigest()
-            if not pending.cancel_token_hash or not hmac.compare_digest(
-                pending.cancel_token_hash, proof
-            ):
+            matched_key: tuple[str, str] | None = None
+            matched_pending: _PendingRequest | None = None
+            for key, entry in entries:
+                if entry.cancel_token_hash and hmac.compare_digest(
+                    entry.cancel_token_hash, proof
+                ):
+                    matched_key = key
+                    matched_pending = entry
+                    break
+            if matched_pending is None or matched_key is None:
                 raise PairingCodeError("invalid cancellation token")
-            if pending.approving:
+            if matched_pending.approving:
                 raise PairingStateError("approval is already in progress")
-            self._pending.pop(node_id)
+            self._pending.pop(matched_key)
         self._record_audit("join_request_cancelled", node_id=node_id)
         return {"ok": True}
 
-    def deny(self, node_id: str) -> bool:
-        """Refuse a pending request; the joiner sees ``denied`` on its next poll."""
+    def deny(self, node_id: str, *, source_ip: str | None = None) -> bool:
+        """Refuse pending requests; each joiner sees ``denied`` on its next poll."""
 
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
-            pending = self._pending.get(node_id)
-            if pending is None:
+            entries = self._pending_for_node(node_id)
+            if source_ip is not None:
+                normalized = _normalize_source_ip(source_ip)
+                entries = [
+                    (key, entry)
+                    for key, entry in entries
+                    if entry.source_ip == normalized
+                ]
+            elif len({entry.source_ip for _, entry in entries}) > 1:
+                raise PairingStateError(
+                    "multiple pending join requests; specify source_ip"
+                )
+            if not entries:
                 return False
-            if pending.approving:
+            if any(entry.approving for _, entry in entries):
                 raise PairingStateError("approval is already in progress")
-            self._pending.pop(node_id, None)
-            self._denied[node_id] = (now, pending.status_token_hash)
+            for key, entry in entries:
+                self._pending.pop(key, None)
+                self._denied.setdefault(node_id, []).append(
+                    (now, entry.status_token_hash)
+                )
         self._record_audit("join_request_denied", node_id=node_id)
         return True
 
@@ -1623,19 +1732,30 @@ class PairingManager:
     ) -> dict[str, Any]:
         """Coordinator-side status consumed by the joiner's poll loop.
 
-        Requires the originating joiner's per-request poll token, consumes
-        ``cluster_key_package`` on first verified retrieval, and expires
-        uncollected packages after ``AGENT_KEY_PACKAGE_SECONDS`` for all peers.
+        Requires the originating joiner's per-request poll token and only
+        serves ``cluster_key_package`` for ``AGENT_KEY_PACKAGE_SECONDS``
+        after approval, for every peer type.
         """
 
         if not _is_hex64(status_token):
             raise PairingCodeError("missing or invalid status token")
         token_proof = hashlib.sha256(status_token.encode()).hexdigest()
+        normalized_source = _normalize_source_ip(client_host)
 
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
-            pending = self._pending.get(node_id)
+            entries = self._pending_for_node(node_id)
+            pending: _PendingRequest | None = None
+            if len(entries) == 1:
+                # The source IP only breaks ties: a joiner behind a changing
+                # NAT must keep seeing its single pending request.
+                pending = entries[0][1]
+            elif entries:
+                pending = next(
+                    (entry for key, entry in entries if key[1] == normalized_source),
+                    None,
+                )
             if pending is not None:
                 if not hmac.compare_digest(pending.status_token_hash, token_proof):
                     raise PairingCodeError("invalid status token")
@@ -1673,21 +1793,21 @@ class PairingManager:
                     if isinstance(paired_at_val, (int, float))
                     else 0.0
                 )
-                expired = now - paired_at_ts > AGENT_KEY_PACKAGE_SECONDS
-                if package is not None:
-                    updated = dict(key_record)
-                    updated.pop("cluster_key_package", None)
-                    self._key_store.set(node_id, updated)
-                    if not expired:
-                        status["cluster_key_package"] = package
+                if (
+                    package is not None
+                    and now - paired_at_ts <= AGENT_KEY_PACKAGE_SECONDS
+                ):
+                    status["cluster_key_package"] = package
                 if device:
                     status["friendly_name"] = device.get("friendly_name")
                 return status
 
-            denied = self._denied.get(node_id)
-            if denied is not None:
-                _, denied_hash = denied
-                if not hmac.compare_digest(denied_hash, token_proof):
+            denied_entries = self._denied.get(node_id)
+            if denied_entries is not None:
+                if not any(
+                    hmac.compare_digest(entry_hash, token_proof)
+                    for _, entry_hash in denied_entries
+                ):
                     raise PairingCodeError("invalid status token")
                 return {"node_id": node_id, "state": "denied"}
             return {"node_id": node_id, "state": "unknown"}
@@ -1702,10 +1822,12 @@ class PairingManager:
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
-            pending = self._pending.get(node_id)
-            if pending is not None and pending.approving:
+            entries = self._pending_for_node(node_id)
+            if any(entry.approving for _, entry in entries):
                 raise PairingStateError("approval is already in progress")
-            was_pending = self._pending.pop(node_id, None) is not None
+            was_pending = bool(entries)
+            for key, _ in entries:
+                self._pending.pop(key, None)
         device = self._devices.get(node_id)
         removed_device = self._devices.remove(node_id)
         key_record = self._key_store.get(node_id)

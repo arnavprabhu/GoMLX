@@ -93,6 +93,7 @@ class PairDenyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     node_id: str = Field(min_length=1, max_length=255)
+    source_ip: str | None = Field(default=None, max_length=255)
 
 
 class PairJoinBody(BaseModel):
@@ -171,6 +172,7 @@ async def cluster_pair_request(body: PairRequestBody, request: Request):
         # Never enroll an arbitrary address supplied in the public JSON body.
         # The HTTP source is the only coordinator-observed endpoint.
         payload["addrs"] = [source]
+    payload["source_ip"] = source or "unknown"
     try:
         snapshot = await asyncio.to_thread(manager.handle_join_request, payload)
     except PairingError as exc:
@@ -339,11 +341,18 @@ async def cluster_pair_deny(body: PairDenyBody):
 
     manager = _manager()
     try:
-        denied = await asyncio.to_thread(manager.deny, body.node_id)
+        denied = await asyncio.to_thread(
+            manager.deny, body.node_id, source_ip=body.source_ip
+        )
     except PairingError as exc:
         raise _pairing_http_error(exc) from exc
     if not denied:
         raise HTTPException(status_code=404, detail="no pending join request")
-    return {"ok": True, "node_id": body.node_id, "state": "denied"}
+    return {
+        "ok": True,
+        "node_id": body.node_id,
+        "source_ip": body.source_ip,
+        "state": "denied",
+    }
 
 
