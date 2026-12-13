@@ -93,7 +93,7 @@ brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # Avec les ker
 # Sans Xcode complet : brew install --HEAD arnavprabhu/GoMLX/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade --fetch-HEAD omlx
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
 brew services start omlx

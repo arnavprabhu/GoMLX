@@ -92,7 +92,7 @@ brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel   # 네이티브
 # 전체 Xcode가 없다면 brew install --HEAD arnavprabhu/GoMLX/omlx 로 커널 없이 설치
 
 # 최신 버전으로 업그레이드
-brew update && brew upgrade omlx
+brew update && brew upgrade --fetch-HEAD omlx
 
 # 백그라운드 서비스로 실행 (크래시 시 자동 재시작)
 omlx start
