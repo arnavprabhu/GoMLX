@@ -2330,7 +2330,7 @@ class HFDownloader(_BaseDownloader):
                         )
 
                 downloaded = (
-                    self._get_dir_size(target_dir, task.files)
+                    await asyncio.to_thread(self._get_dir_size, target_dir, task.files)
                     if size_estimated or not task.total_size
                     else task.total_size
                 )
@@ -2343,7 +2343,7 @@ class HFDownloader(_BaseDownloader):
             ):
                 task.status = DownloadStatus.CANCELLED
             try:
-                self._cleanup_partial(task)
+                await asyncio.to_thread(self._cleanup_partial, task)
             except Exception as e:
                 logger.error(
                     f"Failed to clean up cancelled download {task.repo_id}: {e}"
@@ -2374,7 +2374,9 @@ class HFDownloader(_BaseDownloader):
                 logger.error(f"Download failed for {task.repo_id}: {e}")
                 # A killed HTTP fallback child skips hub's own temp file cleanup.
                 try:
-                    self._cleanup_partial(task, orphans_only=True)
+                    await asyncio.to_thread(
+                        self._cleanup_partial, task, orphans_only=True
+                    )
                 except Exception as cleanup_error:
                     logger.error(
                         f"Failed to clean up failed download {task.repo_id}: "
@@ -2481,37 +2483,58 @@ class HFDownloader(_BaseDownloader):
         if task is None:
             return
 
-        last_activity = self._get_download_activity(target_dir, task.files)
-        last_activity_at = time.monotonic()
-        observed_activity = False
-        # Prime both meters before the first sleep.
-        speed_meter = _SpeedMeter()
-        speed_meter.add(last_activity.files, now=last_activity_at)
-        wire_meter = _WireSpeedMeter()
-        wire_meter.add(wire.value, now=last_activity_at)
-        # Allocated blocks can jump ahead of the bytes written, so the readout
-        # never exceeds how fast the reported bytes move.
-        reported_meter = _WireSpeedMeter()
-        # Rate of the reported bytes, so a disk flush of fetched bytes does not
-        # count twice. Fed from the first moving tick to skip startup idle time.
-        eta_meter = _WireSpeedMeter(window=_ETA_WINDOW)
-        eta_started_at: float | None = None
-        last_wire = wire.value
-        # A resume fetches only missing bytes, so wire bytes add to this.
-        base_logical = last_activity.logical_size - _stale_bytes(
-            stale, last_activity.files
-        )
-
         try:
+            last_activity = await asyncio.to_thread(
+                self._get_download_activity, target_dir, task.files
+            )
+            if task.status != DownloadStatus.DOWNLOADING:
+                return
+            last_activity_at = time.monotonic()
+            observed_activity = False
+            # Prime both meters before the first sleep.
+            speed_meter = _SpeedMeter()
+            speed_meter.add(last_activity.files, now=last_activity_at)
+            wire_meter = _WireSpeedMeter()
+            wire_meter.add(wire.value, now=last_activity_at)
+            # Allocated blocks can jump ahead of the bytes written, so the readout
+            # never exceeds how fast the reported bytes move.
+            reported_meter = _WireSpeedMeter()
+            # Rate of the reported bytes, so a disk flush of fetched bytes does not
+            # count twice. Fed from the first moving tick to skip startup idle time.
+            eta_meter = _WireSpeedMeter(window=_ETA_WINDOW)
+            eta_started_at: float | None = None
+            last_wire = wire.value
+            # A resume fetches only missing bytes, so wire bytes add to this.
+            initial_stale = (
+                await asyncio.to_thread(_stale_bytes, stale, last_activity.files)
+                if stale
+                else 0
+            )
+            if task.status != DownloadStatus.DOWNLOADING:
+                return
+            base_logical = last_activity.logical_size - initial_stale
+
             while task.status == DownloadStatus.DOWNLOADING:
                 await asyncio.sleep(_PROGRESS_POLL_INTERVAL)
 
                 if task.status != DownloadStatus.DOWNLOADING:
                     break
 
-                activity = self._get_download_activity(target_dir, task.files)
+                activity = await asyncio.to_thread(
+                    self._get_download_activity, target_dir, task.files
+                )
+                if task.status != DownloadStatus.DOWNLOADING:
+                    break
+
                 wire_now = wire.value
-                logical = activity.logical_size - _stale_bytes(stale, activity.files)
+                stale_size = (
+                    await asyncio.to_thread(_stale_bytes, stale, activity.files)
+                    if stale
+                    else 0
+                )
+                if task.status != DownloadStatus.DOWNLOADING:
+                    break
+                logical = activity.logical_size - stale_size
 
                 # Add wire bytes the disk has not caught up with yet.
                 disk_growth = max(0, logical - base_logical)
