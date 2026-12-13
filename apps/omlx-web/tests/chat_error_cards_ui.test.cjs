@@ -9,14 +9,23 @@ const CHAT_HTML = path.join(__dirname, '../omlx_web/templates/chat.html');
 const EN_JSON = path.join(__dirname, '../omlx_web/i18n/en.json');
 const EN_STRINGS = JSON.parse(fs.readFileSync(EN_JSON, 'utf8'));
 
+const JINJA_LITERALS = {
+    api_key: '""',
+    api_key_configured: 'false',
+    keyless_allowed: 'false',
+};
+
 function extractChatScript() {
     const html = fs.readFileSync(CHAT_HTML, 'utf8');
-    const marker = '<script>\n    //';
     const startIdx = html.lastIndexOf('<script>');
     const endIdx = html.indexOf('</script>', startIdx);
     assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate main chatApp script');
     let script = html.slice(startIdx + '<script>'.length, endIdx);
-    script = script.replace(/\{\{\s*api_key\s*\|\s*tojson\s*\}\}/g, '""');
+    script = script.replace(/\{\{\s*([a-z_][a-z0-9_]*)[\s\S]*?\}\}/g, (expr, name) => {
+        assert.ok(name in JINJA_LITERALS, `Unexpected Jinja expression in chat.html: ${expr}`);
+        return JINJA_LITERALS[name];
+    });
+    assert.equal(script.includes('{{'), false, 'Unsubstituted Jinja expression in chat.html');
     return script;
 }
 
@@ -49,8 +58,8 @@ function createChatHarness(fetchImpl = null) {
         window: windowObj,
         document: documentObj,
         navigator: { clipboard: { writeText: async () => {} } },
-        setTimeout,
-        clearTimeout,
+        setTimeout: () => 0,
+        clearTimeout() {},
         setInterval: () => 0,
         clearInterval() {},
         requestAnimationFrame: (cb) => cb(),
