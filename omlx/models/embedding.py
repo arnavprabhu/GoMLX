@@ -432,7 +432,7 @@ class MLXEmbeddingModel:
         try:
             with open(config_path) as f:
                 config_dict = json.load(f)
-        except (json.JSONDecodeError, IOError):
+        except (json.JSONDecodeError, OSError):
             logger.debug("Failed to read config.json, native loading skipped")
             return False
 
