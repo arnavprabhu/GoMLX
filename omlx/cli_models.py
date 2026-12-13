@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import math
 import os
 import sys
 import time
@@ -663,6 +664,8 @@ def _load_impl(args) -> int:
         body["ttl_seconds"] = ttl
     kv_bits = getattr(args, "kv_bits", None)
     if kv_bits is not None:
+        if not math.isfinite(kv_bits):
+            raise CLIError("--kv-bits must be a finite number.")
         body["turboquant_kv_bits"] = (
             int(kv_bits) if kv_bits == int(kv_bits) else kv_bits
         )

@@ -2885,6 +2885,19 @@ class TestCLIModelCommandsEndToEnd:
         assert load_command(bad_ttl) == 1
         assert "non-negative integer" in capsys.readouterr().err
 
+        bad_kv = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=None,
+            kv_bits=float("nan"),
+            pin=None,
+        )
+        assert load_command(bad_kv) == 1
+        assert "finite" in capsys.readouterr().err
+
     def test_unload_all_and_usage_errors(self, mock_server, capsys):
         from omlx.cli_models import unload_command
 

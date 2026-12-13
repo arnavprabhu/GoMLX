@@ -3301,7 +3301,8 @@ async def unload_all_models(
     is_admin: bool = Depends(require_admin),
 ):
     """Unload all currently loaded models from memory."""
-    engine_pool = _get_engine_pool() if _get_engine_pool else None
+    assert _get_engine_pool is not None
+    engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
