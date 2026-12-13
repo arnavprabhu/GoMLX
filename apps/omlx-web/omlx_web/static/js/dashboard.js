@@ -166,6 +166,11 @@
             // Model settings modal navigation, drawer, validation, and banners
             modelSettingsTab: 'essentials',
             presetsDrawerOpen: false,
+            presetsDrawerOverlay: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                ? window.matchMedia('(max-width: 900px)').matches
+                : false,
+            _presetsDrawerOpener: null,
+            _presetsDrawerMediaBound: false,
             modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
             modelSettingsSaveError: '',
             modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
@@ -1263,24 +1268,87 @@
                 tabs[next].click();
             },
 
+            initPresetsDrawerOverlay() {
+                if (this._presetsDrawerMediaBound || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+                this._presetsDrawerMediaBound = true;
+                const mql = window.matchMedia('(max-width: 900px)');
+                const sync = () => {
+                    this.presetsDrawerOverlay = mql.matches;
+                    if (mql.matches && this.presetsDrawerOpen) {
+                        const body = this.$refs?.modelSettingsBody;
+                        const active = typeof document !== 'undefined' ? document.activeElement : null;
+                        if (body && active && typeof body.contains === 'function' && body.contains(active)) {
+                            this._focusPresetsDrawer();
+                        }
+                    }
+                };
+                mql.addEventListener('change', sync);
+                sync();
+            },
+
+            _focusPresetsDrawer() {
+                if (typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const drawer = typeof document !== 'undefined' ? document.getElementById('ms-presets-drawer') : null;
+                    if (!drawer) return;
+                    let target = null;
+                    if (typeof drawer.querySelectorAll === 'function') {
+                        const controls = Array.from(drawer.querySelectorAll(
+                            'button, a[href], input, select, textarea, [tabindex]'
+                        )).filter(el => !el.disabled
+                            && el.tabIndex !== -1
+                            && (typeof el.matches !== 'function' || !el.matches(':disabled'))
+                            && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0)
+                            && (typeof getComputedStyle !== 'function' || getComputedStyle(el).visibility !== 'hidden'));
+                        target = controls[0] || null;
+                    }
+                    if (!target && typeof drawer.focus === 'function') {
+                        target = drawer;
+                    }
+                    if (target && typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                });
+            },
+
             togglePresetsDrawer() {
                 if (this.presetsDrawerOpen) {
                     this.closePresetsDrawer();
-                } else {
-                    this.presetsDrawerOpen = true;
+                    return;
                 }
+                const active = typeof document !== 'undefined' ? document.activeElement : null;
+                const validActive = active && active !== document.body && typeof active.focus === 'function'
+                    ? active
+                    : null;
+                this._presetsDrawerOpener = validActive || this.$refs?.presetsDrawerToggle || null;
+                this.presetsDrawerOpen = true;
+                this._focusPresetsDrawer();
             },
 
             closePresetsDrawer() {
                 if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                this._settingsApplyOpener = null;
                 this.presetsDrawerOpen = false;
+                const opener = this._presetsDrawerOpener || this.$refs?.presetsDrawerToggle || null;
+                this._presetsDrawerOpener = null;
+                if (this.showModelSettingsModal && opener && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (this.showModelSettingsModal && opener.isConnected !== false && typeof opener.focus === 'function') {
+                            opener.focus();
+                        }
+                    });
+                }
             },
 
             handleModelSettingsEscape() {
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
+                    return;
+                }
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
                     return;
                 }
                 this.closeModelSettings();
@@ -3474,6 +3542,7 @@
             closeModelSettings() {
                 this.showModelSettingsModal = false;
                 this.presetsDrawerOpen = false;
+                this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
@@ -4074,6 +4143,7 @@
                         const data = await response.json();
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
+                        this._presetsDrawerOpener = null;
                         this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
                         this.notifyModelReloadStatus(data, { inModal: false });
