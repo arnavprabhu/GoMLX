@@ -22,6 +22,7 @@ import faulthandler
 import math
 import os
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -1410,6 +1411,12 @@ def quantize_command(args: argparse.Namespace) -> int:
     is_tty = sys.stdout.isatty()
     wrote_tty_line = False
 
+    def _finish_tty_line() -> None:
+        nonlocal wrote_tty_line
+        if wrote_tty_line:
+            print(flush=True)
+            wrote_tty_line = False
+
     def _progress_cb(phase: str, pct: float, detail: str = "") -> None:
         nonlocal wrote_tty_line
         text = f"[{pct:5.1f}%] {phase}: {detail}" if detail else f"[{pct:5.1f}%] {phase}"
@@ -1420,8 +1427,60 @@ def quantize_command(args: argparse.Namespace) -> int:
         else:
             print(text, flush=True)
 
+    from .quant_preflight import PreflightError, format_size, validate_quant_preflight
+
+    target_bpw = getattr(args, "target_bpw", None)
+    allow_low_memory = getattr(args, "allow_low_memory", False)
+    can_stream = False
+
     try:
-        from .sym_block_int import quantize_checkpoint
+        from .sym_block_int import (
+            estimate_sym_block_int,
+            preset_uses_auto_budget,
+            quantize_checkpoint,
+        )
+
+        can_stream = (
+            not args.streaming
+            and not args.hessian_refine
+            and target_bpw is None
+            and not preset_uses_auto_budget(args.preset)
+        )
+
+        est = None
+        try:
+            est = estimate_sym_block_int(
+                args.model_path,
+                args.preset,
+                quantize_experts=args.quantize_experts,
+                include_quantized=args.include_quantized,
+                hessian_refine=args.hessian_refine,
+                preserve_mtp=not args.no_preserve_mtp,
+                streaming=args.streaming,
+                target_bpw=target_bpw,
+            )
+        except (ValueError, KeyError, OSError, struct.error):
+            est = None
+
+        if est is not None:
+            est_output_bytes = int(est.get("estimated_size_bytes") or 0)
+            est_ram_bytes = int(est.get("memory_streaming") or 0)
+            mem_mode = str(est.get("memory_mode") or "full_model")
+            mode_label = "full-model" if mem_mode == "full_model" else "streaming"
+            print(
+                f"Preflight: estimated output {format_size(est_output_bytes)} "
+                f"(~{est['effective_bpw']} bpw), {mode_label} RAM ~{format_size(est_ram_bytes)}",
+                flush=True,
+            )
+            validate_quant_preflight(
+                args.output_dir,
+                est_output_bytes,
+                est_ram_bytes,
+                allow_low_memory=allow_low_memory,
+                memory_mode=mem_mode,
+                surface="cli",
+                can_stream=can_stream,
+            )
 
         qcfg = quantize_checkpoint(
             args.model_path,
@@ -1432,19 +1491,37 @@ def quantize_command(args: argparse.Namespace) -> int:
             include_quantized=args.include_quantized,
             quantize_experts=args.quantize_experts,
             hessian_refine=args.hessian_refine,
-            target_bpw=getattr(args, "target_bpw", None),
+            target_bpw=target_bpw,
             streaming=args.streaming,
             preserve_mtp=not args.no_preserve_mtp,
             progress_cb=_progress_cb,
         )
-    except (FileNotFoundError, ValueError, OSError) as exc:
-        if wrote_tty_line:
-            print(flush=True)
+    except PreflightError as exc:
+        _finish_tty_line()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        _finish_tty_line()
+        print(
+            f"Quantization cancelled. Partial output may remain in {args.output_dir}.",
+            file=sys.stderr,
+        )
+        return 130
+    except MemoryError:
+        _finish_tty_line()
+        hint = (
+            "Try re-running with --streaming or choosing a smaller preset."
+            if can_stream
+            else "Try closing other memory-intensive apps or choosing a smaller preset."
+        )
+        print(f"Error: Out of memory during quantization. {hint}", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+        _finish_tty_line()
         print(f"Error: Quantization failed: {exc}", file=sys.stderr)
         return 1
 
-    if wrote_tty_line:
-        print(flush=True)
+    _finish_tty_line()
     sw_count = len(qcfg.get("switch_layers") or {})
     print(
         f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
@@ -1997,30 +2074,8 @@ Example directory structure:
         "output_dir",
         help="Directory where the quantized checkpoint will be written",
     )
-    quantize_parser.add_argument(
+    quantize_preset_action = quantize_parser.add_argument(
         "--preset",
-        choices=(
-            "w8s",
-            "w6s",
-            "w5n",
-            "w4s",
-            "w4n",
-            "w3n",
-            "w2n",
-            "hybrid_w6_w4",
-            "hybrid_w8_w4",
-            "moe_w6_w4",
-            "moe_w8_w4",
-            "dense_w6s",
-            "dense_w8s",
-            "auto_45",
-            "auto_47",
-            "auto_50",
-            "auto_60",
-            "v4_2bpw",
-            "v4_4bpw",
-            "v4_8bpw",
-        ),
         default="w6s",
         help="Quality-vs-size quantization preset (default: w6s; see Presets below)",
     )
@@ -2064,6 +2119,11 @@ Example directory structure:
         "--no-preserve-mtp",
         action="store_true",
         help="Drop multi-token prediction (MTP) head weights instead of keeping them",
+    )
+    quantize_parser.add_argument(
+        "--allow-low-memory",
+        action="store_true",
+        help="Proceed even when estimated peak RAM exceeds currently available host memory",
     )
 
     def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
@@ -2211,6 +2271,9 @@ Example directory structure:
     # afterward cannot distinguish it from a separator intended for the tool.
     argv = sys.argv[1:]
     if argv[:1] == ["quantize"]:
+        from .sym_block_int import PRESETS
+
+        quantize_preset_action.choices = tuple(PRESETS)
         quantize_parser.epilog = _format_quantize_preset_epilog()
     if argv[:1] == ["launch"] and "--" in argv[2:]:
         separator_index = argv.index("--", 2)

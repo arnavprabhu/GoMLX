@@ -58,7 +58,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
@@ -104,6 +104,7 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.decisions_models import DecisionRequest
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -185,20 +186,22 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
-from .api.decisions_models import DecisionRequest
+from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
-    ResponsesStreamState as _ResponsesStreamState,
     StreamProtocol,
-    aclose_async_iterator as _aclose_async_iterator,
     format_json_error_body,
     format_sse_error_frames,
-    openai_error_body as _openai_error_body,
-    prefill_memory_error_body as _prefill_memory_openai_error_body,
-    prefill_memory_error_detail as _prefill_memory_error_detail,
-    release_after_stream as _release_after_stream,
     resolve_stream_protocol,
-    status_to_openai_error_type as _status_to_error_type,
 )
+from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
+from .api.stream_lifecycle import openai_error_body as _openai_error_body
+from .api.stream_lifecycle import (
+    prefill_memory_error_body as _prefill_memory_openai_error_body,
+)
+from .api.stream_lifecycle import (
+    prefill_memory_error_detail as _prefill_memory_error_detail,
+)
+from .api.stream_lifecycle import release_after_stream as _release_after_stream
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
     ThinkingParser,
@@ -208,8 +211,8 @@ from .api.thinking import (
 )
 from .api.tool_calling import (
     ToolCallExtraction,
-    ToolCallStreamSegment,
     ToolCallStreamFilter,
+    ToolCallStreamSegment,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
@@ -220,6 +223,8 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    _drop_void_assistant_messages,
+    cache_reasoning_output,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -228,7 +233,6 @@ from .api.utils import (
     has_nonleading_system_message,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
-    cache_reasoning_output,
     uses_native_reasoning_content,
 )
 from .engine_pool import (
@@ -441,21 +445,18 @@ def _accepts_requests_without_key() -> bool:
     )
 
 
-async def verify_api_key(
+async def _verify_key(
     request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: HTTPAuthorizationCredentials | None,
+    verify: Callable[[str, str], bool],
+    rejected_label: str,
 ) -> bool:
-    """Verify API key unless an explicitly loopback-only server allows no auth.
-
-    Checks the provided Bearer token against the main API key and all sub keys.
-    Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
-    """
     if _accepts_requests_without_key() and is_local_origin(request):
         return True
-    if _server_state.api_key is None:
+    main_key = _server_state.api_key
+    if main_key is None:
         raise HTTPException(status_code=401, detail="API key required")
 
-    global_settings = _server_state.global_settings
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
@@ -463,19 +464,54 @@ async def verify_api_key(
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
+    if not check_api_key(request, lambda: verify(api_key_value, main_key)):
+        logger.warning(
+            "Rejected %s (fp=%s)", rejected_label, fingerprint_key(api_key_value)
+        )
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    return True
+
+
+async def verify_api_key(
+    request: FastAPIRequest,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(security)
+    ] = None,
+) -> bool:
+    """Verify API key unless an explicitly loopback-only server allows no auth.
+
+    Checks the provided Bearer token against the main API key and all sub keys.
+    Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
+    """
+    global_settings = _server_state.global_settings
     sub_keys = (
         global_settings.auth.sub_keys
         if global_settings is not None
         else []
     )
-    if not check_api_key(
+    return await _verify_key(
         request,
-        lambda: verify_any_api_key(api_key_value, _server_state.api_key, sub_keys),
-    ):
-        logger.warning("Rejected API key (fp=%s)", fingerprint_key(api_key_value))
-        raise HTTPException(status_code=401, detail="Invalid API key")
+        credentials,
+        lambda value, main_key: verify_any_api_key(value, main_key, sub_keys),
+        "API key",
+    )
 
-    return True
+
+async def verify_admin_api_key(
+    request: FastAPIRequest,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(security)
+    ] = None,
+) -> bool:
+    """Verify the main admin API key unless loopback no-auth mode is active.
+
+    Accepts the main API key via Bearer token or x-api-key header and rejects
+    inference-only sub-keys.
+    """
+    from .admin.auth import verify_api_key as verify_main_api_key
+
+    return await _verify_key(request, credentials, verify_main_api_key, "admin API key")
 
 
 def allows_unauthenticated_inference() -> bool:
@@ -4148,7 +4184,7 @@ async def retrieve_model(
 
 
 @app.post("/v1/models/{model_id}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_api_key)):
+async def unload_model(model_id: str, _: bool = Depends(verify_admin_api_key)):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4189,7 +4225,7 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 
 @app.post("/v1/models/{model_id}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
+async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_key)):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -8279,6 +8315,7 @@ async def _prepare_anthropic_prompt(
             engine.tokenizer,
             consolidate_system_messages=False,
         )
+        messages = _drop_void_assistant_messages(messages)
     else:
         messages = convert_anthropic_to_internal(
             request,
@@ -8289,11 +8326,11 @@ async def _prepare_anthropic_prompt(
             consolidate_system_messages=False,
         )
 
-    # Apply model-specific message extraction (e.g. Gemma 4 converts
-    # role=tool messages into tool_responses on assistant turns).
-    extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
-    if extracted is not None:
-        messages = extracted
+        # Apply model-specific message extraction (e.g. Gemma 4 converts
+        # role=tool messages into tool_responses on assistant turns).
+        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
+        if extracted is not None:
+            messages = extracted
 
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
