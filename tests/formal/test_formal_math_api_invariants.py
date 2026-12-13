@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import z3
 
-from tests.formal._z3_helpers import (
+from ._z3_helpers import (
     assert_proven_invariant,
     assert_sat_counterexample,
     eval_int,
@@ -15,7 +15,6 @@ from tests.formal._z3_helpers import (
     z3_max,
     z3_min,
 )
-
 
 # ---------------------------------------------------------------------------
 # Part I: Quantization & Numerical Kernels (INV-Q1 .. INV-Q23)

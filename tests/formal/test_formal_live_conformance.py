@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import z3
 
+import omlx.scheduler as sched_mod
 from omlx import oq
 from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
 from omlx.api.thinking import ThinkingParser, extract_thinking
@@ -32,17 +33,16 @@ from omlx.memory_monitor import MemoryMonitor
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import PrefillTransientTracker, Scheduler
-import omlx.scheduler as sched_mod
 from omlx.sym_block_int import pack_sym_weights
 from omlx.turboquant_kv import TurboQuantMSEState, _infer_head_dim
 from scripts.repack_ternary_t5 import pack_t5
-from tests.formal._z3_helpers import (
+
+from ._z3_helpers import (
     assert_sat_counterexample,
     eval_int,
     z3_ceil_div,
     z3_max,
 )
-
 
 # ---------------------------------------------------------------------------
 # Runtime Bugs (BUG-01 .. BUG-06)
