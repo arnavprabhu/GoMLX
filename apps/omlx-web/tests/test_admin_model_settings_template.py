@@ -1211,9 +1211,10 @@ const yBeforeUp = blocks.engine_versions.gridstackNode.y;
 app.dashMoveBlock('engine_versions', 'up');
 assert.ok(blocks.engine_versions.gridstackNode.y < yBeforeUp);
 
-// Move serving_stats down past the next row
+// Move serving_stats down exactly one row; the real engine repacks the row below.
 app.dashMoveBlock('serving_stats', 'down');
-assert.ok(blocks.serving_stats.gridstackNode.y > 0);
+assert.equal(blocks.serving_stats.gridstackNode.y, 1);
+assert.equal(blocks.engine_versions.gridstackNode.y, 0);
 
 // Tile reorder with focus restoration
 tileButtons['prefill_tokens:up'] = { focus() { focused.push('tile:prefill_tokens:up'); } };
