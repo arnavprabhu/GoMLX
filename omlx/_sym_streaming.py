@@ -391,7 +391,7 @@ def compute_streaming_teacher_and_fisher(
     src_path = Path(src_dir)
     model, _, _ = _build_model_shell(src_path)
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
 
@@ -1199,7 +1199,7 @@ def quantize_checkpoint_v4_streaming(
             tok, num_samples=64, seq_length=512, batch_size=4
         )
     family, lm, layers, lyr_pfx = _detect_model_family(model)
-    lm_model = getattr(lm, "model", lm)
+    lm_model: Any = getattr(lm, "model", lm)
     reader = _StreamingShardReader(src_path, model)
     num_layers = len(layers)
     dense_bits, mlp_bits = sbi.PRESETS[preset]
