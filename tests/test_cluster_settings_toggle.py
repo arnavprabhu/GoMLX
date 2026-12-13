@@ -7,6 +7,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from fastapi import Request, Response
+
 from omlx.admin import routes
 
 
@@ -24,6 +26,8 @@ def test_distributed_opt_in_is_saved_for_the_next_restart():
                     distributed_inference_enabled=True
                 ),
                 is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
             )
         )
     finally:
