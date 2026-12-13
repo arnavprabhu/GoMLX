@@ -10,7 +10,6 @@ import enum
 import hashlib
 import json
 import logging
-import math
 import shutil
 import struct
 import time
@@ -30,6 +29,7 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..quant_preflight import format_size, validate_quant_preflight
 from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
@@ -59,77 +59,6 @@ _ACTIVE_STATUSES = {
     QuantStatus.QUANTIZING,
     QuantStatus.SAVING,
 }
-
-DISK_SAFETY_MARGIN = 0.05
-
-
-def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
-    """Return required free disk bytes including the 5% safety buffer."""
-    return int(
-        math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN))
-    )
-
-
-def get_host_disk_free_bytes(target_dir: Path | str) -> int | None:
-    """Return live free disk bytes on the volume backing target_dir."""
-    try:
-        check_path = Path(target_dir).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return int(shutil.disk_usage(check_path).free)
-    except OSError as exc:
-        logger.warning("Failed to query free disk space for %s: %s", target_dir, exc)
-        return None
-
-
-def get_host_ram_available_bytes() -> int | None:
-    """Return live available host RAM in bytes via psutil_compat."""
-    try:
-        from ..utils import psutil_compat
-
-        return int(psutil_compat.virtual_memory().available)
-    except Exception as exc:
-        logger.debug("Failed to query available host RAM: %s", exc)
-        return None
-
-
-def build_hardware_fit(
-    output_dir: Path | str,
-    estimated_output_bytes: int,
-    ram_required_bytes: int,
-    *,
-    memory_mode: str = "streaming",
-) -> dict:
-    """Build live host disk and RAM fit metadata for quantization estimates."""
-    disk_required = compute_disk_required_bytes(estimated_output_bytes)
-    disk_free = get_host_disk_free_bytes(output_dir)
-    fits_disk = True if disk_free is None else disk_free >= disk_required
-
-    ram_required = max(0, int(ram_required_bytes))
-    ram_available = get_host_ram_available_bytes()
-    fits_ram = (
-        True
-        if ram_available is None or ram_required == 0
-        else ram_available >= ram_required
-    )
-
-    return {
-        "disk_free_bytes": disk_free if disk_free is not None else 0,
-        "disk_required_bytes": disk_required,
-        "disk_free_formatted": (
-            _format_size(disk_free) if disk_free is not None else "Unknown"
-        ),
-        "disk_required_formatted": _format_size(disk_required),
-        "fits_disk": fits_disk,
-        "ram_available_bytes": ram_available if ram_available is not None else 0,
-        "ram_required_bytes": ram_required,
-        "ram_available_formatted": (
-            _format_size(ram_available) if ram_available is not None else "Unknown"
-        ),
-        "ram_required_formatted": _format_size(ram_required),
-        "fits_ram": fits_ram,
-        "memory_mode": memory_mode,
-    }
 
 
 @dataclass(frozen=True)
@@ -257,18 +186,6 @@ def _dir_size(path: Path) -> int:
     if not path.exists():
         return 0
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
-
-
-def _format_size(size_bytes: int) -> str:
-    """Format byte count as human-readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    else:
-        return f"{size_bytes / 1024**3:.1f} GB"
 
 
 def _safetensors_size(path: Path) -> int:
@@ -414,7 +331,7 @@ class OQManager:
                                 "path": str(path),
                                 "source_repo_id": source_repo_id,
                                 "size": size,
-                                "size_formatted": _format_size(size),
+                                "size_formatted": format_size(size),
                                 "model_type": config.get("model_type", "")
                                 or tc.get("model_type", ""),
                                 "is_quantized": "quantization" in config
@@ -425,9 +342,9 @@ class OQManager:
                                 )
                                 and not is_gomlx_sym,
                                 "is_gomlx_sym": is_gomlx_sym,
-                                "gomlx_sym_preset": qcfg.get("preset", "")
-                                if is_gomlx_sym
-                                else "",
+                                "gomlx_sym_preset": (
+                                    qcfg.get("preset", "") if is_gomlx_sym else ""
+                                ),
                                 "num_experts": num_experts,
                                 # Treat vision_config / vit_config / mm_vision_tower as VLM
                                 # evidence (Molmo / Molmo2 use vit_config; FastVLM uses
@@ -472,29 +389,14 @@ class OQManager:
         memory_mode: str = "streaming",
     ) -> None:
         """Enforce hard disk-space check and soft RAM guardrail before queuing."""
-        disk_required = compute_disk_required_bytes(estimated_output_bytes)
-        disk_free = get_host_disk_free_bytes(self._output_dir)
-        if disk_free is not None and disk_free < disk_required:
-            raise ValueError(
-                f"Insufficient free disk space on {self._output_dir}: "
-                f"need at least {_format_size(disk_required)} (includes 5% safety buffer), "
-                f"only {_format_size(disk_free)} available."
-            )
-
-        ram_required = max(0, int(ram_required_bytes))
-        ram_available = get_host_ram_available_bytes()
-        if (
-            not allow_low_memory
-            and ram_required > 0
-            and ram_available is not None
-            and ram_available < ram_required
-        ):
-            mode_label = "full-model" if memory_mode == "full_model" else "streaming"
-            raise ValueError(
-                f"Estimated {mode_label} memory ({_format_size(ram_required)}) exceeds "
-                f"currently available RAM ({_format_size(ram_available)}). "
-                "Confirm low-memory override (allow_low_memory=true) to start anyway."
-            )
+        validate_quant_preflight(
+            self._output_dir,
+            estimated_output_bytes,
+            ram_required_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode=memory_mode,
+            surface="web",
+        )
 
     async def start_quantization(
         self,
@@ -918,7 +820,7 @@ class OQManager:
                     asyncio.shield(active_task),
                     timeout=30.0,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Thread didn't exit cooperatively (e.g. stuck in long GPTQ
                 # block). Force-cancel as last resort and wait a bit for
                 # Metal to settle.
@@ -1094,7 +996,7 @@ class OQManager:
                 elapsed = task.completed_at - task.started_at
                 logger.info(
                     f"oQ quantization completed: {task.output_name} "
-                    f"({elapsed:.0f}s, {_format_size(task.output_size)})"
+                    f"({elapsed:.0f}s, {format_size(task.output_size)})"
                 )
 
                 if self._on_complete:

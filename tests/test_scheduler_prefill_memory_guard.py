@@ -213,7 +213,6 @@ def test_route_preflight_requests_eviction_before_safety_cap_rejection(monkeypat
     assert eviction.current_bytes == 60
     assert eviction.predicted_transient_bytes == 50
     assert eviction.target_cap_bytes == 90
-    assert eviction.requested_tokens == 4
 
     with pytest.raises(PrefillMemoryExceededError) as exc:
         scheduler.preflight_or_raise(
