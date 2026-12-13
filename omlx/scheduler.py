@@ -6727,9 +6727,7 @@ class Scheduler:
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
             prefetch.future.cancel()
-        pending_lookups = getattr(self, "_pending_prefix_lookups", None)
-        if pending_lookups is not None:
-            pending_lookups.pop(request_id, None)
+        self._pending_prefix_lookups.pop(request_id, None)
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
@@ -11908,13 +11906,11 @@ class Scheduler:
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
         n_bytes = sum(size for _path, size in files)
-        pending_lookups = getattr(self, "_pending_prefix_lookups", None)
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
-            if lookup is not None and pending_lookups is not None:
-                pending_lookups[rid] = lookup
+            if lookup is not None:
+                self._pending_prefix_lookups[rid] = lookup
             return False
-        if pending_lookups is not None:
-            pending_lookups.pop(rid, None)
+        self._pending_prefix_lookups.pop(rid, None)
         if self._ssd_prefetch_executor is None:
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
@@ -12110,11 +12106,8 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
-        pending_lookups = getattr(self, "_pending_prefix_lookups", None)
-        precomputed_lookup = (
-            pending_lookups.pop(request.request_id, None)
-            if pending_lookups is not None
-            else None
+        precomputed_lookup = self._pending_prefix_lookups.pop(
+            request.request_id, None
         )
 
         # Check support before lookup, including partial prefix hits.
@@ -14499,9 +14492,7 @@ class Scheduler:
 
             if self.batch_generator is None:
                 # Put back and try again later
-                pending_lookups = getattr(self, "_pending_prefix_lookups", None)
-                if pending_lookups is not None:
-                    pending_lookups.pop(request.request_id, None)
+                self._pending_prefix_lookups.pop(request.request_id, None)
                 self.waiting.appendleft(request)
                 break
 
@@ -17235,9 +17226,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
-        pending_lookups = getattr(self, "_pending_prefix_lookups", None)
-        if pending_lookups is not None:
-            pending_lookups.clear()
+        self._pending_prefix_lookups.clear()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
@@ -17414,9 +17403,7 @@ class Scheduler:
             self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)
             self._ssd_prefetch_executor = None
             self._ssd_prefetches.clear()
-        pending_lookups = getattr(self, "_pending_prefix_lookups", None)
-        if pending_lookups is not None:
-            pending_lookups.clear()
+        self._pending_prefix_lookups.clear()
         if self._boundary_snapshot_store is not None:
             try:
                 self._boundary_snapshot_store.cleanup_all()
