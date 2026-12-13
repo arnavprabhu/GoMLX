@@ -2410,5 +2410,16 @@
   "status.scope_label": "Bereich der Betriebsstatistiken",
   "modal.model_settings.profiles.scope_label": "Profilbereich",
   "chat.response_variants_label": "Antwortvarianten",
-  "chat.settings_tabs_label": "Einstellungsbereich-Tabs"
+  "chat.settings_tabs_label": "Einstellungsbereich-Tabs",
+  "navbar.update_badge": "Aktualisierung",
+  "navbar.theme.custom_active": "Aktiv",
+  "modal.model_settings.profiles.drift_badge": "Geändert",
+  "status.active_models.state_active": "Aktiv",
+  "status.active_models.state_slow": "Langsam",
+  "status.active_models.state_stalled": "Stockend",
+  "models.recommend.smarts_meter_value": "{value} von {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} von {max}",
+  "chat.image_preview_named": "Angehängtes Bild: {name}",
+  "chat.image_preview_numbered": "Angehängtes Bild {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} Token"
 }

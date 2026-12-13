@@ -1578,5 +1578,16 @@
   "status.scope_label": "Период статистики обслуживания",
   "modal.model_settings.profiles.scope_label": "Область действия профиля",
   "chat.response_variants_label": "Варианты ответа",
-  "chat.settings_tabs_label": "Вкладки панели настроек"
+  "chat.settings_tabs_label": "Вкладки панели настроек",
+  "navbar.update_badge": "Обновление",
+  "navbar.theme.custom_active": "Активна",
+  "modal.model_settings.profiles.drift_badge": "Изменено",
+  "status.active_models.state_active": "Активно",
+  "status.active_models.state_slow": "Медленно",
+  "status.active_models.state_stalled": "Зависло",
+  "models.recommend.smarts_meter_value": "{value} из {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} из {max}",
+  "chat.image_preview_named": "Прикреплённое изображение: {name}",
+  "chat.image_preview_numbered": "Прикреплённое изображение {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} токенов"
 }
