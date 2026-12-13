@@ -5362,6 +5362,8 @@
                     : (lead & 0xf8) === 0xf0 ? 4 : 1;
                 if (bytes.length - (end - 1) < expectedLen) {
                     end--;
+                } else {
+                    end = bytes.length;
                 }
             }
             view = bytes.subarray(0, end);

@@ -475,4 +475,10 @@ test('attachment classification, size formatting, and UTF-8 prefix sniffing acce
     // Multibyte UTF-8 character straddling the 8 KiB prefix boundary must still pass
     const emojiPrefix = 'a'.repeat(8190) + '🚀' + 'b'.repeat(50);
     assert.equal(await app.sniffFilePrefixUtf8(makeFakeFile('unicode.txt', emojiPrefix, 'text/plain')), true);
+
+    // A complete 2-, 3- or 4-byte character ending exactly at the 8 KiB boundary is kept
+    const boundaryFile = (char, padding) => makeFakeFile('unicode.txt', 'a'.repeat(padding) + char + 'b'.repeat(50), 'text/plain');
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('é', 8190)), true);
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('€', 8189)), true);
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('🚀', 8188)), true);
 });
