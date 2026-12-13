@@ -1083,15 +1083,14 @@ def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_
     assert "settings.theme.light" in color_input.group(0)
     assert "settings.theme.dark" in color_input.group(0)
 
-    assert 'role="radiogroup"' in settings
     default_btn = re.search(
         r"<button[^>]*updateModelSetting\(model\.id, \'is_default\', true\)[^>]*>",
         settings,
         re.DOTALL,
     )
     assert default_btn is not None
-    assert 'role="radio"' in default_btn.group(0)
-    assert ":aria-checked=\"model.is_default ? 'true' : 'false'\"" in default_btn.group(
+    assert 'role="radio"' not in default_btn.group(0)
+    assert ":aria-pressed=\"model.is_default ? 'true' : 'false'\"" in default_btn.group(
         0
     )
     assert "model.id" in default_btn.group(0)

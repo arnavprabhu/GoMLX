@@ -1422,7 +1422,7 @@
                         </div>
 
                         <!-- Table Body -->
-                        <div class="divide-y divide-neutral-100" role="radiogroup" aria-label="{{ t('settings.models.table.default') }}">
+                        <div class="divide-y divide-neutral-100">
                             <div x-show="sortedModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
                                  x-text="window.t('settings.models.no_match')"></div>
                             <template x-for="model in sortedModels" :key="model.id">
@@ -1602,8 +1602,7 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     type="button"
-                                                    role="radio"
-                                                    :aria-checked="model.is_default ? 'true' : 'false'"
+                                                    :aria-pressed="model.is_default ? 'true' : 'false'"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
