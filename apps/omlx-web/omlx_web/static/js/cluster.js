@@ -7,7 +7,7 @@
 //   Module A/B:
 //     GET    /api/cluster/devices               — {paired, discovered, self}, polled at 1 Hz
 //     POST   /api/cluster/pair/approve          — {node_id, code}
-//     POST   /api/cluster/pair/deny             — {node_id}
+//     POST   /api/cluster/pair/deny             — {node_id, source_ip}
 //     POST   /api/cluster/pair/join             — {coordinator_addr} — joiner: mint + show the code
 //     GET    /api/cluster/pair/join             — local join snapshot, polled at 1 Hz (drives approval)
 //     POST   /api/cluster/pair/join/cancel      — abandon the join in progress
@@ -520,6 +520,11 @@ function clusterWizard() {
             for (const device of this.discoveredDevices()) devices.push(device);
             for (const device of this.pendingApprovals()) devices.push(device);
             return devices;
+        },
+
+        deviceRowKey(device) {
+            // Two pending joins can share a node_id; the source IP tells them apart.
+            return `${device?.node_id || ''}:${device?.source_ip || ''}`;
         },
 
         configuredDeployment() {
@@ -1441,7 +1446,10 @@ function clusterWizard() {
             try {
                 await this.apiFetch(CLUSTER_API.pairDeny, {
                     method: 'POST',
-                    body: JSON.stringify({ node_id: device.node_id }),
+                    body: JSON.stringify({
+                        node_id: device.node_id,
+                        source_ip: device.source_ip,
+                    }),
                 });
                 this.notify(
                     'info',
@@ -3678,6 +3686,31 @@ function clusterWizard() {
             this.stagingError = '';
         },
 
+        async _runDeploymentWeightAction(deployment, { endpoint, successKey, errorKey, beforeRequest } = {}) {
+            const id = deployment?.deployment_id;
+            if (!id || this.clusterLifecycleBusy) return;
+            this.clusterLifecycleBusy = true;
+            if (typeof beforeRequest === 'function') beforeRequest(deployment);
+            try {
+                await this.apiFetch(endpoint(id), {
+                    method: 'POST',
+                });
+                this.notify(
+                    'success',
+                    window.t(successKey),
+                );
+                await this.refreshDeployments();
+                await this.refreshRuntime();
+            } catch (error) {
+                this.notify(
+                    error?.status === 409 ? 'warning' : 'error',
+                    error?.message || window.t(errorKey),
+                );
+            } finally {
+                this.clusterLifecycleBusy = false;
+            }
+        },
+
         async unloadDeploymentWeights(deployment) {
             const id = deployment?.deployment_id;
             if (!id || this.clusterLifecycleBusy) return;
@@ -3687,50 +3720,20 @@ function clusterWizard() {
                 return;
             }
             this.confirmUnloadFor = '';
-            this.clusterLifecycleBusy = true;
-            this.hydratePlannerFromDeployment(deployment);
-            try {
-                await this.apiFetch(CLUSTER_API.deploymentUnload(id), {
-                    method: 'POST',
-                });
-                this.notify(
-                    'success',
-                    window.t('cluster.toast.weights_unloaded'),
-                );
-                await this.refreshDeployments();
-                await this.refreshRuntime();
-            } catch (error) {
-                this.notify(
-                    error?.status === 409 ? 'warning' : 'error',
-                    error?.message || window.t('cluster.err.unload_failed'),
-                );
-            } finally {
-                this.clusterLifecycleBusy = false;
-            }
+            await this._runDeploymentWeightAction(deployment, {
+                endpoint: CLUSTER_API.deploymentUnload,
+                successKey: 'cluster.toast.weights_unloaded',
+                errorKey: 'cluster.err.unload_failed',
+                beforeRequest: (d) => this.hydratePlannerFromDeployment(d),
+            });
         },
 
         async loadDeploymentWeights(deployment) {
-            const id = deployment?.deployment_id;
-            if (!id || this.clusterLifecycleBusy) return;
-            this.clusterLifecycleBusy = true;
-            try {
-                await this.apiFetch(CLUSTER_API.deploymentLoad(id), {
-                    method: 'POST',
-                });
-                this.notify(
-                    'success',
-                    window.t('cluster.toast.weights_loaded'),
-                );
-                await this.refreshDeployments();
-                await this.refreshRuntime();
-            } catch (error) {
-                this.notify(
-                    error?.status === 409 ? 'warning' : 'error',
-                    error?.message || window.t('cluster.err.load_failed'),
-                );
-            } finally {
-                this.clusterLifecycleBusy = false;
-            }
+            await this._runDeploymentWeightAction(deployment, {
+                endpoint: CLUSTER_API.deploymentLoad,
+                successKey: 'cluster.toast.weights_loaded',
+                errorKey: 'cluster.err.load_failed',
+            });
         },
 
         beginModelChange(deployment) {
@@ -3940,36 +3943,24 @@ function clusterWizard() {
         },
 
         copyCudaGuide(command, key) {
-            const done = () => {
+            return window.omlxCommon.copyText(command, {
+                announceKey: 'cluster.common.copied',
+            }).then(() => {
                 this.cudaGuideCopied = key;
-                if (typeof window.omlxAnnounce === 'function') {
-                    window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-                }
                 setTimeout(() => {
                     if (this.cudaGuideCopied === key) this.cudaGuideCopied = '';
                 }, 2000);
-            };
-            if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(command).then(done, done);
-            } else {
-                done();
-            }
+            });
         },
 
         copyInstallCommand() {
             const command = 'brew install arnavprabhu/GoMLX/omlx';
-            const done = () => {
+            return window.omlxCommon.copyText(command, {
+                announceKey: 'cluster.common.copied',
+            }).then(() => {
                 this.installCommandCopied = true;
-                if (typeof window.omlxAnnounce === 'function') {
-                    window.omlxAnnounce(window.t('cluster.common.copied'), 'polite');
-                }
                 setTimeout(() => (this.installCommandCopied = false), 2000);
-            };
-            if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(command).then(done, done);
-            } else {
-                done();
-            }
+            });
         },
     };
 }
