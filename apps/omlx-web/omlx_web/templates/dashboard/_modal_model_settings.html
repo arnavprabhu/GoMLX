@@ -390,10 +390,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div x-show="modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'" x-cloak
-                                     role="alert"
-                                     class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                     x-text="modelSettingsValidation.message"></div>
+                                {% call ui.status_banner("modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             </div>
                         </template>
 
@@ -675,10 +672,7 @@
                                        class="w-32 px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                 <span class="text-sm text-neutral-500">W</span>
                             </div>
-                            <div x-show="modelSettingsValidation.field === 'gpu_power_limit_w'" x-cloak
-                                 role="alert"
-                                 class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                 x-text="modelSettingsValidation.message"></div>
+                            {% call ui.status_banner("modelSettingsValidation.field === 'gpu_power_limit_w'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             <details class="rounded-lg border border-neutral-200 bg-white px-3 py-2">
                                 <summary class="cursor-pointer select-none text-xs font-medium text-neutral-700">
                                     {{ t('modal.model_settings.gpu_power_limit_guide_title') }}
@@ -972,10 +966,7 @@
                             <div class="px-4 py-3.5 space-y-4">
                                 {{ ui.modal_switch("modal.model_settings.qwen_ane", "modal.model_settings.qwen_ane_hint", "modelSettings.qwen35_ane_prefill_enabled") }}
 
-                                <div x-show="modelSettingsValidation.tab === 'experimental'" x-cloak
-                                     role="alert"
-                                     class="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700"
-                                     x-text="modelSettingsValidation.message"></div>
+                                {% call ui.status_banner("modelSettingsValidation.tab === 'experimental'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
 
                                 <div x-show="modelSettings.qwen35_ane_prefill_enabled" x-transition class="space-y-4 pt-1">
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1756,18 +1747,16 @@
                 <div class="flex-shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 bg-neutral-50 border-t border-neutral-200">
                     <div class="min-w-0 flex-1">
                         <!-- Inline validation or save error pill -->
-                        <button type="button"
-                                x-show="modelSettingsValidation.message || modelSettingsSaveError" x-cloak
-                                @click="if (modelSettingsValidation.tab) { setModelSettingsTab(modelSettingsValidation.tab); focusModelSettingsValidationField(); }"
-                                role="alert"
-                                class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 border border-red-200 text-red-700 text-xs font-medium max-w-full text-left">
-                            <span class="w-1.5 h-1.5 rounded-full bg-red-500 flex-shrink-0"></span>
-                            <span class="truncate" x-text="modelSettingsValidation.message || modelSettingsSaveError"></span>
-                        </button>
+                        {% call ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError', kind='alert', cls='inline-block max-w-full') %}
+                            <button type="button"
+                                    @click="if (modelSettingsValidation.tab) { setModelSettingsTab(modelSettingsValidation.tab); focusModelSettingsValidationField(); }"
+                                    class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 border border-red-200 text-red-700 text-xs font-medium max-w-full text-left">
+                                <span class="w-1.5 h-1.5 rounded-full bg-red-500 flex-shrink-0"></span>
+                                <span class="truncate" x-text="modelSettingsValidation.message || modelSettingsSaveError"></span>
+                            </button>
+                        {% endcall %}
                         <!-- Dismissible reload status banner inside footer -->
-                        <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && modelSettingsStatusBanner.visible" x-cloak
-                             role="status" aria-live="polite"
-                             class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium max-w-full">
+                        {% call ui.status_banner('!(modelSettingsValidation.message || modelSettingsSaveError) && modelSettingsStatusBanner.visible', kind='status', cls='inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium max-w-full') %}
                             <span class="w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0"></span>
                             <span class="truncate" x-text="modelSettingsStatusBanner.message"></span>
                             <button type="button" @click="dismissModelSettingsStatusBanner()"
@@ -1775,7 +1764,7 @@
                                     class="text-amber-700 hover:text-amber-900 flex-shrink-0">
                                 <i data-lucide="x" class="w-3.5 h-3.5"></i>
                             </button>
-                        </div>
+                        {% endcall %}
                         <!-- Validated pill -->
                         <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible"
                              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-medium">
