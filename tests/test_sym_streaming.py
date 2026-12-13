@@ -250,6 +250,41 @@ def test_quantize_v4_streaming_emits_other_keys_and_single_shard(
     np.testing.assert_allclose(np.array(saved["aux_scale.weight"]), np.array(aux))
 
 
+def test_quantize_v4_streaming_loads_root_level_norm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint that keys the final norm at the root (norm.*) loads under strict=True."""
+    src = tmp_path / "src_root_norm"
+    out = tmp_path / "out_root_norm"
+    tensors = _write_tiny_checkpoint(src)
+    tensors["norm.weight"] = tensors.pop("model.norm.weight")
+    mx.save_safetensors(str(src / "model.safetensors"), tensors)
+
+    monkeypatch.setattr(
+        streaming,
+        "_build_model_shell",
+        lambda _p, is_vlm=None: (_TinyStreamingModel(), SimpleNamespace(), False),
+    )
+
+    calib = [mx.array([[0, 1, 2, 3]], dtype=mx.int32)]
+    streaming.quantize_checkpoint_v4_streaming(
+        src,
+        out,
+        preset="w6s",
+        calib_batches=calib,
+        embed_bits=0,
+        lm_head_bits=0,
+        hadamard=False,
+        mse_clip=False,
+        max_shard_bytes=10_000_000,
+    )
+
+    saved = mx.load(str(out / "model.safetensors"))
+    assert isinstance(saved, dict)
+    assert "model.norm.weight" in saved
+    assert "norm.weight" not in saved
+
+
 def test_quantize_v4_streaming_multi_shard_finalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

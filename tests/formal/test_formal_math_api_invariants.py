@@ -2457,22 +2457,19 @@ def test_bug_q11_and_inv_q30_v4_streaming_shard_finalization():
             z3.And(prior_flushes > 0, has_remaining), 1, 0
         )
         total_shards = prior_flushes + z3.If(has_remaining, 1, 0)
-
-        if rename_single_tmp:
-            tmp_leaked = z3.If(
-                total_shards > 1,
+        # _finalize_output_shards renames every tmp shard when sharded, and the
+        # lone tmp shard only in the single-shard branch.
+        renamed_single = z3.And(rename_single_tmp, total_shards == 1)
+        tmp_leaked = z3.If(
+            total_shards > 1,
+            z3.IntVal(0),
+            z3.If(
+                z3.Or(direct_single, renamed_single),
                 z3.IntVal(0),
-                z3.If(direct_single, z3.IntVal(0), z3.IntVal(0)),
-            )
-            has_model_safetensors = total_shards == 1
-        else:
-            tmp_leaked = z3.If(
-                total_shards > 1,
-                z3.IntVal(0),
-                z3.If(direct_single, z3.IntVal(0), tmp_after_flush),
-            )
-            has_model_safetensors = direct_single
-
+                tmp_after_flush,
+            ),
+        )
+        has_model_safetensors = z3.Or(direct_single, renamed_single)
         has_index = total_shards > 1
         return z3.Or(
             tmp_leaked != 0,

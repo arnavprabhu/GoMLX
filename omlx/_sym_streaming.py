@@ -212,6 +212,16 @@ def _strip_prefix(weights: dict[str, mx.array], prefix: str) -> list[tuple[str, 
     return out
 
 
+def _norm_source_prefix(weights: dict[str, mx.array], canonical: str) -> str:
+    """Prefix the checkpoint uses for the final norm, which may be a suffix of ``canonical``."""
+    parts = canonical.split(".")
+    for i in range(len(parts)):
+        pfx = ".".join(parts[i:])
+        if any(k.startswith(pfx + ".") for k in weights):
+            return pfx
+    return canonical
+
+
 def _reset_module_to_empty(mod: nn.Module) -> None:
     """Release GPU buffers held by a module's parameter tensors."""
     zeros = [(k, mx.zeros((1,), dtype=v.dtype)) for k, v in tree_flatten(mod.parameters())]
@@ -476,7 +486,9 @@ def compute_streaming_teacher_and_fisher(
         mx.eval(lm_model.hyper_connection_mixer.parameters())
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
     head_pfx = "language_model.lm_head" if "language_model.lm_head.weight" in tail_w else "lm_head"
     lm.lm_head.load_weights(_strip_prefix(tail_w, head_pfx), strict=True)
@@ -1795,7 +1807,9 @@ def quantize_checkpoint_v4_streaming(
         _reset_module_to_empty(lm_model.hyper_connection_mixer)
     else:
         norm_pfx = "language_model.model.norm" if hasattr(model, "language_model") else "model.norm"
-        lm_model.norm.load_weights(_strip_prefix(tail_w, norm_pfx), strict=True)
+        lm_model.norm.load_weights(
+            _strip_prefix(tail_w, _norm_source_prefix(tail_w, norm_pfx)), strict=True
+        )
         mx.eval(lm_model.norm.parameters())
         for sp_k, arr in tree_flatten(lm_model.norm.parameters()):
             _emit(f"{norm_pfx}.{sp_k}", arr)
