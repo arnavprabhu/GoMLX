@@ -277,205 +277,241 @@ final class DownloadsScreenVM {
         }
     }
 
+    private enum FormSource: Sendable {
+        case hf, ms
+    }
+
+    private enum TaskMutation: Sendable {
+        case cancel, retry, remove
+    }
+
     func saveMirror(client: OMLXClient) {
-        let draft = mirrorDraft.trimmingCharacters(in: .whitespaces)
-        // Server treats empty string as "reset to default" — pass it through.
-        Task { [weak self] in
-            guard let self else { return }
-            self.mirrorBusy = true
-            defer { Task { @MainActor [weak self] in self?.mirrorBusy = false } }
-            do {
-                _ = try await client.updateGlobalSettings(
-                    GlobalSettingsPatch(hfEndpoint: draft)
-                )
-                self.mirrorEndpoint = draft
-                self.isEditingMirror = false
-                self.mirrorDraft = ""
-                self.actionError = nil
-                self.lastFailedAction = nil
-            } catch {
-                self.actionError = error.omlxDescription
-                self.lastFailedAction = { [weak self] client in
-                    guard let self else { return }
-                    self.mirrorDraft = draft
-                    self.saveMirror(client: client)
-                }
-            }
-        }
+        saveMirror(for: .hf, client: client)
     }
 
     func resetMirror(client: OMLXClient) {
-        mirrorDraft = ""
-        saveMirror(client: client)
+        resetMirror(for: .hf, client: client)
     }
 
     func saveMsMirror(client: OMLXClient) {
-        let draft = msMirrorDraft.trimmingCharacters(in: .whitespaces)
+        saveMirror(for: .ms, client: client)
+    }
+
+    func resetMsMirror(client: OMLXClient) {
+        resetMirror(for: .ms, client: client)
+    }
+
+    private func saveMirror(for formSource: FormSource, client: OMLXClient) {
+        let draft = (formSource == .hf ? mirrorDraft : msMirrorDraft)
+            .trimmingCharacters(in: .whitespaces)
+        // Server treats empty string as "reset to default" -- pass it through.
         Task { [weak self] in
             guard let self else { return }
-            self.msMirrorBusy = true
-            defer { Task { @MainActor [weak self] in self?.msMirrorBusy = false } }
+            self.setMirrorBusy(true, for: formSource)
+            defer { Task { @MainActor [weak self] in self?.setMirrorBusy(false, for: formSource) } }
             do {
-                _ = try await client.updateGlobalSettings(
-                    GlobalSettingsPatch(msEndpoint: draft)
-                )
-                self.msMirrorEndpoint = draft
-                self.isEditingMsMirror = false
-                self.msMirrorDraft = ""
+                let patch = formSource == .hf
+                    ? GlobalSettingsPatch(hfEndpoint: draft)
+                    : GlobalSettingsPatch(msEndpoint: draft)
+                _ = try await client.updateGlobalSettings(patch)
+                switch formSource {
+                case .hf:
+                    self.mirrorEndpoint = draft
+                    self.isEditingMirror = false
+                    self.mirrorDraft = ""
+                case .ms:
+                    self.msMirrorEndpoint = draft
+                    self.isEditingMsMirror = false
+                    self.msMirrorDraft = ""
+                }
                 self.actionError = nil
                 self.lastFailedAction = nil
             } catch {
                 self.actionError = error.omlxDescription
                 self.lastFailedAction = { [weak self] client in
                     guard let self else { return }
-                    self.msMirrorDraft = draft
-                    self.saveMsMirror(client: client)
+                    switch formSource {
+                    case .hf: self.mirrorDraft = draft
+                    case .ms: self.msMirrorDraft = draft
+                    }
+                    self.saveMirror(for: formSource, client: client)
                 }
             }
         }
     }
 
-    func resetMsMirror(client: OMLXClient) {
-        msMirrorDraft = ""
-        saveMsMirror(client: client)
+    private func resetMirror(for formSource: FormSource, client: OMLXClient) {
+        switch formSource {
+        case .hf: mirrorDraft = ""
+        case .ms: msMirrorDraft = ""
+        }
+        saveMirror(for: formSource, client: client)
+    }
+
+    private func setMirrorBusy(_ busy: Bool, for formSource: FormSource) {
+        switch formSource {
+        case .hf: mirrorBusy = busy
+        case .ms: msMirrorBusy = busy
+        }
     }
 
     // MARK: Autocomplete
 
-    /// Driven by .onChange(of: vm.repoText) in the view. Cancels any in-
-    /// flight search, debounces 300 ms, then fires GET /admin/api/hf/search.
-    /// Stays quiet when input is < 2 chars or matches the previous result
-    /// (avoids hammering the API for trivial keystrokes).
     func updateSearch(query rawQuery: String, client: OMLXClient) {
-        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        searchTask?.cancel()
-        if q.isEmpty {
-            searchResults = []
-            searchLoading = false
-            searchError = nil
-            searchDismissed = false
-            lastSearchQuery = ""
-            return
-        }
-        if q == lastSearchQuery && !searchResults.isEmpty && searchError == nil {
-            return
-        }
-        if q.count < 2 {
-            searchError = nil
-            return
-        }
-        searchDismissed = false
-        searchError = nil
-        searchTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            if Task.isCancelled { return }
-            guard let self else { return }
-            self.searchLoading = true
-            defer { Task { @MainActor [weak self] in self?.searchLoading = false } }
-            do {
-                let resp = try await client.searchHFModels(
-                    query: q, limit: 20, modelFormat: self.hfModelFormat
-                )
-                if Task.isCancelled { return }
-                self.searchResults = resp.models
-                self.searchError = nil
-                self.lastSearchQuery = q
-            } catch is CancellationError {
-                return
-            } catch {
-                self.searchResults = []
-                self.searchError = error.omlxDescription
-            }
-        }
+        updateSearch(for: .hf, query: rawQuery, client: client)
     }
 
     func retrySearch(client: OMLXClient) {
-        lastSearchQuery = ""
-        searchError = nil
-        searchDismissed = false
-        updateSearch(query: repoText, client: client)
+        retrySearch(for: .hf, client: client)
     }
 
     func pickSearchResult(_ model: HFModelInfo) {
-        repoText = model.repoId
-        // Picking a result means we don't want a popup again for the same
-        // string — store it as the satisfied query.
-        lastSearchQuery = model.repoId
-        searchResults = []
-        searchError = nil
-        searchDismissed = true
+        pickSearchResult(model, for: .hf)
     }
 
     func dismissSearch() {
-        searchTask?.cancel()
-        searchResults = []
-        searchError = nil
-        searchDismissed = true
+        dismissSearch(for: .hf)
     }
 
-    // MARK: - MS autocomplete
-
-    /// Mirror of `updateSearch` for the ModelScope source. Same debounce,
-    /// same min-length, same cancel semantics — only the endpoint changes.
     func updateMsSearch(query rawQuery: String, client: OMLXClient) {
-        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        msSearchTask?.cancel()
-        if q.isEmpty {
-            msSearchResults = []
-            msSearchLoading = false
-            msSearchError = nil
-            msSearchDismissed = false
-            lastMsSearchQuery = ""
-            return
-        }
-        if q == lastMsSearchQuery && !msSearchResults.isEmpty && msSearchError == nil { return }
-        if q.count < 2 {
-            msSearchError = nil
-            return
-        }
-        msSearchDismissed = false
-        msSearchError = nil
-        msSearchTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            if Task.isCancelled { return }
-            guard let self else { return }
-            self.msSearchLoading = true
-            defer { Task { @MainActor [weak self] in self?.msSearchLoading = false } }
-            do {
-                let resp = try await client.searchMSModels(query: q, limit: 20)
-                if Task.isCancelled { return }
-                self.msSearchResults = resp.models
-                self.msSearchError = nil
-                self.lastMsSearchQuery = q
-            } catch is CancellationError {
-                return
-            } catch {
-                self.msSearchResults = []
-                self.msSearchError = error.omlxDescription
-            }
-        }
+        updateSearch(for: .ms, query: rawQuery, client: client)
     }
 
     func retryMsSearch(client: OMLXClient) {
-        lastMsSearchQuery = ""
-        msSearchError = nil
-        msSearchDismissed = false
-        updateMsSearch(query: msRepoText, client: client)
+        retrySearch(for: .ms, client: client)
     }
 
     func pickMsSearchResult(_ model: MSModelInfo) {
-        msRepoText = model.repoId
-        lastMsSearchQuery = model.repoId
-        msSearchResults = []
-        msSearchError = nil
-        msSearchDismissed = true
+        pickSearchResult(model, for: .ms)
     }
 
     func dismissMsSearch() {
-        msSearchTask?.cancel()
-        msSearchResults = []
-        msSearchError = nil
-        msSearchDismissed = true
+        dismissSearch(for: .ms)
+    }
+
+    private func updateSearch(for formSource: FormSource, query rawQuery: String, client: OMLXClient) {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        cancelSearchTask(for: formSource)
+        if q.isEmpty {
+            setSearchResults([], for: formSource)
+            setSearchLoading(false, for: formSource)
+            setSearchError(nil, for: formSource)
+            setSearchDismissed(false, for: formSource)
+            setLastSearchQuery("", for: formSource)
+            return
+        }
+        let isCached: Bool
+        switch formSource {
+        case .hf: isCached = q == lastSearchQuery && !searchResults.isEmpty && searchError == nil
+        case .ms: isCached = q == lastMsSearchQuery && !msSearchResults.isEmpty && msSearchError == nil
+        }
+        if isCached { return }
+        if q.count < 2 {
+            setSearchError(nil, for: formSource)
+            return
+        }
+        setSearchDismissed(false, for: formSource)
+        setSearchError(nil, for: formSource)
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            if Task.isCancelled { return }
+            guard let self else { return }
+            self.setSearchLoading(true, for: formSource)
+            defer { Task { @MainActor [weak self] in self?.setSearchLoading(false, for: formSource) } }
+            do {
+                let resp: HFSearchResponse
+                switch formSource {
+                case .hf:
+                    resp = try await client.searchHFModels(
+                        query: q, limit: 20, modelFormat: self.hfModelFormat
+                    )
+                case .ms:
+                    resp = try await client.searchMSModels(query: q, limit: 20)
+                }
+                if Task.isCancelled { return }
+                self.setSearchResults(resp.models, for: formSource)
+                self.setSearchError(nil, for: formSource)
+                self.setLastSearchQuery(q, for: formSource)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.setSearchResults([], for: formSource)
+                self.setSearchError(error.omlxDescription, for: formSource)
+            }
+        }
+        switch formSource {
+        case .hf: searchTask = task
+        case .ms: msSearchTask = task
+        }
+    }
+
+    private func retrySearch(for formSource: FormSource, client: OMLXClient) {
+        setLastSearchQuery("", for: formSource)
+        setSearchError(nil, for: formSource)
+        setSearchDismissed(false, for: formSource)
+        let currentQuery = formSource == .hf ? repoText : msRepoText
+        updateSearch(for: formSource, query: currentQuery, client: client)
+    }
+
+    private func pickSearchResult(_ model: HFModelInfo, for formSource: FormSource) {
+        switch formSource {
+        case .hf: repoText = model.repoId
+        case .ms: msRepoText = model.repoId
+        }
+        // Store the picked repo as the satisfied query so reopening does not re-query.
+        setLastSearchQuery(model.repoId, for: formSource)
+        setSearchResults([], for: formSource)
+        setSearchError(nil, for: formSource)
+        setSearchDismissed(true, for: formSource)
+    }
+
+    private func dismissSearch(for formSource: FormSource) {
+        cancelSearchTask(for: formSource)
+        setSearchResults([], for: formSource)
+        setSearchError(nil, for: formSource)
+        setSearchDismissed(true, for: formSource)
+    }
+
+    private func setSearchResults(_ value: [HFModelInfo], for formSource: FormSource) {
+        switch formSource {
+        case .hf: searchResults = value
+        case .ms: msSearchResults = value
+        }
+    }
+
+    private func setSearchLoading(_ value: Bool, for formSource: FormSource) {
+        switch formSource {
+        case .hf: searchLoading = value
+        case .ms: msSearchLoading = value
+        }
+    }
+
+    private func setSearchError(_ value: String?, for formSource: FormSource) {
+        switch formSource {
+        case .hf: searchError = value
+        case .ms: msSearchError = value
+        }
+    }
+
+    private func setSearchDismissed(_ value: Bool, for formSource: FormSource) {
+        switch formSource {
+        case .hf: searchDismissed = value
+        case .ms: msSearchDismissed = value
+        }
+    }
+
+    private func setLastSearchQuery(_ value: String, for formSource: FormSource) {
+        switch formSource {
+        case .hf: lastSearchQuery = value
+        case .ms: lastMsSearchQuery = value
+        }
+    }
+
+    private func cancelSearchTask(for formSource: FormSource) {
+        switch formSource {
+        case .hf: searchTask?.cancel()
+        case .ms: msSearchTask?.cancel()
+        }
     }
 
     func stop() {
@@ -522,54 +558,34 @@ final class DownloadsScreenVM {
     }
 
     func cancel(taskId: String, client: OMLXClient) {
-        let activeSource = source
-        Task { [weak self] in
-            do {
-                switch activeSource {
-                case .recommended, .hf: _ = try await client.cancelHFDownload(taskId: taskId)
-                case .ms: _ = try await client.cancelMSDownload(taskId: taskId)
-                }
-                self?.actionError = nil
-                self?.lastFailedAction = nil
-                await self?.refreshTasks()
-            } catch {
-                guard let self else { return }
-                self.actionError = error.omlxDescription
-                self.lastFailedAction = { [weak self] client in
-                    self?.cancel(taskId: taskId, client: client)
-                }
-            }
-        }
+        mutateTask(.cancel, taskId: taskId, client: client)
     }
 
     func retry(taskId: String, client: OMLXClient) {
-        let activeSource = source
-        Task { [weak self] in
-            do {
-                switch activeSource {
-                case .recommended, .hf: _ = try await client.retryHFDownload(taskId: taskId)
-                case .ms: _ = try await client.retryMSDownload(taskId: taskId)
-                }
-                self?.actionError = nil
-                self?.lastFailedAction = nil
-                await self?.refreshTasks()
-            } catch {
-                guard let self else { return }
-                self.actionError = error.omlxDescription
-                self.lastFailedAction = { [weak self] client in
-                    self?.retry(taskId: taskId, client: client)
-                }
-            }
-        }
+        mutateTask(.retry, taskId: taskId, client: client)
     }
 
     func remove(taskId: String, client: OMLXClient) {
+        mutateTask(.remove, taskId: taskId, client: client)
+    }
+
+    private func mutateTask(_ mutation: TaskMutation, taskId: String, client: OMLXClient) {
         let activeSource = source
         Task { [weak self] in
             do {
-                switch activeSource {
-                case .recommended, .hf: _ = try await client.removeHFTask(taskId: taskId)
-                case .ms: _ = try await client.removeMSTask(taskId: taskId)
+                switch (activeSource, mutation) {
+                case (.recommended, .cancel), (.hf, .cancel):
+                    _ = try await client.cancelHFDownload(taskId: taskId)
+                case (.ms, .cancel):
+                    _ = try await client.cancelMSDownload(taskId: taskId)
+                case (.recommended, .retry), (.hf, .retry):
+                    _ = try await client.retryHFDownload(taskId: taskId)
+                case (.ms, .retry):
+                    _ = try await client.retryMSDownload(taskId: taskId)
+                case (.recommended, .remove), (.hf, .remove):
+                    _ = try await client.removeHFTask(taskId: taskId)
+                case (.ms, .remove):
+                    _ = try await client.removeMSTask(taskId: taskId)
                 }
                 self?.actionError = nil
                 self?.lastFailedAction = nil
@@ -578,7 +594,7 @@ final class DownloadsScreenVM {
                 guard let self else { return }
                 self.actionError = error.omlxDescription
                 self.lastFailedAction = { [weak self] client in
-                    self?.remove(taskId: taskId, client: client)
+                    self?.mutateTask(mutation, taskId: taskId, client: client)
                 }
             }
         }
