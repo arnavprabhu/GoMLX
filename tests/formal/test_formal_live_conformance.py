@@ -927,6 +927,152 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
             mx.eval(q_out, s_out)
             np.testing.assert_array_equal(np.array(q_out), np.array(q_init))
 
+    # (a2) _hessian_refine_nonuniform_gpu rolls back on worsening and non-finite sweeps.
+    from omlx import _sym_vq, sym_block_int
+    from omlx.sym_block_int import (
+        SYM_CODEBOOKS,
+        _hessian_refine_nonuniform_gpu,
+        _solve_bit_knapsack,
+        _sym_lut_array,
+    )
+
+    for nu_bits in (2, 3, 5, 14):
+        n_lev = len(SYM_CODEBOOKS[nu_bits])
+        mid_idx = n_lev // 2
+        idx_init = mx.full((4, 1, 128), mid_idx, dtype=mx.int32)
+        lut = _sym_lut_array(nu_bits)
+        bad_code = float(n_lev - 1)
+        bad_delta_val = float(lut[n_lev - 1].item() - lut[mid_idx].item())
+
+        def _make_nu_bad_kernel(delta_mode: str, code_val: float, delta_val: float):
+            def _kernel(*, inputs, **_kwargs):
+                u_blk = inputs[0]
+                if delta_mode == "worsen":
+                    return (
+                        mx.full(u_blk.shape, code_val, dtype=mx.float32),
+                        mx.full(u_blk.shape, delta_val, dtype=mx.float32),
+                    )
+                if delta_mode == "nan":
+                    return (
+                        mx.full(u_blk.shape, float("nan"), dtype=mx.float32),
+                        mx.full(u_blk.shape, float("nan"), dtype=mx.float32),
+                    )
+                return (
+                    mx.full(u_blk.shape, code_val, dtype=mx.float32),
+                    mx.full(u_blk.shape, float("inf"), dtype=mx.float32),
+                )
+
+            return _kernel
+
+        for mode in ("worsen", "nan", "inf"):
+            with patch.object(
+                sym_block_int,
+                "_nu_code_refine_kernel",
+                return_value=_make_nu_bad_kernel(mode, bad_code, bad_delta_val),
+            ):
+                idx_out, s_nu = _hessian_refine_nonuniform_gpu(
+                    wf,
+                    scales_f,
+                    idx_init,
+                    h_eye,
+                    bits=nu_bits,
+                    scale_dtype=mx.float16,
+                    rounds=1,
+                    refit_scales=False,
+                )
+                mx.eval(idx_out, s_nu)
+                np.testing.assert_array_equal(np.array(idx_out), np.array(idx_init))
+
+    # (a3) pack_vq_weights rolls back on worsening and non-finite sweeps without mutating q2/idx/sgn.
+    mx.random.seed(1234)
+    wf_vq = mx.random.normal((4, 1, 128), dtype=mx.float32) * 0.05
+    for vq_bits in (22, 23, 25):
+        packed_base, scales_base = _sym_vq.pack_vq_weights(
+            wf_vq,
+            vq_bits,
+            mx.float16,
+            mse_clip=False,
+            hessian=None,
+            is_full_gram=False,
+            chan_weights=None,
+        )
+        mx.eval(packed_base, scales_base)
+
+        def _make_vq_bad_kernel(delta_mode: str):
+            def _kernel(*, inputs, **_kwargs):
+                q_blk, i_blk, s_blk, s64_blk = (
+                    inputs[0],
+                    inputs[1],
+                    inputs[2],
+                    inputs[3],
+                )
+                if delta_mode == "worsen":
+                    # Large perturbation in q2 with matching delta = s * (nq - q_blk)
+                    nq = q_blk + 50.0
+                    delta = (nq - q_blk) * s64_blk[:, None]
+                    return (
+                        nq,
+                        delta,
+                        mx.zeros_like(i_blk),
+                        mx.zeros_like(s_blk),
+                    )
+                fill_val = float("nan") if delta_mode == "nan" else float("inf")
+                return (
+                    mx.full(q_blk.shape, fill_val, dtype=mx.float32),
+                    mx.full(q_blk.shape, fill_val, dtype=mx.float32),
+                    mx.zeros_like(i_blk),
+                    mx.zeros_like(s_blk),
+                )
+
+            return _kernel
+
+        for mode in ("worsen", "nan", "inf"):
+            with patch.object(
+                _sym_vq,
+                "_vq_cd_kernel",
+                return_value=_make_vq_bad_kernel(mode),
+            ):
+                packed_out, scales_out = _sym_vq.pack_vq_weights(
+                    wf_vq,
+                    vq_bits,
+                    mx.float16,
+                    mse_clip=False,
+                    hessian=h_eye,
+                    is_full_gram=True,
+                    chan_weights=None,
+                )
+                mx.eval(packed_out, scales_out)
+                np.testing.assert_array_equal(
+                    np.array(packed_out), np.array(packed_base)
+                )
+                np.testing.assert_array_equal(
+                    np.array(scales_out), np.array(scales_base)
+                )
+
+    # (a4) _solve_bit_knapsack exact half-bit accounting: zero byte drift between
+    # 22->25->23 and direct 22->23 for non-multiple-of-16 element counts.
+    for elems in (8, 12, 24, 128):
+        sens_step = {"l0": ({22: 1.0, 25: 0.4, 23: 0.0}, elems)}
+        sens_direct = {"l0": ({22: 1.0, 23: 0.0}, elems)}
+        # Budget of 0 extra bytes must reject both 22->25->23 and direct 22->23.
+        assert _solve_bit_knapsack(sens_step, target_bpw=2.125, tiers=(22, 25, 23)) == {
+            "l0": 22
+        }
+        assert _solve_bit_knapsack(sens_direct, target_bpw=2.125, tiers=(22, 23)) == {
+            "l0": 22
+        }
+        # Budget of exactly 1.0 bpw above base (2.125 + 1.0 = 3.125) allows both paths identically.
+        p_step = _solve_bit_knapsack(sens_step, target_bpw=3.125, tiers=(22, 25, 23))
+        p_direct = _solve_bit_knapsack(sens_direct, target_bpw=3.125, tiers=(22, 23))
+        assert p_step == p_direct == {"l0": 23}
+        # Divergence case with 0.7 bpw of headroom: the old byte-truncated
+        # accounting charged 0 for both 22->25 and 25->23 and planned 23;
+        # exact half bits charge elems per step against int(0.7 * elems * 2),
+        # so the chain stops at 25 instead of overrunning the budget.
+        assert _solve_bit_knapsack(sens_step, target_bpw=2.825, tiers=(22, 25, 23)) == {
+            "l0": 25
+        }
+
     # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
     wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
     scales_small = mx.ones((2, 1), dtype=mx.float32)
@@ -3088,6 +3234,84 @@ def test_live_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
     assert 0 <= max_win_idx < win_cap
 
 
+def test_live_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservation():
+    """INV-A18 live: Z3-synthesized literal/image counts match Inkling2LiteralImageTokenGuard."""
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from omlx.patches.inkling2 import processing as inkling_processing
+    from omlx.patches.inkling2.processing import (
+        Inkling2ImageProcessor,
+        Inkling2Processor,
+    )
+
+    s = z3.Solver()
+    n_lit, n_img, grid_h, grid_w = z3.Ints("n_lit_live n_img_live gh_live gw_live")
+    s.add(
+        n_lit >= 1,
+        n_lit <= 3,
+        n_img >= 1,
+        n_img <= 2,
+        grid_h >= 1,
+        grid_h <= 2,
+        grid_w >= 1,
+        grid_w <= 2,
+    )
+    m = assert_sat_counterexample(s, "INV-A18-live-synth")
+    n_lit_val = eval_int(m, n_lit)
+    n_img_val = eval_int(m, n_img)
+    gh_val = eval_int(m, grid_h)
+    gw_val = eval_int(m, grid_w)
+    k_val = gh_val * gw_val
+
+    vocab = {
+        "<unk>": 0,
+        "text": 1,
+        "<|unused_200054|>": 10,
+        "<|unused_200055|>": 11,
+        "<|unused_200056|>": 12,
+    }
+    tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tok_obj.pre_tokenizer = Whitespace()
+    tok_obj.add_special_tokens(
+        ["<|unused_200054|>", "<|unused_200055|>", "<|unused_200056|>"]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok_obj, unk_token="<unk>", pad_token="<unk>"
+    )
+    tokenizer.chat_template = "tpl <|unused_200055|>"
+    processor = Inkling2Processor(
+        tokenizer,
+        Inkling2ImageProcessor(size={"height": 40, "width": 40}),
+        image_token="<|unused_200054|>",
+    )
+
+    user_text = " ".join(["text"] + ["<|unused_200054|>"] * n_lit_val)
+    guard = inkling_processing.Inkling2LiteralImageTokenGuard.build(
+        processor, user_text
+    )
+    assert guard is not None
+    assert guard.sentinel_token == "<|unused_200056|>"
+    assert guard.sentinel_token_id != guard.image_token_id
+
+    masked_text = guard.replace_in_value(user_text)
+    assert isinstance(masked_text, str)
+    prompt = " ".join(["<|unused_200054|>"] * n_img_val + [masked_text])
+    imgs = [Image.new("RGB", (gw_val * 40, gh_val * 40)) for _ in range(n_img_val)]
+    out = processor(text=prompt, images=imgs)
+    raw_ids = out["input_ids"][0].tolist()
+    assert raw_ids.count(guard.image_token_id) == n_img_val * k_val
+    assert raw_ids.count(guard.sentinel_token_id) == n_lit_val
+
+    restored = guard.restore_token_ids(raw_ids)
+    assert guard.sentinel_token_id not in restored
+    assert restored.count(guard.image_token_id) == n_img_val * k_val + n_lit_val
+    assert len(restored) == n_img_val * k_val + n_lit_val + 1
+
+
 def test_live_inv_q32_oqh_scale_refit_finiteness_and_monotonicity():
     """Live conformance for INV-Q32: _refit_scales stays finite/monotonic and quantize rolls back."""
     import math
@@ -3454,7 +3678,7 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
 # ---------------------------------------------------------------------------
 
 
-def test_live_inv_a18_splash_nvfp4_kv_bytes_and_gating():
+def test_live_inv_a19_splash_nvfp4_kv_bytes_and_gating():
     """Live conformance for INV-A18: _kv_bytes_per_token and SplashTarget.kv_format_for."""
     from pathlib import Path
 
@@ -3493,7 +3717,7 @@ def test_live_inv_a18_splash_nvfp4_kv_bytes_and_gating():
     assert other_new.kv_format_for("nvfp4") == "int8"
 
 
-def test_live_inv_a19_logit_bias_bounds_and_ban():
+def test_live_inv_a20_logit_bias_bounds_and_ban():
     """Live conformance for INV-A19: _parse_logit_bias bounds and -100 ban semantics."""
     import mlx.core as mx
 

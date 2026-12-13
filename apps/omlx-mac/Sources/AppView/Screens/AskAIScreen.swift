@@ -283,7 +283,7 @@ private struct ServerSection: View {
                               defaultValue: "Answer with",
                               comment: "Row label for choosing the oMLX server Ask AI uses"),
                 sublabel: String(localized: "askai.row.server.sub",
-                                 defaultValue: "The server on this Mac, or another oMLX server on your network, such as a Mac Studio.",
+                                 defaultValue: "The server on this Mac, or another \(DistributionConfig.productName()) server on your network, such as a Mac Studio.",
                                  comment: "Sublabel for the Ask AI server choice"),
                 isLast: !isRemote
             ) {
@@ -627,7 +627,7 @@ private struct ToolRows: View {
                                              comment: "Checkbox for the Ask AI screen capture tool"),
                                detail: modelReadsImages
                                    ? String(localized: "askai.tools.screen.sub",
-                                            defaultValue: "Takes a screenshot when you ask about something on your screen. oMLX windows are left out.",
+                                            defaultValue: "Takes a screenshot when you ask about something on your screen. \(DistributionConfig.productName()) windows are left out.",
                                             comment: "Description of the Ask AI screen capture tool")
                                    : String(localized: "askai.tools.screen.needs_vision",
                                             defaultValue: "Needs a vision (VLM) model.",
@@ -697,10 +697,10 @@ private struct ScreenCaptureGuideSheet: View {
                 .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
                 .foregroundStyle(theme.text)
             step(1, String(localized: "askai.screen.guide.step1",
-                           defaultValue: "Click Open System Settings, then turn on oMLX in Screen & System Audio Recording.",
+                           defaultValue: "Click Open System Settings, then turn on \(DistributionConfig.productName()) in Screen & System Audio Recording.",
                            comment: "First step of the screen recording permission guide"))
             step(2, String(localized: "askai.screen.guide.step2",
-                           defaultValue: "The permission applies after oMLX restarts. Choose Quit & Reopen when macOS asks, or click Restart oMLX next to the warning.",
+                           defaultValue: "The permission applies after \(DistributionConfig.productName()) restarts. Choose Quit & Reopen when macOS asks, or click Restart \(DistributionConfig.productName()) next to the warning.",
                            comment: "Second step of the screen recording permission guide"))
             HStack {
                 Spacer()
@@ -1068,7 +1068,7 @@ private struct MicrophoneGuideSheet: View {
                            defaultValue: "Click Continue, then choose Allow when macOS asks to use the microphone.",
                            comment: "First step of the microphone permission guide"))
             step(2, String(localized: "talkai.guide.step2",
-                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on oMLX.",
+                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on \(DistributionConfig.productName()).",
                            comment: "Second step of the microphone permission guide"))
             step(3, String(localized: "talkai.guide.step3",
                            defaultValue: "Choose a voice model below, then press the hotkey and start talking.",
@@ -1445,7 +1445,7 @@ private struct PromptField: View {
             if text.contains(PromptPlaceholder.clipboard.token), clipboardNeedsPermission {
                 HStack(spacing: 10) {
                     Label(String(localized: "askai.clipboard.warning",
-                                 defaultValue: "macOS asks before oMLX reads the clipboard for {clipboard}.",
+                                 defaultValue: "macOS asks before \(DistributionConfig.productName()) reads the clipboard for {clipboard}.",
                                  comment: "Warning shown while the clipboard placeholder needs a paste permission"),
                           systemImage: "exclamationmark.triangle.fill")
                         .font(.omlxText(DesignTokens.FontSize.callout))
@@ -1545,7 +1545,7 @@ private struct ClipboardGuideSheet: View {
                            defaultValue: "Click Test, then choose Allow when macOS asks to paste from another app.",
                            comment: "First step of the clipboard permission guide"))
             step(2, String(localized: "askai.clipboard.guide.step2",
-                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for oMLX.",
+                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for \(DistributionConfig.productName()).",
                            comment: "Second step of the clipboard permission guide"))
             HStack {
                 Button(String(localized: "askai.clipboard.guide.open_settings",
@@ -1628,7 +1628,7 @@ private enum AskAIScreenStrings {
                comment: "Row label for the Ask AI auto copy switch")
     }
     static var restartApp: String {
-        String(localized: "askai.restart_app", defaultValue: "Restart oMLX",
+        String(localized: "askai.restart_app", defaultValue: "Restart \(DistributionConfig.productName())",
                comment: "Button that quits and reopens oMLX so a new permission applies")
     }
     static var toolCalling: String {

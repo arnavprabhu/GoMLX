@@ -63,6 +63,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
+    from .model_settings import ModelSettingsManager
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -209,6 +210,8 @@ from .api.thinking import (
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
+    resolve_thinking_budget,
+    resolve_thinking_intent_and_budget,
 )
 from .api.tool_calling import (
     ToolCallExtraction,
@@ -232,7 +235,6 @@ from .api.utils import (
     extract_text_content,
     find_lone_surrogate,
     has_nonleading_system_message,
-    merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
     uses_native_reasoning_content,
 )
@@ -259,7 +261,6 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
-    merge_chat_template_request_kwargs,
     specprefill_draft,
 )
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -377,7 +378,7 @@ class ServerState:
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
     # this remains unchanged until the process restarts on the new address.
     bind_host: str | None = None
-    settings_manager: Optional[object] = None  # ModelSettingsManager
+    settings_manager: ModelSettingsManager | None = None
     global_settings: Optional[object] = None  # GlobalSettings
     hf_downloader: Optional[object] = None  # HFDownloader
     ms_downloader: Optional[object] = None  # MSDownloader
@@ -965,6 +966,7 @@ if _web_ui is None:
 else:
     from ._distribution import (
         HOMEBREW_INSTALL_COMMAND,
+        HOMEBREW_UPGRADE_COMMAND,
         PRODUCT_NAME,
         REPO_URL,
     )
@@ -983,6 +985,7 @@ else:
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
+            homebrew_upgrade_command=HOMEBREW_UPGRADE_COMMAND,
         )
     )
     # Before admin_router so the page routes keep their original order.
@@ -2090,20 +2093,8 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
-    thinking = getattr(request, "thinking", None)
-    if getattr(thinking, "type", None) == "disabled":
-        return None
-    # Check request-level override (OpenAI format)
-    req_budget = getattr(request, "thinking_budget", None)
-    # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and thinking:
-        req_budget = getattr(thinking, "budget_tokens", None)
-    if req_budget is not None:
-        return req_budget
     ms = get_model_settings_for_request(model_id)
-    if ms and ms.thinking_budget_enabled and ms.thinking_budget_tokens:
-        return ms.thinking_budget_tokens
-    return None
+    return resolve_thinking_budget(request, ms)
 
 
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
@@ -3982,16 +3973,11 @@ async def _list_visible_models() -> list[ModelInfo]:
         # Set of draft-model references (paths / repo ids) pointed at by other
         # models' speculative settings — used to flag "helper" drafters that
         # only differ from a chat model by being referenced elsewhere.
-        referenced_drafts: set[str] = set()
-        if hide_helpers and settings_manager:
-            for _ms in settings_manager.get_all_settings().values():
-                for ref in (
-                    _ms.specprefill_draft_model,
-                    _ms.dflash_draft_model,
-                    _ms.vlm_mtp_draft_model,
-                ):
-                    if ref:
-                        referenced_drafts.add(ref)
+        referenced_drafts: set[str] = (
+            settings_manager.get_referenced_draft_models()
+            if hide_helpers and settings_manager
+            else set()
+        )
 
         excluded_model_ids: set[str] = set()
         for m in status["models"]:
@@ -4064,11 +4050,9 @@ async def _list_visible_models() -> list[ModelInfo]:
         # a stale or aliased tier would list a slot no request can serve.
         tier_aliases = get_claude_tier_aliases()
         if tier_aliases:
-            custom_aliases = set()
-            if settings_manager:
-                for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
+            custom_aliases = (
+                settings_manager.get_custom_aliases() if settings_manager else set()
+            )
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -5659,18 +5643,6 @@ async def create_completion(
         )
 
         if request.stream:
-            gen_kwargs, _temperature, _top_p, max_tokens = (
-                _build_sampling_generation_kwargs(
-                    request,
-                    engine,
-                    resolved_model,
-                    http_request=http_request,
-                    req_max_tokens=request.max_tokens,
-                )
-            )
-            _apply_compiled_grammar_kwargs(
-                gen_kwargs, compiled_grammar, None, max_tokens
-            )
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
@@ -5687,7 +5659,6 @@ async def create_completion(
                     inference_request_id=inference_request_id,
                     skip_cache_store=bool(_cache_store_kwargs(http_request)),
                     compiled_grammar=compiled_grammar,
-                    gen_kwargs=gen_kwargs,
                 ),
                 http_request,
                 engine,
@@ -5802,28 +5773,8 @@ def _merge_chat_template_kwargs(
     request, ms, *, effort: str | None = None
 ) -> tuple[dict, int | None]:
     """Return the merged chat template kwargs and the thinking budget."""
-    if effort is None:
-        effort = getattr(request, "reasoning_effort", None)
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs,
-            effort,
-        ),
-    )
-
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active (from request or model settings).  Some chat
-    # templates (e.g. Gemma 4) explicitly suppress thinking unless this
-    # kwarg is True.  Set it before grammar compilation, which reads the
-    # thinking state to build the reasoning phase.
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
-    return merged_ct_kwargs, thinking_budget
+    resolved = resolve_thinking_intent_and_budget(request, ms, effort=effort)
+    return resolved.chat_template_kwargs, resolved.thinking_budget
 
 
 @dataclass
@@ -6928,7 +6879,6 @@ async def stream_completion(
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
     compiled_grammar: object | None = None,
-    gen_kwargs: dict[str, object] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6943,15 +6893,14 @@ async def stream_completion(
         getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
     )
 
-    if gen_kwargs is None:
-        gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
-            request,
-            engine,
-            resolved_model,
-            req_max_tokens=request.max_tokens,
-            skip_cache_store=skip_cache_store,
-        )
-        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
+    gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
+        request,
+        engine,
+        resolved_model,
+        req_max_tokens=request.max_tokens,
+        skip_cache_store=skip_cache_store,
+    )
+    _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
@@ -8334,32 +8283,20 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
-    effort = request.output_config.effort if request.output_config else None
-    if getattr(request.thinking, "type", None) == "disabled":
-        effort = None
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs, effort
-        ),
-    )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    if hasattr(request, "thinking") and request.thinking:
-        if "enable_thinking" not in forced_keys:
-            thinking_type = getattr(request.thinking, "type", None)
-            if thinking_type in ("enabled", "adaptive"):
-                merged_ct_kwargs["enable_thinking"] = True
-            elif thinking_type == "disabled":
-                merged_ct_kwargs["enable_thinking"] = False
-            if (
-                thinking_type == "adaptive"
-                and "thinking_mode" not in forced_keys
-                and getattr(_entry, "config_model_type", None)
-                in _lazy_import("MINIMAX_M3_MODEL_TYPES")
-            ):
-                merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
+    resolved_thinking = resolve_thinking_intent_and_budget(request, ms)
+    merged_ct_kwargs = resolved_thinking.chat_template_kwargs
+    thinking_budget = resolved_thinking.thinking_budget
+    if (
+        getattr(request.thinking, "type", None) == "adaptive"
+        and "enable_thinking" not in forced_keys
+        and "thinking_mode" not in forced_keys
+        and getattr(_entry, "config_model_type", None)
+        in _lazy_import("MINIMAX_M3_MODEL_TYPES")
+    ):
+        merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
 
     logger.debug(
         f"Tool result truncation config: max_tokens={max_tool_result_tokens}, "
@@ -8398,16 +8335,6 @@ async def _prepare_anthropic_prompt(
 
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
-
-    # Auto-set enable_thinking in chat template kwargs when a thinking budget
-    # is active but enable_thinking was not already set (e.g. via the
-    # Anthropic thinking.type field above or model settings).
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 

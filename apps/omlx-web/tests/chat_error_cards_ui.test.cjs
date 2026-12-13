@@ -417,6 +417,81 @@ test('structured error cards survive localStorage reload without polluting API c
     );
 });
 
+test('attachment classification, size formatting, and UTF-8 prefix sniffing accept code/data and reject binary/xlsx', async () => {
+    const { app, context } = createChatHarness();
+    const toasts = [];
+    context.window.omlxToast = (level, msg) => toasts.push({ level, msg });
+    context.FileReader = class {
+        readAsDataURL(file) {
+            this.result = `data:${file.type || 'text/plain'};base64,ZHVtbXk=`;
+            if (this.onload) this.onload({ target: { result: this.result } });
+        }
+    };
+
+    assert.deepEqual(toHost(app.classifyDocumentAttachment('server.py')), { category: 'code', badge: 'PY' });
+    assert.deepEqual(toHost(app.classifyDocumentAttachment('metrics.csv')), { category: 'data', badge: 'CSV' });
+    assert.deepEqual(toHost(app.classifyDocumentAttachment('Dockerfile')), { category: 'code', badge: 'TEXT' });
+    assert.deepEqual(toHost(app.classifyDocumentAttachment('architecture.pdf')), { category: 'document', badge: 'PDF' });
+    assert.equal(app.formatAttachmentSize(512), '512 B');
+    assert.equal(app.formatAttachmentSize(14 * 1024), '14 KB');
+    assert.equal(app.formatAttachmentSize(1258291), '1.2 MB');
+
+    const makeFakeFile = (name, bytes, type = '') => {
+        const buf = bytes instanceof Uint8Array ? bytes : new TextEncoder().encode(bytes);
+        return {
+            name,
+            type,
+            size: buf.byteLength,
+            slice(start, end) {
+                const sub = buf.subarray(start, end);
+                return {
+                    async arrayBuffer() {
+                        return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+                    },
+                };
+            },
+        };
+    };
+
+    // Valid UTF-8 code, CSV, extensionless Dockerfile, and PDF document
+    await app.loadDocumentFile(makeFakeFile('server.py', 'def ok():\n    return 1\n', 'text/x-python'));
+    await app.loadDocumentFile(makeFakeFile('metrics.csv', 'a,b\n1,2\n', 'text/csv'));
+    await app.loadDocumentFile(makeFakeFile('Dockerfile', 'FROM alpine:3.20\n', ''));
+    await app.loadDocumentFile(makeFakeFile('architecture.pdf', new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00]), 'application/pdf'));
+
+    assert.equal(app.uploadDocuments.length, 4);
+    assert.deepEqual(
+        toHost(app.uploadDocuments.map(d => ({ filename: d.filename, category: d.category, badge: d.badge }))),
+        [
+            { filename: 'server.py', category: 'code', badge: 'PY' },
+            { filename: 'metrics.csv', category: 'data', badge: 'CSV' },
+            { filename: 'Dockerfile', category: 'code', badge: 'TEXT' },
+            { filename: 'architecture.pdf', category: 'document', badge: 'PDF' },
+        ],
+    );
+
+    // Reject spreadsheet (.xlsx) and binary file with NUL bytes / invalid UTF-8
+    await app.loadDocumentFile(makeFakeFile('budget.xlsx', '1,2,3', ''));
+    await app.loadDocumentFile(makeFakeFile('compiled.bin', new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]), 'application/octet-stream'));
+    await app.loadDocumentFile(makeFakeFile('broken.py', new Uint8Array([0xff, 0xfe, 0xfd]), ''));
+
+    assert.equal(app.uploadDocuments.length, 4);
+    assert.equal(toasts.length, 3);
+    assert.ok(toasts[0].msg.includes('.xlsx'));
+    assert.ok(toasts[1].msg.toLowerCase().includes('binary'));
+    assert.ok(toasts[2].msg.toLowerCase().includes('binary'));
+
+    // Multibyte UTF-8 character straddling the 8 KiB prefix boundary must still pass
+    const emojiPrefix = 'a'.repeat(8190) + '🚀' + 'b'.repeat(50);
+    assert.equal(await app.sniffFilePrefixUtf8(makeFakeFile('unicode.txt', emojiPrefix, 'text/plain')), true);
+
+    // A complete 2-, 3- or 4-byte character ending exactly at the 8 KiB boundary is kept
+    const boundaryFile = (char, padding) => makeFakeFile('unicode.txt', 'a'.repeat(padding) + char + 'b'.repeat(50), 'text/plain');
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('é', 8190)), true);
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('€', 8189)), true);
+    assert.equal(await app.sniffFilePrefixUtf8(boundaryFile('🚀', 8188)), true);
+});
+
 test('openApiKeyModal clears apiKeyDismissed and focuses apiKeyInput', () => {
     const { app } = createChatHarness();
     let focused = false;

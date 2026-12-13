@@ -113,7 +113,10 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
 def _render_template(template_name, **context):
     from jinja2 import Environment, FileSystemLoader
 
-    locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    locale = {
+        k: v.replace("{product_name}", "GoMLX") if isinstance(v, str) else v
+        for k, v in json.loads((I18N / "en.json").read_text(encoding="utf-8")).items()
+    }
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
     env.globals.update(
         t=lambda key: locale.get(key, key),
@@ -500,7 +503,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
             page.keyboard.press("Enter")
             playwright.expect(page.locator("main#main-content")).to_be_focused()
             headings = _assert_heading_outline(page)
-            assert headings[0] == {"level": 1, "text": "oMLX"}
+            assert headings[0] == {"level": 1, "text": "GoMLX"}
             page.close()
             assert not errors
 
@@ -518,7 +521,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
         page.keyboard.press("Enter")
         playwright.expect(page.locator("main#main-content")).to_be_focused()
         empty_headings = _assert_heading_outline(page)
-        assert empty_headings[0] == {"level": 1, "text": "Chat with oMLX"}
+        assert empty_headings[0] == {"level": 1, "text": "Chat with GoMLX"}
 
         page.evaluate("""() => {
             const data = Alpine.$data(document.querySelector('[x-data]'));
@@ -668,7 +671,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
     nav = page.locator("nav")
-    brand = nav.locator('a[href="/admin/dashboard"]', has_text="oMLX")
+    brand = nav.locator('a[href="/admin/dashboard"]', has_text="GoMLX")
     version = nav.locator('a[href*="github.com/jundot/omlx"]')
     brand_box = _assert_min_target_size(brand)
     version_box = _assert_min_target_size(version)
@@ -1522,3 +1525,78 @@ def test_activity_state_and_image_preview_alt_js_helpers():
     """
     res = subprocess.run([node], input=script, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.integration
+def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
+    page, expect = keyboard_page
+    page.locator("#tab-status").click()
+    expect(page.locator("#panel-status")).to_be_visible()
+
+    # Initialize default layout and enter edit mode on the Status tab.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.dashLayout = DashboardLayout.defaultLayout();
+        app.ensureDashboardGrid();
+        app.startDashboardEdit();
+    }""")
+    expect(page.locator(".dash-tray")).to_be_visible()
+    page.wait_for_function(
+        "() => document.querySelectorAll('.dash-block-actions svg.lucide').length > 0"
+    )
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # Remove Engine Versions block so it appears in the Available blocks tray, then add it back via keyboard.
+    engine_block = page.locator('.dash-block[data-block="engine_versions"]')
+    engine_block.locator('[data-dash-action="remove"]').click()
+    tray_add = page.locator(
+        '.dash-tray-pill[data-block="engine_versions"] button.dash-tray-add'
+    )
+    expect(tray_add).to_be_visible()
+    expect(tray_add).to_have_attribute("aria-label", "Add Engine Versions to dashboard")
+    tray_add.focus()
+    expect(tray_add).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(engine_block).to_be_visible()
+    expect(tray_add).not_to_be_visible()
+
+    # Resize and move Serving Stats using native buttons.
+    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
+    expect(serving_block.locator('[data-dash-action="wider"]')).to_be_disabled()
+    narrower = serving_block.locator('[data-dash-action="narrower"]')
+    narrower.focus()
+    page.keyboard.press("Enter")
+    expect(serving_block.locator('[data-dash-action="wider"]')).to_be_enabled()
+    expect(serving_block.locator('[data-dash-action="move-right"]')).to_be_enabled()
+
+    # Open Customize tiles popover and reorder a tile with keyboard while preserving focus.
+    tiles_btn = serving_block.locator(
+        'button[\\@click="dashTilePickerOpen = !dashTilePickerOpen"]'
+    )
+    tiles_btn.click()
+    picker = serving_block.locator(".dash-tile-picker")
+    expect(picker).to_be_visible()
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # First tile cannot move up; moving second tile up updates order and keeps focus inside picker.
+    expect(picker.locator('[data-dash-tile-move="requests:up"]')).to_be_disabled()
+    move_up_prefill = picker.locator('[data-dash-tile-move="prefill_tokens:up"]')
+    move_up_prefill.focus()
+    expect(move_up_prefill).to_be_focused()
+    page.keyboard.press("Enter")
+    order = page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        return app.dashDraft.servingTileOrder;
+    }""")
+    assert order[0] == "prefill_tokens"
+    assert order[1] == "requests"
+    # Since prefill_tokens is now first, its up button is disabled and focus moves to its down button.
+    expect(
+        picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
+    ).to_be_focused()
+    live_text = page.locator(
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
+    ).inner_text()
+    assert "Prefill Tokens" in live_text

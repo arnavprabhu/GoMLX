@@ -59,7 +59,9 @@ from omlx.model_discovery import (
     estimate_model_size,
     is_ernie5_5_release_config,
 )
+from omlx.model_settings import ModelSettings as PerModelSettings
 from omlx.model_settings import (
+    merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -219,6 +221,41 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     else:
         with pytest.raises(ValueError):
             validate_kv_compression_settings(scheme, bits)
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    model_flag=st.booleans(),
+    req_flag=st.booleans(),
+    force_thinking=st.booleans(),
+    force_chat_template=st.booleans(),
+    include_chat_template=st.booleans(),
+    template_payload=st.one_of(st.none(), st.text(max_size=40)),
+)
+def test_merge_chat_template_request_kwargs_strips_reserved_chat_template(
+    model_flag: bool,
+    req_flag: bool,
+    force_thinking: bool,
+    force_chat_template: bool,
+    include_chat_template: bool,
+    template_payload: str | None,
+) -> None:
+    forced: list[str] = []
+    if force_thinking:
+        forced.append("enable_thinking")
+    if force_chat_template:
+        forced.append("chat_template")
+    ms = PerModelSettings(
+        chat_template_kwargs={"enable_thinking": model_flag},
+        forced_ct_kwargs=forced,
+    )
+    req_kwargs: dict[str, object] = {"enable_thinking": req_flag}
+    if include_chat_template:
+        req_kwargs["chat_template"] = template_payload
+    merged = merge_chat_template_request_kwargs(ms, req_kwargs)
+    assert "chat_template" not in merged
+    expected = model_flag if force_thinking else req_flag
+    assert merged["enable_thinking"] is expected
 
 
 # ---------------------------------------------------------------------------
@@ -853,6 +890,57 @@ def test_prop_logging_settings_save_to_disk_roundtrip(
         {"log_dir": log_dir, "retention_days": retention_days}
     )
     assert defaulted.save_to_disk is True
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    entries=st.lists(
+        st.tuples(
+            st.from_regex(r"model-[a-z0-9]{1,8}", fullmatch=True),
+            st.one_of(st.none(), st.from_regex(r"alias-[a-z0-9]{1,8}", fullmatch=True)),
+            st.one_of(st.none(), st.from_regex(r"draft-[a-z0-9]{1,6}", fullmatch=True)),
+        ),
+        min_size=0,
+        max_size=12,
+        unique_by=lambda row: row[0],
+    ),
+    probe_alias=st.from_regex(r"alias-[a-z0-9]{1,8}", fullmatch=True),
+)
+def test_model_settings_manager_zero_copy_lookup_invariants(
+    entries: list[tuple[str, str | None, str | None]],
+    probe_alias: str,
+) -> None:
+    """Zero-copy alias and draft helpers match get_all_settings() without deep copying."""
+    from omlx.model_settings import ModelSettings as PerModelSettings
+    from omlx.model_settings import ModelSettingsManager
+
+    with tempfile.TemporaryDirectory() as tmp:
+        manager = ModelSettingsManager(base_path=Path(tmp))
+        seen_aliases: set[str] = set()
+        expected_alias_to_model: dict[str, str] = {}
+        expected_drafts: set[str] = set()
+
+        for model_id, alias, draft in entries:
+            if alias is not None and alias in seen_aliases:
+                alias = None
+            if alias is not None:
+                seen_aliases.add(alias)
+                expected_alias_to_model[alias] = model_id
+            if draft is not None:
+                expected_drafts.add(draft)
+            manager.set_settings(
+                model_id,
+                PerModelSettings(model_alias=alias, dflash_draft_model=draft),
+            )
+
+        assert manager.get_model_id_for_alias("") is None
+        for alias, model_id in expected_alias_to_model.items():
+            assert manager.get_model_id_for_alias(alias) == model_id
+        assert manager.get_model_id_for_alias(
+            probe_alias
+        ) == expected_alias_to_model.get(probe_alias)
+        assert manager.get_custom_aliases() == set(expected_alias_to_model.keys())
+        assert manager.get_referenced_draft_models() == expected_drafts
 
 
 # ---------------------------------------------------------------------------

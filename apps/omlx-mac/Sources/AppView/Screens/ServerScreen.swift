@@ -513,7 +513,8 @@ struct ServerHeroCard: View {
     private var title: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let trimmed = version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "oMLX" : "oMLX \(trimmed)"
+        let productName = DistributionConfig.productName()
+        return trimmed.isEmpty ? productName : "\(productName) \(trimmed)"
     }
 }
 
@@ -824,7 +825,7 @@ private struct ServerAdvancedSection: View {
                     ) {
                         TextInput(
                             text: $vm.serverAliasesText,
-                            placeholder: "omlx.local, oMLX.lan",
+                            placeholder: "omlx.local, studio.lan",
                             mono: true,
                             width: .controlWide
                         )

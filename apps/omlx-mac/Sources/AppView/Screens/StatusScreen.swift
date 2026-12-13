@@ -110,7 +110,7 @@ struct StatusScreen: View {
                         .font(.omlxMono(DesignTokens.FontSize.callout))
                 }
                 Row(label: String(localized: "status.row.version",
-                                  defaultValue: "oMLX Version",
+                                  defaultValue: "\(DistributionConfig.productName()) Version",
                                   comment: "Row label for the running oMLX version"),
                     isLast: true) {
                     Text(vm.versionText)
@@ -762,7 +762,7 @@ private struct UpdatesSection: View {
                 .foregroundStyle(theme.text)
         case .available(let upd), .ready(let upd):
             Text(String(localized: "status.updates.available_primary",
-                        defaultValue: "oMLX \(upd.version) is available",
+                        defaultValue: "\(DistributionConfig.productName()) \(upd.version) is available",
                         comment: "Primary update status line when a new version is available; placeholder is the version string"))
                 .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
                 .foregroundStyle(theme.text)
@@ -775,7 +775,7 @@ private struct UpdatesSection: View {
         case .idle:
             Text(updates.lastError == nil
                  ? String(localized: "status.updates.up_to_date_primary",
-                          defaultValue: "oMLX is up to date",
+                          defaultValue: "\(DistributionConfig.productName()) is up to date",
                           comment: "Primary update status line when no update is available")
                  : String(localized: "status.updates.error_primary",
                           defaultValue: "Update check failed",
