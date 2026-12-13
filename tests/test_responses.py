@@ -1391,7 +1391,11 @@ class TestResponsesStreamErrorFraming:
                 raise RuntimeError("responses streaming failure")
                 yield None
             yield GenerationOutput(
-                text="hello", new_text="hello", prompt_tokens=5, completion_tokens=1, finished=True
+                text="hello",
+                new_text="hello",
+                prompt_tokens=5,
+                completion_tokens=1,
+                finished=True,
             )
 
         engine = SimpleNamespace(
@@ -1996,6 +2000,7 @@ class TestResponsesMessageNormalization:
             for m in prompt_msgs_2
             if m["role"] == "assistant"
         )
+
 
 class TestResponsesDeveloperSystemConsolidation:
     def test_consolidates_previous_developer_role_and_list_system_content(self):
