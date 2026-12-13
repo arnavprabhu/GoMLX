@@ -118,61 +118,63 @@
         'settings-network': 'settings.network.section_label',
         'settings-advanced': 'settings.advanced.section_label',
     };
-    const GLOBAL_SETTINGS_TRACKED_FIELDS = [
-        ['settings-auth', 'auth', 'api_key'],
-        ['settings-auth', 'auth', 'skip_api_key_verification'],
-        ['settings-auth', 'auth', 'allow_unauthenticated_inference'],
-        ['settings-server', 'server', 'host'],
-        ['settings-server', 'server', 'port'],
-        ['settings-server', 'server', 'log_level'],
-        ['settings-tls', 'tls', 'enabled'],
-        ['settings-tls', 'tls', 'port'],
-        ['settings-tls', 'tls', 'cert_file'],
-        ['settings-tls', 'tls', 'key_file'],
-        ['settings-model', 'model', 'model_fallback'],
-        ['settings-model', 'model', 'hide_helper_models'],
-        ['settings-model', 'model', 'model_dirs'],
-        ['settings-model', 'huggingface', 'hf_cache_enabled'],
-        ['settings-resource', 'memory', 'prefill_memory_guard'],
-        ['settings-resource', 'memory', 'memory_guard_tier'],
-        ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb'],
-        ['settings-resource', 'cache', 'hot_cache_max_size'],
-        ['settings-resource', 'cache', 'ssd_cache_max_size'],
-        ['settings-resource', 'scheduler', 'max_concurrent_requests'],
-        ['settings-resource', 'scheduler', 'embedding_batch_size'],
-        ['settings-resource', 'scheduler', 'chunked_prefill'],
-        ['settings-resource', 'scheduler', 'concurrent_priority'],
-        ['settings-resource', 'scheduler', 'prefill_priority'],
-        ['settings-resource', 'idle_timeout', 'idle_timeout_seconds'],
-        ['settings-cache', 'cache', 'enabled'],
-        ['settings-cache', 'cache', 'hot_cache_only'],
-        ['settings-cache', 'cache', 'ssd_cache_dir'],
-        ['settings-generation', 'sampling', 'max_context_window_policy'],
-        ['settings-generation', 'sampling', 'max_context_window'],
-        ['settings-generation', 'sampling', 'max_tokens'],
-        ['settings-generation', 'sampling', 'temperature'],
-        ['settings-generation', 'sampling', 'top_p'],
-        ['settings-generation', 'sampling', 'top_k'],
-        ['settings-generation', 'sampling', 'repetition_penalty'],
-        ['settings-mcp', 'mcp', 'config_path'],
-        ['settings-mcp', 'mcp', 'expose_tools'],
-        ['settings-usage', 'usage', 'usage_history'],
-        ['settings-network', 'network', 'http_proxy'],
-        ['settings-network', 'network', 'https_proxy'],
-        ['settings-network', 'network', 'no_proxy'],
-        ['settings-network', 'network', 'ca_bundle'],
-        ['settings-advanced', 'server', 'distributed_inference_enabled'],
-        ['settings-advanced', 'server', 'burst_decode_mode'],
-        ['settings-advanced', 'server', 'preserve_mid_system_cache'],
-        ['settings-advanced', 'server', 'gpu_keep_warm_idle_window'],
-        ['settings-advanced', 'cache', 'initial_cache_blocks'],
-        ['settings-advanced', 'cache', 'hot_cache_write_through'],
-        ['settings-advanced', 'cache', 'ane_compile_cache'],
-        ['settings-advanced', 'cache', 'gdn_snapshot_storage'],
-        ['settings-advanced', 'cache', 'gdn_ssd_pending_max_size'],
-        ['settings-advanced', 'cache', 'gdn_sidecar_precision'],
-        ['settings-advanced', 'server', 'max_audio_upload_size'],
-        ['settings-advanced', 'server', 'sse_keepalive_mode'],
+    // Global Settings fields: rail section, settings group/key and POST field.
+    // Dirty tracking, discard and the save payload all read this one table.
+    const GLOBAL_SETTINGS_FIELDS = [
+        ['settings-auth', 'auth', 'api_key', 'api_key'],
+        ['settings-auth', 'auth', 'skip_api_key_verification', 'skip_api_key_verification'],
+        ['settings-auth', 'auth', 'allow_unauthenticated_inference', 'allow_unauthenticated_inference'],
+        ['settings-server', 'server', 'host', 'host'],
+        ['settings-server', 'server', 'port', 'port'],
+        ['settings-server', 'server', 'log_level', 'log_level'],
+        ['settings-tls', 'tls', 'enabled', 'tls_enabled'],
+        ['settings-tls', 'tls', 'port', 'tls_port'],
+        ['settings-tls', 'tls', 'cert_file', 'tls_cert_file'],
+        ['settings-tls', 'tls', 'key_file', 'tls_key_file'],
+        ['settings-model', 'model', 'model_fallback', 'model_fallback'],
+        ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
+        ['settings-model', 'model', 'model_dirs', 'model_dirs'],
+        ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
+        ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
+        ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
+        ['settings-resource', 'cache', 'hot_cache_max_size', 'hot_cache_max_size'],
+        ['settings-resource', 'cache', 'ssd_cache_max_size', 'ssd_cache_max_size'],
+        ['settings-resource', 'scheduler', 'max_concurrent_requests', 'max_concurrent_requests'],
+        ['settings-resource', 'scheduler', 'embedding_batch_size', 'embedding_batch_size'],
+        ['settings-resource', 'scheduler', 'chunked_prefill', 'chunked_prefill'],
+        ['settings-resource', 'scheduler', 'concurrent_priority', 'concurrent_priority'],
+        ['settings-resource', 'scheduler', 'prefill_priority', 'prefill_priority'],
+        ['settings-resource', 'idle_timeout', 'idle_timeout_seconds', 'idle_timeout_seconds'],
+        ['settings-cache', 'cache', 'enabled', 'cache_enabled'],
+        ['settings-cache', 'cache', 'hot_cache_only', 'hot_cache_only'],
+        ['settings-cache', 'cache', 'ssd_cache_dir', 'ssd_cache_dir'],
+        ['settings-generation', 'sampling', 'max_context_window_policy', 'sampling_max_context_window_policy'],
+        ['settings-generation', 'sampling', 'max_context_window', 'sampling_max_context_window'],
+        ['settings-generation', 'sampling', 'max_tokens', 'sampling_max_tokens'],
+        ['settings-generation', 'sampling', 'temperature', 'sampling_temperature'],
+        ['settings-generation', 'sampling', 'top_p', 'sampling_top_p'],
+        ['settings-generation', 'sampling', 'top_k', 'sampling_top_k'],
+        ['settings-generation', 'sampling', 'repetition_penalty', 'sampling_repetition_penalty'],
+        ['settings-mcp', 'mcp', 'config_path', 'mcp_config'],
+        ['settings-mcp', 'mcp', 'expose_tools', 'mcp_expose_tools'],
+        ['settings-usage', 'usage', 'usage_history', 'usage_history'],
+        ['settings-network', 'network', 'http_proxy', 'network_http_proxy'],
+        ['settings-network', 'network', 'https_proxy', 'network_https_proxy'],
+        ['settings-network', 'network', 'no_proxy', 'network_no_proxy'],
+        ['settings-network', 'network', 'ca_bundle', 'network_ca_bundle'],
+        ['settings-advanced', 'server', 'distributed_inference_enabled', 'distributed_inference_enabled'],
+        ['settings-advanced', 'server', 'burst_decode_mode', 'burst_decode_mode'],
+        ['settings-advanced', 'server', 'preserve_mid_system_cache', 'preserve_mid_system_cache'],
+        ['settings-advanced', 'server', 'gpu_keep_warm_idle_window', 'gpu_keep_warm_idle_window'],
+        ['settings-advanced', 'cache', 'initial_cache_blocks', 'initial_cache_blocks'],
+        ['settings-advanced', 'cache', 'hot_cache_write_through', 'hot_cache_write_through'],
+        ['settings-advanced', 'cache', 'ane_compile_cache', 'ane_compile_cache'],
+        ['settings-advanced', 'cache', 'gdn_snapshot_storage', 'gdn_snapshot_storage'],
+        ['settings-advanced', 'cache', 'gdn_ssd_pending_max_size', 'gdn_ssd_pending_max_size'],
+        ['settings-advanced', 'cache', 'gdn_sidecar_precision', 'gdn_sidecar_precision'],
+        ['settings-advanced', 'server', 'max_audio_upload_size', 'max_audio_upload_size'],
+        ['settings-advanced', 'server', 'sse_keepalive_mode', 'sse_keepalive_mode'],
     ];
     // Log rows mounted above and below the visible ones.
     const LOG_OVERSCAN = 8;
@@ -996,7 +998,13 @@
                     }
                 });
 
-                window.addEventListener('popstate', () => {
+                window.addEventListener('popstate', async () => {
+                    const target = this.tabTargetFromUrl(new URLSearchParams(window.location.search));
+                    const staysOnGlobalSettings = target.mainTab === 'settings' && target.activeTab === 'global';
+                    if (!staysOnGlobalSettings && !(await this.confirmLeaveGlobalSettings())) {
+                        this.syncTabStateToUrl();
+                        return;
+                    }
                     this.applyTabStateFromUrl();
                     this.settingsScrollToHash();
                 });
@@ -1082,29 +1090,36 @@
                 }
             },
 
-            applyTabStateFromUrl() {
-                const params = new URLSearchParams(window.location.search);
+            tabTargetFromUrl(params) {
                 const mainTab = params.get('tab');
                 const settingsTab = params.get('settingsTab');
+                const section = window.location.hash.slice(1);
+                // A section anchor opens global settings unless the URL names another tab.
+                if (SETTINGS_SECTION_ID.test(section) && (!mainTab || mainTab === 'settings')) {
+                    return { mainTab: 'settings', activeTab: 'global', section };
+                }
+                return {
+                    mainTab: DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status',
+                    activeTab: DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global',
+                    section: '',
+                };
+            },
+
+            applyTabStateFromUrl() {
+                const params = new URLSearchParams(window.location.search);
+                const target = this.tabTargetFromUrl(params);
                 const modelsTab = params.get('modelsTab');
 
                 const benchTab = params.get('benchTab');
 
-                this.mainTab = DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status';
-                this.activeTab = DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global';
+                this.mainTab = target.mainTab;
+                this.activeTab = target.activeTab;
+                if (target.section) this.settingsActiveSection = target.section;
                 if (this.activeTab === 'theme') this.initCustomThemeEditor();
                 this.modelsTab = DASHBOARD_MODELS_TABS.has(modelsTab) ? modelsTab : 'manager';
                 this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
                 const source = params.get('source');
                 if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
-
-                // A section anchor opens global settings unless the URL names another tab.
-                const section = window.location.hash.slice(1);
-                if (SETTINGS_SECTION_ID.test(section) && (!mainTab || mainTab === 'settings')) {
-                    this.mainTab = 'settings';
-                    this.activeTab = 'global';
-                    this.settingsActiveSection = section;
-                }
             },
 
             syncTabStateToUrl() {
@@ -1149,11 +1164,7 @@
                 if (!DASHBOARD_MAIN_TABS.has(tab)) return;
                 if (tab === 'cluster' && !this.globalSettings.server.distributed_inference_active) return;
                 if (tab === this.mainTab) return;
-                if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
-                    const confirmed = await this.confirmDiscardGlobalSettings();
-                    if (!confirmed) return;
-                    this.discardGlobalSettings();
-                }
+                if (!(await this.confirmLeaveGlobalSettings())) return;
                 this.mainTab = tab;
                 this.syncTabStateToUrl();
             },
@@ -1250,11 +1261,7 @@
             async setSettingsTab(tab) {
                 if (!DASHBOARD_SETTINGS_TABS.has(tab)) return;
                 if (this.mainTab === 'settings' && this.activeTab === tab) return;
-                if (this.mainTab === 'settings' && this.activeTab === 'global' && tab !== 'global' && this.globalSettingsDirty) {
-                    const confirmed = await this.confirmDiscardGlobalSettings();
-                    if (!confirmed) return;
-                    this.discardGlobalSettings();
-                }
+                if (tab !== 'global' && !(await this.confirmLeaveGlobalSettings())) return;
                 this.activeTab = tab;
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
@@ -1552,9 +1559,23 @@
                 return value;
             },
 
+            globalSettingsPayload() {
+                const payload = {};
+                for (const [, group, key, field] of GLOBAL_SETTINGS_FIELDS) {
+                    payload[field] = this.globalSettings[group]?.[key];
+                }
+                payload.model_dirs = (payload.model_dirs || []).filter(d => d.trim());
+                payload.hot_cache_max_size = this.normalizeHotCacheMaxSize(payload.hot_cache_max_size);
+                payload.sampling_max_context_window_policy = payload.sampling_max_context_window_policy || null;
+                payload.idle_timeout_seconds = payload.idle_timeout_seconds ?? null;
+                if (!payload.api_key) delete payload.api_key;
+                if (this.globalDefaultsPending) payload.ui_language = this.globalSettings.ui.language;
+                return payload;
+            },
+
             snapshotGlobalSettings() {
                 const snapshot = {};
-                for (const [, group, key] of GLOBAL_SETTINGS_TRACKED_FIELDS) {
+                for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
                     if (!snapshot[group]) snapshot[group] = {};
                     const raw = this.globalSettings[group]?.[key];
                     snapshot[group][key] = this._normalizeTrackedSettingValue(group, key, raw);
@@ -1567,7 +1588,7 @@
             get globalSettingsChangedCount() {
                 if (!this.globalSettingsSnapshot) return 0;
                 let count = 0;
-                for (const [, group, key] of GLOBAL_SETTINGS_TRACKED_FIELDS) {
+                for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
                     const current = this._normalizeTrackedSettingValue(group, key, this.globalSettings[group]?.[key]);
                     const saved = this.globalSettingsSnapshot[group]?.[key];
                     if (JSON.stringify(current) !== JSON.stringify(saved)) {
@@ -1581,7 +1602,7 @@
                 if (!this.globalSettingsSnapshot) return [];
                 const sections = [];
                 const seen = new Set();
-                for (const [section, group, key] of GLOBAL_SETTINGS_TRACKED_FIELDS) {
+                for (const [section, group, key] of GLOBAL_SETTINGS_FIELDS) {
                     if (seen.has(section)) continue;
                     const current = this._normalizeTrackedSettingValue(group, key, this.globalSettings[group]?.[key]);
                     const saved = this.globalSettingsSnapshot[group]?.[key];
@@ -1616,7 +1637,7 @@
 
             discardGlobalSettings() {
                 if (this.globalSettingsSnapshot) {
-                    for (const [, group, key] of GLOBAL_SETTINGS_TRACKED_FIELDS) {
+                    for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
                         const saved = this.globalSettingsSnapshot[group]?.[key];
                         this.globalSettings[group][key] = Array.isArray(saved) ? [...saved] : saved;
                     }
@@ -1656,6 +1677,14 @@
                     cancelLabel: window.t('settings.save.stay'),
                     variant: 'danger',
                 }));
+            },
+
+            async confirmLeaveGlobalSettings() {
+                if (this.mainTab !== 'settings' || this.activeTab !== 'global' || !this.globalSettingsDirty) return true;
+                const confirmed = await this.confirmDiscardGlobalSettings();
+                if (!confirmed) return false;
+                this.discardGlobalSettings();
+                return true;
             },
 
             async resetGlobalSettingsDefaults() {
@@ -1898,65 +1927,7 @@
                     const response = await fetch('/admin/api/global-settings', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            ...(this.globalDefaultsPending ? { ui_language: s.ui.language } : {}),
-                            host: this.globalSettings.server.host,
-                            port: this.globalSettings.server.port,
-                            log_level: this.globalSettings.server.log_level,
-                            sse_keepalive_mode: this.globalSettings.server.sse_keepalive_mode,
-                            burst_decode_mode: this.globalSettings.server.burst_decode_mode,
-                            preserve_mid_system_cache: this.globalSettings.server.preserve_mid_system_cache,
-                            gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
-                            distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
-                            max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
-                            tls_enabled: this.globalSettings.tls.enabled,
-                            tls_port: this.globalSettings.tls.port,
-                            tls_cert_file: this.globalSettings.tls.cert_file,
-                            tls_key_file: this.globalSettings.tls.key_file,
-                            model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
-                            model_fallback: this.globalSettings.model.model_fallback,
-                            hide_helper_models: this.globalSettings.model.hide_helper_models,
-                            memory_prefill_memory_guard: this.globalSettings.memory.prefill_memory_guard,
-                            memory_guard_tier: this.globalSettings.memory.memory_guard_tier,
-                            memory_guard_custom_ceiling_gb: this.globalSettings.memory.memory_guard_custom_ceiling_gb,
-                            max_concurrent_requests: this.globalSettings.scheduler.max_concurrent_requests,
-                            embedding_batch_size: this.globalSettings.scheduler.embedding_batch_size,
-                            chunked_prefill: this.globalSettings.scheduler.chunked_prefill,
-                            prefill_priority: this.globalSettings.scheduler.prefill_priority,
-                            concurrent_priority: this.globalSettings.scheduler.concurrent_priority,
-                            cache_enabled: this.globalSettings.cache.enabled,
-                            ssd_cache_dir: this.globalSettings.cache.ssd_cache_dir,
-                            ssd_cache_max_size: this.globalSettings.cache.ssd_cache_max_size,
-                            hot_cache_max_size: this.normalizeHotCacheMaxSize(
-                                this.globalSettings.cache.hot_cache_max_size
-                            ),
-                            initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
-                            hot_cache_only: this.globalSettings.cache.hot_cache_only,
-                            hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
-                            ane_compile_cache: this.globalSettings.cache.ane_compile_cache,
-                            gdn_snapshot_storage: this.globalSettings.cache.gdn_snapshot_storage,
-                            gdn_ssd_pending_max_size: this.globalSettings.cache.gdn_ssd_pending_max_size,
-                            gdn_sidecar_precision: this.globalSettings.cache.gdn_sidecar_precision,
-                            sampling_max_context_window: this.globalSettings.sampling.max_context_window,
-                            sampling_max_context_window_policy: this.globalSettings.sampling.max_context_window_policy || null,
-                            sampling_max_tokens: this.globalSettings.sampling.max_tokens,
-                            sampling_temperature: this.globalSettings.sampling.temperature,
-                            sampling_top_p: this.globalSettings.sampling.top_p,
-                            sampling_top_k: this.globalSettings.sampling.top_k,
-                            sampling_repetition_penalty: this.globalSettings.sampling.repetition_penalty,
-                            mcp_config: this.globalSettings.mcp.config_path,
-                            mcp_expose_tools: this.globalSettings.mcp.expose_tools,
-                            usage_history: this.globalSettings.usage.usage_history,
-                            hf_cache_enabled: this.globalSettings.huggingface.hf_cache_enabled,
-                            network_http_proxy: this.globalSettings.network.http_proxy,
-                            network_https_proxy: this.globalSettings.network.https_proxy,
-                            network_no_proxy: this.globalSettings.network.no_proxy,
-                            network_ca_bundle: this.globalSettings.network.ca_bundle,
-                            ...(this.globalSettings.auth.api_key ? { api_key: this.globalSettings.auth.api_key } : {}),
-                            skip_api_key_verification: this.globalSettings.auth.skip_api_key_verification,
-                            allow_unauthenticated_inference: this.globalSettings.auth.allow_unauthenticated_inference,
-                            idle_timeout_seconds: this.globalSettings.idle_timeout?.idle_timeout_seconds ?? null,
-                        }),
+                        body: JSON.stringify(this.globalSettingsPayload()),
                     });
 
                     if (response.ok) {

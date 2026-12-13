@@ -191,7 +191,7 @@ function createDashboardFixture(options = {}) {
         URLSearchParams,
         CustomEvent: FakeCustomEvent,
         console: { error() {}, warn() {}, log() {} },
-        localStorage: { getItem: () => null, setItem() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         window: win,
         navigator: { language: 'en' },
         document: {
@@ -221,6 +221,16 @@ function createDashboardFixture(options = {}) {
         serverPayload,
         setConfirmResult(val) { confirmResult = val; },
     };
+}
+
+async function initDashboardFixture(options = {}) {
+    const fixture = createDashboardFixture(options);
+    const { state, win } = fixture;
+    win.omlxCommon = { applyTheme() {}, checkForUpdate() {}, startUpdateCheckTimer() {} };
+    state.$watch = () => {};
+    state.$nextTick = (fn) => fn?.();
+    await state.init();
+    return fixture;
 }
 
 test('globalSettingsDirty tracks form-managed fields, section IDs, and excludes instant-save/read-only keys', async () => {
@@ -360,18 +370,16 @@ test('setMainTab and setSettingsTab prompt with omlxConfirm when dirty and respe
 });
 
 test('beforeunload listener prompts only when Global Settings has unsaved edits', async () => {
-    const { state } = createDashboardFixture();
+    const { state, listeners } = await initDashboardFixture();
     await state.loadGlobalSettings();
+
+    const [handler] = listeners.beforeunload || [];
+    assert.equal(typeof handler, 'function');
 
     let prevented = false;
     const cleanEvent = {
         preventDefault() { prevented = true; },
         returnValue: undefined,
-    };
-    const handler = (event) => {
-        if (!state.globalSettingsDirty) return;
-        event.preventDefault();
-        event.returnValue = '';
     };
     handler(cleanEvent);
     assert.equal(prevented, false);
@@ -385,7 +393,33 @@ test('beforeunload listener prompts only when Global Settings has unsaved edits'
     handler(dirtyEvent);
     assert.equal(prevented, true);
     assert.equal(dirtyEvent.returnValue, '');
-    assert.match(dashboardSource, /window\.addEventListener\('beforeunload', this\._handleBeforeUnload\)/);
+});
+
+test('popstate prompts before leaving dirty Global Settings edits', async () => {
+    const { state, win, listeners, confirms, setConfirmResult } = await initDashboardFixture();
+    await state.loadGlobalSettings();
+    state.globalSettings.server.port = 8123;
+
+    win.location.search = '?tab=status';
+    win.location.hash = '';
+    const [handler] = listeners.popstate || [];
+    assert.equal(typeof handler, 'function');
+
+    // Cancel keeps the settings tab and the edits.
+    setConfirmResult(false);
+    await handler();
+    assert.equal(confirms.length, 1);
+    assert.equal(state.mainTab, 'settings');
+    assert.equal(state.activeTab, 'global');
+    assert.equal(state.globalSettings.server.port, 8123);
+
+    // Confirm discards the edits and follows the URL.
+    setConfirmResult(true);
+    await handler();
+    assert.equal(confirms.length, 2);
+    assert.equal(state.mainTab, 'status');
+    assert.equal(state.globalSettings.server.port, 8000);
+    assert.equal(state.globalSettingsDirty, false);
 });
 
 test('updateIntegrationSetting rolls back state and DOM target and shows error toast on 500 or network error', async () => {
