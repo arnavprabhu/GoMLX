@@ -20285,6 +20285,30 @@
         }
       }
     },
+    "models.error.dismiss" : {
+      "comment" : "Button label to dismiss an inline model load or unload error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        }
+      }
+    },
+    "models.error.retry" : {
+      "comment" : "Button label to retry a failed model load or unload",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        }
+      }
+    },
     "models.library.copy_alias" : {
       "comment" : "Tooltip and context menu item that copies a model's alias",
       "extractionState" : "manual",
