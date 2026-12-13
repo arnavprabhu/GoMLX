@@ -2371,7 +2371,7 @@ def _configured_max_context_window(model_id: str | None = None) -> int | None:
         entry = pool.get_entry(model_id)
         runtime_ctx = (
             getattr(entry, "runtime_max_context_window", None)
-            if entry is not None and entry.engine is not None
+            if entry is not None
             else None
         )
         if isinstance(runtime_ctx, int):
