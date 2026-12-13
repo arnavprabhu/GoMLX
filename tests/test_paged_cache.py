@@ -141,24 +141,6 @@ class TestCacheBlock:
         assert block.is_null is False
         assert block.token_count == 0
 
-    def test_is_full(self):
-        """Test is_full method."""
-        block = CacheBlock(block_id=0, token_count=32)
-        assert not block.is_full(64)
-        assert block.is_full(32)
-        assert block.is_full(16)
-
-    def test_is_shared(self):
-        """Test is_shared method."""
-        block = CacheBlock(block_id=0, ref_count=1)
-        assert not block.is_shared()
-
-        block.ref_count = 2
-        assert block.is_shared()
-
-        block.ref_count = 5
-        assert block.is_shared()
-
     def test_reset_hash(self):
         """Test reset_hash method."""
         block = CacheBlock(block_id=0)
@@ -220,40 +202,14 @@ class TestFreeKVCacheBlockQueue:
         with pytest.raises(ValueError, match="No free blocks"):
             queue.popleft()
 
-    def test_popleft_n(self):
-        """Test popping multiple blocks at once."""
-        blocks = [CacheBlock(block_id=i) for i in range(5)]
-        queue = FreeKVCacheBlockQueue(blocks)
-
-        popped = queue.popleft_n(3)
-        assert len(popped) == 3
-        assert [b.block_id for b in popped] == [0, 1, 2]
-        assert queue.num_free_blocks == 2
-
-    def test_popleft_n_zero(self):
-        """Test popping zero blocks returns empty list."""
-        blocks = [CacheBlock(block_id=i) for i in range(5)]
-        queue = FreeKVCacheBlockQueue(blocks)
-
-        popped = queue.popleft_n(0)
-        assert popped == []
-        assert queue.num_free_blocks == 5
-
-    def test_popleft_n_insufficient_raises(self):
-        """Test popping more blocks than available raises."""
-        blocks = [CacheBlock(block_id=i) for i in range(3)]
-        queue = FreeKVCacheBlockQueue(blocks)
-
-        with pytest.raises(AssertionError):
-            queue.popleft_n(5)
-
     def test_append(self):
         """Test appending a block to end (MRU position)."""
         blocks = [CacheBlock(block_id=i) for i in range(3)]
         queue = FreeKVCacheBlockQueue(blocks)
 
         # Pop all
-        queue.popleft_n(3)
+        for _ in range(3):
+            queue.popleft()
         assert queue.num_free_blocks == 0
 
         # Append a block
@@ -286,9 +242,9 @@ class TestFreeKVCacheBlockQueue:
         assert queue.num_free_blocks == 4
 
         # Verify block 2 is no longer in queue
-        all_free = queue.get_all_free_blocks()
-        assert blocks[2] not in all_free
-        assert len(all_free) == 4
+        remaining = [queue.popleft() for _ in range(queue.num_free_blocks)]
+        assert blocks[2] not in remaining
+        assert len(remaining) == 4
 
     def test_remove_not_in_queue_raises(self):
         """Test removing a block not in queue raises."""
@@ -315,18 +271,8 @@ class TestFreeKVCacheBlockQueue:
         queue.append(b0)
 
         # Now order should be: 2, 3, 4, 1, 0
-        all_free = queue.get_all_free_blocks()
-        ids = [b.block_id for b in all_free]
+        ids = [queue.popleft().block_id for _ in range(queue.num_free_blocks)]
         assert ids == [2, 3, 4, 1, 0]
-
-    def test_get_all_free_blocks(self):
-        """Test getting all free blocks."""
-        blocks = [CacheBlock(block_id=i) for i in range(5)]
-        queue = FreeKVCacheBlockQueue(blocks)
-
-        all_free = queue.get_all_free_blocks()
-        assert len(all_free) == 5
-        assert [b.block_id for b in all_free] == [0, 1, 2, 3, 4]
 
 
 class TestBlockHashToBlockMap:
@@ -505,16 +451,6 @@ class TestPagedCacheManager:
         assert block.block_id in manager.allocated_blocks
         assert manager.free_blocks == initial_free - 1
 
-    def test_get_new_blocks(self):
-        """Test allocating multiple blocks."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        blocks = manager.get_new_blocks(5)
-        assert len(blocks) == 5
-        for block in blocks:
-            assert block.ref_count == 1
-            assert block.block_id in manager.allocated_blocks
-
     def test_free_block(self):
         """Test freeing a block."""
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
@@ -668,8 +604,9 @@ class TestPagedCacheManager:
 
         # Create table and add blocks
         table = manager.create_block_table("req-001")
-        blocks = manager.get_new_blocks(3)
-        for block in blocks:
+        for _ in range(3):
+            block = manager.allocate_block()
+            assert block is not None
             table.block_ids.append(block.block_id)
 
         initial_free = manager.free_blocks
@@ -685,11 +622,12 @@ class TestPagedCacheManager:
 
         # Create and cache some blocks
         tokens1 = [1, 2, 3, 4, 5, 6, 7, 8]  # 2 full blocks
-        blocks = manager.get_new_blocks(2)
+        blocks = [manager.allocate_block() for _ in range(2)]
 
         # Cache the blocks with their hashes
         parent_hash = None
         for i, block in enumerate(blocks):
+            assert block is not None
             start = i * 4
             end = start + 4
             block_tokens = tokens1[start:end]
@@ -720,7 +658,8 @@ class TestPagedCacheManager:
         manager = PagedCacheManager(block_size=4, max_blocks=100, initial_blocks=100)
 
         tokens1 = [1, 2, 3, 4]
-        block = manager.get_new_blocks(1)[0]
+        block = manager.allocate_block()
+        assert block is not None
         manager.register_block_hash(block, tokens1, None)
 
         shared_ids, shared_hashes, _ = manager.find_shared_prefix(tokens1)
@@ -732,27 +671,6 @@ class TestPagedCacheManager:
         block.block_hash = b"different-content-hash-______"
 
         assert manager.acquire_cached_block(shared_ids[0], stale_hash) is None
-
-    def test_fork_block_table(self):
-        """Test forking a block table (COW)."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        # Create source table with blocks
-        source_table = manager.create_block_table("req-source")
-        blocks = manager.get_new_blocks(2)
-        for block in blocks:
-            source_table.block_ids.append(block.block_id)
-
-        # Fork
-        forked = manager.fork_block_table(source_table, "req-forked")
-
-        assert forked.request_id == "req-forked"
-        assert forked.block_ids == source_table.block_ids
-
-        # Ref counts should be incremented
-        for block_id in source_table.block_ids:
-            block = manager.allocated_blocks[block_id]
-            assert block.ref_count == 2
 
     def test_evict_block_permanently(self):
         """Test permanent block eviction."""
@@ -796,7 +714,8 @@ class TestPagedCacheManager:
         assert manager.free_blocks == 9
 
         # Allocate more than initial - should grow
-        blocks = manager.get_new_blocks(15)
+        blocks = [manager.allocate_block() for _ in range(15)]
+        assert all(block is not None for block in blocks)
         assert len(blocks) == 15
 
         # Pool should have grown
@@ -812,7 +731,8 @@ class TestPagedCacheManager:
         assert stats.free_blocks == 99
 
         # Allocate some blocks
-        manager.get_new_blocks(5)
+        for _ in range(5):
+            assert manager.allocate_block() is not None
         stats = manager.get_stats()
         assert stats.allocated_blocks == 6
 
@@ -825,7 +745,8 @@ class TestPagedCacheManager:
         )
 
         # Allocate blocks and create tables
-        manager.get_new_blocks(10)
+        for _ in range(10):
+            assert manager.allocate_block() is not None
         manager.create_block_table("req-001")
 
         cleared = manager.clear()
@@ -844,7 +765,8 @@ class TestPagedCacheManager:
         assert manager.usage < 0.2
 
         # Allocate more blocks
-        manager.get_new_blocks(5)
+        for _ in range(5):
+            assert manager.allocate_block() is not None
         # Usage should increase
         assert manager.usage > 0.5
 
@@ -870,15 +792,6 @@ class TestPagedCacheManager:
         # Test size and max_size
         assert manager.size >= 0
         assert manager.max_size == 100
-
-    def test_allocate_blocks_for_tokens(self):
-        """Test allocating blocks for a given number of tokens."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        # Need enough blocks for 150 tokens with block_size=64
-        # ceil(150/64) = 3 blocks
-        blocks = manager.allocate_blocks_for_tokens(150)
-        assert len(blocks) == 3
 
     def test_get_computed_blocks_ssd_fallback(self):
         """Test that get_computed_blocks falls back to SSD cache on in-memory miss."""
