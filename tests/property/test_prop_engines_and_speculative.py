@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from PIL import Image
@@ -65,9 +65,17 @@ from omlx.utils.image import (
     validate_image_data_uri,
 )
 
+from .conftest import profile_settings
 
-def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode: str = "RGB") -> str:
-    img = Image.new(mode, (width, height), rgb if mode == "RGB" else (*rgb, 255) if mode == "RGBA" else rgb[0])
+
+def _make_png_data_uri(
+    width: int, height: int, rgb: tuple[int, int, int], mode: str = "RGB"
+) -> str:
+    img = Image.new(
+        mode,
+        (width, height),
+        rgb if mode == "RGB" else (*rgb, 255) if mode == "RGBA" else rgb[0],
+    )
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -79,7 +87,7 @@ def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     specs=st.lists(
         st.tuples(
@@ -95,12 +103,14 @@ def _make_png_data_uri(width: int, height: int, rgb: tuple[int, int, int], mode:
         min_size=1,
         max_size=4,
     ),
-    bad_uri=st.sampled_from([
-        "https://example.com/a.png",
-        "/etc/passwd",
-        "data:text/plain;base64,AAAA",
-        "data:image/png;base64,!!!not-b64!!!",
-    ]),
+    bad_uri=st.sampled_from(
+        [
+            "https://example.com/a.png",
+            "/etc/passwd",
+            "data:text/plain;base64,AAAA",
+            "data:image/png;base64,!!!not-b64!!!",
+        ]
+    ),
 )
 def test_vlm_image_data_uri_validation_and_per_image_hashes(
     specs: list[tuple[int, int, tuple[int, int, int], str]],
@@ -756,7 +766,7 @@ def test_mtp_num_experts_factory_and_head_cache_arrays_invariants(
     assert all(isinstance(arr, mx.array) for arr in collected)
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     initial_dirs=st.lists(
         st.text(alphabet="abcdef0123456789", min_size=1, max_size=6),
@@ -806,7 +816,7 @@ def test_engine_pool_discover_models_rescans_current_directories(
         assert scanned_calls == [expected_first, expected_updated, expected_updated]
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     n_rows=st.integers(min_value=2, max_value=4),
     n_active_jobs=st.integers(min_value=0, max_value=4),
@@ -897,7 +907,6 @@ def test_mtp_fused_batch_skips_batched_draft_when_no_row_has_draft_job(
             assert len(draft_calls[0]) == active_jobs
 
 
-@settings(max_examples=25)
 @given(
     with_vocabulary=st.booleans(),
     with_argmax=st.booleans(),
@@ -950,7 +959,6 @@ def test_dflash_detach_releases_target_references_for_gc(
     assert lm_ref() is None
 
 
-@settings(max_examples=25)
 @given(
     latin_blocks=st.integers(min_value=8, max_value=14),
     cjk_blocks=st.integers(min_value=8, max_value=12),
@@ -1035,7 +1043,6 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
     assert vocabulary.DraftVocabulary.build(biased_head, None) is None
 
 
-@settings(max_examples=40)
 @given(
     cfg_scale=st.one_of(
         st.none(),

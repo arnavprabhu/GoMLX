@@ -37,7 +37,7 @@
 {%- endmacro %}
 
 {#- Shared brand logo, product title, version link, update dot, and hover tooltip. -#}
-{% macro brand_header(version, title_text, repo_url='https://github.com/arnavprabhu/GoMLX', logo_cls='w-9 h-9', logo_link_cls='flex items-center gap-2', link_title='', link_aria_label='', text_wrap_cls='flex items-center gap-2', title_cls='inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none', version_cls='text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-300', version_style='') -%}
+{% macro brand_header(version, title_text, repo_url='https://github.com/arnavprabhu/GoMLX', logo_cls='w-9 h-9', logo_link_cls='flex items-center gap-2', link_title='', link_aria_label='', text_wrap_cls='flex items-center gap-2', title_cls='inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none', version_cls='text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-300', version_style='', update_indicator=false) -%}
 <div class="flex items-center gap-2">
     <a href="/admin/dashboard"{% if logo_link_cls %} class="{{ logo_link_cls }}"{% endif %}{% if link_title %} title="{{ link_title }}"{% endif %}{% if link_aria_label %} aria-label="{{ link_aria_label }}"{% endif %}>
         <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX" class="{{ logo_cls }}">
@@ -50,8 +50,19 @@
            {% if version_style %}style="{{ version_style }}"{% endif %}
            @mouseenter="versionHover = true" @mouseleave="versionHover = false">
             v{{ version }}
+            {% if update_indicator %}
+            {{ status_indicator(
+                label=t('navbar.update_badge'),
+                icon='arrow-up-circle',
+                show_expr='updateAvailable',
+                cls='inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
+                icon_cls='w-3 h-3 flex-shrink-0',
+                title_expr="latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.update_badge')"
+            ) }}
+            {% else %}
             <span x-show="updateAvailable" x-cloak
                   class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
+            {% endif %}
             <span x-show="versionHover" x-cloak
                   class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
                   x-text="updateAvailable && latestVersion
@@ -336,6 +347,66 @@
 {% macro progress_bar(width_expr, aria_label='', aria_label_expr='', valuenow_expr='', track_cls='w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden', fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500', fill_class_expr='', track_attrs='', show_expr='') -%}
 <div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %} class="{{ track_cls }}" role="progressbar" aria-valuemin="0" aria-valuemax="100"{% if valuenow_expr %} :aria-valuenow="{{ valuenow_expr }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% elif aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
     <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+</div>
+{%- endmacro %}
+
+{#- Accessible status indicator with required text label and non-color visual cue (icon and/or visible text).
+    Fails fast if no label/label_expr is given, or if show_text=False without an icon/state_icons cue. -#}
+{% macro status_indicator(label='', label_expr='', icon='', state_expr='', state_icons=None, show_expr='', cls='inline-flex items-center gap-1 text-caption font-medium whitespace-nowrap', cls_expr='', icon_cls='w-3 h-3 flex-shrink-0', show_text=True, title='', title_expr='', attrs='') -%}
+{%- if not (label | trim) and not (label_expr | trim) -%}
+    {{ missing_label_on_status_indicator() }}
+{%- endif -%}
+{%- if not show_text and not (icon | trim) and not (state_icons and state_expr) -%}
+    {{ missing_visual_cue_on_status_indicator() }}
+{%- endif -%}
+<span{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %}
+      class="{{ cls }}"
+      {% if cls_expr %}:class="{{ cls_expr }}"{% endif %}
+      {% if title %}title="{{ title }}"{% endif %}
+      {% if title_expr %}:title="{{ title_expr }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if state_icons and state_expr -%}
+        {%- for state_val, state_icon in state_icons %}
+    <i x-show="{{ state_expr }} === '{{ state_val }}'" data-lucide="{{ state_icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+        {%- endfor -%}
+    {%- elif icon -%}
+    <i data-lucide="{{ icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>
+    {%- endif -%}
+    {%- if show_text -%}
+        {%- if label_expr -%}
+    <span x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span>{{ label }}</span>
+        {%- endif -%}
+    {%- else -%}
+        {%- if label_expr -%}
+    <span class="sr-only" x-text="{{ label_expr }}"></span>
+        {%- else -%}
+    <span class="sr-only">{{ label }}</span>
+        {%- endif -%}
+    {%- endif -%}
+</span>
+{%- endmacro %}
+
+{#- Accessible 0-to-max dot rating meter. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
+{% macro rating_meter(value_expr, dots_expr, aria_label='', aria_label_expr='', valuetext_expr='', max_value=5, min_value=0, allow_half=True, readout_expr='', cls='flex items-center gap-1.5', dots_cls='flex items-center gap-1', readout_cls='text-xs text-neutral-500 tabular-nums', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_rating_meter() }}
+{%- endif -%}
+<div role="meter"
+     aria-valuemin="{{ min_value }}"
+     aria-valuemax="{{ max_value }}"
+     :aria-valuenow="{{ value_expr }}"
+     {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+     {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+     :aria-valuetext="{{ valuetext_expr or ('String(' ~ value_expr ~ ') + \" / ' ~ max_value ~ '\"') }}"
+     class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <span class="{{ dots_cls }}" aria-hidden="true">
+        <template x-for="dot in {{ dots_expr }}">
+            <span class="w-2 h-2 rounded-full"
+                  :class="{% if allow_half %}dot === 'full' ? 'bg-neutral-500' : (dot === 'half' ? 'rec-dot-half' : 'bg-neutral-200'){% else %}dot === 'full' ? 'bg-neutral-500' : 'bg-neutral-200'{% endif %}"></span>
+        </template>
+    </span>
+    <span class="{{ readout_cls }}" aria-hidden="true" x-text="{{ readout_expr or ('String(' ~ value_expr ~ ') + \"/' ~ max_value ~ '\"') }}"></span>
 </div>
 {%- endmacro %}
 
