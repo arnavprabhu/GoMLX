@@ -2544,5 +2544,12 @@
   "chat.open_sidebar": "Apri barra laterale",
   "navbar.mobile_menu": "Attiva/disattiva menu di navigazione",
   "settings.model.remove_directory": "Rimuovi directory",
-  "modal.model_settings.remove_kwarg": "Rimuovi parametro"
+  "modal.model_settings.remove_kwarg": "Rimuovi parametro",
+  "models.downloader.source_label": "Sorgente di download dei modelli",
+  "models.detail.tabs_label": "Sezioni dettagli modello",
+  "cluster.plan.node_role_label": "Ruolo del nodo",
+  "status.scope_label": "Ambito delle statistiche di servizio",
+  "modal.model_settings.profiles.scope_label": "Ambito del profilo",
+  "chat.response_variants_label": "Varianti di risposta",
+  "chat.settings_tabs_label": "Schede del pannello impostazioni"
 }
