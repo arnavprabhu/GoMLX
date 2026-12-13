@@ -1129,13 +1129,13 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
 
     if bits in SYM_NONUNIFORM_BITS:
         lut = _sym_lut_array(bits)
-        lut_rms = float(mx.sqrt(mx.mean(lut * lut)).item())
+        lut_rms = float(mx.sqrt(mx.mean(lut * lut)))
         rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
         scales_f = mx.maximum(rms / lut_rms, 0.0).astype(mx.float16).astype(mx.float32)
         inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
         idx_init = _nearest_lut_idx(wf * inv[..., None], lut)
         e0 = w2 - lut[idx_init].reshape(n, k) * mx.repeat(scales_f, 128, axis=-1)
-        obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
+        obj_before = float(mx.sum((e0 @ h_mat) * e0))
 
         if mx.default_device() == mx.gpu:
             idx_out, s_out = _hessian_refine_nonuniform_gpu(
@@ -1170,12 +1170,12 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
 
         mx.eval(idx_out, s_out)
         assert bool(mx.all(mx.isfinite(s_out)).item())
-        assert float(mx.min(s_out).item()) >= 0.0
+        assert float(mx.min(s_out)) >= 0.0
         idx_np = np.array(idx_out)
         assert int(idx_np.min()) >= 0
         assert int(idx_np.max()) <= len(SYM_CODEBOOKS[bits]) - 1
         e1 = w2 - lut[idx_out].reshape(n, k) * mx.repeat(s_out, 128, axis=-1)
-        obj_after = float(mx.sum((e1 @ h_mat) * e1).item())
+        obj_after = float(mx.sum((e1 @ h_mat) * e1))
         assert obj_after <= obj_before + 1e-3
         return
 
@@ -1192,7 +1192,7 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
         )
         dq0 = _dequant_vq_cpu(packed0, s0, bits)
         e0 = w2 - dq0
-        obj_before = float(mx.sum((e0 @ h_mat) * e0).item())
+        obj_before = float(mx.sum((e0 @ h_mat) * e0))
 
         if mx.default_device() == mx.gpu:
             packed1, s1 = _sym_vq.pack_vq_weights(
@@ -1225,10 +1225,10 @@ def test_full_k_gpu_hessian_refit_monotonicity_properties(
 
         mx.eval(packed1, s1)
         assert bool(mx.all(mx.isfinite(s1)).item())
-        assert float(mx.min(s1).item()) >= 0.0
+        assert float(mx.min(s1)) >= 0.0
         dq1 = _dequant_vq_cpu(packed1, s1, bits)
         e1 = w2 - dq1
-        obj_after = float(mx.sum((e1 @ h_mat) * e1).item())
+        obj_after = float(mx.sum((e1 @ h_mat) * e1))
         assert obj_after <= obj_before + 1e-3
         return
 
