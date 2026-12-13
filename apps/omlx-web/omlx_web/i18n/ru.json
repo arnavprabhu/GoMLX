@@ -1565,5 +1565,12 @@
   "chat.open_sidebar": "Открыть боковую панель",
   "navbar.mobile_menu": "Переключить меню навигации",
   "settings.model.remove_directory": "Удалить каталог",
-  "modal.model_settings.remove_kwarg": "Удалить параметр"
+  "modal.model_settings.remove_kwarg": "Удалить параметр",
+  "models.downloader.source_label": "Источник загрузки моделей",
+  "models.detail.tabs_label": "Разделы сведений о модели",
+  "cluster.plan.node_role_label": "Роль узла",
+  "status.scope_label": "Период статистики обслуживания",
+  "modal.model_settings.profiles.scope_label": "Область действия профиля",
+  "chat.response_variants_label": "Варианты ответа",
+  "chat.settings_tabs_label": "Вкладки панели настроек"
 }

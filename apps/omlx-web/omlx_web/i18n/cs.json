@@ -2353,5 +2353,12 @@
   "chat.open_sidebar": "Otevřít postranní panel",
   "navbar.mobile_menu": "Přepnout navigační nabídku",
   "settings.model.remove_directory": "Odebrat adresář",
-  "modal.model_settings.remove_kwarg": "Odebrat parametr"
+  "modal.model_settings.remove_kwarg": "Odebrat parametr",
+  "models.downloader.source_label": "Zdroj stahování modelů",
+  "models.detail.tabs_label": "Sekce detailů modelu",
+  "cluster.plan.node_role_label": "Role uzlu",
+  "status.scope_label": "Rozsah statistik obsluhy",
+  "modal.model_settings.profiles.scope_label": "Rozsah profilu",
+  "chat.response_variants_label": "Varianty odpovědi",
+  "chat.settings_tabs_label": "Karty panelu nastavení"
 }
