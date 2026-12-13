@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'settings'" x-cloak role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+            <div x-show="mainTab === 'settings'" x-cloak id="panel-settings">
             <div class="page-tabs mb-6 animate-fade-in-up" :class="activeTab === 'global' ? 'page-tabs--settings-rail' : ''">
                 {{ ui.segmented([('global', t('settings.tab.global')), ('models', t('settings.tab.models')), ('integrations', t('settings.tab.integrations')), ('theme', t('settings.tab.theme'))],
                                 'activeTab', "setSettingsTab('{value}')", aria_label=t('navbar.tab.settings')) }}
@@ -461,7 +461,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
-                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
+                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
                                                    aria-labelledby="settings-hot-cache-limit-label"
                                                    type="number"
                                                    :value="hotCacheSizeGB"
@@ -506,7 +506,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
-                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
+                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
                                                    aria-labelledby="settings-cold-cache-limit-label"
                                                    type="number"
                                                    :value="cacheSizeGB"
@@ -1251,22 +1251,20 @@
                                     </select>
                                 {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_provider === 'ddgs_custom'"
-                                     class="flex flex-col gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.ddgs_backends') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.ddgs_backends_hint') }}</p>
-                                    </div>
-                                    <div class="flex flex-wrap gap-2">
-                                        <template x-for="backend in ddgsBackendList" :key="backend">
-                                            <label class="flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors"
-                                                   :class="ddgsBackendChecked(backend) ? 'border-neutral-900 bg-neutral-100 text-neutral-900' : 'border-neutral-200 text-neutral-500 hover:bg-neutral-50'">
-                                                <input type="checkbox" class="sr-only"
-                                                       :checked="ddgsBackendChecked(backend)"
-                                                       @change="toggleDdgsBackend(backend)">
-                                                <span x-text="backend"></span>
-                                            </label>
-                                        </template>
-                                    </div>
+                                     class="px-4 sm:px-6 py-4">
+                                    {% call ui.fieldset_group(
+                                        'settings.integrations.websearch.ddgs_backends',
+                                        'settings.integrations.websearch.ddgs_backends_hint',
+                                        legend_cls='text-sm text-neutral-700',
+                                        hint_cls='text-xs text-neutral-400 mt-0.5 mb-3',
+                                        hint_position='above'
+                                    ) %}
+                                        <div class="flex flex-wrap gap-2">
+                                            <template x-for="backend in ddgsBackendList" :key="backend">
+                                                {{ ui.checkbox_chip('ddgsBackendChecked(backend)', 'toggleDdgsBackend(backend)', text_expr='backend') }}
+                                            </template>
+                                        </div>
+                                    {% endcall %}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_provider === 'brave'"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1460,28 +1458,40 @@
                                                   x-text="model.settings?.model_alias"></span>
                                             {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
-                                                <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
+                                                <span tabindex="0"
+                                                      class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
                                                       @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
+                                                      @blur="hideTip(true)"
                                                       x-text="engine.label"></span>
                                             </template>
                                             <span x-show="model.model_format === 'gguf'" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
-                                                  @mouseleave="hideTip()">GGUF</span>
+                                                  @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
+                                                  @blur="hideTip(true)">GGUF</span>
                                             <span x-show="model.is_helper" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.helper_badge')"></span>
                                             <span x-show="model.is_hidden" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.hidden_badge')"></span>
                                             <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                    class="p-1 rounded-md transition-all flex-shrink-0"
+                                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
                                                     :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
                                                     :title="window.t('settings.models.table.copy_model_name_tooltip')"
                                                     :aria-label="window.t('settings.models.table.copy_model_name_tooltip')">
@@ -1521,7 +1531,7 @@
                                                         :class="hover
                                                             ? 'bg-red-100 text-red-700 cursor-pointer'
                                                             : 'bg-neutral-900 text-white'"
-                                                        class="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-full gap-1 transition-all">
+                                                        class="inline-flex items-center min-h-6 px-2 py-0.5 text-xs font-medium rounded-full gap-1 transition-all">
                                                     <span :class="hover ? 'bg-red-500' : 'bg-white'" class="w-1.5 h-1.5 rounded-full"></span>
                                                     <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
                                                 </button>
@@ -1538,7 +1548,7 @@
                                                         :class="hover
                                                             ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
                                                             : 'bg-white text-neutral-500 border-neutral-200'"
-                                                        class="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-lg gap-1 border transition-all">
+                                                        class="inline-flex items-center min-h-6 px-2 py-0.5 text-xs font-medium rounded-lg gap-1 border transition-all">
                                                     <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
                                                     <span x-text="hover ? window.t('settings.models.table.status_load') : window.t('settings.models.table.status_ready')"></span>
                                                 </button>
@@ -1604,18 +1614,21 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     type="button"
+                                                    :aria-pressed="model.is_default ? 'true' : 'false'"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
-                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
-                                                    :class="model.is_default
-                                                        ? 'bg-black border-black'
-                                                        : 'bg-white border-neutral-300 hover:border-neutral-400'"
-                                                    class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                    :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.id + ')'"
+                                                    class="group min-w-6 min-h-6 w-6 h-6 rounded-lg inline-flex items-center justify-center bg-transparent border-0 p-0 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                 >
-                                                    <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                    <span :class="model.is_default
+                                                              ? 'bg-black border-black'
+                                                              : 'bg-white border-neutral-300 group-hover:border-neutral-400'"
+                                                          class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200">
+                                                        <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                    </span>
                                                 </button>
                                             </template>
                                             <template x-if="model.virtual || (model.model_type && model.model_type !== 'llm' && model.model_type !== 'vlm')">
@@ -1642,9 +1655,12 @@
                                         <div class="ml-11 flex flex-wrap gap-2">
                                             <!-- 1. API-exposed profile pills -->
                                             <template x-for="profile in (model.exposed_profiles || [])" :key="profile.name">
-                                                <span class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                <span tabindex="0"
+                                                      class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
                                                       @mouseenter="showTip($event.currentTarget, profileTooltip(profile))"
-                                                      @mouseleave="hideTip()">
+                                                      @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, profileTooltip(profile))"
+                                                      @blur="hideTip(true)">
                                                     <span class="badge bg-white/70"
                                                           :class="profile.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                                     <span x-text="profile.api_name || profile.name"></span>
@@ -1868,14 +1884,14 @@
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
-                                                                :aria-label="window.t('settings.theme.reset_token')">
+                                                                :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                             <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
                                                             <input type="color" :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
-                                                                   :aria-label="window.t('settings.theme.pick_color')">
+                                                                   :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>
                                                         <input type="text" :id="'theme-token-' + mode + '-' + token"
                                                                x-model="customThemeDraft[mode][token]"

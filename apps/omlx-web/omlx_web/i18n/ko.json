@@ -1626,5 +1626,16 @@
   "status.scope_label": "서빙 통계 범위",
   "modal.model_settings.profiles.scope_label": "프로필 범위",
   "chat.response_variants_label": "응답 변형",
-  "chat.settings_tabs_label": "설정 패널 탭"
+  "chat.settings_tabs_label": "설정 패널 탭",
+  "navbar.update_badge": "업데이트",
+  "navbar.theme.custom_active": "활성",
+  "modal.model_settings.profiles.drift_badge": "수정됨",
+  "status.active_models.state_active": "활성",
+  "status.active_models.state_slow": "느림",
+  "status.active_models.state_stalled": "중단됨",
+  "models.recommend.smarts_meter_value": "{max}점 중 {value}점",
+  "models.recommend.speed_meter_value": "{label}, {max}점 중 {value}점",
+  "chat.image_preview_named": "첨부 이미지: {name}",
+  "chat.image_preview_numbered": "첨부 이미지 {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} 토큰"
 }

@@ -1714,6 +1714,47 @@ _REMOTE_LAYOUT_SNIPPET = (
     "print(json.dumps(complete_model_layout(sys.argv[1]).to_dict()))"
 )
 
+_REMOTE_LAYOUT_BATCH_MAX_ARG_BYTES = 32_768
+_REMOTE_LAYOUT_BATCH_SNIPPET = (
+    "import json,sys;"
+    "from omlx.cluster.planner import complete_model_layout;"
+    "out={}\n"
+    "for p in json.loads(sys.argv[1]):\n"
+    " try:\n"
+    "  out[p]={'ok':True,'layout':complete_model_layout(p).to_dict()}\n"
+    " except Exception as e:\n"
+    "  out[p]={'ok':False,'error':str(e) or type(e).__name__}\n"
+    "print(json.dumps(out))"
+)
+
+
+def _chunk_remote_layout_paths(
+    model_dirs: Sequence[str],
+    *,
+    max_arg_bytes: int = _REMOTE_LAYOUT_BATCH_MAX_ARG_BYTES,
+) -> list[list[str]]:
+    unique_dirs = list(dict.fromkeys(str(model_dir) for model_dir in model_dirs))
+    if not unique_dirs:
+        return []
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 2
+    for model_dir in unique_dirs:
+        encoded_bytes = len(
+            json.dumps(model_dir, separators=(",", ":")).encode("utf-8")
+        )
+        separator_bytes = 1 if current else 0
+        if current and current_bytes + separator_bytes + encoded_bytes > max_arg_bytes:
+            chunks.append(current)
+            current = [model_dir]
+            current_bytes = 2 + encoded_bytes
+        else:
+            current.append(model_dir)
+            current_bytes += separator_bytes + encoded_bytes
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 def remote_model_layout(
     ssh_target: str,
@@ -1741,6 +1782,74 @@ def remote_model_layout(
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         raise PlanningError(str(exc)) from exc
     return ModelLayout.from_dict(payload)
+
+
+def remote_model_layouts_batch(
+    ssh_target: str,
+    model_dirs: Sequence[str],
+    *,
+    python_executable: str = DEFAULT_REMOTE_PYTHON,
+    timeout: float = 600.0,
+) -> dict[str, ModelLayout | PlanningError]:
+    """Measure multiple models on one peer in chunked SSH calls.
+
+    Deduplicates paths while preserving per-model error isolation so one
+    missing or incomplete model directory does not fail healthy models on
+    the same peer.
+    """
+
+    chunks = _chunk_remote_layout_paths(model_dirs)
+    if not chunks:
+        return {}
+
+    results: dict[str, ModelLayout | PlanningError] = {}
+    for chunk_index, chunk in enumerate(chunks):
+        try:
+            payload = run_remote_python(
+                ssh_target,
+                _REMOTE_LAYOUT_BATCH_SNIPPET,
+                json.dumps(chunk, separators=(",", ":")),
+                description="read the model layouts",
+                python_executable=python_executable,
+                timeout=timeout,
+            )
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            error = PlanningError(str(exc))
+            for remaining_chunk in chunks[chunk_index:]:
+                for model_dir in remaining_chunk:
+                    results[model_dir] = error
+            break
+
+        if not isinstance(payload, dict):
+            error = PlanningError(f"unexpected batch layout response from {ssh_target}")
+            for model_dir in chunk:
+                results[model_dir] = error
+            continue
+
+        for model_dir in chunk:
+            entry = payload.get(model_dir)
+            if not isinstance(entry, dict):
+                results[model_dir] = PlanningError(
+                    f"missing layout entry for {model_dir} from {ssh_target}"
+                )
+                continue
+            if entry.get("ok") is True:
+                layout_payload = entry.get("layout")
+                if not isinstance(layout_payload, dict):
+                    results[model_dir] = PlanningError(
+                        "model layout must be a JSON object"
+                    )
+                    continue
+                try:
+                    results[model_dir] = ModelLayout.from_dict(layout_payload)
+                except PlanningError as exc:
+                    results[model_dir] = exc
+            else:
+                message = str(
+                    entry.get("error") or f"could not read {model_dir} on {ssh_target}"
+                )
+                results[model_dir] = PlanningError(message)
+    return results
 
 
 LOCAL_NODE = "local"

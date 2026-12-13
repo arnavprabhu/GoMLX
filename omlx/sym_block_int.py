@@ -114,6 +114,11 @@ _AUTO_BUDGET_BPW: dict[str, float] = {
     "v4_2bpw": 2.45,
     "v4_4bpw": 4.125,
 }
+
+
+def preset_uses_auto_budget(preset: str) -> bool:
+    """Return whether preset derives its bit allocation from the automatic YAQA budget."""
+    return preset in _AUTO_BUDGET_BPW
 _DEFAULT_GPTAQ_ALPHA: dict[int, float] = {
     2: 0.50,
     22: 0.50,
@@ -2830,6 +2835,8 @@ def estimate_sym_block_int(
     include_quantized: bool = False,
     hessian_refine: bool = False,
     preserve_mtp: bool = True,
+    streaming: bool = True,
+    target_bpw: float | None = None,
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
     src_path = Path(model_path)
@@ -2846,7 +2853,9 @@ def estimate_sym_block_int(
         else None
     )
     default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 64
-    auto_bpw = _AUTO_BUDGET_BPW.get(preset)
+    auto_bpw = (
+        float(target_bpw) if target_bpw is not None else _AUTO_BUDGET_BPW.get(preset)
+    )
     source_bytes = sum(s.stat().st_size for s in shards)
     est_bytes = 0
     total_params = 0
@@ -2919,7 +2928,7 @@ def estimate_sym_block_int(
         # Hessian refinement falls back to full-model loading plus rotated Gram buffers.
         memory_streaming = int(source_bytes * 1.35) + 512 * 1024 * 1024
         memory_mode = "full_model"
-    elif auto_bpw is not None:
+    elif auto_bpw is not None or not streaming:
         memory_streaming = max(256 * 1024 * 1024, source_bytes)
         memory_mode = "full_model"
     else:
