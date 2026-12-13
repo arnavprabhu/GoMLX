@@ -63,9 +63,12 @@ def _parse_env_port() -> int | None:
         return None
 
 
-def resolve_connection(args) -> tuple[str, str]:
+def resolve_connection(
+    args, *, settings: GlobalSettings | None = None
+) -> tuple[str, str]:
     """Resolve (base_url, api_key) from CLI flags, env vars, and GlobalSettings."""
-    settings = GlobalSettings.load()
+    if settings is None:
+        settings = GlobalSettings.load()
 
     cli_host = getattr(args, "host", None)
     env_host = os.environ.get("OMLX_HOST")
@@ -124,10 +127,10 @@ def _extract_error_detail(resp: requests.Response) -> str:
 
 
 def _raise_for_http_error(resp: requests.Response) -> None:
-    if resp.status_code < 400:
+    code = resp.status_code
+    if code < 400:
         return
     detail = _extract_error_detail(resp)
-    code = resp.status_code
     if code == 401:
         raise CLIError(
             f"Authentication failed (HTTP 401): {detail}. "

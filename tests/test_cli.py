@@ -358,6 +358,9 @@ class TestLaunchCommandOptions:
         assert result.returncode == 0
         assert "--host" in result.stdout
         assert "--port" in result.stdout
+        assert "OMLX_HOST" in result.stdout
+        assert "OMLX_PORT" in result.stdout
+        assert "OMLX_API_KEY" in result.stdout
 
     def test_launch_has_model_option(self):
         """Test that launch command has --model option."""
@@ -442,6 +445,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -469,7 +473,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -499,6 +504,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -525,15 +531,15 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch(
-                "requests.get", side_effect=[health_response, status_response]
-            ) as mock_get,
+            patch("requests.get", return_value=health_response) as mock_get,
+            patch("requests.request", side_effect=[status_response]) as mock_request,
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
             launch_command(args)
 
         called_urls = [call.args[0] for call in mock_get.call_args_list]
+        called_urls += [call.args[1] for call in mock_request.call_args_list]
         assert called_urls == [
             "http://[::1]:8000/health",
             "http://[::1]:8000/v1/models/status",
@@ -553,6 +559,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -576,7 +583,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -613,6 +621,7 @@ class TestLaunchCommandFunction:
         health_response.json.return_value = {"default_model": "server-default"}
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -635,7 +644,8 @@ class TestLaunchCommandFunction:
         with (
             # Exactly two requests (health + status): the picker's
             # /v1/models call must not happen.
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -658,6 +668,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -687,7 +698,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -712,6 +724,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -739,7 +752,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -760,6 +774,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -790,7 +805,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -815,6 +831,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -848,7 +865,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -873,12 +891,14 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [{"id": "only-32k", "max_context_window": 32768}]
         }
 
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [{"id": "only-32k", "model_type": "llm"}]
@@ -908,9 +928,10 @@ class TestLaunchCommandFunction:
         )
 
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_response, models_response],
+                "requests.request",
+                side_effect=[status_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -937,10 +958,12 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_map_response = MagicMock()
+        status_map_response.status_code = 200
         status_map_response.ok = True
         status_map_response.json.return_value = {"models": []}
 
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [
@@ -973,9 +996,10 @@ class TestLaunchCommandFunction:
         )
 
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_map_response, models_response],
+                "requests.request",
+                side_effect=[status_map_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -1002,6 +1026,7 @@ class TestLaunchCommandFunction:
         health_response.raise_for_status.return_value = None
 
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {"models": []}
 
@@ -1029,7 +1054,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -1060,9 +1086,11 @@ class TestLaunchCommandFunction:
             tools_profile="coding",
         )
         requests_get = MagicMock()
+        requests_request = MagicMock()
 
         with (
             patch("requests.get", requests_get),
+            patch("requests.request", requests_request),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -1071,8 +1099,407 @@ class TestLaunchCommandFunction:
 
         assert exc.value.code == 1
         requests_get.assert_not_called()
+        requests_request.assert_not_called()
         integration.launch.assert_not_called()
         assert "not enabled" in capsys.readouterr().out
+
+    def test_launch_command_checks_installed_before_server_requests(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "OpenCode"
+        integration.install_hint = "brew install opencode"
+        integration.is_installed.return_value = False
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="opencode",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+        )
+        requests_get = MagicMock()
+        requests_request = MagicMock()
+
+        with (
+            patch("requests.get", requests_get),
+            patch("requests.request", requests_request),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        requests_get.assert_not_called()
+        requests_request.assert_not_called()
+        integration.select_model.assert_not_called()
+        integration.launch.assert_not_called()
+        output = capsys.readouterr().out
+        assert "OpenCode is not installed." in output
+        assert "brew install opencode" in output
+
+    def test_launch_command_surfaces_401_auth_error_without_leaking_key(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        health_response = MagicMock()
+        health_response.status_code = 200
+        health_response.json.return_value = {"status": "ok"}
+
+        status_response = MagicMock()
+        status_response.status_code = 200
+        status_response.status_code = 401
+        status_response.json.return_value = {"detail": "Invalid API key"}
+
+        models_response = MagicMock()
+        models_response.status_code = 200
+        models_response.status_code = 401
+        models_response.json.return_value = {"detail": "Invalid API key"}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        secret_key = "super-secret-wrong-key"
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=secret_key,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        with (
+            patch("requests.get", return_value=health_response),
+            patch(
+                "requests.request",
+                side_effect=[status_response, models_response],
+            ),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        integration.launch.assert_not_called()
+        captured = capsys.readouterr()
+        assert "HTTP 401" in captured.err
+        assert "--api-key" in captured.err
+        assert "OMLX_API_KEY" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+        assert secret_key not in captured.out
+        assert secret_key not in captured.err
+
+    def test_launch_command_surfaces_500_and_timeout_on_models(
+        self, capsys, monkeypatch
+    ):
+        import requests
+
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+        models_500 = MagicMock(status_code=500)
+        models_500.json.return_value = {"detail": "backend exploded"}
+
+        with (
+            patch("requests.get", return_value=health_ok),
+            patch("requests.request", side_effect=[status_ok, models_500]),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "HTTP 500" in captured.err
+        assert "backend exploded" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+
+        with (
+            patch("requests.get", return_value=health_ok),
+            patch(
+                "requests.request",
+                side_effect=[
+                    status_ok,
+                    requests.Timeout("timed out"),
+                ],
+            ),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "Cannot connect to oMLX server" in captured.err
+        assert "No models available" not in captured.out
+        assert "No models available" not in captured.err
+
+    def test_launch_command_reports_no_models_only_when_empty_200(
+        self, capsys, monkeypatch
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        integration = MagicMock()
+        integration.display_name = "Claude Code"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = True
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+        models_empty = MagicMock(status_code=200)
+        models_empty.json.return_value = {"data": []}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+        )
+        args = argparse.Namespace(
+            tool="claude",
+            host=None,
+            port=None,
+            api_key=None,
+            model=None,
+            tools_profile="coding",
+            opus_model=None,
+            sonnet_model=None,
+            haiku_model=None,
+        )
+
+        with (
+            patch("requests.get", return_value=health_ok),
+            patch("requests.request", side_effect=[status_ok, models_empty]),
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        assert "No models available. Load a model first." in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("cli_host", "env_host", "expected_base_url", "expected_host", "expected_port"),
+        [
+            ("192.168.1.99", None, "http://192.168.1.99:8000", "192.168.1.99", 8000),
+            (None, "192.168.1.50", "http://192.168.1.50:8000", "192.168.1.50", 8000),
+            (
+                "https://gpu-box.local:8443",
+                None,
+                "https://gpu-box.local:8443",
+                "gpu-box.local",
+                8443,
+            ),
+            (
+                None,
+                "https://gpu-box.local",
+                "https://gpu-box.local",
+                "gpu-box.local",
+                443,
+            ),
+        ],
+    )
+    def test_launch_command_preserves_explicit_remote_host_and_https_under_tls(
+        self,
+        monkeypatch,
+        cli_host,
+        env_host,
+        expected_base_url,
+        expected_host,
+        expected_port,
+    ):
+        from omlx.cli import launch_command
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+        if env_host is not None:
+            monkeypatch.setenv("OMLX_HOST", env_host)
+
+        integration = MagicMock()
+        integration.display_name = "Codex"
+        integration.is_installed.return_value = True
+        integration.requires_model_selection = False
+
+        health_ok = MagicMock(status_code=200)
+        health_ok.json.return_value = {"status": "ok"}
+        status_ok = MagicMock(status_code=200)
+        status_ok.json.return_value = {"models": []}
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=True),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=None,
+            integrations=SimpleNamespace(codex_model=""),
+        )
+        args = argparse.Namespace(
+            tool="codex",
+            host=cli_host,
+            port=None,
+            api_key="test-key",
+            model="qwen3.5",
+            tools_profile="coding",
+        )
+
+        with (
+            patch("requests.get", return_value=health_ok) as mock_get,
+            patch("requests.request", side_effect=[status_ok]) as mock_request,
+            patch("omlx.integrations.get_integration", return_value=integration),
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+        ):
+            launch_command(args)
+
+        called_urls = [call.args[0] for call in mock_get.call_args_list]
+        called_urls += [call.args[1] for call in mock_request.call_args_list]
+        assert called_urls == [
+            f"{expected_base_url}/health",
+            f"{expected_base_url}/v1/models/status",
+        ]
+        ctx = integration.launch.call_args.args[0]
+        assert ctx.host == expected_host
+        assert ctx.port == expected_port
+        assert ctx.base_url == expected_base_url
+        assert ctx.openai_base_url == f"{expected_base_url}/v1"
+
+    def test_launch_command_propagates_https_context_to_all_eleven_integrations(
+        self, monkeypatch
+    ):
+        from omlx.cli import launch_command
+        from omlx.integrations import INTEGRATIONS
+
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        assert len(INTEGRATIONS) == 11
+
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=True),
+            auth=SimpleNamespace(api_key=""),
+            claude_code=SimpleNamespace(
+                desktop_enabled=True,
+                opus_model=None,
+                sonnet_model=None,
+                haiku_model=None,
+            ),
+            integrations=SimpleNamespace(),
+        )
+
+        for tool_name, real_integration in INTEGRATIONS.items():
+            health_ok = MagicMock(status_code=200)
+            health_ok.json.return_value = {"status": "ok"}
+            status_ok = MagicMock(status_code=200)
+            status_ok.json.return_value = {
+                "models": [
+                    {
+                        "id": "qwen3.5",
+                        "model_type": "llm",
+                        "max_context_window": 131072,
+                    }
+                ]
+            }
+            args = argparse.Namespace(
+                tool=tool_name,
+                host="https://gpu-box.local:8443",
+                port=None,
+                api_key="test-key",
+                model="qwen3.5",
+                tools_profile="coding",
+                opus_model=None,
+                sonnet_model=None,
+                haiku_model=None,
+                cross_session=False,
+            )
+            with (
+                patch("requests.get", return_value=health_ok),
+                patch("requests.request", side_effect=[status_ok]),
+                patch("omlx.settings.GlobalSettings.load", return_value=settings),
+                patch.object(real_integration, "is_installed", return_value=True),
+                patch.object(real_integration, "launch") as mock_launch,
+            ):
+                launch_command(args)
+
+            mock_launch.assert_called_once()
+            ctx = mock_launch.call_args.args[0]
+            assert ctx.base_url == "https://gpu-box.local:8443"
+            assert ctx.openai_base_url == "https://gpu-box.local:8443/v1"
+            assert ctx.host == "gpu-box.local"
+            assert ctx.port == 8443
 
 
 class TestLaunchArgvParsing:
@@ -1883,6 +2310,7 @@ class TestLaunchClaudeTierPrecedence:
         health_response = MagicMock()
         health_response.raise_for_status.return_value = None
         status_response = MagicMock()
+        status_response.status_code = 200
         status_response.ok = True
         status_response.json.return_value = {
             "models": [
@@ -1900,6 +2328,7 @@ class TestLaunchClaudeTierPrecedence:
 
         # Third request: the interactive path lists /v1/models before the picker.
         models_response = MagicMock()
+        models_response.status_code = 200
         models_response.raise_for_status.return_value = None
         models_response.json.return_value = {
             "data": [
@@ -1927,9 +2356,10 @@ class TestLaunchClaudeTierPrecedence:
             haiku_model=cli_tiers.get("haiku_model"),
         )
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_response, models_response],
+                "requests.request",
+                side_effect=[status_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -2005,7 +2435,7 @@ class TestLaunchClaudeTierPrecedence:
             {"id": model_id, "max_context_window": window, "model_type": "llm"}
             for model_id, window in zip(model_ids, windows)
         ]
-        responses = [MagicMock(), MagicMock(), MagicMock()]
+        responses = [MagicMock(status_code=200) for _ in range(3)]
         responses[1].json.return_value = {"models": models}
         responses[2].json.return_value = {"data": models}
         settings = SimpleNamespace(
@@ -2022,7 +2452,8 @@ class TestLaunchClaudeTierPrecedence:
             tool="claude", host=None, port=None, api_key=None, model=None
         )
         with (
-            patch("requests.get", side_effect=responses),
+            patch("requests.get", return_value=responses[0]),
+            patch("requests.request", side_effect=responses[1:]),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch.object(integration, "is_installed", return_value=True),
@@ -3304,3 +3735,280 @@ class TestCLIQuantizeAndHelpOverhaul:
         err = capsys.readouterr().err
         assert "Traceback" not in err
         assert str(exc) in err
+
+    def test_quantize_help_has_allow_low_memory(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        assert "--allow-low-memory" in result.stdout
+
+    def test_quantize_preset_choices_populate_dynamically_from_presets(
+        self, monkeypatch
+    ):
+        from omlx import cli, sym_block_int
+
+        custom_presets = dict(sym_block_int.PRESETS)
+        custom_presets["custom_test_preset"] = (6, 4)
+        custom_meta = dict(sym_block_int.PRESET_METADATA)
+        custom_meta["custom_test_preset"] = {
+            "description": "Custom dynamic test preset",
+            "requires_calibration": False,
+        }
+        monkeypatch.setattr(sym_block_int, "PRESETS", custom_presets)
+        monkeypatch.setattr(sym_block_int, "PRESET_METADATA", custom_meta)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["omlx", "quantize", "src", "dst", "--preset", "custom_test_preset"],
+        )
+
+        with patch.object(cli, "quantize_command", return_value=0) as mock_quant:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+            mock_quant.assert_called_once()
+            assert mock_quant.call_args[0][0].preset == "custom_test_preset"
+
+    @pytest.mark.parametrize("argv", [["--help"], ["ls", "--help"], ["ps", "--help"]])
+    def test_non_quantize_commands_do_not_import_sym_block_int_or_mlx(self, argv):
+        code = (
+            "import sys; "
+            f"sys.argv = ['omlx', *{argv!r}]; "
+            "from omlx import cli\n"
+            "try:\n"
+            "    cli.main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'omlx.sym_block_int' not in sys.modules, 'imported sym_block_int'\n"
+            "assert 'mlx.core' not in sys.modules, 'imported mlx.core'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_quantize_command_blocks_low_disk_before_quantize_checkpoint(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": "w6s",
+                "effective_bpw": 6.1,
+                "estimated_size_bytes": 2_000_000_000,
+                "source_size_bytes": 4_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 4_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=5_000_000_000, used=3_500_000_000, free=1_500_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=64_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=True,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Insufficient free disk space" in err
+        assert "2.0 GB" in err
+        assert "1.4 GB" in err
+
+    @pytest.mark.parametrize(
+        ("preset", "hessian_refine", "expect_streaming_hint"),
+        [
+            ("w6s", False, True),
+            ("w6s", True, False),
+            ("v4_4bpw", False, False),
+        ],
+    )
+    def test_quantize_command_ram_guardrail_and_override(
+        self,
+        tmp_path,
+        capsys,
+        monkeypatch,
+        preset,
+        hessian_refine,
+        expect_streaming_hint,
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": preset,
+                "effective_bpw": 4.2,
+                "estimated_size_bytes": 1_000_000_000,
+                "source_size_bytes": 8_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 8_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=100_000_000_000, used=20_000_000_000, free=80_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=2_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset=preset,
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=hessian_refine,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "--allow-low-memory" in err
+        if expect_streaming_hint:
+            assert "--streaming" in err
+        else:
+            assert "--streaming" not in err
+
+        args.allow_low_memory = True
+        with patch.object(
+            sym_block_int,
+            "quantize_checkpoint",
+            return_value={
+                "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+                "switch_layers": {},
+                "hadamard": True,
+                "mse_clip": True,
+            },
+        ) as mock_quant:
+            rc_override = quantize_command(args)
+        assert rc_override == 0
+        mock_quant.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("exc", "expected_rc", "expected_err"),
+        [
+            (
+                RuntimeError(
+                    "native Metal kernels (quant_matmul / sym_int) are required"
+                ),
+                1,
+                "native Metal kernels",
+            ),
+            (MemoryError(), 1, "Out of memory"),
+            (KeyboardInterrupt(), 130, "cancelled"),
+        ],
+    )
+    def test_quantize_command_handles_runtime_memory_and_interrupt_with_tty_flush(
+        self, tmp_path, capsys, exc, expected_rc, expected_err
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        def _failing_quantize(_src, _dst, **kwargs):
+            kwargs["progress_cb"]("quantizing", 42.0, "Layer 4/10")
+            raise exc
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with (
+            patch.object(
+                sym_block_int, "quantize_checkpoint", side_effect=_failing_quantize
+            ),
+            patch.object(sys.stdout, "isatty", return_value=True),
+        ):
+            rc = quantize_command(args)
+
+        assert rc == expected_rc
+        captured = capsys.readouterr()
+        assert captured.out.endswith("\n")
+        assert "Traceback" not in captured.err
+        assert expected_err in captured.err
+        if isinstance(exc, KeyboardInterrupt):
+            assert str(out_dir) in captured.err

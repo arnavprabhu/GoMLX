@@ -843,19 +843,26 @@ def test_inkling2_literal_image_token_guard_caches_vocab_per_tokenizer():
 
     get_vocab_calls: list[int] = []
 
-    def _get_vocab() -> dict[str, int]:
-        get_vocab_calls.append(1)
-        return {
-            "<|unused_200054|>": 10,
-            "<|unused_200055|>": 11,
-            "<|unused_200056|>": 12,
-        }
+    class _Tokenizer:
+        extra_tokens = 0
 
+        def get_vocab(self) -> dict[str, int]:
+            get_vocab_calls.append(1)
+            return {
+                "<|unused_200054|>": 10,
+                "<|unused_200055|>": 11,
+                "<|unused_200056|>": 12,
+            }
+
+        def __len__(self) -> int:
+            return 3 + self.extra_tokens
+
+    tokenizer = _Tokenizer()
     processor = SimpleNamespace(
         image_token="<|unused_200054|>",
         image_token_id=10,
         chat_template=None,
-        tokenizer=SimpleNamespace(get_vocab=_get_vocab, chat_template=None),
+        tokenizer=tokenizer,
     )
 
     first = Inkling2LiteralImageTokenGuard.build(processor, "hello <|unused_200054|>")
@@ -866,6 +873,11 @@ def test_inkling2_literal_image_token_guard_caches_vocab_per_tokenizer():
     assert first.sentinel_token == "<|unused_200055|>"
     assert second.sentinel_token == "<|unused_200056|>"
     assert len(get_vocab_calls) == 1
+
+    # Growing the tokenizer invalidates the cache instead of serving a stale vocab.
+    tokenizer.extra_tokens = 1
+    Inkling2LiteralImageTokenGuard.build(processor, "hello <|unused_200054|>")
+    assert len(get_vocab_calls) == 2
 
 
 def test_inkling2_literal_image_token_guard_selects_disjoint_sentinel_and_restores():

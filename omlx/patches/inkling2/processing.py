@@ -214,15 +214,29 @@ _VOCAB_CACHE_ATTR = "_omlx_inkling_vocab_cache"
 
 
 class _CachedVocab(NamedTuple):
+    tokenizer_size: int | None
     vocab: dict[str, int]
     unused_candidates: list[str]
 
 
+def _tokenizer_size(tokenizer: object) -> int | None:
+    """Return the tokenizer's current vocab size when it exposes one."""
+    try:
+        return len(tokenizer)
+    except (TypeError, NotImplementedError):
+        return None
+
+
 def _extract_vocab(tokenizer: object) -> tuple[dict[str, int], list[str]]:
-    """Return the vocab and its sorted unused-token names, computed once per tokenizer."""
+    """Return the vocab and its sorted unused-token names, cached per tokenizer size."""
+    size = _tokenizer_size(tokenizer)
     cached = getattr(tokenizer, _VOCAB_CACHE_ATTR, None)
-    if isinstance(cached, _CachedVocab):
-        return cached
+    if (
+        size is not None
+        and isinstance(cached, _CachedVocab)
+        and cached.tokenizer_size == size
+    ):
+        return cached.vocab, cached.unused_candidates
     get_vocab = getattr(tokenizer, "get_vocab", None)
     vocab: dict[str, int] | None = None
     if callable(get_vocab):
@@ -244,11 +258,13 @@ def _extract_vocab(tokenizer: object) -> tuple[dict[str, int], list[str]]:
     if vocab is None:
         vocab = {}
     entry = _CachedVocab(
+        size,
         vocab,
         sorted(k for k in vocab if k.startswith(_UNUSED_TOKEN_PREFIX)),
     )
-    setattr(tokenizer, _VOCAB_CACHE_ATTR, entry)
-    return entry
+    if size is not None:
+        setattr(tokenizer, _VOCAB_CACHE_ATTR, entry)
+    return entry.vocab, entry.unused_candidates
 
 
 class Inkling2LiteralImageTokenGuard:

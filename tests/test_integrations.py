@@ -105,6 +105,60 @@ class TestIntegrationContextBaseUrl:
         assert ctx(host="[::1]").base_url == "http://[::1]:8000"
         assert ctx(host="192.168.1.100").base_url == "http://192.168.1.100:8000"
 
+    def test_base_url_override_preserves_https_and_keeps_host_and_port(self):
+        c = ctx(
+            host="gpu-box.local",
+            port=8443,
+            base_url="https://gpu-box.local:8443/",
+        )
+        assert c.host == "gpu-box.local"
+        assert c.port == 8443
+        assert c.base_url == "https://gpu-box.local:8443"
+        assert c.openai_base_url == "https://gpu-box.local:8443/v1"
+
+
+class TestSelectModelFallback:
+    def test_select_model_exits_on_eof_after_single_prompt(self, capsys):
+        integ = OpenCodeIntegration()
+        models = [{"id": "model-a"}, {"id": "model-b"}]
+
+        with (
+            patch("sys.stdout.isatty", return_value=False),
+            patch("builtins.input", side_effect=EOFError) as mock_input,
+            pytest.raises(SystemExit) as exc,
+        ):
+            integ.select_model(models, "OpenCode")
+
+        assert exc.value.code == 1
+        assert mock_input.call_count == 1
+        assert "--model" in capsys.readouterr().out
+
+    def test_select_model_exits_130_on_keyboard_interrupt(self, capsys):
+        integ = OpenCodeIntegration()
+        models = [{"id": "model-a"}, {"id": "model-b"}]
+
+        with (
+            patch("sys.stdout.isatty", return_value=False),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+            pytest.raises(SystemExit) as exc,
+        ):
+            integ.select_model(models, "OpenCode")
+
+        assert exc.value.code == 130
+        assert "No model selected." in capsys.readouterr().out
+
+    def test_select_model_accepts_piped_numeric_input(self):
+        integ = OpenCodeIntegration()
+        models = [{"id": "model-a"}, {"id": "model-b"}]
+
+        with (
+            patch("sys.stdout.isatty", return_value=False),
+            patch("builtins.input", side_effect=["2"]),
+        ):
+            selected = integ.select_model(models, "OpenCode")
+
+        assert selected == "model-b"
+
 
 class TestIntegrationCommands:
     def test_commands_quote_full_app_cli_prefix(self):

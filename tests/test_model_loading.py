@@ -1596,3 +1596,37 @@ class TestVLMChatTemplateSandbox:
 
         assert apply_chat_template_sandbox_patch(None) is False
         assert apply_chat_template_sandbox_patch("llama") is False
+
+    def test_processor_table_covers_every_mlx_vlm_jinja2_renderer(self):
+        import ast
+        from pathlib import Path
+
+        import mlx_vlm.models
+
+        from omlx.patches.mlx_vlm_chat_template_sandbox import _PROCESSORS
+
+        root = Path(mlx_vlm.models.__file__).parent
+        renderers = set()
+        for path in root.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imports_jinja2 = any(
+                (
+                    isinstance(node, ast.ImportFrom)
+                    and (node.module or "").split(".")[0] == "jinja2"
+                )
+                or (
+                    isinstance(node, ast.Import)
+                    and any(
+                        alias.name.split(".")[0] == "jinja2"
+                        for alias in node.names
+                    )
+                )
+                for node in ast.walk(tree)
+            )
+            if not imports_jinja2:
+                continue
+            parts = list(path.relative_to(root).with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts.pop()
+            renderers.add("mlx_vlm.models." + ".".join(parts))
+        assert renderers == {module for module, _ in _PROCESSORS.values()}
