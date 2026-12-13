@@ -354,7 +354,14 @@ def _union_keyword_types(spec: dict) -> list[str] | None:
     return None
 
 
-def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
+def _coerce_param_value(
+    val: str,
+    key: str,
+    props: dict,
+    func_name: str,
+    *,
+    decode_quoted_strings: bool = False,
+) -> Any:
     """Convert an XML-extracted parameter value per its declared schema type.
 
     Mirrors the type conversion mlx-lm's native qwen3_coder parser applies,
@@ -384,24 +391,22 @@ def _coerce_param_value(val: str, key: str, props: dict, func_name: str) -> Any:
             return val if matches is False else decoded
         # Undeclared params and untyped unions keep best-effort JSON parsing.
         return decoded
-    if val.strip().lower() == "null":
-        return None
     ptype = raw_type.strip().lower()
     if ptype in _SCHEMA_STRING_TYPES:
-        # A JSON-quoted string literal (e.g. MiniMax emits "SF" for a string
-        # param) carries JSON encoding on the wire; decode it back to the
-        # underlying string.  Plain values that merely look like JSON (42,
-        # {"a": 1}) are kept verbatim so a string param never gets coerced to a
-        # non-string.
-        stripped = val.strip()
-        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-            try:
-                decoded = json.loads(stripped)
-            except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
-                decoded = None
-            if isinstance(decoded, str):
-                return decoded
+        if decode_quoted_strings:
+            # MiniMax-style namespaced payloads JSON-encode string literals on
+            # the wire (e.g. "SF").
+            stripped = val.strip()
+            if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+                try:
+                    decoded = json.loads(stripped)
+                except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
+                    decoded = None
+                if isinstance(decoded, str):
+                    return decoded
         return val
+    if val.strip().lower() == "null":
+        return None
     if ptype in _SCHEMA_BOOL_TYPES:
         lowered = val.strip().lower()
         if lowered in ("true", "false"):
@@ -631,6 +636,20 @@ def _naked_function_end(text: str, start: int) -> int | None:
 
 
 _QWEN_OPEN_RE = re.compile(r"<tool_call>|<function=[^\s>]+>")
+
+
+def _tokenizer_supports_xml_function(tokenizer: object) -> bool:
+    marker = getattr(tokenizer, "tool_call_start", None)
+    tool_parser = getattr(tokenizer, "tool_parser", None)
+    tool_parser_module = getattr(tool_parser, "__module__", "")
+    chat_template = getattr(tokenizer, "chat_template", None)
+    return bool(
+        (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
+        or (isinstance(tool_parser_module, str) and "qwen3_coder" in tool_parser_module)
+        or (isinstance(chat_template, str) and _XML_FUNCTION_OPEN in chat_template)
+        or not marker
+        or marker == "<tool_call>"
+    )
 
 
 def _wrap_naked_function_calls(text: str) -> str | None:
@@ -1151,7 +1170,9 @@ def _parse_namespaced_tool_calls(
             ):
                 key = pm.group(1)
                 val = _strip_xml_param_newlines(pm.group(2))
-                arguments[key] = _coerce_param_value(val, key, props, func_name)
+                arguments[key] = _coerce_param_value(
+                    val, key, props, func_name, decode_quoted_strings=True
+                )
             _built = _build_tool_call(func_name, arguments)
             if _built is not None:
                 tool_calls.append(_built)
@@ -2192,9 +2213,10 @@ def _parse_tool_calls_impl(
             return "".join(prose).strip(), attr_calls + (calls or [])
 
     # Recover missing outer wrappers through the same schema-aware XML path.
-    normalized = _wrap_naked_function_calls(cleaned_text)
-    if normalized is not None:
-        return _parse_xml_tool_calls(normalized, tools)
+    if _tokenizer_supports_xml_function(tokenizer):
+        normalized = _wrap_naked_function_calls(cleaned_text)
+        if normalized is not None:
+            return _parse_xml_tool_calls(normalized, tools)
 
     # Try mlx-lm's native tool parser first
     if getattr(tokenizer, "has_tool_calling", False):
@@ -2836,28 +2858,13 @@ class ToolCallStreamFilter:
             marker = ""
         if marker_end is None:
             marker_end = ""
-        tool_parser = getattr(tokenizer, "tool_parser", None)
-        tool_parser_module = getattr(tool_parser, "__module__", "")
         chat_template = getattr(tokenizer, "chat_template", None)
-        supports_xml_function = (
-            (isinstance(tool_parser, str) and "qwen3_coder" in tool_parser)
-            or (
-                isinstance(tool_parser_module, str)
-                and "qwen3_coder" in tool_parser_module
-            )
-            or (
-                isinstance(chat_template, str)
-                and _XML_FUNCTION_OPEN in chat_template
-            )
-            or not marker
-            or marker == "<tool_call>"
-        )
         self._marker_pairs: List[Tuple[str, str]] = [
             ("]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>"),
             ("<|tool_call_start|>", "<|tool_call_end|>"),
             ("<tool_call>", "</tool_call>"),
         ]
-        if supports_xml_function:
+        if _tokenizer_supports_xml_function(tokenizer):
             self._marker_pairs.append((_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE))
         self._suppress_after_markers: List[str] = []
         if tools:
