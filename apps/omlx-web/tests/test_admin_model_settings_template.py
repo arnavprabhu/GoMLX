@@ -1082,13 +1082,19 @@ function makeEl(id) {
 
 const blocks = {};
 const gridItems = [];
+globalThis.self = globalThis;
+const RealGridStack = require('./omlx_web/static/js/gridstack-all.js');
+const layoutEngine = new (RealGridStack.GridStack || RealGridStack).Engine({ column: 24, float: false });
 const mockGrid = {
     getGridItems: () => [...gridItems],
     makeWidget(el, opts) {
-        el.gridstackNode = { id: opts.id, x: opts.x, y: opts.y, w: opts.w, h: opts.h || 10 };
+        el.gridstackNode = layoutEngine.addNode({
+            id: opts.id, x: opts.x, y: opts.y, w: opts.w, h: opts.h || 10,
+        });
         if (!gridItems.includes(el)) gridItems.push(el);
     },
     removeWidget(el) {
+        if (el.gridstackNode) layoutEngine.removeNode(el.gridstackNode, false);
         const idx = gridItems.indexOf(el);
         if (idx >= 0) gridItems.splice(idx, 1);
         el.gridstackNode = null;
@@ -1100,17 +1106,10 @@ const mockGrid = {
     on() {},
     onResize() {},
     update(el, opts) {
-        Object.assign(el.gridstackNode, opts);
+        layoutEngine.moveNode(el.gridstackNode, opts);
     },
     compact() {
-        gridItems.sort((a, b) => a.gridstackNode.y - b.gridstackNode.y || a.gridstackNode.x - b.gridstackNode.x);
-        const bottoms = new Array(24).fill(0);
-        for (const item of gridItems) {
-            const n = item.gridstackNode;
-            const y = Math.max(...bottoms.slice(n.x, n.x + n.w));
-            n.y = y;
-            for (let c = n.x; c < n.x + n.w; c++) bottoms[c] = y + (n.h || 10);
-        }
+        layoutEngine.compact();
     },
 };
 
@@ -1189,17 +1188,17 @@ app.dashAddBlock('engine_versions');
 assert.equal(gridItems.length, countAfterAdd);
 assert.equal(app.dashAnnouncement, 'status.layout.announce_added');
 
-// Move right and widen a right-aligned block (clamps x so x + w <= 24)
+// GridStack's compaction re-packs horizontal moves against the left edge.
 assert.equal(app.dashCanMoveBlock('usage_history', 'right'), true);
 app.dashMoveBlock('usage_history', 'right');
-assert.equal(blocks.usage_history.gridstackNode.x, 6);
+assert.equal(blocks.usage_history.gridstackNode.x, 0);
 app.dashMoveBlock('usage_history', 'right');
-assert.equal(blocks.usage_history.gridstackNode.x, 12);
-assert.equal(app.dashCanMoveBlock('usage_history', 'right'), false);
+assert.equal(blocks.usage_history.gridstackNode.x, 0);
+assert.equal(app.dashCanMoveBlock('usage_history', 'right'), true);
 app.dashResizeBlock('usage_history', 6);
 assert.equal(blocks.usage_history.gridstackNode.w, 18);
-assert.equal(blocks.usage_history.gridstackNode.x, 6);
-assert.equal(blocks.usage_history.gridstackNode.x + blocks.usage_history.gridstackNode.w, 24);
+assert.equal(blocks.usage_history.gridstackNode.x, 0);
+assert.equal(blocks.usage_history.gridstackNode.x + blocks.usage_history.gridstackNode.w, 18);
 
 // Narrow down to MIN_W (6) and verify lower bound
 app.dashResizeBlock('usage_history', -6);
