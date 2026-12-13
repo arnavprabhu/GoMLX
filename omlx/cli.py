@@ -1057,68 +1057,18 @@ def _print_startup_kernel_warning() -> None:
     print()
 
 
-def _probe_metal_toolchain() -> dict[str, object]:
-    """Probe whether the Metal compiler is available via `xcrun -f metal`."""
-    import subprocess
-
-    try:
-        proc = subprocess.run(
-            ["xcrun", "-f", "metal"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except FileNotFoundError:
-        return {
-            "available": False,
-            "path": None,
-            "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "available": False,
-            "path": None,
-            "error": "xcrun -f metal timed out",
-        }
-    except OSError as exc:
-        return {
-            "available": False,
-            "path": None,
-            "error": str(exc),
-        }
-
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode == 0 and stdout:
-        return {
-            "available": True,
-            "path": stdout,
-            "error": None,
-        }
-    return {
-        "available": False,
-        "path": None,
-        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
-    }
-
-
 def diagnose_kernels(as_json: bool = False) -> int:
     """Check native Metal kernel availability, Metal toolchain presence, and print recovery steps."""
     import json
 
-    from .custom_kernels import NATIVE_KERNEL_PACKAGES, native_kernel_health
+    from .custom_kernels import NATIVE_KERNEL_PACKAGES
+    from .diagnostics import collect_kernel_diagnostics
 
-    health = native_kernel_health()
-    metal = _probe_metal_toolchain()
-
-    report = {
-        **health,
-        "metal_toolchain": metal,
-    }
+    health = collect_kernel_diagnostics()
+    metal = health["metal_toolchain"]
 
     if as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(health, indent=2))
         return 0 if health["all_available"] else 1
 
     print("oMLX native Metal kernel diagnostics")
@@ -1128,9 +1078,12 @@ def diagnose_kernels(as_json: bool = False) -> int:
     )
     print(f"Install method:  {health['install_method']}")
     if metal["available"]:
-        print(f"Metal toolchain: OK ({metal['path']})")
+        detail = metal.get("version") or metal.get("path") or "available"
+        print(f"Metal toolchain: OK ({detail})")
     else:
         print(f"Metal toolchain: MISSING ({metal['error']})")
+        print("  Install Metal toolchain: xcodebuild -downloadComponent MetalToolchain")
+        print('  Clear stale xcrun cache: rm -f "${TMPDIR:-/tmp}/xcrun_db"')
     print()
     print("Kernel packages:")
     packages = health.get("packages") or {}
@@ -1162,6 +1115,40 @@ def diagnose_kernels(as_json: bool = False) -> int:
     return 0
 
 
+def diagnose_bundle(
+    output: str | None = None,
+    lines: int = 2000,
+    no_logs: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Export a redacted diagnostic .zip bundle with system info, kernels, settings, and logs."""
+    import json
+    from pathlib import Path
+
+    from .diagnostics import build_diagnostic_bundle, default_bundle_filename
+
+    out_path = Path(output).expanduser() if output else Path(default_bundle_filename())
+    try:
+        _, manifest = build_diagnostic_bundle(
+            output=out_path,
+            lines=lines,
+            include_logs=not no_logs,
+        )
+    except OSError as exc:
+        print(f"Failed to write diagnostic bundle: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps({"output": str(out_path), "manifest": manifest}, indent=2))
+        return 0
+
+    print(f"Wrote redacted diagnostic bundle to {out_path}")
+    print(f"Included files: {len(manifest['files']) + 1} (including manifest.json)")
+    if manifest.get("truncated"):
+        print("Note: log output was truncated to stay within the bundle size limit.")
+    return 0
+
+
 def diagnose_command(args) -> int:
     """Dispatch 'omlx diagnose <target>' to the appropriate subcommand."""
     target = getattr(args, "target", None)
@@ -1169,8 +1156,15 @@ def diagnose_command(args) -> int:
         return diagnose_menubar()
     if target == "kernels":
         return diagnose_kernels(as_json=bool(getattr(args, "json", False)))
+    if target == "bundle":
+        return diagnose_bundle(
+            output=getattr(args, "output", None),
+            lines=int(getattr(args, "lines", 2000)),
+            no_logs=bool(getattr(args, "no_logs", False)),
+            as_json=bool(getattr(args, "json", False)),
+        )
     print(f"Unknown diagnose target: {target}")
-    print("Available: menubar, kernels")
+    print("Available: menubar, kernels, bundle")
     return 1
 
 
@@ -1888,17 +1882,37 @@ Example directory structure:
     diagnose_parser.add_argument(
         "target",
         type=str,
-        choices=["menubar", "kernels"],
+        choices=["menubar", "kernels", "bundle"],
         help=(
             "What to diagnose. 'menubar' checks Tahoe ControlCenter visibility; "
-            "'kernels' checks native Metal custom kernels and toolchain."
+            "'kernels' checks native Metal custom kernels and toolchain; "
+            "'bundle' exports a redacted diagnostic .zip archive."
         ),
     )
     diagnose_parser.add_argument(
         "--json",
         action="store_true",
         default=False,
-        help="Emit machine-readable JSON (for 'kernels' target)",
+        help="Emit machine-readable JSON (for 'kernels' and 'bundle' targets)",
+    )
+    diagnose_parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        help="Output path for the diagnostic .zip archive (for 'bundle' target)",
+    )
+    diagnose_parser.add_argument(
+        "--lines",
+        type=int,
+        default=2000,
+        help="Maximum log lines per file to include in the bundle (1-10000, default: 2000)",
+    )
+    diagnose_parser.add_argument(
+        "--no-logs",
+        action="store_true",
+        default=False,
+        help="Exclude server log files from the diagnostic bundle",
     )
 
     # Cluster diagnostics and planning for the first implementation slice.

@@ -17,6 +17,7 @@ from .._kernel_base import CUDA_SCALAR_HEADER as _HEADER
 from .._kernel_base import (
     arrays_close,
     cached_kernel,
+    cuda_available,
     run_depthwise_conv_kernel,
     third_party_text,
 )
@@ -29,7 +30,7 @@ def _borrowed(name: str) -> str:
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def close(got: mx.array, want: mx.array, what: str) -> bool:
@@ -38,6 +39,7 @@ def close(got: mx.array, want: mx.array, what: str) -> bool:
 
 
 _FUNCTOR_KERNELS: dict = {}
+_KERNELS: dict[object, object] = {}
 
 
 def _functor_kernel(name: str, inputs: list[str], outputs: list[str], source: str):
@@ -85,7 +87,9 @@ class SparseAttention:
             ("TOPK", top_k),
         ]
         source = _borrowed("qsa_attention.cu")
-        self.kernel = mx.fast.cuda_kernel(
+        self.kernel = cached_kernel(
+            _KERNELS,
+            ("qsa_mma", heads, kv_heads, dim, ratio, top_k),
             name=f"qwen4_qsa_mma_{heads}_{kv_heads}_{dim}_{ratio}_{top_k}",
             input_names=["q", "k", "v", "sel", "first"],
             output_names=["out"],
@@ -445,7 +449,9 @@ class BlockSelection:
     def __init__(self, heads: int, dim: int, ratio: int, top_k: int):
         self.heads, self.dim, self.top_k = heads, dim, top_k
         self.template = [("HI", heads), ("DI", dim), ("RATIO", ratio)]
-        self.scores = mx.fast.cuda_kernel(
+        self.scores = cached_kernel(
+            _KERNELS,
+            ("qsa_block_scores", heads, dim, ratio),
             name=f"qwen4_qsa_block_scores_{heads}_{dim}_{ratio}",
             input_names=["iq", "pooled", "first"],
             output_names=["scores"],
@@ -453,7 +459,9 @@ class BlockSelection:
             header=_borrowed("qsa_header.cuh"),
             shared_memory=(heads * 16 + 2 * 64) * (dim + 8) * 2,
         )
-        self.top = mx.fast.cuda_kernel(
+        self.top = cached_kernel(
+            _KERNELS,
+            ("qsa_top_blocks", ratio, top_k),
             name=f"qwen4_qsa_top_blocks_{ratio}_{top_k}",
             input_names=["scores", "first"],
             output_names=["sel"],
@@ -634,7 +642,6 @@ def gdn_finish(
     return out.reshape(1, rows, -1)
 
 
-_GDN_KERNEL: list = []
 # Value rows of the state one launch block holds, and steps it stages at once.
 _GDN_ROWS, _GDN_STEPS = 64, 32
 
@@ -664,20 +671,19 @@ def gated_delta(
     Two threads hold a value row of the state and the next steps' inputs load
     while the current ones run, so a step waits on no global load.
     """
-    if not _GDN_KERNEL:
-        _GDN_KERNEL.append(
-            mx.fast.cuda_kernel(
-                name="qwen4_gdn_chain",
-                input_names=["q", "k", "v", "g", "beta", "state"],
-                output_names=["y", "last"],
-                source=_borrowed("gdn_chain.cu"),
-                header=_borrowed("gdn_header.cuh"),
-            )
-        )
+    kernel = cached_kernel(
+        _KERNELS,
+        "gdn_chain",
+        name="qwen4_gdn_chain",
+        input_names=["q", "k", "v", "g", "beta", "state"],
+        output_names=["y", "last"],
+        source=_borrowed("gdn_chain.cu"),
+        header=_borrowed("gdn_header.cuh"),
+    )
     heads = v.shape[2]
     if state is None:
         state = mx.zeros((1, heads, 128, 128), dtype=mx.float32)
-    y, last = _GDN_KERNEL[0](
+    y, last = kernel(
         inputs=[q, k, v, gamma, beta, state.astype(mx.float32)],
         template=[("ROWS", _GDN_ROWS), ("STEPS", _GDN_STEPS)],
         grid=(heads * 2 * _GDN_ROWS, 128 // _GDN_ROWS, 1),
@@ -711,24 +717,22 @@ _SQUARE_SUMS = """
   }
   if (threadIdx.x == 0) sums[blockIdx.x] = part[0];
 """
-_SQUARE_SUMS_KERNEL: list = []
 
 
 def stream_square_sums(x: mx.array, streams: int) -> mx.array:
     """Float32 sum of squares of each residual stream: [1, rows, streams, 1]."""
-    if not _SQUARE_SUMS_KERNEL:
-        _SQUARE_SUMS_KERNEL.append(
-            mx.fast.cuda_kernel(
-                name="qwen4_stream_square_sums",
-                input_names=["x"],
-                output_names=["sums"],
-                source=_SQUARE_SUMS,
-                header=_HEADER,
-                shared_memory=256 * 4,
-            )
-        )
+    kernel = cached_kernel(
+        _KERNELS,
+        "stream_square_sums",
+        name="qwen4_stream_square_sums",
+        input_names=["x"],
+        output_names=["sums"],
+        source=_SQUARE_SUMS,
+        header=_HEADER,
+        shared_memory=256 * 4,
+    )
     rows = x.shape[1]
-    return _SQUARE_SUMS_KERNEL[0](
+    return kernel(
         inputs=[x],
         template=[("STREAMS", streams)],
         grid=(rows * streams * 256, 1, 1),
@@ -963,23 +967,21 @@ _GATHER_ROWS = """
   reinterpret_cast<uint4*>(y)[i] =
       reinterpret_cast<const uint4*>(x)[size_t(src[r]) * chunks + c];
 """
-_GATHER_KERNEL: list = []
 
 
 def gather_rows(x: mx.array, src: mx.array) -> mx.array:
     """``x[src]`` for x [n, width] with 16-byte rows; src [m] uint32."""
-    if not _GATHER_KERNEL:
-        _GATHER_KERNEL.append(
-            mx.fast.cuda_kernel(
-                name="qwen4_gather_rows",
-                input_names=["x", "src"],
-                output_names=["y"],
-                source=_GATHER_ROWS,
-            )
-        )
+    kernel = cached_kernel(
+        _KERNELS,
+        "gather_rows",
+        name="qwen4_gather_rows",
+        input_names=["x", "src"],
+        output_names=["y"],
+        source=_GATHER_ROWS,
+    )
     rows, width = src.shape[0], x.shape[1]
     threads = rows * (width * x.dtype.size // 16)
-    return _GATHER_KERNEL[0](
+    return kernel(
         inputs=[x, src],
         template=[("T", x.dtype)],
         grid=(-(-threads // 256) * 256, 1, 1),
@@ -1275,17 +1277,17 @@ def expert_gemm(
     count, width = weight.shape[0], weight.shape[1]
     routes = x.shape[0] if src is None else src.shape[0]
     bits = quant["bits"]
-    kernel = _EXPERT_KERNEL.get(bits)
-    if kernel is None:
-        rows = 176 if bits == 5 else 192
-        kernel = _EXPERT_KERNEL[bits] = mx.fast.cuda_kernel(
-            name="qwen4_expert_gemm",
-            input_names=["x", "w", "s", "b", "offsets", "src", "lim"],
-            output_names=["y"],
-            source=_EXPERT_GEMM,
-            header=_FUNCTORS + _borrowed("qsa_header.cuh"),
-            shared_memory=2 * rows * 72 * 2 + 2 * 128 * 72 * 2 + 2 * 128 * 8 * bits,
-        )
+    rows = 176 if bits == 5 else 192
+    kernel = cached_kernel(
+        _KERNELS,
+        ("expert_gemm", bits),
+        name="qwen4_expert_gemm",
+        input_names=["x", "w", "s", "b", "offsets", "src", "lim"],
+        output_names=["y"],
+        source=_EXPERT_GEMM,
+        header=_FUNCTORS + _borrowed("qsa_header.cuh"),
+        shared_memory=2 * rows * 72 * 2 + 2 * 128 * 72 * 2 + 2 * 128 * 8 * bits,
+    )
     gather = src is not None
     lim = mx.array([0.0 if limit is None else limit], mx.float32)
     return kernel(
@@ -1313,9 +1315,6 @@ def expert_gemm(
     )[0]
 
 
-_EXPERT_KERNEL: dict = {}
-
-
 # Each token's expert outputs weighted and added in the order ops.stacked_sum
 # adds them, rounding to the output dtype after every product and sum.
 _COMBINE = """
@@ -1339,7 +1338,6 @@ _COMBINE = """
   for (int i = 1; i < groups; ++i) total = rounded(part[i] + total, out);
   from_float(total, out + elem);
 """
-_COMBINE_KERNEL: list = []
 
 
 def combine_experts(y: mx.array, positions: mx.array, weights: mx.array) -> mx.array:
@@ -1349,20 +1347,19 @@ def combine_experts(y: mx.array, positions: mx.array, weights: mx.array) -> mx.a
     ``positions`` [tokens * k] the row of each token's i-th expert and
     ``weights`` [tokens, k] its weight.
     """
-    if not _COMBINE_KERNEL:
-        _COMBINE_KERNEL.append(
-            mx.fast.cuda_kernel(
-                name="qwen4_combine_experts",
-                input_names=["y", "pos", "w"],
-                output_names=["out"],
-                source=_COMBINE,
-                header=_HEADER,
-            )
-        )
+    kernel = cached_kernel(
+        _KERNELS,
+        "combine_experts",
+        name="qwen4_combine_experts",
+        input_names=["y", "pos", "w"],
+        output_names=["out"],
+        source=_COMBINE,
+        header=_HEADER,
+    )
     tokens, k = weights.shape
     width = y.shape[-1]
     threads = -(-tokens * width // 256) * 256
-    return _COMBINE_KERNEL[0](
+    return kernel(
         inputs=[y, positions.astype(mx.uint32), weights],
         template=[("K", k)],
         grid=(threads, 1, 1),

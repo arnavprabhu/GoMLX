@@ -18,9 +18,12 @@ import numpy as np
 from ... import checkpoint
 from ...tensors import Linear, from_host, load, to_host
 from ...wire import HostArray
+from .._kernel_base import rel_l2_error
 from .._stage_base import (
     BaseStage,
     capture_window,
+    device_name,
+    load_embedding,
     materialize_layer,
     two_pass_warm,
 )
@@ -146,23 +149,6 @@ class _Dense:
     def __call__(self, x: mx.array):
         out = x @ self.weight.T
         return mx.split(out, self.splits, axis=-1) if self.splits else out
-
-
-class _Embedding:
-    def __init__(self, weights: dict[str, mx.array], prefix: str, config: dict):
-        self.weight = weights[f"{prefix}.weight"]
-        self.scales = weights.get(f"{prefix}.scales")
-        self.biases = weights.get(f"{prefix}.biases")
-        self.quant = checkpoint.quantization(config, prefix)
-
-    def parameters(self) -> list[mx.array]:
-        return [a for a in (self.weight, self.scales, self.biases) if a is not None]
-
-    def __call__(self, ids: mx.array) -> mx.array:
-        if self.scales is None:
-            return self.weight[ids]
-        biases = None if self.biases is None else self.biases[ids]
-        return _dequantize(self.weight[ids], self.scales[ids], biases, self.quant)
 
 
 class _MLP:
@@ -506,18 +492,17 @@ class _Layer:
 class Stage(BaseStage):
     def __init__(self, model_dir: str, first: int, last: int):
         self.first, self.last = first, last
-        self.device = mx.device_info().get("device_name", "GPU")
+        self.device = device_name()
         cfg = read_config(model_dir)
         config = checkpoint.load_config(model_dir)
         names = checkpoint.tensors(model_dir)
         if f"{ROOT}layers.{first}.input_layernorm.weight" not in names:
             raise ValueError(f"{model_dir} is not an MLX-layout MiniMax M3 checkpoint")
-        self.embedding = None
-        if first == 0:
-            prefix = f"{ROOT}embed_tokens"
-            wanted = [n for n in names if n.startswith(prefix + ".")]
-            self.embedding = _Embedding(load(model_dir, wanted), prefix, config)
-            mx.eval(self.embedding.parameters())
+        embed_prefix = f"{ROOT}embed_tokens"
+        embed_names = [n for n in names if n.startswith(embed_prefix + ".")]
+        self.embedding, self.embedding_quant = load_embedding(
+            model_dir, embed_names, config, embed_prefix, first=first
+        )
         self.vocab = names[f"{ROOT}embed_tokens.weight"].shape[0] if first == 0 else 0
 
         def load_layer(index: int) -> _Layer:
@@ -574,10 +559,10 @@ class Stage(BaseStage):
             if module is None:
                 continue
             try:
-                got = run(module).astype(mx.float32)
+                got = run(module)
                 setattr(module, switch, False)
-                want = run(module).astype(mx.float32)
-                error = (mx.linalg.norm(got - want) / mx.linalg.norm(want)).item()
+                want = run(module)
+                error = rel_l2_error(got, want)
             except RuntimeError as failure:
                 # A kernel that does not compile on this GPU raises here.
                 logger.warning("the %s kernel failed: %s", name, failure)
@@ -646,7 +631,7 @@ class Stage(BaseStage):
         capture: dict[str, Any] | None,
     ) -> tuple[Arrays, Arrays]:
         if boundary is None:
-            h = self.embedding(mx.array(tokens))[None]
+            h = self._embed(mx.array(tokens))[None]
         else:
             h = from_host(boundary["h"])
         keep = capture_window(capture, start, h.shape[1])
