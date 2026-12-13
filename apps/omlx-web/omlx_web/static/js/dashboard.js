@@ -5515,13 +5515,6 @@
                 return parts.join(' · ');
             },
 
-            activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
-            },
-
             activityState(seconds) {
                 if (seconds == null || !Number.isFinite(seconds)) return 'active';
                 if (seconds < 15) return 'active';

@@ -826,14 +826,12 @@ def test_dashboard_meters_usage_bars_and_status_indicators_markup():
             if "heat-strip__bar" in cls.split():
                 self.heat_bars.append(attr_map)
             x_show = attr_map.get("x-show", "")
-            dyn_cls = attr_map.get(":class", "")
             if (
                 tag == "span"
                 and "rounded-full" in cls
                 and (
                     x_show in {"updateAvailable", "customThemeActive"}
                     or "profilesDrift" in x_show
-                    or "activityDotClass" in dyn_cls
                 )
                 and ("w-1.5" in cls or "w-2 h-2" in cls)
             ):
