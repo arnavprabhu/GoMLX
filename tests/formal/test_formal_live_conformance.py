@@ -1270,7 +1270,6 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     sched.paged_ssd_cache_manager = SimpleNamespace(
         bounded_pending_writes=lambda _n: nullcontext()
     )
-    sched._pending_memory_requeue = True
 
     stored_ids: list[str] = []
     detached_ids: list[str] = []
@@ -1293,7 +1292,11 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
             side_effect=lambda r: detached_ids.append(r.request_id),
         ),
     ):
+        assert sched.request_memory_requeue() == 2
         sched._process_pending_memory_requeue()
+        # The failed store must surface to the enforcer: 0 makes it abort
+        # instead of asking for the same doomed requeue on every poll.
+        assert sched.request_memory_requeue() == 0
 
     assert stored_ids == [vlm_req.request_id]
     assert detached_ids == []

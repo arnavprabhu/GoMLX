@@ -3064,6 +3064,10 @@ class Scheduler:
         # at a time until they leave the scheduler.
         self._pending_memory_requeue = False
         self._memory_requeue_ids: set[str] = set()
+        # Requests whose store failed during a requeue. While any of them is
+        # still live, request_memory_requeue() reports 0 so the enforcer takes
+        # the abort path instead of retrying the same failing store forever.
+        self._failed_memory_requeue_ids: set[str] = set()
 
         # Thread-safe set for deferred aborts (main thread → executor thread)
         # CPython GIL guarantees set.add() and `x in set` are atomic.
@@ -13330,6 +13334,12 @@ class Scheduler:
             live = [*self.running.values(), *self.prefilling]
         except RuntimeError:  # The inference thread changed a queue mid-read.
             return 0
+        # A failed store leaves its requests attached: retrying them would
+        # report progress that never relieves pressure, so let the caller abort.
+        if self._failed_memory_requeue_ids:
+            if any(r.request_id in self._failed_memory_requeue_ids for r in live):
+                return 0
+            self._failed_memory_requeue_ids.clear()
         # A lone request is re-admitted at once and needs the same memory.
         if len(live) < 2 or any(self._memory_requeue_blocker(r) for r in live):
             return 0
@@ -16566,6 +16576,7 @@ class Scheduler:
                         request.request_id,
                         e,
                     )
+                    self._failed_memory_requeue_ids.update(r.request_id for r in live)
                     aborted_mid = True
                     break
         if aborted_mid or self._pending_abort_ids:
@@ -17219,6 +17230,7 @@ class Scheduler:
         self.uid_to_request_id.clear()
         self._generation_overflow_recovery_ids.clear()
         self._memory_requeue_ids.clear()
+        self._failed_memory_requeue_ids.clear()
         self._pending_memory_requeue = False
         # Async store_cache bookkeeping. shutdown() drains these before us,
         # but clear here too so reset() is safe to call standalone (e.g. tests
