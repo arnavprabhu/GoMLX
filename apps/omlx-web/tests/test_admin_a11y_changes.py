@@ -794,6 +794,6 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
         picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
     ).to_be_focused()
     live_text = page.locator(
-        '#panel-status [role="status"][aria-live="polite"]'
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
     ).inner_text()
     assert "Prefill Tokens" in live_text
