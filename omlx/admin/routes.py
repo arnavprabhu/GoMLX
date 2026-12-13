@@ -10017,7 +10017,7 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
-    from .oq_manager import _format_size, build_hardware_fit
+    from ..quant_preflight import build_hardware_fit, format_size
 
     model_dirs = _get_configured_model_dirs()
     try:
@@ -10066,8 +10066,8 @@ async def estimate_oq(
             return {
                 **est,
                 "output_size_bytes": est["estimated_size_bytes"],
-                "output_size_formatted": _format_size(est["estimated_size_bytes"]),
-                "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+                "output_size_formatted": format_size(est["estimated_size_bytes"]),
+                "memory_streaming_formatted": format_size(est["memory_streaming"]),
                 **fit,
             }
         except Exception as e:
