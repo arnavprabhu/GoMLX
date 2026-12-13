@@ -161,6 +161,20 @@ final class OMLXClient: ObservableObject {
         return try await get(AdminAPI.logs, query: q)
     }
 
+    func downloadDiagnosticBundle(lines: Int = 2000, includeLogs: Bool = true) async throws -> Data {
+        let q = [
+            URLQueryItem(name: "lines", value: String(lines)),
+            URLQueryItem(name: "include_logs", value: includeLogs ? "true" : "false"),
+        ]
+        return try await requestData(
+            "GET",
+            path: AdminAPI.diagnosticsBundle,
+            query: q,
+            accept: "application/zip",
+            timeout: 60
+        )
+    }
+
     // PR 8 — Models / Profiles / HF
 
     func listModels() async throws -> ListModelsResponse {
@@ -501,6 +515,7 @@ final class OMLXClient: ObservableObject {
         symPreset: String = "w6s",
         symQuantizeExperts: Bool = false,
         symIncludeQuantized: Bool = false,
+        symHessianRefine: Bool = false,
         preserveMtp: Bool = false,
         preserveNgramTable: Bool = false,
         textOnly: Bool = false,
@@ -513,6 +528,7 @@ final class OMLXClient: ObservableObject {
                 URLQueryItem(name: "sym_preset", value: symPreset),
                 URLQueryItem(name: "sym_quantize_experts", value: symQuantizeExperts ? "true" : "false"),
                 URLQueryItem(name: "sym_include_quantized", value: symIncludeQuantized ? "true" : "false"),
+                URLQueryItem(name: "sym_hessian_refine", value: symHessianRefine ? "true" : "false"),
             ])
         }
         // `oq_level` accepts ints and fractional levels. Send it without a
@@ -747,6 +763,53 @@ final class OMLXClient: ObservableObject {
             return EmptyResponse() as! T
         }
         return try decoder.decode(T.self, from: data)
+    }
+
+    private func requestData(
+        _ method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        accept: String = "*/*",
+        timeout: TimeInterval? = nil,
+        isRetry: Bool = false
+    ) async throws -> Data {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = host
+        components.port = port
+        components.path = path
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else { throw OMLXClientError.invalidURL }
+
+        var req = URLRequest(url: url)
+        if let timeout { req.timeoutInterval = timeout }
+        req.httpMethod = method
+        req.setValue(accept, forHTTPHeaderField: "Accept")
+
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw OMLXClientError.invalidResponse }
+
+        if http.statusCode == 401, !isRetry {
+            guard let key = apiKey, !key.isEmpty else {
+                throw OMLXClientError.unauthenticated
+            }
+            try await login(apiKey: key)
+            return try await requestData(
+                method,
+                path: path,
+                query: query,
+                accept: accept,
+                timeout: timeout,
+                isRetry: true
+            )
+        }
+
+        guard 200..<300 ~= http.statusCode else {
+            let bodyStr = String(data: data, encoding: .utf8)
+            throw OMLXClientError.http(status: http.statusCode, body: bodyStr)
+        }
+
+        return data
     }
 
     private func login(apiKey: String) async throws {

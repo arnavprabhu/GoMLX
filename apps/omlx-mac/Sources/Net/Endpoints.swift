@@ -21,6 +21,7 @@ enum AdminAPI {
     static let ssdCacheClear   = "\(prefix)/ssd-cache/clear"
     static let hotCacheClear   = "\(prefix)/hot-cache/clear"
     static let logs            = "\(prefix)/logs"
+    static let diagnosticsBundle = "\(prefix)/diagnostics/bundle"
 
     static let models          = "\(prefix)/models"
     static func loadModel(_ id: String) -> String   { "\(models)/\(id)/load" }

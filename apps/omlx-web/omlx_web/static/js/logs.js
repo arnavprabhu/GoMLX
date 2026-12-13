@@ -65,11 +65,24 @@
         return records;
     }
 
+    function normalizeQuery(query) {
+        return String(query == null ? '' : query).trim().toLowerCase();
+    }
+
+    function matchesQuery(record, needle) {
+        if (!needle) return true;
+        return String(record.message || '').toLowerCase().indexOf(needle) >= 0
+            || String(record.module || '').toLowerCase().indexOf(needle) >= 0
+            || String(record.level || '').toLowerCase().indexOf(needle) >= 0
+            || String(record.time || '').toLowerCase().indexOf(needle) >= 0;
+    }
+
     /* Consecutive identical warnings and errors become one row with a count.
        Rows from `previousRows` are reused by key and only written when a value
        changed, so a poll patches the rows on screen instead of replacing them. */
-    function aggregateLogRows(records, minLevel, previousRows) {
+    function aggregateLogRows(records, minLevel, previousRows, query) {
         var minimum = levelRank(minLevel);
+        var needle = normalizeQuery(query);
         var reusable = {};
         (previousRows || []).forEach(function (row) {
             reusable[row.key] = row;
@@ -88,7 +101,7 @@
         for (var i = 0; i < (records || []).length; i++) {
             var record = records[i];
             var rank = levelRank(record.level);
-            if (minimum > 0 && rank >= 0 && rank < minimum) {
+            if ((minimum > 0 && rank >= 0 && rank < minimum) || !matchesQuery(record, needle)) {
                 // A hidden line ends a run.
                 closeRun();
                 run = null;
@@ -117,6 +130,46 @@
         }
         closeRun();
         return rows;
+    }
+
+    /* Filter raw log text by minimum level and optional case-insensitive keyword,
+       keeping continuation lines that belong to a matching record. */
+    function filterRawText(text, minLevel, query) {
+        var raw = String(text == null ? '' : text);
+        var minimum = levelRank(minLevel);
+        var needle = normalizeQuery(query);
+        if (minimum <= 0 && !needle) return raw;
+
+        var lines = raw.split('\n');
+        var hadTrailing = lines.length > 0 && lines[lines.length - 1] === '';
+        if (hadTrailing) lines.pop();
+
+        var groups = [];
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            var match = HEADER.exec(line.replace(/\r$/, ''));
+            if (!match && groups.length > 0) {
+                groups[groups.length - 1].lines.push(line);
+                continue;
+            }
+            groups.push({
+                rank: match ? levelRank(match[3]) : -1,
+                lines: [line],
+            });
+        }
+
+        var out = [];
+        for (var g = 0; g < groups.length; g++) {
+            var group = groups[g];
+            if (minimum > 0 && group.rank >= 0 && group.rank < minimum) continue;
+            if (needle) {
+                var joined = group.lines.join('\n').toLowerCase();
+                if (joined.indexOf(needle) < 0) continue;
+            }
+            for (var j = 0; j < group.lines.length; j++) out.push(group.lines[j]);
+        }
+        if (!out.length) return '';
+        return out.join('\n') + (hadTrailing ? '\n' : '');
     }
 
     function numberField(text, pattern) {
@@ -175,6 +228,7 @@
         levelRank: levelRank,
         parseLogText: parseLogText,
         aggregateLogRows: aggregateLogRows,
+        filterRawText: filterRawText,
         memoryGuardFor: memoryGuardFor,
         memoryGuardChips: memoryGuardChips,
         occurrenceWindow: occurrenceWindow,

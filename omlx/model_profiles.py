@@ -14,7 +14,7 @@ allowed keys.
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 # Universal fields — eligible for global templates AND per-model profiles.
@@ -267,7 +267,7 @@ class GlobalTemplate:
 
 def utcnow() -> datetime:
     """Return current UTC time (single-source helper for testability)."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class InvalidProfileNameError(ValueError):

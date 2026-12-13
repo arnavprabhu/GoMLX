@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'models'" x-cloak role="tabpanel" id="panel-models" aria-labelledby="tab-models">
+            <div x-show="mainTab === 'models'" x-cloak id="panel-models">
                 <div class="animate-fade-in-up">
                     <div class="page-tabs mb-6 animate-fade-in-up">
                         {{ ui.segmented([('manager', t('models.tab.manager')), ('downloader', t('models.tab.downloader')), ('quantizer', t('models.tab.quantizer')), ('uploader', t('models.tab.uploader'))],
@@ -176,7 +176,7 @@
                                                             :class="hover
                                                                 ? 'bg-red-100 text-red-700 cursor-pointer'
                                                                 : 'bg-neutral-900 text-white'"
-                                                            class="inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 transition-all whitespace-nowrap">
+                                                            class="inline-flex items-center min-h-6 px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 transition-all whitespace-nowrap">
                                                         <span :class="hover ? 'bg-red-500' : 'bg-white'" class="w-1.5 h-1.5 rounded-full"></span>
                                                         <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
                                                     </button>
@@ -194,7 +194,7 @@
                                                             :class="hover
                                                                 ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
                                                                 : 'bg-white text-neutral-700 border-neutral-200'"
-                                                            class="inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 border transition-all whitespace-nowrap">
+                                                            class="inline-flex items-center min-h-6 px-2.5 py-0.5 text-xs font-medium rounded-full gap-1.5 border transition-all whitespace-nowrap">
                                                         <span :class="hover ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
                                                         <span x-text="window.t('settings.models.table.status_load')"></span>
                                                     </button>
@@ -249,29 +249,32 @@
                         </div>
 
                         <!-- Source Switcher (HF / MS) -->
-                        <div class="segmented segmented--sm mb-6 w-fit">
-                            <button @click="setDownloaderSource('hf')"
+                        {% call ui.segmented_group(aria_label=t('models.downloader.source_label'), size='sm', extra_cls='mb-6 w-fit') %}
+                            <button type="button" @click="setDownloaderSource('hf')"
                                     :class="downloaderSource === 'hf'
                                         ? 'segmented__item--active'
                                         : ''"
+                                    :aria-pressed="downloaderSource === 'hf' ? 'true' : 'false'"
                                     class="segmented__item">
                                 {{ t('models.downloader.source.hf') }}
                             </button>
-                            <button @click="setDownloaderSource('ms')"
+                            <button type="button" @click="setDownloaderSource('ms')"
                                     :class="downloaderSource === 'ms'
                                         ? 'segmented__item--active'
                                         : ''"
+                                    :aria-pressed="downloaderSource === 'ms' ? 'true' : 'false'"
                                     class="segmented__item">
                                 {{ t('models.downloader.source.ms') }}
                             </button>
-                            <button @click="setDownloaderSource('recommended')"
+                            <button type="button" @click="setDownloaderSource('recommended')"
                                     :class="downloaderSource === 'recommended'
                                         ? 'segmented__item--active'
                                         : ''"
+                                    :aria-pressed="downloaderSource === 'recommended' ? 'true' : 'false'"
                                     class="segmented__item inline-flex items-center gap-1">
                                 <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>{{ t('models.downloader.source.recommended') }}
                             </button>
-                        </div>
+                        {% endcall %}
 
                         <!-- ===== HuggingFace Source ===== -->
                         <div x-show="downloaderSource === 'hf'">
@@ -486,32 +489,35 @@
                                         <option value="all">{{ t('models.browse.format.all') }}</option>
                                     </select>
                                 </div>
-                                <div class="segmented segmented--sm">
-                                    <button @click="hfRecommendedTab = 'trending'; hfPage.trending = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
+                                {% call ui.segmented_group(aria_label=t('models.browse.section_label'), size='sm') %}
+                                    <button type="button" @click="hfRecommendedTab = 'trending'; hfPage.trending = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
                                             :class="hfRecommendedTab === 'trending'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="hfRecommendedTab === 'trending' ? 'true' : 'false'"
                                             class="segmented__item">
                                         {{ t('models.browse.tab.trending') }}
                                     </button>
-                                    <button @click="hfRecommendedTab = 'popular'; hfPage.popular = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
+                                    <button type="button" @click="hfRecommendedTab = 'popular'; hfPage.popular = 1; hfTableSort = 'rank'; hfTableSortDir = 'asc'"
                                             :class="hfRecommendedTab === 'popular'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="hfRecommendedTab === 'popular' ? 'true' : 'false'"
                                             class="segmented__item">
                                         {{ t('models.browse.tab.popular') }}
                                     </button>
-                                    <button @click="hfRecommendedTab = 'search'; hfPage.search = 1"
+                                    <button type="button" @click="hfRecommendedTab = 'search'; hfPage.search = 1"
                                             :class="hfRecommendedTab === 'search'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="hfRecommendedTab === 'search' ? 'true' : 'false'"
                                             class="segmented__item">
                                         {{ t('models.browse.tab.search_results') }}
                                         <span x-show="hfSearchResults.length > 0" x-cloak
                                               class="ml-1 text-caption text-neutral-400"
                                               x-text="'(' + hfSearchResults.length + ')'"></span>
                                     </button>
-                                </div>
+                                {% endcall %}
                             </div>
 
                             <!-- Loading state for recommended -->
@@ -932,32 +938,35 @@
                                                     <span class="text-xs text-neutral-500 font-medium">{{ t('models.browse.mlx_only') }}</span>
                                                 </label>
                                             </div>
-                                            <div class="segmented segmented--sm">
-                                                <button @click="msRecommendedTab = 'trending'"
+                                            {% call ui.segmented_group(aria_label=t('models.browse.section_label'), size='sm') %}
+                                                <button type="button" @click="msRecommendedTab = 'trending'"
                                                         :class="msRecommendedTab === 'trending'
                                                             ? 'segmented__item--active'
                                                             : ''"
+                                                        :aria-pressed="msRecommendedTab === 'trending' ? 'true' : 'false'"
                                                         class="segmented__item">
                                                     {{ t('models.browse.tab.trending') }}
                                                 </button>
-                                                <button @click="msRecommendedTab = 'popular'"
+                                                <button type="button" @click="msRecommendedTab = 'popular'"
                                                         :class="msRecommendedTab === 'popular'
                                                             ? 'segmented__item--active'
                                                             : ''"
+                                                        :aria-pressed="msRecommendedTab === 'popular' ? 'true' : 'false'"
                                                         class="segmented__item">
                                                     {{ t('models.browse.tab.popular') }}
                                                 </button>
-                                                <button @click="msRecommendedTab = 'search'"
+                                                <button type="button" @click="msRecommendedTab = 'search'"
                                                         :class="msRecommendedTab === 'search'
                                                             ? 'segmented__item--active'
                                                             : ''"
+                                                        :aria-pressed="msRecommendedTab === 'search' ? 'true' : 'false'"
                                                         class="segmented__item">
                                                     {{ t('models.browse.tab.search_results') }}
                                                     <span x-show="msSearchResults.length > 0" x-cloak
                                                           class="ml-1 text-caption text-neutral-400"
                                                           x-text="'(' + msSearchResults.length + ')'"></span>
                                                 </button>
-                                            </div>
+                                            {% endcall %}
                                         </div>
 
                                         <!-- Loading state for recommended -->
@@ -1712,7 +1721,7 @@
                                                 <!-- Cancel button -->
                                                 <button type="button" x-show="task.status === 'pending' || task.status === 'uploading'"
                                                         @click="cancelUploadTask(task.task_id)"
-                                                        class="p-1 text-neutral-400 hover:text-red-500 rounded transition-colors"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-red-500 rounded transition-colors"
                                                         :title="window.t('models.uploader.cancel_tooltip')"
                                                         :aria-label="window.t('models.uploader.cancel_tooltip')">
                                                     <i data-lucide="x" class="w-3.5 h-3.5"></i>
@@ -1720,7 +1729,7 @@
                                                 <!-- Remove button -->
                                                 <button type="button" x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
                                                         @click="removeUploadTask(task.task_id)"
-                                                        class="p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors"
                                                         :title="window.t('models.uploader.remove_tooltip')"
                                                         :aria-label="window.t('models.uploader.remove_tooltip')">
                                                     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
@@ -1827,9 +1836,9 @@
                 <!-- Model Detail Modal -->
                 {% call ui.modal_dialog('hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading', 'closeModelDetail()', aria_label=t('models.detail.loading'), z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm', attrs=':aria-label="(hfModelDetail && hfModelDetail.repo_id) || (msModelDetail && msModelDetail.repo_id) || window.t(\'models.detail.loading\')"') %}
                     <div class="flex min-h-full items-center justify-center p-4">
-                        <!-- Modal: fixed size, 800px wide, 70vh tall -->
-                        <div class="relative bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
-                             style="width: 800px; height: 70vh;" @click.stop>
+                        <!-- Modal: responsive up to 800px wide, 70vh tall -->
+                        <div class="relative w-full max-w-[800px] bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
+                             style="height: 70vh;" @click.stop>
                         <!-- Loading -->
                         <div x-show="(hfModelDetailLoading && !hfModelDetail) || (msModelDetailLoading && !msModelDetail)" class="p-12 text-center">
                             <div class="inline-block w-6 h-6 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
@@ -1860,26 +1869,29 @@
                                 <div class="px-6 py-4 flex-1 min-h-0 flex flex-col overflow-hidden">
                                     <!-- Model Card tab / Files tab -->
                                     <div class="flex-1 min-h-0 flex flex-col">
-                                        <div class="segmented segmented--sm mb-4 shrink-0 w-fit">
-                                            <button @click="hfDetailTab = 'card'"
+                                        {% call ui.segmented_group(aria_label=t('models.detail.tabs_label'), size='sm', extra_cls='mb-4 shrink-0 w-fit') %}
+                                            <button type="button" @click="hfDetailTab = 'card'"
                                                     :class="hfDetailTab === 'card' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="hfDetailTab === 'card' ? 'true' : 'false'"
                                                     class="segmented__item">
                                                 {{ t('models.detail.tab.model_card') }}
                                             </button>
-                                            <button @click="hfDetailTab = 'files'"
+                                            <button type="button" @click="hfDetailTab = 'files'"
                                                     :class="hfDetailTab === 'files' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="hfDetailTab === 'files' ? 'true' : 'false'"
                                                     class="segmented__item">
                                                 {{ t('models.detail.tab.files') }}
                                                 <span x-show="hfModelDetail.files && hfModelDetail.files.length > 0" x-cloak
                                                       class="ml-1 text-caption text-neutral-400"
                                                       x-text="'(' + hfModelDetail.files.length + ')'"></span>
                                             </button>
-                                            <button @click="hfDetailTab = 'tags'"
+                                            <button type="button" @click="hfDetailTab = 'tags'"
                                                     :class="hfDetailTab === 'tags' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="hfDetailTab === 'tags' ? 'true' : 'false'"
                                                     class="segmented__item">
                                                 {{ t('models.detail.tab.tags') }}
                                             </button>
-                                        </div>
+                                        {% endcall %}
 
                                         <!-- Model Card content -->
                                         <div x-show="hfDetailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
@@ -2075,18 +2087,10 @@
                                 <!-- Body -->
                                 <div class="px-6 py-4 flex-1 min-h-0 flex flex-col overflow-hidden">
                                     <div x-data="{ detailTab: 'card' }" class="flex-1 min-h-0 flex flex-col">
-                                        <div class="segmented segmented--sm mb-4 shrink-0 w-fit">
-                                            <button @click="detailTab = 'card'"
-                                                    :class="detailTab === 'card' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.model_card') }}
-                                            </button>
-                                            <button @click="detailTab = 'tags'"
-                                                    :class="detailTab === 'tags' ? 'segmented__item--active' : ''"
-                                                    class="segmented__item">
-                                                {{ t('models.detail.tab.tags') }}
-                                            </button>
-                                        </div>
+                                        {{ ui.segmented([('card', t('models.detail.tab.model_card')), ('tags', t('models.detail.tab.tags'))],
+                                                        'detailTab', "detailTab = '{value}'",
+                                                        aria_label=t('models.detail.tabs_label'),
+                                                        size='sm', extra_cls='mb-4 shrink-0 w-fit') }}
                                         <div x-show="detailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
                                             <div x-show="msModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"

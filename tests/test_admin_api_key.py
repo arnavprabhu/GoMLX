@@ -611,7 +611,7 @@ class TestSubKeyCRUD:
 
         mock_settings = _mock_global_settings(api_key="main-key")
         mock_settings.auth.sub_keys = []
-        mock_settings.save.side_effect = IOError("disk full")
+        mock_settings.save.side_effect = OSError("disk full")
         original = _patch_getter(mock_settings)
         try:
             request = admin_routes.CreateSubKeyRequest(key="new-sub-key")

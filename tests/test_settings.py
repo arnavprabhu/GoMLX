@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import Request, Response
 
 from omlx.settings import (
     BURST_DECODE_MODES,
@@ -362,7 +363,14 @@ class TestTLSSettings:
             tls_key_file=str(key),
         )
 
-        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+        asyncio.run(
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
+        )
 
         assert GlobalSettings.load(base_path=tmp_path).tls == TLSSettings(
             enabled=True, port=9443, cert_file=str(cert), key_file=str(key)
@@ -1272,7 +1280,12 @@ class TestMemorySettings:
         )
         with pytest.raises(HTTPException) as exc:
             asyncio.run(
-                admin_routes.update_global_settings(request=request, is_admin=True)
+                admin_routes.update_global_settings(
+                    request=request,
+                    is_admin=True,
+                    response=Response(),
+                    http_request=Request({"type": "http", "headers": []}),
+                )
             )
 
         assert exc.value.status_code == 400
@@ -3219,7 +3232,12 @@ class TestClaudeCodeRouteIntegration:
             {"claude_code_desktop_enabled": after}
         )
         result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
 
         assert gs.claude_code.desktop_enabled is after
@@ -3354,7 +3372,12 @@ class TestCustomThemeRoute:
         monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
         request = admin_routes.GlobalSettingsRequest.model_validate(body)
         return asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
 
     def test_post_persists_and_null_restores(self, tmp_path, monkeypatch):
@@ -3424,7 +3447,12 @@ class TestDashboardLayoutRoute:
             {"ui_dashboard_layout": self._layout()}
         )
         result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
         assert result["success"] is True
         assert "ui_dashboard_layout" in result["runtime_applied"]
@@ -3445,7 +3473,14 @@ class TestDashboardLayoutRoute:
         request = admin_routes.GlobalSettingsRequest.model_validate(
             {"ui_dashboard_layout": None}
         )
-        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+        asyncio.run(
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
+        )
         assert gs.ui.dashboard_layout is None
 
     def test_post_without_layout_keeps_current(self, tmp_path, monkeypatch):
@@ -3459,7 +3494,12 @@ class TestDashboardLayoutRoute:
 
         request = admin_routes.GlobalSettingsRequest()
         result = asyncio.run(
-            admin_routes.update_global_settings(request=request, is_admin=True)
+            admin_routes.update_global_settings(
+                request=request,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
         )
         assert "ui_dashboard_layout" not in result["runtime_applied"]
         assert gs.ui.dashboard_layout == self._layout()

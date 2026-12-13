@@ -3,9 +3,11 @@
 
 import contextlib
 import json
+import math
 import os
 import sys
 import time
+from typing import TypeGuard
 from urllib.parse import quote
 
 import requests
@@ -29,6 +31,9 @@ _HEALTH_TIMEOUT = 3
 _REQUEST_TIMEOUT = 30
 _LOAD_TIMEOUT = 600
 _CHAT_TIMEOUT = (10, 600)
+_ANSI_DIM = "\x1b[2m"
+_ANSI_RESET = "\x1b[0m"
+_THINKING_STATUS = "Thinking..."
 
 
 class CLIError(Exception):
@@ -38,6 +43,51 @@ class CLIError(Exception):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
+
+
+def _format_usage_stats(usage: dict, elapsed: float) -> str:
+    lines: list[str] = []
+    total_time = usage.get("total_time")
+    if not isinstance(total_time, (int, float)):
+        total_time = elapsed
+    lines.append(f"total time:        {total_time:.2f}s")
+
+    load_dur = usage.get("model_load_duration")
+    if isinstance(load_dur, (int, float)) and load_dur > 0:
+        lines.append(f"load duration:     {load_dur:.2f}s")
+
+    prompt_tokens = usage.get("prompt_tokens")
+    if isinstance(prompt_tokens, int):
+        prompt_tps = usage.get("prompt_tokens_per_second")
+        if isinstance(prompt_tps, (int, float)):
+            lines.append(
+                f"prompt tokens:     {prompt_tokens} ({prompt_tps:.2f} tokens/s)"
+            )
+        else:
+            lines.append(f"prompt tokens:     {prompt_tokens}")
+
+    completion_tokens = usage.get("completion_tokens")
+    if isinstance(completion_tokens, int):
+        gen_tps = usage.get("generation_tokens_per_second")
+        if not isinstance(gen_tps, (int, float)):
+            gen_dur = usage.get("generation_duration")
+            if isinstance(gen_dur, (int, float)) and gen_dur > 0:
+                gen_tps = completion_tokens / gen_dur
+            elif elapsed > 0 and completion_tokens > 0:
+                gen_tps = completion_tokens / elapsed
+        details = usage.get("completion_tokens_details")
+        reasoning_tokens = (
+            details.get("reasoning_tokens") if isinstance(details, dict) else None
+        )
+        parts: list[str] = []
+        if isinstance(reasoning_tokens, int) and reasoning_tokens > 0:
+            parts.append(f"{reasoning_tokens} reasoning")
+        if isinstance(gen_tps, (int, float)):
+            parts.append(f"{gen_tps:.2f} tokens/s")
+        suffix = f" ({', '.join(parts)})" if parts else ""
+        lines.append(f"completion tokens: {completion_tokens}{suffix}")
+
+    return "\n".join(lines)
 
 
 def _format_bytes(size_bytes: int | float) -> str:
@@ -59,9 +109,12 @@ def _parse_env_port() -> int | None:
         return None
 
 
-def resolve_connection(args) -> tuple[str, str]:
+def resolve_connection(
+    args, *, settings: GlobalSettings | None = None
+) -> tuple[str, str]:
     """Resolve (base_url, api_key) from CLI flags, env vars, and GlobalSettings."""
-    settings = GlobalSettings.load()
+    if settings is None:
+        settings = GlobalSettings.load()
 
     cli_host = getattr(args, "host", None)
     env_host = os.environ.get("OMLX_HOST")
@@ -120,10 +173,10 @@ def _extract_error_detail(resp: requests.Response) -> str:
 
 
 def _raise_for_http_error(resp: requests.Response) -> None:
-    if resp.status_code < 400:
+    code = resp.status_code
+    if code < 400:
         return
     detail = _extract_error_detail(resp)
-    code = resp.status_code
     if code == 401:
         raise CLIError(
             f"Authentication failed (HTTP 401): {detail}. "
@@ -136,6 +189,44 @@ def _raise_for_http_error(resp: requests.Response) -> None:
     if code == 507:
         raise CLIError(f"Insufficient memory (HTTP 507): {detail}")
     raise CLIError(f"Server error (HTTP {code}): {detail}")
+
+
+def _is_non_negative_number(value: object) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    )
+
+
+def _format_sse_error(err: object) -> str:
+    if isinstance(err, str):
+        return err.strip() or "Stream error"
+    if not isinstance(err, dict):
+        return str(err)
+
+    raw_message = err.get("message")
+    message = str(raw_message).strip() if raw_message else ""
+    base = message or str(err.get("type") or "Stream error")
+
+    raw_code = err.get("omlx_code") or err.get("code")
+    code = str(raw_code).strip() if raw_code else ""
+
+    mem_parts: list[str] = []
+    estimated_bytes = err.get("estimated_bytes")
+    if _is_non_negative_number(estimated_bytes):
+        mem_parts.append(f"estimated {_format_bytes(estimated_bytes)}")
+    limit_bytes = err.get("limit_bytes")
+    if _is_non_negative_number(limit_bytes):
+        mem_parts.append(f"limit {_format_bytes(limit_bytes)}")
+
+    details: list[str] = []
+    if code and code not in base:
+        details.append(code)
+    if mem_parts:
+        details.append(", ".join(mem_parts))
+
+    if details:
+        return f"{base} ({'; '.join(details)})"
+    return base
 
 
 class CLIModelClient:
@@ -214,14 +305,33 @@ class CLIModelClient:
             data = {}
         return resp.status_code, data if isinstance(data, dict) else {}
 
-    def stream_chat(self, model_id: str, messages: list[dict[str, str]]) -> str:
+    def stream_chat(
+        self,
+        model_id: str,
+        messages: list[dict[str, str]],
+        *,
+        thinking: str = "auto",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        verbose: bool = False,
+    ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
         url = f"{self.base_url}/v1/chat/completions"
-        payload = {
+        payload: dict[str, object] = {
             "model": model_id,
             "messages": messages,
             "stream": True,
         }
+        if thinking == "off":
+            payload["enable_thinking"] = False
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if verbose:
+            payload["stream_options"] = {"include_usage": True}
+
+        start_time = time.monotonic()
         try:
             resp = requests.post(
                 url,
@@ -233,41 +343,116 @@ class CLIModelClient:
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
+        stderr_is_tty = sys.stderr.isatty()
+        stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
+        dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
+
+        chunks: list[str] = []
+        usage_data: dict | None = None
+        reasoning_active = False
+        reasoning_ended_newline = True
+        thinking_status_shown = False
+
+        def _finish_reasoning() -> None:
+            nonlocal reasoning_active, reasoning_ended_newline, thinking_status_shown
+            if thinking_status_shown:
+                sys.stderr.write("\r" + (" " * len(_THINKING_STATUS)) + "\r")
+                sys.stderr.flush()
+                thinking_status_shown = False
+            if reasoning_active:
+                if dim_reasoning:
+                    sys.stderr.write(_ANSI_RESET)
+                if not reasoning_ended_newline:
+                    sys.stderr.write("\n")
+                    reasoning_ended_newline = True
+                sys.stderr.flush()
+                reasoning_active = False
+
+        def _finish_partial_output() -> None:
+            _finish_reasoning()
+            if chunks and not chunks[-1].endswith("\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+
         with resp:
             _raise_for_http_error(resp)
-            chunks: list[str] = []
-            for raw_line in resp.iter_lines(decode_unicode=True):
-                if not raw_line:
-                    continue
-                if raw_line.startswith(":"):
-                    continue
-                if not raw_line.startswith("data:"):
-                    continue
-                data_str = raw_line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    break
-                try:
-                    event = json.loads(data_str)
-                except ValueError:
-                    continue
-                choices = event.get("choices")
-                if not choices or not isinstance(choices, list):
-                    continue
-                delta = choices[0].get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                content = delta.get("content")
-                if content:
-                    sys.stdout.write(content)
-                    sys.stdout.flush()
-                    chunks.append(content)
+            try:
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not raw_line:
+                        continue
+                    if raw_line.startswith(":"):
+                        continue
+                    if not raw_line.startswith("data:"):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    event_usage = event.get("usage")
+                    if isinstance(event_usage, dict):
+                        usage_data = event_usage
+                    err = event.get("error")
+                    if err:
+                        _finish_partial_output()
+                        raise CLIError(_format_sse_error(err))
+                    choices = event.get("choices")
+                    if not choices or not isinstance(choices, list):
+                        continue
+                    first_choice = choices[0]
+                    if not isinstance(first_choice, dict):
+                        continue
+                    delta = first_choice.get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    reasoning = delta.get("reasoning_content")
+                    if reasoning:
+                        if stream_reasoning:
+                            if not reasoning_active:
+                                if dim_reasoning:
+                                    sys.stderr.write(_ANSI_DIM)
+                                reasoning_active = True
+                            sys.stderr.write(reasoning)
+                            sys.stderr.flush()
+                            reasoning_ended_newline = reasoning.endswith("\n")
+                        elif (
+                            thinking == "hide"
+                            and stderr_is_tty
+                            and not thinking_status_shown
+                            and not chunks
+                        ):
+                            sys.stderr.write(_THINKING_STATUS)
+                            sys.stderr.flush()
+                            thinking_status_shown = True
+                    content = delta.get("content")
+                    if content:
+                        _finish_reasoning()
+                        sys.stdout.write(content)
+                        sys.stdout.flush()
+                        chunks.append(content)
+            except requests.RequestException as exc:
+                _finish_partial_output()
+                raise CLIError(f"Stream interrupted: {exc}") from exc
+            except KeyboardInterrupt:
+                _finish_reasoning()
+                raise
 
+        _finish_reasoning()
         full_text = "".join(chunks)
         if full_text and not full_text.endswith("\n"):
             sys.stdout.write("\n")
             sys.stdout.flush()
+
+        if verbose and usage_data is not None:
+            elapsed = time.monotonic() - start_time
+            print(_format_usage_stats(usage_data, elapsed), file=sys.stderr)
+
         return full_text
 
 
@@ -332,6 +517,47 @@ def ls_command(args) -> int:
     return _run_with_error_handling(_ls_impl, args)
 
 
+def _format_ttl(ttl_remaining_seconds: float | int | None, pinned: bool = False) -> str:
+    if pinned or ttl_remaining_seconds is None:
+        return "-"
+    total = max(0, int(round(ttl_remaining_seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+
+def _format_pin(model: dict) -> str:
+    return "yes" if model.get("pinned") else "-"
+
+
+def _format_speed(model: dict) -> str:
+    gen_tps = 0.0
+    for item in model.get("generating") or ():
+        rate = item.get("tokens_per_second") if isinstance(item, dict) else None
+        if isinstance(rate, (int, float)) and rate > 0:
+            gen_tps += float(rate)
+    if gen_tps > 0:
+        return f"{gen_tps:.1f} tok/s"
+
+    prefill_tps = 0.0
+    for item in model.get("prefilling") or ():
+        if not isinstance(item, dict):
+            continue
+        rate = item.get("speed")
+        if rate is None:
+            rate = item.get("tokens_per_second")
+        if isinstance(rate, (int, float)) and rate > 0:
+            prefill_tps += float(rate)
+    if prefill_tps > 0:
+        return f"{prefill_tps:.1f} tok/s"
+    return "-"
+
+
 def _ps_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
@@ -353,13 +579,28 @@ def _ps_impl(args) -> int:
                 _model_size_label(m),
                 m.get("active_requests", 0),
                 m.get("waiting_requests", 0),
+                _format_ttl(
+                    m.get("ttl_remaining_seconds"),
+                    pinned=bool(m.get("pinned")),
+                ),
+                _format_pin(m),
+                _format_speed(m),
             ]
             for m in models
         ]
         print(
             tabulate(
                 rows,
-                headers=["ID", "STATE", "MEMORY", "ACTIVE", "WAITING"],
+                headers=[
+                    "ID",
+                    "STATE",
+                    "MEMORY",
+                    "ACTIVE",
+                    "WAITING",
+                    "TTL",
+                    "PIN",
+                    "SPEED",
+                ],
                 tablefmt="plain",
             )
         )
@@ -385,15 +626,15 @@ def ps_command(args) -> int:
     return _run_with_error_handling(_ps_impl, args)
 
 
-def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
-    client = CLIModelClient.from_args(args)
-    client.check_health()
-
-    source = getattr(args, "source", "hf") or "hf"
+def _pull_model(
+    client: CLIModelClient,
+    repo_id: str,
+    *,
+    source: str = "hf",
+    token: str = "",
+    poll_interval: float = 0.5,
+) -> int:
     prefix = "ms" if source == "ms" else "hf"
-    token = getattr(args, "token", "") or ""
-    repo_id = args.repo_id
-
     if prefix == "ms":
         body = {"model_id": repo_id}
         if token:
@@ -466,8 +707,24 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
         print("\nDownload cancelled.", file=sys.stderr)
         return 130
 
-    print(f"Successfully pulled {repo_id}")
+    out_stream = sys.stdout
+    print(f"Successfully pulled {repo_id}", file=out_stream)
     return 0
+
+
+def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    return _pull_model(
+        client,
+        args.repo_id,
+        source=source,
+        token=token,
+        poll_interval=poll_interval,
+    )
 
 
 def pull_command(args, *, poll_interval: float = 0.5) -> int:
@@ -478,11 +735,36 @@ def pull_command(args, *, poll_interval: float = 0.5) -> int:
 
 
 def _load_impl(args) -> int:
+    body: dict[str, object] = {}
+    context_length = getattr(args, "context_length", None)
+    if context_length is not None:
+        if context_length <= 0:
+            raise CLIError("--context-length must be a positive integer.")
+        body["max_context_window"] = context_length
+    ttl = getattr(args, "ttl", None)
+    if ttl is not None:
+        if ttl < 0:
+            raise CLIError("--ttl must be a non-negative integer.")
+        body["ttl_seconds"] = ttl
+    kv_bits = getattr(args, "kv_bits", None)
+    if kv_bits is not None:
+        if not math.isfinite(kv_bits):
+            raise CLIError("--kv-bits must be a finite number.")
+        body["turboquant_kv_bits"] = (
+            int(kv_bits) if kv_bits == int(kv_bits) else kv_bits
+        )
+    pin = getattr(args, "pin", None)
+    if pin is not None:
+        body["is_pinned"] = pin
+
     client = CLIModelClient.from_args(args)
     client.check_health()
     encoded = quote(args.model_id, safe="")
     _, data = client.request_json(
-        "POST", f"/admin/api/models/{encoded}/load", timeout=_LOAD_TIMEOUT
+        "POST",
+        f"/admin/api/models/{encoded}/load",
+        json_body=body or None,
+        timeout=_LOAD_TIMEOUT,
     )
     print(data.get("message") or f"Loaded {args.model_id}")
     return 0
@@ -494,16 +776,42 @@ def load_command(args) -> int:
 
 
 def _unload_impl(args) -> int:
+    unload_all = bool(getattr(args, "unload_all", False) or getattr(args, "all", False))
+    model_id = getattr(args, "model_id", None)
+    if unload_all and model_id:
+        raise CLIError("Cannot specify both a model_id and --all.", exit_code=2)
+    if not unload_all and not model_id:
+        raise CLIError(
+            "Specify a model_id or pass --all to unload all models.",
+            exit_code=2,
+        )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
-    encoded = quote(args.model_id, safe="")
+    if unload_all:
+        _, data = client.request_json("POST", "/admin/api/models/unload-all")
+        unloaded = data.get("unloaded") or []
+        queued = data.get("queued") or []
+        skipped = data.get("skipped") or []
+        if not unloaded and not queued and not skipped:
+            print(data.get("message") or "No models currently loaded.")
+            return 0
+        if unloaded:
+            print(f"Unloaded ({len(unloaded)}): {', '.join(unloaded)}")
+        if queued:
+            print(f"Queued ({len(queued)}): {', '.join(queued)}")
+        if skipped:
+            print(f"Skipped ({len(skipped)}): {', '.join(skipped)}")
+        return 0
+
+    encoded = quote(str(model_id), safe="")
     status_code, data = client.request_json(
         "POST", f"/admin/api/models/{encoded}/unload"
     )
     if status_code == 202:
-        print(data.get("message") or f"Queued unload for {args.model_id}")
+        print(data.get("message") or f"Queued unload for {model_id}")
         return 0
-    print(data.get("message") or f"Unloaded {args.model_id}")
+    print(data.get("message") or f"Unloaded {model_id}")
     return 0
 
 
@@ -537,13 +845,27 @@ def rm_command(args) -> int:
     return _run_with_error_handling(_rm_impl, args)
 
 
+_REPL_HELP_TEXT = """Available commands:
+  /set verbose   Toggle token usage and speed stats
+  /clear         Reset conversation history
+  /help          Show this help message
+  /exit, /quit   Exit interactive chat"""
+
+
 def _run_impl(args) -> int:
+    max_tokens = getattr(args, "max_tokens", None)
+    if max_tokens is not None and max_tokens <= 0:
+        raise CLIError("--max-tokens must be a positive integer.")
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
     model_id = args.model_id
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
+    thinking = getattr(args, "thinking", "auto") or "auto"
+    temperature = getattr(args, "temperature", None)
+    verbose = bool(getattr(args, "verbose", False))
 
     stdin_text = ""
     if not sys.stdin.isatty():
@@ -558,7 +880,14 @@ def _run_impl(args) -> int:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_content})
-        client.stream_chat(model_id, messages)
+        client.stream_chat(
+            model_id,
+            messages,
+            thinking=thinking,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            verbose=verbose,
+        )
         return 0
 
     def _base_messages() -> list[dict[str, str]]:
@@ -567,7 +896,7 @@ def _run_impl(args) -> int:
         )
 
     messages = _base_messages()
-    print(f"Interactive chat with {model_id}. Type /exit to quit, /clear to reset history.")
+    print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
     while True:
         try:
@@ -584,10 +913,43 @@ def _run_impl(args) -> int:
             messages = _base_messages()
             print("Conversation cleared.")
             continue
+        if user_input == "/help":
+            print(_REPL_HELP_TEXT)
+            continue
+        if user_input == "/set" or user_input.startswith("/set "):
+            parts = user_input.split()
+            option = parts[1].lower() if len(parts) >= 2 else ""
+            if option == "verbose" and len(parts) in (2, 3):
+                if len(parts) == 2:
+                    verbose = not verbose
+                elif parts[2].lower() in ("on", "true", "1"):
+                    verbose = True
+                elif parts[2].lower() in ("off", "false", "0"):
+                    verbose = False
+                else:
+                    print(
+                        f"Unknown /set option: {user_input}. Type /help for available commands."
+                    )
+                    continue
+                print(
+                    "Verbose stats enabled." if verbose else "Verbose stats disabled."
+                )
+            else:
+                print(
+                    f"Unknown /set option: {user_input}. Type /help for available commands."
+                )
+            continue
 
         messages.append({"role": "user", "content": user_input})
         try:
-            assistant_reply = client.stream_chat(model_id, messages)
+            assistant_reply = client.stream_chat(
+                model_id,
+                messages,
+                thinking=thinking,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                verbose=verbose,
+            )
         except KeyboardInterrupt:
             print()
             messages.pop()

@@ -5308,6 +5308,30 @@
         }
       }
     },
+    "about.project.diagnostics.label" : {
+      "comment" : "About screen action row label to export a redacted diagnostic .zip bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Diagnostics"
+          }
+        }
+      }
+    },
+    "about.project.diagnostics.sub" : {
+      "comment" : "Sublabel under the Export Diagnostics action on the About screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save a redacted .zip archive with logs and system info to attach to issues"
+          }
+        }
+      }
+    },
     "about.section.built_on" : {
       "comment" : "Section header above the credits list on the About screen",
       "extractionState" : "manual",
@@ -12253,6 +12277,18 @@
         }
       }
     },
+    "downloads.card.memory_warning" : {
+      "comment" : "Non-blocking warning beside the download buttons when selected files exceed usable unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exceeds usable memory — may fail to load"
+          }
+        }
+      }
+    },
     "downloads.card.not_enough_space" : {
       "comment" : "Warning beside the download buttons when the selection does not fit on disk",
       "extractionState" : "manual",
@@ -12717,6 +12753,66 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从 Hugging Face 添加模型"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.fits" : {
+      "comment" : "Compact badge label indicating a model fits comfortably in unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fits"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.tight" : {
+      "comment" : "Compact badge label indicating a model fits tightly in unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tight fit"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.badge.wont_fit" : {
+      "comment" : "Compact badge label indicating a model exceeds usable unified memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Won't fit"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.tooltip.guard" : {
+      "comment" : "Tooltip on a memory fit badge when the memory guard tier is binding. Placeholders: estimated model memory, usable memory budget, guard tier name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %@ vs %@ usable (Memory guard: %@)"
+          }
+        }
+      }
+    },
+    "downloads.memory_fit.tooltip.metal" : {
+      "comment" : "Tooltip on a memory fit badge when the Metal wired memory limit is binding. Placeholders: estimated model memory, usable memory budget.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Est. %@ vs %@ usable (Metal wired limit)"
           }
         }
       }
@@ -13545,6 +13641,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "按可用 RAM 筛选"
+          }
+        }
+      }
+    },
+    "downloads.suggested.hint.usable_memory" : {
+      "comment" : "Usable unified memory budget shown in the Suggested Models header subtitle. Placeholder: formatted memory size such as 24.0 GB",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ usable"
           }
         }
       }
@@ -18041,6 +18149,78 @@
         }
       }
     },
+    "logs.empty.search" : {
+      "comment" : "Empty-state text shown when the keyword search hides every log line",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No log entries match your search."
+          }
+        }
+      }
+    },
+    "logs.export_diagnostics" : {
+      "comment" : "Button label to export a redacted diagnostic .zip bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Diagnostics"
+          }
+        }
+      }
+    },
+    "logs.exporting" : {
+      "comment" : "Button label while downloading a diagnostic bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exporting…"
+          }
+        }
+      }
+    },
+    "logs.row.search.label" : {
+      "comment" : "Row label for the keyword search field on the Logs screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search"
+          }
+        }
+      }
+    },
+    "logs.search.clear" : {
+      "comment" : "Tooltip for the button that clears the log search field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear search"
+          }
+        }
+      }
+    },
+    "logs.search.placeholder" : {
+      "comment" : "Placeholder text inside the keyword search box on the Logs screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Filter logs by keyword…"
+          }
+        }
+      }
+    },
     "menubar.alert.dismiss" : {
       "comment" : "Button that dismisses an alert",
       "extractionState" : "extracted_with_value",
@@ -20197,6 +20377,30 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从磁盘删除此模型？"
+          }
+        }
+      }
+    },
+    "models.error.dismiss" : {
+      "comment" : "Button label to dismiss an inline model load or unload error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        }
+      }
+    },
+    "models.error.retry" : {
+      "comment" : "Button label to retry a failed model load or unload",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
           }
         }
       }
@@ -62692,6 +62896,174 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The server started, but applying the API key failed. You can verify or update it in Security settings."
+          }
+        }
+      }
+    },
+    "askai.error.copied" : {
+      "comment" : "Short confirmation label shown briefly after copying an error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        }
+      }
+    },
+    "askai.error.copy" : {
+      "comment" : "Button that copies the full error message of a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error"
+          }
+        }
+      }
+    },
+    "askai.error.hide_details" : {
+      "comment" : "Button that collapses an expanded error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide details"
+          }
+        }
+      }
+    },
+    "askai.error.show_details" : {
+      "comment" : "Button that expands a long error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show details"
+          }
+        }
+      }
+    },
+    "quant.estimate.failed" : {
+      "comment" : "Warning shown when fetching a quantization estimate fails. Placeholder is the error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimate failed: %@"
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_alert" : {
+      "comment" : "Hard blocking alert when free disk space is insufficient for quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not enough free disk space on output volume: need %1$@ (includes 5%% safety buffer), only %2$@ free."
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_low" : {
+      "comment" : "Inline hardware fit pill when free disk space is insufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Low Disk · %1$@ free / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.disk_ok" : {
+      "comment" : "Inline hardware fit pill when free disk space is sufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disk OK · %1$@ free / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.memory_mode.full" : {
+      "comment" : "Memory mode label when full-model RAM is required",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full-model"
+          }
+        }
+      }
+    },
+    "quant.preflight.memory_mode.streaming" : {
+      "comment" : "Memory mode label when streaming RAM is used",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streaming"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_alert" : {
+      "comment" : "Soft warning when estimated quantization memory exceeds available RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estimated %1$@ memory (%2$@) exceeds available RAM (%3$@). Quantization may swap heavily or fail."
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_low" : {
+      "comment" : "Inline hardware fit pill when available RAM is tight",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Low RAM · %1$@ available / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_ok" : {
+      "comment" : "Inline hardware fit pill when available RAM is sufficient",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM OK · %1$@ available / %2$@ needed"
+          }
+        }
+      }
+    },
+    "quant.preflight.ram_override" : {
+      "comment" : "Checkbox label allowing quantization to start despite tight RAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I understand and want to start anyway"
           }
         }
       }
