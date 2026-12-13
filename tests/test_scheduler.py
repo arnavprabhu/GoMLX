@@ -32,9 +32,10 @@ from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import gemma4 as gemma4_module
 from omlx.adapter import output_parser as output_parser_module
-from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
+from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.models.vlm import VLMModelAdapter
@@ -8905,6 +8906,101 @@ class TestStopStringsSkipReasoning:
         assert output_text == (
             "<think>Count: 1 2 3 4 5 6 7 8 9 10</think>\n\n" + answer
         )
+
+    @pytest.mark.parametrize(
+        "needs_think_prefix, tokens, expected",
+        [
+            # Stop string only before </think> in a combined boundary chunk.
+            (
+                False,
+                [210, 211],
+                "<think>\ncheck STOP</think>\nHello",
+            ),
+            # Stop string both before and after </think> in the same boundary chunk.
+            (
+                False,
+                [210, 212],
+                "<think>\ncheck STOP</think>\nHello ",
+            ),
+            # Pending boundary chunk with partial stop prefix completed by next chunk.
+            (
+                False,
+                [210, 213, 214],
+                "<think>\ncheck STOP</think>\n",
+            ),
+            # Pending boundary chunk with partial stop prefix that diverges on next chunk.
+            (
+                False,
+                [210, 213, 215],
+                "<think>\ncheck STOP</think>\nSTAY here",
+            ),
+            # Pending boundary chunk with partial stop prefix reaching EOS finalization.
+            (
+                False,
+                [210, 213],
+                "<think>\ncheck STOP</think>\nST",
+            ),
+            # Prefilled thought prepends <think>\n to the first boundary chunk.
+            (
+                True,
+                [213, 215],
+                "<think>\ncheck STOP</think>\nSTAY here",
+            ),
+            (
+                True,
+                [213],
+                "<think>\ncheck STOP</think>\nST",
+            ),
+        ],
+    )
+    def test_gemma4_boundary_chunk_enforces_reasoning_floor(
+        self, mock_model, monkeypatch, needs_think_prefix, tokens, expected
+    ):
+        gemma_pieces = {
+            210: "<|channel>thought\n",
+            211: "check STOP<channel|>Hello",
+            212: "check STOP<channel|>Hello STOP world",
+            213: "check STOP<channel|>ST",
+            214: "OP world",
+            215: "AY here",
+        }
+
+        class _GemmaBoundaryTokenizer(_StopSequenceTokenizer):
+            pieces = {**_StopSequenceTokenizer.pieces, **gemma_pieces}
+
+            def encode(self, text, add_special_tokens=False):
+                for token_id, piece in self.pieces.items():
+                    if piece == text:
+                        return [token_id]
+                return super().encode(text, add_special_tokens=add_special_tokens)
+
+        factory = SimpleNamespace(
+            kind="gemma4",
+            thinking_start_text="<|channel>thought\n",
+            thinking_end_text="<channel|>",
+            thinking_start_output_text="<think>\n",
+        )
+        scheduler, _ = self._setup(
+            mock_model,
+            ["STOP"],
+            needs_think_prefix=needs_think_prefix,
+            tokenizer=_GemmaBoundaryTokenizer(),
+            factory=factory,
+        )
+        monkeypatch.setattr(
+            gemma4_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = gemma4_module.Gemma4OutputParserSession(scheduler.tokenizer)
+        if needs_think_prefix:
+            session.notify_prefilled_thought()
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        output_text, streamed = self._run(scheduler, tokens)
+
+        assert output_text == expected
+        assert streamed == expected
 
 
 class TestTurboQuantMLAGuard:
