@@ -1213,7 +1213,7 @@ StreamingQuantizerStateMachine.TestCase.settings = profile_settings(
 TestStreamingQuantizerStateMachine = StreamingQuantizerStateMachine.TestCase
 
 
-@settings(max_examples=40)
+@profile_settings(ci_max_examples=40)
 @given(
     zero_counts=st.lists(
         st.integers(min_value=0, max_value=256), min_size=0, max_size=8

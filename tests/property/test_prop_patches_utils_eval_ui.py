@@ -697,7 +697,7 @@ def test_eval_extract_answer_cjk_adjacency_and_sandbox_cmd_invariants(
     assert cmd[-3:] == [str(mem_bytes), str(cpu_sec), "/tmp/run_eval.py"]
 
 
-@settings(max_examples=30)
+@profile_settings(ci_max_examples=30)
 @given(
     choice=st.sampled_from(["A", "B", "C", "D"]),
     distractor=st.sampled_from(["A", "B", "C", "D"]),

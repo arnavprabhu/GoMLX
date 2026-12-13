@@ -825,7 +825,7 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
     assert features_event["drafter"] == draft_name
 
 
-@settings(max_examples=25)
+@profile_settings(ci_max_examples=25)
 @given(
     entries=st.lists(
         st.tuples(
