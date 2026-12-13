@@ -1468,9 +1468,6 @@ def sparse_attention(q, window, pooled, wi, ci, sink, scale):
     return mx.concatenate(out, 0)[None]
 
 
-relative_error = rel_l2_error
-
-
 def _differ(got: mx.array, want: mx.array) -> float:
     """Share of values that differ by more than fp32 summation noise."""
     got, want = got.astype(mx.float32), want.astype(mx.float32)
