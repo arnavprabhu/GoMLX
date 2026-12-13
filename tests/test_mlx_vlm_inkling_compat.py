@@ -836,6 +836,38 @@ def test_attention_bias_transient_registration():
     assert monitor._estimate_sdpa_activation_bytes(2048, 65536) == base
 
 
+def test_inkling2_literal_image_token_guard_caches_vocab_per_tokenizer():
+    from types import SimpleNamespace
+
+    from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+
+    get_vocab_calls: list[int] = []
+
+    def _get_vocab() -> dict[str, int]:
+        get_vocab_calls.append(1)
+        return {
+            "<|unused_200054|>": 10,
+            "<|unused_200055|>": 11,
+            "<|unused_200056|>": 12,
+        }
+
+    processor = SimpleNamespace(
+        image_token="<|unused_200054|>",
+        image_token_id=10,
+        chat_template=None,
+        tokenizer=SimpleNamespace(get_vocab=_get_vocab, chat_template=None),
+    )
+
+    first = Inkling2LiteralImageTokenGuard.build(processor, "hello <|unused_200054|>")
+    second = Inkling2LiteralImageTokenGuard.build(
+        processor, "hello <|unused_200054|> <|unused_200055|>"
+    )
+    assert first is not None and second is not None
+    assert first.sentinel_token == "<|unused_200055|>"
+    assert second.sentinel_token == "<|unused_200056|>"
+    assert len(get_vocab_calls) == 1
+
+
 def test_inkling2_literal_image_token_guard_selects_disjoint_sentinel_and_restores():
     from types import SimpleNamespace
 

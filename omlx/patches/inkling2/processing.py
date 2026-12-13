@@ -209,24 +209,40 @@ def _replace_token_in_value(value: object, old: str, new: str) -> object:
     return value
 
 
-def _extract_vocab(tokenizer: object) -> dict[str, int]:
+_VOCAB_CACHE_ATTR = "_omlx_inkling_vocab_cache"
+
+
+def _extract_vocab(tokenizer: object) -> tuple[dict[str, int], list[str]]:
+    """Return the vocab and its sorted unused-token names, computed once per tokenizer."""
+    cached = getattr(tokenizer, _VOCAB_CACHE_ATTR, None)
+    if cached is not None:
+        return cached
     get_vocab = getattr(tokenizer, "get_vocab", None)
+    vocab: dict[str, int] | None = None
     if callable(get_vocab):
-        vocab = get_vocab()
-        if isinstance(vocab, dict):
-            return {
+        raw_vocab = get_vocab()
+        if isinstance(raw_vocab, dict):
+            vocab = {
                 k: v
-                for k, v in vocab.items()
+                for k, v in raw_vocab.items()
                 if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
             }
-    added = getattr(tokenizer, "added_tokens_encoder", None)
-    if isinstance(added, dict):
-        return {
-            k: v
-            for k, v in added.items()
-            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
-        }
-    return {}
+    if vocab is None:
+        added = getattr(tokenizer, "added_tokens_encoder", None)
+        if isinstance(added, dict):
+            vocab = {
+                k: v
+                for k, v in added.items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+    if vocab is None:
+        vocab = {}
+    cached = (
+        vocab,
+        sorted(k for k in vocab if k.startswith(_UNUSED_TOKEN_PREFIX)),
+    )
+    setattr(tokenizer, _VOCAB_CACHE_ATTR, cached)
+    return cached
 
 
 class Inkling2LiteralImageTokenGuard:
@@ -269,7 +285,7 @@ class Inkling2LiteralImageTokenGuard:
                 "Inkling 2 tokenizer is unavailable to guard literal image tokens."
             )
 
-        vocab = _extract_vocab(tok)
+        vocab, unused_candidates = _extract_vocab(tok)
         raw_image_id = getattr(processor, "image_token_id", None)
         if isinstance(raw_image_id, int) and not isinstance(raw_image_id, bool):
             image_token_id: int | None = raw_image_id
@@ -292,10 +308,8 @@ class Inkling2LiteralImageTokenGuard:
         )
         convert_ids = getattr(tok, "convert_tokens_to_ids", None)
 
-        for candidate in sorted(vocab):
-            if candidate == image_token or not candidate.startswith(
-                _UNUSED_TOKEN_PREFIX
-            ):
+        for candidate in unused_candidates:
+            if candidate == image_token:
                 continue
             cand_id = vocab[candidate]
             if cand_id < 0 or cand_id == image_token_id:
