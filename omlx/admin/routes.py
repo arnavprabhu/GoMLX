@@ -104,6 +104,7 @@ from ..model_settings import (
     is_qwen4_exp_model_type,
     merge_chat_template_kwargs,
     oq_a8_model_supported,
+    validate_chat_template_kwargs,
     validate_kv_compression_settings,
 )
 from ..oqh.format import is_oqh_checkpoint, is_oqh_config
@@ -598,6 +599,11 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def validate_ct_kwargs(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return validate_chat_template_kwargs(value)
 
     @field_validator("turboquant_kv_bits")
     @classmethod

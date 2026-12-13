@@ -3,14 +3,19 @@
             <th class="text-{{ align }} px-4 py-3 font-semibold text-neutral-600">
                 <div class="inline-flex items-center gap-1 {% if align == 'right' %}justify-end{% endif %}">
                     <span>{{ t(label_key) }}</span>
-                    <i data-lucide="info"
-                       class="w-3 h-3 text-neutral-400 flex-shrink-0 cursor-help"
-                       @mouseenter="benchTip = { text: window.t('{{ tooltip_key }}'), el: $event.target }; $nextTick(() => { const r = $event.target.getBoundingClientRect(); const tip = $refs.benchTipEl; const tw = tip.offsetWidth; let x = r.left + r.width / 2 - tw / 2; if (x + tw > window.innerWidth - 8) x = window.innerWidth - 8 - tw; if (x < 8) x = 8; tip.style.left = x + 'px'; tip.style.top = (r.top - tip.offsetHeight - 8) + 'px'; })"
-                       @mouseleave="benchTip = null"></i>
+                    <button type="button"
+                            class="inline-flex items-center text-neutral-400 hover:text-neutral-600 flex-shrink-0 cursor-help rounded"
+                            aria-label="{{ t(label_key) }}"
+                            @mouseenter="showTip($event.currentTarget, window.t('{{ tooltip_key }}'))"
+                            @mouseleave="hideTip()"
+                            @focus="showTip($event.currentTarget, window.t('{{ tooltip_key }}'))"
+                            @blur="hideTip(true)">
+                        <i data-lucide="info" class="w-3 h-3"></i>
+                    </button>
                 </div>
             </th>
             {% endmacro %}
-            <div x-show="mainTab === 'bench'" x-cloak role="tabpanel" id="panel-bench" aria-labelledby="tab-bench">
+            <div x-show="mainTab === 'bench'" x-cloak id="panel-bench">
                 <div class="page-tabs mb-6 animate-fade-in-up">
                     {{ ui.segmented([('throughput', t('navbar.dropdown.performance')), ('accuracy', t('navbar.dropdown.accuracy')), ('context', t('navbar.dropdown.context'))],
                                     'benchTab', "setBenchTab('{value}')", aria_label=t('navbar.tab.bench')) }}

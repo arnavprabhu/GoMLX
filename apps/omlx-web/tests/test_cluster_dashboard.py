@@ -33,7 +33,7 @@ def test_cluster_navigation_exists_for_desktop_and_mobile():
     )
 
     assert navbar.count("setMainTab('cluster')") == 2
-    assert navbar.count("mainTab === 'cluster'") == 5
+    assert navbar.count("mainTab === 'cluster'") == 4
     assert navbar.count("navbar.tab.cluster") == 2
 
 

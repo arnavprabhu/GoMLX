@@ -2860,6 +2860,51 @@ class TestCLIModelCommands:
 
         assert captured["args"].thinking == expected_thinking
 
+    def test_run_subcommand_generation_flags(self):
+        from omlx import cli
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        with (
+            patch.object(sys, "argv", ["omlx", "run", "Qwen3-8B-4bit", "Hi"]),
+            patch("omlx.cli_models.run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].temperature is None
+        assert captured["args"].max_tokens is None
+        assert captured["args"].verbose is False
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "run",
+                    "Qwen3-8B-4bit",
+                    "Hi",
+                    "--temperature",
+                    "0.2",
+                    "--max-tokens",
+                    "128",
+                    "--verbose",
+                ],
+            ),
+            patch("omlx.cli_models.run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].temperature == pytest.approx(0.2)
+        assert captured["args"].max_tokens == 128
+        assert captured["args"].verbose is True
+
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
 
@@ -2974,6 +3019,32 @@ class TestCLIModelCommandsEndToEnd:
             "cancelled_tasks": [],
             "deleted_models": [],
             "chat_chunks": ["Hello", " world!"],
+            "chat_events": None,
+            "chat_usage": None,
+            "models": [
+                {
+                    "id": "Qwen3-8B-4bit",
+                    "model_format": "mlx",
+                    "estimated_size": 4_500_000_000,
+                    "estimated_size_formatted": "4.19GB",
+                    "actual_size": 4_600_000_000,
+                    "actual_size_formatted": "4.28GB",
+                    "loaded": True,
+                    "is_loading": False,
+                    "pinned": False,
+                },
+                {
+                    "id": "Llama-3-8B",
+                    "model_format": "gguf",
+                    "estimated_size": 5_000_000_000,
+                    "estimated_size_formatted": "4.66GB",
+                    "actual_size": 0,
+                    "actual_size_formatted": None,
+                    "loaded": False,
+                    "is_loading": False,
+                    "pinned": False,
+                },
+            ],
             "health_loading": False,
         }
 
@@ -3015,35 +3086,7 @@ class TestCLIModelCommandsEndToEnd:
                 if not self._check_auth():
                     return
                 if self.path == "/admin/api/models":
-                    self._send_json(
-                        200,
-                        {
-                            "models": [
-                                {
-                                    "id": "Qwen3-8B-4bit",
-                                    "model_format": "mlx",
-                                    "estimated_size": 4_500_000_000,
-                                    "estimated_size_formatted": "4.19GB",
-                                    "actual_size": 4_600_000_000,
-                                    "actual_size_formatted": "4.28GB",
-                                    "loaded": True,
-                                    "is_loading": False,
-                                    "pinned": False,
-                                },
-                                {
-                                    "id": "Llama-3-8B",
-                                    "model_format": "gguf",
-                                    "estimated_size": 5_000_000_000,
-                                    "estimated_size_formatted": "4.66GB",
-                                    "actual_size": 0,
-                                    "actual_size_formatted": None,
-                                    "loaded": False,
-                                    "is_loading": False,
-                                    "pinned": False,
-                                },
-                            ]
-                        },
-                    )
+                    self._send_json(200, {"models": list(state["models"])})
                     return
                 if self.path == "/admin/api/activity":
                     models_payload = (
@@ -3083,7 +3126,8 @@ class TestCLIModelCommandsEndToEnd:
                     seq = state["pull_status_sequence"]
                     idx = min(state["pull_polls"], len(seq) - 1)
                     state["pull_polls"] += 1
-                    self._send_json(200, {"tasks": [seq[idx]]})
+                    task = seq[idx]
+                    self._send_json(200, {"tasks": [task]})
                     return
                 self._send_json(404, {"detail": "Not found"})
 
@@ -3132,10 +3176,17 @@ class TestCLIModelCommandsEndToEnd:
                     else:
                         events = [
                             {"choices": [{"delta": {"content": chunk}}]}
-                            for chunk in state["chat_chunks"]
+                            for chunk in state.get("chat_chunks") or []
                         ]
                     for event in events:
                         self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    stream_opts = body.get("stream_options") or {}
+                    chat_usage = state.get("chat_usage")
+                    if stream_opts.get("include_usage") and chat_usage is not None:
+                        usage_event = {"choices": [], "usage": chat_usage}
+                        self.wfile.write(
+                            f"data: {json.dumps(usage_event)}\n\n".encode()
+                        )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     return
@@ -3877,6 +3928,130 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "assistant", "content": "Final answer"},
             {"role": "user", "content": "turn two"},
         ]
+
+    def test_run_forwards_sampling_and_verbose_usage_stats(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_usage"] = {
+            "prompt_tokens": 25,
+            "completion_tokens": 42,
+            "total_tokens": 67,
+            "completion_tokens_details": {"reasoning_tokens": 12},
+            "total_time": 1.35,
+            "prompt_tokens_per_second": 208.33,
+            "generation_tokens_per_second": 34.15,
+        }
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Hello!",
+            system=None,
+            thinking="off",
+            temperature=0.2,
+            max_tokens=128,
+            verbose=True,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(args) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert "total time:        1.35s" in captured.err
+        assert "prompt tokens:     25 (208.33 tokens/s)" in captured.err
+        assert "completion tokens: 42 (12 reasoning, 34.15 tokens/s)" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["enable_thinking"] is False
+        assert chat_posts[-1]["temperature"] == 0.2
+        assert chat_posts[-1]["max_tokens"] == 128
+        assert chat_posts[-1]["stream_options"] == {"include_usage": True}
+
+        # Non-positive --max-tokens fails validation before hitting the server
+        bad_args = SimpleNamespace(**{**vars(args), "max_tokens": 0})
+        assert run_command(bad_args) == 1
+        assert "--max-tokens" in capsys.readouterr().err
+
+    def test_run_repl_set_commands_help_and_history_omits_reasoning(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "secret chain of thought"}}]},
+            {"choices": [{"delta": {"content": "clean answer"}}]},
+        ]
+        state["chat_usage"] = {
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "total_time": 0.5,
+            "generation_tokens_per_second": 40.0,
+        }
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            verbose=False,
+        )
+        inputs = iter(
+            [
+                "/help",
+                "turn one",
+                "/set verbose",
+                "turn two",
+                "/set verbose",
+                "turn three",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "/set verbose" in captured.out
+        assert "Verbose stats enabled." in captured.out
+        assert "Verbose stats disabled." in captured.out
+        assert "40.00 tokens/s" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 3
+
+        # Turn 1: defaults
+        assert "enable_thinking" not in chat_posts[0]
+        assert "stream_options" not in chat_posts[0]
+
+        # Turn 2: /set verbose, history has only clean delta.content
+        assert chat_posts[1]["stream_options"] == {"include_usage": True}
+        assert chat_posts[1]["messages"] == [
+            {"role": "user", "content": "turn one"},
+            {"role": "assistant", "content": "clean answer"},
+            {"role": "user", "content": "turn two"},
+        ]
+
+        # Turn 3: /set verbose toggled off
+        assert "stream_options" not in chat_posts[2]
+        assert all(
+            "secret chain of thought" not in msg["content"]
+            for msg in chat_posts[2]["messages"]
+        )
 
 
 class TestCLIQuantizeAndHelpOverhaul:

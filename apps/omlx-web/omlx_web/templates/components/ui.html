@@ -36,43 +36,6 @@
 </div>
 {%- endmacro %}
 
-{#- Shared brand logo, product title, version link, update dot, and hover tooltip. -#}
-{% macro brand_header(version, title_text, repo_url='https://github.com/arnavprabhu/GoMLX', logo_cls='w-9 h-9', logo_link_cls='flex items-center gap-2', link_title='', link_aria_label='', text_wrap_cls='flex items-center gap-2', title_cls='inline-flex items-center min-h-6 min-w-6 font-bold tracking-tight text-xl leading-none', version_cls='text-neutral-500 dark:text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-300', version_style='', update_indicator=false) -%}
-<div class="flex items-center gap-2">
-    <a href="/admin/dashboard"{% if logo_link_cls %} class="{{ logo_link_cls }}"{% endif %}{% if link_title %} title="{{ link_title }}"{% endif %}{% if link_aria_label %} aria-label="{{ link_aria_label }}"{% endif %}>
-        <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX" class="{{ logo_cls }}">
-        <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX" class="{{ logo_cls }}" x-cloak>
-    </a>
-    <div class="{{ text_wrap_cls }}">
-        <a href="/admin/dashboard" class="{{ title_cls }}"{% if link_title %} title="{{ link_title }}"{% endif %}>{{ title_text }}</a>
-        <a :href="updateAvailable && releaseUrl ? releaseUrl : '{{ repo_url }}'" target="_blank"
-           class="relative inline-flex items-center min-h-6 min-w-6 text-caption leading-none {{ version_cls }}"
-           {% if version_style %}style="{{ version_style }}"{% endif %}
-           @mouseenter="versionHover = true" @mouseleave="versionHover = false">
-            v{{ version }}
-            {% if update_indicator %}
-            {{ status_indicator(
-                label=t('navbar.update_badge'),
-                icon='arrow-up-circle',
-                show_expr='updateAvailable',
-                cls='inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full text-caption font-medium leading-none bg-green-50 text-green-700 border border-green-200 whitespace-nowrap',
-                icon_cls='w-3 h-3 flex-shrink-0',
-                title_expr="latestVersion ? window.t('navbar.update_available').replace('{version}', latestVersion) : window.t('navbar.update_badge')"
-            ) }}
-            {% else %}
-            <span x-show="updateAvailable" x-cloak
-                  class="inline-block w-1.5 h-1.5 bg-green-500 rounded-full ml-0.5 align-middle"></span>
-            {% endif %}
-            <span x-show="versionHover" x-cloak
-                  class="absolute left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50"
-                  x-text="updateAvailable && latestVersion
-                      ? window.t('navbar.update_available').replace('{version}', latestVersion)
-                      : window.t('navbar.go_to_github')"></span>
-        </a>
-    </div>
-</div>
-{%- endmacro %}
-
 {% macro section_copy(anchor_id) -%}
 <button type="button" @click="settingsCopyAnchor('{{ anchor_id }}')"
         class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
@@ -196,20 +159,39 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', attrs='', outer_cls='') -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='') -%}
 <div
     {% if id_attr %}id="{{ id_attr }}"{% endif %}
+    role="menu"
+    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
     x-show="{{ show_expr }}"
+    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ ("'" ~ trigger_id ~ "'") if trigger_id else 'null' }})"
     x-transition:enter="transition ease-out duration-150"
     x-transition:enter-start="opacity-0 translate-y-1"
     x-transition:enter-end="opacity-100 translate-y-0"
     x-transition:leave="transition ease-in duration-100"
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
-    {% if attrs %}{{ attrs | safe }}{% endif %}
-    class="absolute {% if outer_cls %}{{ outer_cls }}{% else %}{{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5{% endif %} z-[60]"
-    x-cloak
->{% if outer_cls %}<div class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">{{ caller() }}</div>{% else %}{{ caller() }}{% endif %}</div>
+    class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
+    x-cloak{% if attrs %} {{ attrs | safe }}{% endif %}
+>{{ caller() }}</div>
+{%- endmacro %}
+
+{% macro tooltip(tip_id='', text_expr='', text='', panel_cls='left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50', panel_style='', wrapper_cls='relative inline-flex items-center') -%}
+<span class="{{ wrapper_cls }}"
+      x-data="omlxTooltip({{ ("'" ~ tip_id ~ "'") if tip_id else "''" }})"
+      @mouseenter="show()"
+      @mouseleave="scheduleHide()">
+    {{ caller() }}
+    <span {% if tip_id %}id="{{ tip_id }}"{% else %}:id="tipId"{% endif %}
+          role="tooltip"
+          x-show="open"
+          x-cloak
+          @mouseenter="cancelHide()"
+          @mouseleave="scheduleHide()"
+          class="absolute {{ panel_cls }}"{% if panel_style %} style="{{ panel_style }}"{% endif %}{% if text_expr %}
+          x-text="{{ text_expr }}"{% endif %}>{% if text %}{{ text }}{% endif %}</span>
+</span>
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
@@ -295,17 +277,21 @@
 {% macro sym_block_badge(sym_expr) -%}
 <template x-if="{{ sym_expr }}">
     <span class="inline-flex items-center gap-1 flex-shrink-0">
-        <span class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
+        <span tabindex="0"
+              class="badge bg-indigo-50 text-indigo-700 border-indigo-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
               @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
-              @blur="hideTip()"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockBadgeLabel({{ sym_expr }})"></span>
         <span x-show="symBlockHadamardLabel({{ sym_expr }})" x-cloak
+              tabindex="0"
               class="hidden md:inline-flex badge bg-neutral-100 text-neutral-600 border-neutral-200 whitespace-nowrap"
               @mouseenter="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
               @mouseleave="hideTip()"
+              @focus="showTip($event.currentTarget, symBlockTooltip({{ sym_expr }}))"
+              @blur="hideTip(true)"
               :title="symBlockTooltip({{ sym_expr }})"
               x-text="symBlockHadamardLabel({{ sym_expr }})"></span>
     </span>

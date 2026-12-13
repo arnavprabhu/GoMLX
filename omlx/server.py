@@ -6969,14 +6969,17 @@ def _render_chat_prompt_for_thinking_detection(
             template_kwargs["continue_final_message"] = True
         if tools:
             template_kwargs["tools"] = tools
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        from .model_settings import sanitize_chat_template_kwargs
+
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
 
         try:
             prompt = tokenizer.apply_chat_template(template_messages, **template_kwargs)
         except TypeError:
-            if chat_template_kwargs:
-                for key in chat_template_kwargs:
+            if safe_ct_kwargs:
+                for key in safe_ct_kwargs:
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)
@@ -7899,7 +7902,11 @@ async def stream_anthropic_messages(
                 if kwargs.get("tools"):
                     template_kwargs["tools"] = kwargs["tools"]
                 if kwargs.get("chat_template_kwargs"):
-                    template_kwargs.update(kwargs["chat_template_kwargs"])
+                    from .model_settings import sanitize_chat_template_kwargs
+
+                    template_kwargs.update(
+                        sanitize_chat_template_kwargs(kwargs["chat_template_kwargs"])
+                    )
                 prompt = engine.tokenizer.apply_chat_template(
                     messages, **template_kwargs
                 )
@@ -8526,6 +8533,7 @@ async def count_anthropic_tokens(
             tool_choice=request.tool_choice,
             thinking=request.thinking,
             output_config=request.output_config,
+            chat_template_kwargs=request.chat_template_kwargs,
         )
         prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
         input_tokens, _ = await _prepare_prompt_off_loop(
