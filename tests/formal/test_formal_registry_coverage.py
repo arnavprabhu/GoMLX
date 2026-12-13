@@ -6,8 +6,8 @@ Modeled on tests/property/test_catalog_coverage.py, this gate enforces:
    proof test (top-level or class-scoped) across all proof files in tests/formal/.
 2. Every proof_node, live_test_node, extra_live_test_nodes entry, and
    production_target resolves via AST / filesystem without importing mlx.
-3. 100% live conformance pairing for every runtime (39/39), quantization
-   (32/32), and api (17/17) invariant, plus zero unregistered live tests.
+3. 100% live conformance pairing for every runtime (41/41), quantization
+   (37/37), and api (17/17) invariant, plus zero unregistered live tests.
 4. Non-vacuity and mutation discipline: every proof test (top-level or
    class-scoped) calls assert_proven_invariant and zero proof tests call bare
    assert_unsat.
@@ -247,17 +247,17 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["schema_version"] == 2
-    assert metadata["total_runtime_invariants"] == 39
+    assert metadata["total_runtime_invariants"] == 41
     assert metadata["total_math_api_invariants"] == 54
     assert metadata["total_quantization_invariants"] == 37
     assert metadata["total_api_invariants"] == 17
-    assert metadata["total_invariants"] == 93
-    assert len(invariants) == 93
+    assert metadata["total_invariants"] == 95
+    assert len(invariants) == 95
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
-    assert len(runtime_ids) == 39
+    assert len(runtime_ids) == 41
     assert len(quant_ids) == 37
     assert len(api_ids) == 17
 
@@ -342,7 +342,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 93
+    assert len(discovered_proof_nodes) == 95
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes
