@@ -889,10 +889,8 @@ def pack_vq_weights(
             s_full = mx.repeat(cur_s, B, axis=-1)
             err = s_full * q2 - w2
             r = err @ H0 - rhs if rhs is not None else err @ H0
-            before = last = float(
-                mx.sum(err * (r - rhs if rhs is not None else r)).item()
-            )
-            base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
+            before = last = float(mx.sum(err * (r - rhs if rhs is not None else r)))
+            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
             n_sw = 1 if (K >= 8192 and r_idx > 0) else sweeps_r0
             for _ in range(n_sw):
                 q_blks: list[mx.array] = []
@@ -935,9 +933,7 @@ def pack_vq_weights(
                 idx_cand = mx.concatenate(i_blks, axis=-1)
                 sgn_cand = mx.concatenate(s_blks, axis=-1)
                 err_now = s_full * q2_cand - w2
-                obj = float(
-                    mx.sum(err_now * (r - rhs if rhs is not None else r)).item()
-                )
+                obj = float(mx.sum(err_now * (r - rhs if rhs is not None else r)))
                 if not math.isfinite(obj) or obj > last:
                     break
                 q2 = q2_cand

@@ -703,10 +703,12 @@ def _hessian_refine_nonuniform_gpu(
                     mx.eval(r, blocks)
             u3_cand = mx.concatenate(blocks, axis=-1)
             u3_idx = mx.clip(u3_cand.astype(mx.int32), 0, n_lev - 1)
-            err_now = s_full * lut[u3_idx] - w3 + (u3_cand - u3_cand)
-            obj = float(
-                mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)).item()
+            err_now = (
+                s_full * lut[u3_idx]
+                - w3
+                + mx.where(mx.isfinite(u3_cand), 0.0, float("nan"))
             )
+            obj = float(mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)))
             if not math.isfinite(obj) or obj > last:
                 break
             u3 = u3_cand
