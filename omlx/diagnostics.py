@@ -321,8 +321,6 @@ def probe_metal_toolchain() -> dict[str, object]:
     }
 
 
-
-
 def _collect_memory_bytes() -> int | None:
     if sys.platform == "darwin":
         from .utils.hardware import get_total_memory_bytes
