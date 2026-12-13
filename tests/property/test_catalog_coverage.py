@@ -438,6 +438,9 @@ def test_bug_catalog_manifest_covers_all_fix_commits_and_families() -> None:
     for family_id, fam_spec in families.items():
         assert fam_spec["node_ids"], f"Family {family_id} has no mapped property tests"
         for node_id in fam_spec["node_ids"]:
+            assert node_id in referenced_node_ids, (
+                f"Property test {node_id} in family {family_id} has 0 mapped commits"
+            )
             mod, target = _resolve_node_target(node_id)
             assert _is_real_hypothesis_target(mod, target, node_id), (
                 f"{node_id} is not a Hypothesis test or RuleBasedStateMachine"
