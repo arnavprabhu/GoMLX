@@ -814,7 +814,9 @@ class MSDownloader(_BaseDownloader):
                             await asyncio.wait({payload})
                     payload.exception()  # Retrieved, so asyncio does not log it.
                     if task_id in self._cancelled:
-                        self._cleanup_cancelled_target(target_dir, task.repo_id)
+                        await asyncio.to_thread(
+                            self._cleanup_cancelled_target, target_dir, task.repo_id
+                        )
                     raise
 
                 # Check if cancelled while downloading - clean up downloaded files
@@ -824,13 +826,18 @@ class MSDownloader(_BaseDownloader):
                         "Cleaning up downloaded files...",
                         task.repo_id,
                     )
-                    self._cleanup_cancelled_target(target_dir, task.repo_id)
+                    await asyncio.to_thread(
+                        self._cleanup_cancelled_target, target_dir, task.repo_id
+                    )
                     return
 
+                downloaded = task.total_size or await asyncio.to_thread(
+                    self._get_dir_size, target_dir
+                )
                 await self._complete_download(
                     task,
                     target_dir,
-                    task.total_size or self._get_dir_size(target_dir),
+                    downloaded,
                 )
 
         except asyncio.CancelledError:
@@ -878,21 +885,28 @@ class MSDownloader(_BaseDownloader):
         last_size = 0
         last_activity_at = time.time()
         speed_meter = _SpeedMeter()
-        activity = self._get_download_activity(target_dir)
-        speed_meter.add(activity.files)
         # Rate of the reported bytes, fed from the first moving tick to skip
         # startup idle time.
         eta_meter = _WireSpeedMeter(window=_ETA_WINDOW)
         eta_started_at: float | None = None
 
         try:
+            activity = await asyncio.to_thread(self._get_download_activity, target_dir)
+            if task.status != DownloadStatus.DOWNLOADING:
+                return
+            speed_meter.add(activity.files)
+
             while task.status == DownloadStatus.DOWNLOADING:
                 await asyncio.sleep(_PROGRESS_POLL_INTERVAL)
 
                 if task.status != DownloadStatus.DOWNLOADING:
                     break
 
-                activity = self._get_download_activity(target_dir)
+                activity = await asyncio.to_thread(
+                    self._get_download_activity, target_dir
+                )
+                if task.status != DownloadStatus.DOWNLOADING:
+                    break
                 current_size = activity.logical_size
                 latest_mtime = activity.latest_mtime_ns / 1e9
                 eta_started_at = self._update_task_progress(
