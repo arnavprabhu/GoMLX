@@ -836,7 +836,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
 
     try:
         start = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         await _reject("Handshake timeout")
         return
     except WebSocketDisconnect:
@@ -940,7 +940,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                 await _send_deltas(deltas)
             else:
                 # No committed text this round — wait briefly for more audio
-                with contextlib.suppress(asyncio.TimeoutError):
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=0.1)
         if not client_gone:
             deltas = await session.close()
