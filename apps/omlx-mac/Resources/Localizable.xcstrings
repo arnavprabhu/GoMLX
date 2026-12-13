@@ -62779,6 +62779,54 @@
           }
         }
       }
+    },
+    "askai.error.copied" : {
+      "comment" : "Short confirmation label shown briefly after copying an error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        }
+      }
+    },
+    "askai.error.copy" : {
+      "comment" : "Button that copies the full error message of a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error"
+          }
+        }
+      }
+    },
+    "askai.error.hide_details" : {
+      "comment" : "Button that collapses an expanded error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide details"
+          }
+        }
+      }
+    },
+    "askai.error.show_details" : {
+      "comment" : "Button that expands a long error message on a failed Ask AI turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show details"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
