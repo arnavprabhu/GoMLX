@@ -24,13 +24,10 @@
                     data-cluster-forget-all>
                 <span x-text="confirmForgetFor === 'all' ? window.t('cluster.active.confirm_forget_local') : window.t('cluster.active.forget_local')"></span>
             </button>
-            <p x-show="confirmForgetFor"
-               class="w-full text-xs text-amber-800" role="status">{{ t('cluster.active.forget_local_warning') }}</p>
+            {% call ui.status_banner('confirmForgetFor', kind='status', wrapper_cls='w-full', cls='text-xs text-amber-800') %}{{ t('cluster.active.forget_local_warning') }}{% endcall %}
         </div>
 
-        <div x-show="join.cleanup_pending" x-cloak
-             class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-             role="status" data-cluster-join-cleanup>
+        {% call ui.status_banner('join.cleanup_pending', kind='status', cls='mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800', attrs='data-cluster-join-cleanup') %}
             <p>{{ t('cluster.join.cleanup_pending') }}</p>
             <div class="mt-2 flex flex-wrap items-center gap-2">
                 <button type="button" @click="forgetJoinCleanup()" :disabled="join.busy"
@@ -42,12 +39,14 @@
                         :disabled="join.busy" class="px-2 py-1 text-xs">{{ t('cluster.common.cancel') }}</button>
             </div>
             <p x-show="confirmForgetCleanup" class="mt-2">{{ t('cluster.join.forget_cleanup_warning') }}</p>
-        </div>
+        {% endcall %}
 
-        <div x-show="deviceLoopbackOnly(selfDevice())" x-cloak
-             class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-             role="status" data-cluster-self-loopback>
-            {{ t('cluster.loopback.self_notice') }}
+        <div role="status" aria-live="polite" aria-atomic="true">
+            <div x-show="deviceLoopbackOnly(selfDevice())" x-cloak
+                 class="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+                 data-cluster-self-loopback>
+                {{ t('cluster.loopback.self_notice') }}
+            </div>
         </div>
 
         <!-- Where you are. Five steps (three for Prefill Accelerator), derived from the live snapshot. -->
@@ -212,7 +211,7 @@
                             <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.add_show_code')"></span>
                         </button>
                     </div>
-                    <div class="text-xs text-red-600 mt-1.5" x-show="manualError" x-text="manualError"></div>
+                    {% call ui.status_banner('manualError', kind='alert', cls='text-xs text-red-600 mt-1.5', attrs='x-text="manualError"') %}{% endcall %}
                 </div>
                 {% endmacro %}
                 {{ manual_add_panel('cluster.manual.blurb_empty', ' text-left') }}
@@ -308,7 +307,7 @@
                         <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.find_mac')"></span>
                     </button>
                 </div>
-                <div class="text-caption text-red-700 mt-1" x-show="manualError" x-text="manualError"></div>
+                {% call ui.status_banner('manualError', kind='alert', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 <template x-for="device in allDevices()" :key="device.node_id">
@@ -459,8 +458,7 @@
                             </div>
                         </template>
 
-                        <div class="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
-                             x-show="join.state === 'error'">
+                        {% call ui.status_banner("join.state === 'error'", kind='alert', cls='mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700') %}
                             <span x-text="join.error || window.t('cluster.pairing.code_expired')"></span>
                             <button type="button" @click="restartJoin()"
                                     :disabled="join.busy"
@@ -469,10 +467,8 @@
                                 <i data-lucide="rotate-ccw" class="w-3 h-3"></i>
                                 {{ t('cluster.pairing.start_again') }}
                             </button>
-                        </div>
-                        <div class="text-xs text-amber-700 mt-2"
-                             x-show="join.state === 'awaiting_approval' && join.error"
-                             x-text="window.t('cluster.pairing.still_waiting').replace('{error}', join.error)"></div>
+                        {% endcall %}
+                        {% call ui.status_banner("join.state === 'awaiting_approval' && join.error", kind='status', cls='text-xs text-amber-700 mt-2', attrs="x-text=\"window.t('cluster.pairing.still_waiting').replace('{error}', join.error)\"") %}{% endcall %}
 
                         <div class="mt-3">
                             <button type="button" @click="cancelJoin()"
@@ -872,16 +868,17 @@
                      server-driven "Recommended" pill from the catalogue. -->
                 <div class="mt-4" data-cluster-strategy-picker>
                     <div class="flex items-center justify-between gap-3 mb-2">
-                        <div class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.strategy.title') }}</div>
+                        <div id="cluster-strategy-label" class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.strategy.title') }}</div>
                         <span class="text-caption text-neutral-400" x-text="strategyHint()"></span>
                     </div>
-                    <div class="segmented segmented--sm">
+                    {% call ui.segmented_group(aria_labelledby='cluster-strategy-label', size='sm') %}
                         <template x-for="option in strategyOptions()" :key="option.key">
                             <button type="button"
                                     @click="setPlanStrategy(option.key)"
                                     :disabled="option.disabled"
                                     :title="option.disabledReason"
                                     :data-selected="planStrategy === option.key ? 'true' : 'false'"
+                                    :aria-pressed="planStrategy === option.key ? 'true' : 'false'"
                                     class="segmented__item inline-flex items-center gap-1.5"
                                     :class="[
                                         planStrategy === option.key ? 'segmented__item--active' : '',
@@ -895,7 +892,7 @@
                                       x-text="window.t('cluster.strategy.recommended')"></span>
                             </button>
                         </template>
-                    </div>
+                    {% endcall %}
                     <div class="text-caption text-neutral-500 mt-1.5"
                          x-show="selectedStrategyOption().disabledReason"
                          x-text="selectedStrategyOption().disabledReason"></div>
@@ -907,15 +904,16 @@
                      are continuously batched automatically. -->
                 <div class="mt-4" data-cluster-serving-profile>
                     <div class="flex items-center justify-between gap-3 mb-2">
-                        <div class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.plan.serving_profile') }}</div>
+                        <div id="cluster-serving-profile-label" class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.plan.serving_profile') }}</div>
                         <span class="text-caption text-neutral-400">{{ t('cluster.plan.auto_tuned') }}</span>
                     </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2" role="group" aria-labelledby="cluster-serving-profile-label">
                         <template x-for="option in executionProfileOptions()" :key="option.key">
                             <button type="button"
                                     @click="setExecutionProfile(option.key)"
                                     :disabled="planLoading"
                                     :data-selected="executionProfile === option.key ? 'true' : 'false'"
+                                    :aria-pressed="executionProfile === option.key ? 'true' : 'false'"
                                     :data-cluster-serving-profile-option="option.key"
                                     class="rounded-xl border px-3 py-2 text-left transition-colors disabled:opacity-40"
                                     :class="executionProfile === option.key
@@ -923,7 +921,9 @@
                                         : 'border-neutral-200 text-neutral-600 hover:bg-neutral-50'">
                                 <span class="block text-xs font-semibold" x-text="option.label"></span>
                                 <span class="block text-caption mt-0.5 opacity-80" x-text="option.limits"></span>
-                                <span class="block text-caption mt-1 opacity-60" x-text="option.detail"></span>
+                                <span class="block text-caption mt-1"
+                                      :class="executionProfile === option.key ? 'text-neutral-200' : 'text-neutral-500'"
+                                      x-text="option.detail"></span>
                             </button>
                         </template>
                     </div>
@@ -1012,21 +1012,22 @@
                                          x-text="deviceRamLabel(device) + ' · ' + usableGbLabel(device)"
                                          data-cluster-usable-budget></div>
                                 </div>
-                                <div class="segmented segmented--sm flex-shrink-0"
-                                     data-cluster-role-picker>
+                                {% call ui.segmented_group(aria_label=t('cluster.plan.node_role_label'), size='sm', extra_cls='flex-shrink-0', attrs='data-cluster-role-picker') %}
                                     <button type="button" @click="setNodeRole(device, 'workstation')"
                                             :class="nodeRole(device.node_id, !!device.is_self) === 'workstation'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="nodeRole(device.node_id, !!device.is_self) === 'workstation' ? 'true' : 'false'"
                                             class="segmented__item"
                                             data-cluster-role-workstation>{{ t('cluster.plan.role_workstation') }}</button>
                                     <button type="button" @click="setNodeRole(device, 'headless')"
                                             :class="nodeRole(device.node_id, !!device.is_self) === 'headless'
                                                 ? 'segmented__item--active'
                                                 : ''"
+                                            :aria-pressed="nodeRole(device.node_id, !!device.is_self) === 'headless' ? 'true' : 'false'"
                                             class="segmented__item"
                                             data-cluster-role-headless>{{ t('cluster.plan.role_headless') }}</button>
-                                </div>
+                                {% endcall %}
                             </div>
                         </template>
                     </div>
@@ -1111,13 +1112,11 @@
                                 </div>
                             </template>
                         </div>
-                        <div x-show="planWarnings().length" x-cloak
-                             class="mt-3 space-y-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-                             role="status" data-cluster-plan-warnings>
+                        {% call ui.status_banner('planWarnings().length', kind='status', cls='mt-3 space-y-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800', attrs='data-cluster-plan-warnings') %}
                             <template x-for="warning in planWarnings()" :key="warning">
                                 <p x-text="warning"></p>
                             </template>
-                        </div>
+                        {% endcall %}
                         <div class="mt-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-3 rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3">
                             <!-- Auto-staging: live per-node copy progress while
                                  phase 1 of activation stages the model onto the
@@ -1249,15 +1248,16 @@
                          data-cluster-serving-replan>
                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                             <div>
-                                <div class="text-caption font-semibold text-neutral-700">{{ t('cluster.active.change_profile') }}</div>
+                                <div id="cluster-active-change-profile-label" class="text-caption font-semibold text-neutral-700">{{ t('cluster.active.change_profile') }}</div>
                                 <div class="text-caption text-neutral-600 mt-0.5">{{ t('cluster.active.change_profile_blurb') }}</div>
                             </div>
-                            <div class="segmented segmented--sm self-start sm:self-auto">
+                            {% call ui.segmented_group(aria_labelledby='cluster-active-change-profile-label', size='sm', extra_cls='self-start sm:self-auto') %}
                                 <template x-for="option in executionProfileOptions()" :key="'active-' + option.key">
                                     <button type="button"
                                             @click="previewExecutionProfile(option.key)"
                                             :disabled="executionReplanBusy || deploymentExecution()?.profile === option.key"
                                             :data-selected="executionReplan?.profile === option.key ? 'true' : 'false'"
+                                            :aria-pressed="executionReplan?.profile === option.key ? 'true' : 'false'"
                                             :data-cluster-active-profile="option.key"
                                             class="segmented__item disabled:opacity-40"
                                             :class="executionReplan?.profile === option.key
@@ -1265,7 +1265,7 @@
                                                 : ''"
                                             x-text="option.label"></button>
                                 </template>
-                            </div>
+                            {% endcall %}
                         </div>
                         <div x-show="executionReplan" x-cloak
                              class="mt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2"
@@ -1390,7 +1390,7 @@
                                     <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.find_mac')"></span>
                                 </button>
                             </div>
-                            <div class="text-caption text-red-700 mt-1" x-show="manualError" x-text="manualError"></div>
+                            {% call ui.status_banner('manualError', kind='alert', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
                         </div>
 
                         <template x-for="device in pendingApprovals()" :key="'membership-pending-' + device.node_id">
@@ -1432,9 +1432,9 @@
                                  x-text="window.t('cluster.pairing.pair_with').replace('{name}', deviceName(pairing.target))"></div>
                             <p class="text-xs text-neutral-600 mt-2"
                                x-text="pairingStepOne() + ' ' + window.t('cluster.pairing.step2_type')"></p>
-                            <p x-show="!membershipPairingReady()" class="text-xs text-amber-800 mt-2" role="status">
+                            {% call ui.status_banner('!membershipPairingReady()', kind='status', cls='text-xs text-amber-800 mt-2') %}
                                 {{ t('cluster.membership.waiting_request') }}
-                            </p>
+                            {% endcall %}
                             <div class="mt-3 flex flex-wrap items-center gap-2">
                                 <input type="text" inputmode="numeric" maxlength="6"
                                        x-model="pairing.code" @keydown.enter="submitPairApproval(pairing.target)"
@@ -1451,7 +1451,7 @@
                                 <button type="button" @click="cancelPairing()" :disabled="pairing.busy"
                                         class="px-2 py-2 text-xs text-neutral-600">{{ t('cluster.common.cancel') }}</button>
                             </div>
-                            <div x-show="pairing.error" class="text-xs text-red-700 mt-2" role="alert" x-text="pairing.error"></div>
+                            {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-700 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
                         </div>
 
                         <template x-if="membershipCandidates().length">
