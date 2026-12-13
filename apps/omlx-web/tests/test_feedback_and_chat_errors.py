@@ -103,8 +103,14 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         page.route("**/*", route_request)
         page.goto("http://omlx.test/admin/dashboard")
         playwright.expect(page.locator("#omlx-toast-stack")).to_be_attached()
+        sr_polite = page.locator("#omlx-sr-polite")
+        sr_assertive = page.locator("#omlx-sr-assertive")
+        playwright.expect(sr_polite).to_have_attribute("role", "status")
+        playwright.expect(sr_polite).to_have_attribute("aria-live", "polite")
+        playwright.expect(sr_assertive).to_have_attribute("role", "alert")
+        playwright.expect(sr_assertive).to_have_attribute("aria-live", "assertive")
 
-        # 1. Toast cap (max 4), deduplication, ARIA roles, and manual dismiss
+        # 1. Toast cap (max 4), deduplication, centralized live-region announcements, and manual dismiss
         page.evaluate("""() => {
             window.omlxToast('info', 'Notice 1', { duration: 0 });
             window.omlxToast('success', 'Saved settings', { duration: 0 });
@@ -115,12 +121,54 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         }""")
         toasts = page.locator("[data-omlx-toast]")
         playwright.expect(toasts).to_have_count(4)
-        playwright.expect(page.locator('[data-omlx-toast="success"]')).to_have_attribute("role", "status")
-        playwright.expect(page.locator('[data-omlx-toast="warning"]')).to_have_attribute("role", "alert")
-        playwright.expect(page.locator('[data-omlx-toast="error"]').first).to_have_attribute("role", "alert")
+        # Individual toast nodes must not duplicate live-region roles
+        for toast_sel in (
+            '[data-omlx-toast="success"]',
+            '[data-omlx-toast="warning"]',
+            '[data-omlx-toast="error"]',
+        ):
+            assert page.locator(toast_sel).first.get_attribute("role") is None
+            assert page.locator(toast_sel).first.get_attribute("aria-live") is None
+        playwright.expect(sr_polite).to_have_text("Saved settings")
+        playwright.expect(sr_assertive).to_have_text("Error 5")
         # Manual dismiss removes one toast
         toasts.first.locator("button").click()
         playwright.expect(toasts).to_have_count(3)
+        # Escape dismisses the most recent toast
+        page.keyboard.press("Escape")
+        playwright.expect(toasts).to_have_count(2)
+        # Clear remaining persistent toasts
+        while toasts.count() > 0:
+            toasts.first.locator("button").click()
+        playwright.expect(toasts).to_have_count(0)
+
+        # 1b. Pause on hover and resume remaining time on mouseleave
+        page.evaluate("""() => {
+            window.omlxToast('info', 'Hover pausable', { duration: 350 });
+        }""")
+        hover_toast = page.locator(
+            '[data-omlx-toast="info"]', has_text="Hover pausable"
+        )
+        playwright.expect(hover_toast).to_be_visible()
+        hover_toast.hover()
+        page.wait_for_timeout(500)
+        playwright.expect(hover_toast).to_be_visible()
+        page.mouse.move(0, 0)
+        playwright.expect(hover_toast).to_have_count(0, timeout=2000)
+
+        # 1c. Pause on focusin and resume remaining time on focusout
+        page.evaluate("""() => {
+            window.omlxToast('success', 'Focus pausable', { duration: 350 });
+        }""")
+        focus_toast = page.locator(
+            '[data-omlx-toast="success"]', has_text="Focus pausable"
+        )
+        playwright.expect(focus_toast).to_be_visible()
+        focus_toast.locator("button").focus()
+        page.wait_for_timeout(500)
+        playwright.expect(focus_toast).to_be_visible()
+        page.evaluate("() => document.activeElement?.blur()")
+        playwright.expect(focus_toast).to_have_count(0, timeout=2000)
 
         # 2. Stale metrics banner on loadStats failure + recovery on Retry click
         page.evaluate("""() => Alpine.$data(document.querySelector('[x-data="dashboard()"]')).loadStats(false)""")
@@ -252,17 +300,38 @@ def test_chat_structured_error_card_retry_and_toasts():
         # Click Retry -> re-runs turn and renders recovered assistant response
         error_card.locator("[data-chat-error-retry]").click()
         playwright.expect(
-            page.locator(".assistant-message .message-body.markdown-content:visible", has_text="Recovered response after retry.")
+            page.locator(
+                ".assistant-message .message-body.markdown-content:visible",
+                has_text="Recovered response after retry.",
+            )
         ).to_be_visible()
         assert completion_calls["count"] == 2
 
-        # Copy message triggers green success toast
+        # Copy message triggers green success toast and polite live-region announcement
         page.evaluate("""() => {
             const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
             app._copyText = () => Promise.resolve();
             app.copyMessage('Hello world');
         }""")
-        playwright.expect(page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")).to_be_visible()
+        playwright.expect(
+            page.locator('[data-omlx-toast="success"]', has_text="Copied to clipboard.")
+        ).to_be_visible()
+        playwright.expect(page.locator("#omlx-sr-polite")).to_have_text(
+            "Copied to clipboard."
+        )
+
+        # Code-block copy button triggers polite live-region announcement
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app._copyText = () => Promise.resolve();
+            const host = document.createElement('div');
+            host.className = 'markdown-content';
+            host.innerHTML = '<pre><code>print("hi")</code></pre>';
+            document.body.appendChild(host);
+            app.addCodeCopyButtons(host);
+            host.querySelector('.code-copy-btn').click();
+        }""")
+        playwright.expect(page.locator("#omlx-sr-polite")).to_have_text("Copied!")
 
         # Image paste on non-vision model triggers amber warning toast
         page.evaluate("""() => {
