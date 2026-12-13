@@ -63,14 +63,15 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
-from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
+from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
@@ -81,14 +82,14 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import detach_drafter
-from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
     image_hash_prefixes,
 )
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
@@ -3744,6 +3745,23 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "image, audio, or video input.",
                 field="messages",
             )
+        literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
+            self, messages, tools, chat_template_kwargs, model_type=model_type
+        )
+        if literal_image_guard is not None:
+            guarded_messages = literal_image_guard.replace_in_value(messages)
+            if isinstance(guarded_messages, list):
+                messages = guarded_messages
+            if tools is not None:
+                guarded_tools = literal_image_guard.replace_in_value(tools)
+                if isinstance(guarded_tools, list):
+                    tools = guarded_tools
+            if chat_template_kwargs is not None:
+                guarded_ct_kwargs = literal_image_guard.replace_in_value(
+                    chat_template_kwargs
+                )
+                if isinstance(guarded_ct_kwargs, dict):
+                    chat_template_kwargs = guarded_ct_kwargs
         if model_type == COHERE2_MOE_MODEL_TYPE and (
             num_images > 0 or num_audios > 0
         ):
@@ -4036,7 +4054,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
         pixel_values = inputs.get("pixel_values")
         attention_mask = inputs.get("attention_mask")
 
-        token_ids = input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
+        raw_token_ids = (
+            input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
+        )
+        token_ids = (
+            literal_image_guard.restore_token_ids(raw_token_ids)
+            if literal_image_guard is not None
+            else raw_token_ids
+        )
         image_cache_key_start = 0
         image_cache_key_ranges: list[Tuple[int, str]] = []
         if image_message_ranges:
@@ -4047,7 +4072,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     and inputs.get("image_grid_thw") is not None
                 ):
                     image_starts = _grid_image_token_starts(
-                        token_ids,
+                        raw_token_ids,
                         inputs["image_grid_thw"],
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
@@ -4075,7 +4100,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     run_starts: list[int] = []
                     if image_token_id is not None:
                         run_starts = _image_token_run_starts(
-                            token_ids, image_token_id, image_break_token_id
+                            raw_token_ids, image_token_id, image_break_token_id
                         )
                     else:
                         mm_types = inputs.get("mm_token_type_ids")
@@ -4801,10 +4826,30 @@ class VLMBatchedEngine(_BatchedEngineBase):
         if prepared is not None:
             num_tokens = len(prepared[1])
         else:
+            literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
+                self, text_messages, template_tools, ct_kwargs
+            )
+            guarded_messages = text_messages
+            guarded_tools = template_tools
+            guarded_ct_kwargs = ct_kwargs
+            if literal_image_guard is not None:
+                replaced_messages = literal_image_guard.replace_in_value(text_messages)
+                if isinstance(replaced_messages, list):
+                    guarded_messages = replaced_messages
+                if template_tools is not None:
+                    replaced_tools = literal_image_guard.replace_in_value(
+                        template_tools
+                    )
+                    if isinstance(replaced_tools, list):
+                        guarded_tools = replaced_tools
+                if ct_kwargs is not None:
+                    replaced_ct_kwargs = literal_image_guard.replace_in_value(ct_kwargs)
+                    if isinstance(replaced_ct_kwargs, dict):
+                        guarded_ct_kwargs = replaced_ct_kwargs
             prompt = self._apply_chat_template(
-                text_messages,
-                template_tools,
-                chat_template_kwargs=ct_kwargs,
+                guarded_messages,
+                guarded_tools,
+                chat_template_kwargs=guarded_ct_kwargs,
                 is_partial=partial,
             )
             # Tokenizer errors propagate as 500 today regardless of where they
@@ -4814,7 +4859,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
             # the real chat path surface the same error through the existing
             # handler chain.
             try:
-                num_tokens = len(self._tokenizer.encode(prompt))
+                tokenizer = self._tokenizer
+                if tokenizer is None:
+                    return None
+                encoded = tokenizer.encode(prompt)
+                if literal_image_guard is not None:
+                    encoded = literal_image_guard.restore_token_ids(encoded)
+                num_tokens = len(encoded)
             except Exception as e:
                 logger.warning(
                     "VLMBatchedEngine.preflight_chat: tokenizer.encode raised "
@@ -5591,10 +5642,71 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self._diffusion_cancel_events.discard(cancel_event)
                 self._diffusion_active_requests -= 1
 
+    def _inkling_literal_image_guard(
+        self,
+        *payloads: object,
+        model_type: str | None = None,
+    ) -> Inkling2LiteralImageTokenGuard | None:
+        resolved_model_type = model_type
+        if resolved_model_type is None:
+            resolved_model_type = getattr(self, "model_type", None)
+        if not resolved_model_type:
+            model_name = getattr(self, "_model_name", None)
+            if isinstance(model_name, str) and model_name:
+                resolved_model_type = _read_config_model_type(model_name)
+        if resolved_model_type not in INKLING2_MODEL_TYPES:
+            return None
+        return Inkling2LiteralImageTokenGuard.build(
+            getattr(self, "_processor", None),
+            *payloads,
+            tokenizer=getattr(self, "_tokenizer", None),
+        )
+
     def _prepare_chat_prompt_messages(
         self, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         return self._extract_request_media(messages)[1]
+
+    def prepare_chat_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+        add_special_tokens: bool | None = None,
+    ) -> tuple[str, list[int]]:
+        """Render and tokenize a chat prompt while guarding literal Inkling2 image tokens."""
+        literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
+            self, messages, tools, chat_template_kwargs
+        )
+        if literal_image_guard is not None:
+            replaced_messages = literal_image_guard.replace_in_value(messages)
+            if isinstance(replaced_messages, list):
+                messages = replaced_messages
+            if tools is not None:
+                replaced_tools = literal_image_guard.replace_in_value(tools)
+                if isinstance(replaced_tools, list):
+                    tools = replaced_tools
+            if chat_template_kwargs is not None:
+                replaced_ct_kwargs = literal_image_guard.replace_in_value(
+                    chat_template_kwargs
+                )
+                if isinstance(replaced_ct_kwargs, dict):
+                    chat_template_kwargs = replaced_ct_kwargs
+        prompt, token_ids = _BatchedEngineBase.prepare_chat_prompt(
+            self,
+            messages,
+            tools,
+            chat_template_kwargs=chat_template_kwargs,
+            is_partial=is_partial,
+            add_generation_prompt=add_generation_prompt,
+            add_special_tokens=add_special_tokens,
+        )
+        if literal_image_guard is not None:
+            prompt = literal_image_guard.restore_text(prompt)
+            token_ids = literal_image_guard.restore_token_ids(token_ids)
+        return prompt, token_ids
 
     async def tokenize_chat(
         self,
