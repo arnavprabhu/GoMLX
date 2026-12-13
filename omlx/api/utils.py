@@ -1456,9 +1456,7 @@ def _format_harmony_tool_result(
                 return _wrap_truncated_for_harmony(truncated)
             return parsed_json
         if isinstance(tool_content, str):
-            return truncate_tool_result(
-                tool_content, max_tool_result_tokens, tokenizer
-            )
+            return truncate_tool_result(tool_content, max_tool_result_tokens, tokenizer)
     return parsed_json
 
 

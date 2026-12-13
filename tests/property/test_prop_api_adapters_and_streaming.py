@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 from omlx.api.anthropic_models import (
     AnthropicMessage,
     AnthropicTool,
+    ContentBlock,
     ContentBlockText,
     ContentBlockToolResult,
     ContentBlockToolUse,
@@ -302,7 +303,7 @@ def test_anthropic_harmony_never_drops_consecutive_assistant_tool_calls(
     call_counter = 0
 
     for text, calls in turns:
-        blocks: list[ContentBlockText | ContentBlockToolUse] = []
+        blocks: list[ContentBlock] = []
         if text:
             blocks.append(ContentBlockText(type="text", text=text))
         turn_ids: list[str] = []
@@ -322,7 +323,7 @@ def test_anthropic_harmony_never_drops_consecutive_assistant_tool_calls(
         messages.append(AnthropicMessage(role="assistant", content=blocks))
 
     last_turn_ids = expected_call_ids_per_turn[-1]
-    result_blocks = [
+    result_blocks: list[ContentBlock] = [
         ContentBlockToolResult(
             type="tool_result", tool_use_id=cid, content=f"out_{cid}"
         )
