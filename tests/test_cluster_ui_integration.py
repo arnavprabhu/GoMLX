@@ -338,10 +338,10 @@ def test_cancel_then_retry_same_coordinator_over_http(tmp_path, monkeypatch):
     with pytest.raises(PairingCodeError):
         coordinator.cancel_join_request(joiner.node_id, old_token)
     token = joiner.ui_session.attempt["cancel_token"]
-    coordinator._pending[joiner.node_id].approving = True
+    coordinator._pending[(joiner.node_id, "127.0.0.1")].approving = True
     with pytest.raises(PairingStateError):
         coordinator.cancel_join_request(joiner.node_id, token)
-    coordinator._pending[joiner.node_id].approving = False
+    coordinator._pending[(joiner.node_id, "127.0.0.1")].approving = False
     coordinator.approve(joiner.node_id, retry.json()["code"])
     assert client.get("/api/cluster/pair/join").json()["state"] == "approved"
     assert len(enrollments) == 2
