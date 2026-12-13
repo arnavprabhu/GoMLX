@@ -32,9 +32,10 @@ from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import gemma4 as gemma4_module
 from omlx.adapter import output_parser as output_parser_module
-from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
+from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.models.vlm import VLMModelAdapter
@@ -218,8 +219,6 @@ class TestSchedulerOutput:
         """Test SchedulerOutput has correct defaults."""
         output = SchedulerOutput()
 
-        assert output.scheduled_request_ids == []
-        assert output.num_scheduled_tokens == 0
         assert output.finished_request_ids == set()
         assert output.outputs == []
         assert output.has_work is False
@@ -234,15 +233,11 @@ class TestSchedulerOutput:
             )
         ]
         output = SchedulerOutput(
-            scheduled_request_ids=["req-1", "req-2"],
-            num_scheduled_tokens=100,
             finished_request_ids={"req-1"},
             outputs=outputs,
             has_work=True,
         )
 
-        assert output.scheduled_request_ids == ["req-1", "req-2"]
-        assert output.num_scheduled_tokens == 100
         assert output.finished_request_ids == {"req-1"}
         assert len(output.outputs) == 1
         assert output.outputs[0].request_id == "req-1"
@@ -1848,7 +1843,6 @@ class TestSchedulerAbortRequest:
             request=request,
             prompt_cache=[],
             sampler=MagicMock(),
-            state_machine=MagicMock(),
             max_tokens=16,
         )
         scheduler.batch_generator = MagicMock()
@@ -2932,7 +2926,6 @@ class TestSchedulerSuppressTokens:
                 cache,
                 [1],
                 sampler,
-                state_machine=object(),
             )
 
         assert uid is not None
@@ -5950,7 +5943,6 @@ class TestCacheCorruptionRecovery:
                 prompt_token_ids=[1, 2, 3],
                 num_prompt_tokens=3,
                 status=RequestStatus.RUNNING,
-                batch_uid=i,
                 remaining_tokens=[1, 2, 3],
             )
             scheduler.running[req.request_id] = req
@@ -5964,7 +5956,6 @@ class TestCacheCorruptionRecovery:
         # Simulate partial generation state
         req.output_token_ids = [10, 20, 30]
         req.output_text = "partial output"
-        req.num_computed_tokens = 5
         req.block_table = MagicMock()
         req.shared_prefix_blocks = 4
         req._extracted_cache = MagicMock()
@@ -5977,7 +5968,6 @@ class TestCacheCorruptionRecovery:
         scheduler._reschedule_running_requests()
 
         assert req.status == RequestStatus.WAITING
-        assert req.batch_uid is None
         assert req.prompt_cache is None
         assert req.cached_tokens == 0
         assert req.remaining_tokens == [1, 2, 3]
@@ -5985,7 +5975,6 @@ class TestCacheCorruptionRecovery:
         assert req.shared_prefix_blocks == 0
         assert req.output_token_ids == []
         assert req.output_text == ""
-        assert req.num_computed_tokens == 0
         assert req._extracted_cache is None
         assert req._model_cache_config is None
         assert req.think_prefix_sent is False
@@ -6387,12 +6376,10 @@ class TestGenerationOverflowRecovery:
                 prompt_token_ids=[1, 2, 3],
                 num_prompt_tokens=3,
                 status=RequestStatus.RUNNING,
-                batch_uid=i,
                 remaining_tokens=[1, 2, 3],
             )
             request.output_token_ids = [10, 11]
             request.output_text = "partial"
-            request.num_computed_tokens = 2
             scheduler.running[request.request_id] = request
             scheduler.requests[request.request_id] = request
             scheduler.request_id_to_uid[request.request_id] = i
@@ -6436,7 +6423,6 @@ class TestGenerationOverflowRecovery:
             assert request.generation_overflow_retries == 1
             assert request.output_token_ids == []
             assert request.output_text == ""
-            assert request.num_computed_tokens == 0
         assert scheduler._effective_max_num_seqs() == 1
 
     def test_generation_overflow_fails_after_serial_retry(
@@ -7410,7 +7396,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[1, 2, 3],
             num_prompt_tokens=3,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler.running[request.request_id] = request
         scheduler.requests[request.request_id] = request
@@ -7453,7 +7438,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[1, 2, 3],
             num_prompt_tokens=3,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler.running[request.request_id] = request
         scheduler.requests[request.request_id] = request
@@ -7507,7 +7491,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[9, 100, 45518, 198],
             num_prompt_tokens=4,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         assert scheduler._detect_needs_think_prefix(request) is True
         request.needs_think_prefix = True
@@ -7602,7 +7585,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[1, 2, 3],
             num_prompt_tokens=3,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler.running[request.request_id] = request
         scheduler.requests[request.request_id] = request
@@ -7640,7 +7622,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[1, 2, 3],
             num_prompt_tokens=3,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler.running[request.request_id] = request
         scheduler.requests[request.request_id] = request
@@ -7691,7 +7672,6 @@ class TestOutputParserSmoke:
             prompt_token_ids=[1, 2, 3],
             num_prompt_tokens=3,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler.running[request.request_id] = request
         scheduler.requests[request.request_id] = request
@@ -8254,7 +8234,6 @@ class TestStopStringOutputBuffer:
             prompt_token_ids=[1],
             num_prompt_tokens=1,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         scheduler._build_state_machine(request)
         scheduler.running[request.request_id] = request
@@ -8685,7 +8664,6 @@ class TestStopStringsSkipReasoning:
             prompt_token_ids=[1],
             num_prompt_tokens=1,
             status=RequestStatus.RUNNING,
-            batch_uid=99,
         )
         request.needs_think_prefix = needs_think_prefix
         scheduler._build_state_machine(request)
@@ -8905,6 +8883,101 @@ class TestStopStringsSkipReasoning:
         assert output_text == (
             "<think>Count: 1 2 3 4 5 6 7 8 9 10</think>\n\n" + answer
         )
+
+    @pytest.mark.parametrize(
+        "needs_think_prefix, tokens, expected",
+        [
+            # Stop string only before </think> in a combined boundary chunk.
+            (
+                False,
+                [210, 211],
+                "<think>\ncheck STOP</think>\nHello",
+            ),
+            # Stop string both before and after </think> in the same boundary chunk.
+            (
+                False,
+                [210, 212],
+                "<think>\ncheck STOP</think>\nHello ",
+            ),
+            # Pending boundary chunk with partial stop prefix completed by next chunk.
+            (
+                False,
+                [210, 213, 214],
+                "<think>\ncheck STOP</think>\n",
+            ),
+            # Pending boundary chunk with partial stop prefix that diverges on next chunk.
+            (
+                False,
+                [210, 213, 215],
+                "<think>\ncheck STOP</think>\nSTAY here",
+            ),
+            # Pending boundary chunk with partial stop prefix reaching EOS finalization.
+            (
+                False,
+                [210, 213],
+                "<think>\ncheck STOP</think>\nST",
+            ),
+            # Prefilled thought prepends <think>\n to the first boundary chunk.
+            (
+                True,
+                [213, 215],
+                "<think>\ncheck STOP</think>\nSTAY here",
+            ),
+            (
+                True,
+                [213],
+                "<think>\ncheck STOP</think>\nST",
+            ),
+        ],
+    )
+    def test_gemma4_boundary_chunk_enforces_reasoning_floor(
+        self, mock_model, monkeypatch, needs_think_prefix, tokens, expected
+    ):
+        gemma_pieces = {
+            210: "<|channel>thought\n",
+            211: "check STOP<channel|>Hello",
+            212: "check STOP<channel|>Hello STOP world",
+            213: "check STOP<channel|>ST",
+            214: "OP world",
+            215: "AY here",
+        }
+
+        class _GemmaBoundaryTokenizer(_StopSequenceTokenizer):
+            pieces = {**_StopSequenceTokenizer.pieces, **gemma_pieces}
+
+            def encode(self, text, add_special_tokens=False):
+                for token_id, piece in self.pieces.items():
+                    if piece == text:
+                        return [token_id]
+                return super().encode(text, add_special_tokens=add_special_tokens)
+
+        factory = SimpleNamespace(
+            kind="gemma4",
+            thinking_start_text="<|channel>thought\n",
+            thinking_end_text="<channel|>",
+            thinking_start_output_text="<think>\n",
+        )
+        scheduler, _ = self._setup(
+            mock_model,
+            ["STOP"],
+            needs_think_prefix=needs_think_prefix,
+            tokenizer=_GemmaBoundaryTokenizer(),
+            factory=factory,
+        )
+        monkeypatch.setattr(
+            gemma4_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = gemma4_module.Gemma4OutputParserSession(scheduler.tokenizer)
+        if needs_think_prefix:
+            session.notify_prefilled_thought()
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        output_text, streamed = self._run(scheduler, tokens)
+
+        assert output_text == expected
+        assert streamed == expected
 
 
 class TestTurboQuantMLAGuard:

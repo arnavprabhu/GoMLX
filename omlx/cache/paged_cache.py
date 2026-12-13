@@ -175,14 +175,6 @@ class CacheBlock:
     token_count: int = 0
     last_access: float = field(default_factory=time.time)
 
-    def is_full(self, block_size: int) -> bool:
-        """Check if block is at capacity."""
-        return self.token_count >= block_size
-
-    def is_shared(self) -> bool:
-        """Check if block is shared (ref_count > 1)."""
-        return self.ref_count > 1
-
     def reset_hash(self) -> None:
         """Reset block hash when evicted from cache."""
         self.block_hash = None
@@ -274,44 +266,6 @@ class FreeKVCacheBlockQueue:
 
         return block
 
-    def popleft_n(self, n: int) -> List[CacheBlock]:
-        """
-        Pop n blocks from the front.
-
-        Args:
-            n: Number of blocks to allocate
-
-        Returns:
-            List of n free blocks
-
-        Raises:
-            AssertionError: If not enough free blocks
-        """
-        if n == 0:
-            return []
-
-        assert self.num_free_blocks >= n, f"Need {n} blocks, have {self.num_free_blocks}"
-
-        result = []
-        curr = self.fake_head.next_free_block
-
-        for _ in range(n):
-            assert curr is not None and curr is not self.fake_tail
-            result.append(curr)
-            last = curr
-            curr = curr.next_free_block
-            # Clear pointers
-            last.prev_free_block = None
-            last.next_free_block = None
-
-        # Reconnect list
-        self.fake_head.next_free_block = curr
-        if curr:
-            curr.prev_free_block = self.fake_head
-
-        self.num_free_blocks -= n
-        return result
-
     def remove(self, block: CacheBlock) -> None:
         """
         Remove a block from the middle of the queue.
@@ -374,15 +328,6 @@ class FreeKVCacheBlockQueue:
         self.fake_tail.prev_free_block = last
 
         self.num_free_blocks += len(blocks)
-
-    def get_all_free_blocks(self) -> List[CacheBlock]:
-        """Get all free blocks (for testing)."""
-        result = []
-        curr = self.fake_head.next_free_block
-        while curr and curr is not self.fake_tail:
-            result.append(curr)
-            curr = curr.next_free_block
-        return result
 
 
 # =============================================================================
@@ -686,47 +631,6 @@ class PagedCacheManager(CacheManager):
 
             return block
 
-    def get_new_blocks(self, num_blocks: int) -> List[CacheBlock]:
-        """
-        Allocate multiple blocks at once (vLLM style).
-
-        Args:
-            num_blocks: Number of blocks to allocate
-
-        Returns:
-            List of allocated blocks
-
-        Raises:
-            ValueError: If not enough free blocks even after dynamic growth
-        """
-        with self._lock:
-            if num_blocks > self.free_block_queue.num_free_blocks:
-                # Try to grow the block pool dynamically
-                needed = num_blocks - self.free_block_queue.num_free_blocks
-                self._grow_blocks(needed + 128)  # Extra buffer for future allocations
-
-            if num_blocks > self.free_block_queue.num_free_blocks:
-                raise ValueError(
-                    f"Cannot allocate {num_blocks} blocks, "
-                    f"only {self.free_block_queue.num_free_blocks} available "
-                    f"(max={self.max_blocks})"
-                )
-
-            blocks = self.free_block_queue.popleft_n(num_blocks)
-
-            for block in blocks:
-                if self.enable_caching:
-                    self._maybe_evict_cached_block(block)
-
-                block.ref_count = 1
-                block.touch()
-                self.allocated_blocks[block.block_id] = block
-
-            self.stats.allocated_blocks += num_blocks
-            self.stats.free_blocks -= num_blocks
-
-            return blocks
-
     def _notify_hash_dropped(self, block_hash: BlockHash | None) -> None:
         """Fire on_block_hash_dropped once a hash maps to no block at all.
 
@@ -939,12 +843,21 @@ class PagedCacheManager(CacheManager):
                 self.stats.misses += 1
             return block
 
+    def record_lookup_stats(self, hits: int, misses: int) -> None:
+        """Apply deferred lookup hit and miss counts under the cache lock."""
+        if not hits and not misses:
+            return
+        with self._lock:
+            self.stats.hits += hits
+            self.stats.misses += misses
+
     def get_computed_blocks(
         self,
         token_ids: List[int],
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        record_stats: bool = True,
     ) -> Tuple[List[CacheBlock], int]:
         """
         Find cached blocks for a token prefix (vLLM style).
@@ -1004,13 +917,15 @@ class PagedCacheManager(CacheManager):
                             cached_block = block
 
                 if cached_block is None:
-                    self.stats.misses += 1
+                    if record_stats:
+                        self.stats.misses += 1
                     break  # Cache miss, stop here
 
                 cached_blocks.append(cached_block)
                 parent_hash = block_hash
                 num_cached_tokens += self.block_size
-                self.stats.hits += 1
+                if record_stats:
+                    self.stats.hits += 1
 
             # A tail under the last matched block (or the root) may still
             # cover the tokens that follow the grid walk.
@@ -1026,7 +941,8 @@ class PagedCacheManager(CacheManager):
                 if tail_block is not None:
                     cached_blocks.append(tail_block)
                     num_cached_tokens += tail_block.token_count
-                    self.stats.hits += 1
+                    if record_stats:
+                        self.stats.hits += 1
 
             return cached_blocks, num_cached_tokens
 
@@ -1250,6 +1166,7 @@ class PagedCacheManager(CacheManager):
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        record_stats: bool = True,
     ) -> Tuple[List[int], List[Optional[BlockHash]], List[int]]:
         """
         Find shared prefix blocks for a token sequence.
@@ -1268,6 +1185,7 @@ class PagedCacheManager(CacheManager):
             extra_keys=extra_keys,
             extra_key_token_start=extra_key_token_start,
             extra_key_ranges=extra_key_ranges,
+            record_stats=record_stats,
         )
 
         shared_block_ids = [b.block_id for b in cached_blocks]
@@ -1275,95 +1193,6 @@ class PagedCacheManager(CacheManager):
         remaining_tokens = tokens[num_cached_tokens:]
 
         return shared_block_ids, shared_block_hashes, remaining_tokens
-
-    def fork_block_table(
-        self,
-        source_table: BlockTable,
-        new_request_id: str,
-    ) -> BlockTable:
-        """
-        Fork a block table for a new request (COW).
-        """
-        with self._lock:
-            new_table = source_table.copy(new_request_id)
-
-            for block_id in new_table.block_ids:
-                self.increment_ref(block_id)
-
-            self.request_tables[new_request_id] = new_table
-
-            logger.debug(
-                f"Forked block table: {source_table.request_id} -> {new_request_id}, "
-                f"blocks={len(new_table.block_ids)}"
-            )
-
-            return new_table
-
-    def get_blocks_for_generation(
-        self,
-        table: BlockTable,
-    ) -> Tuple[List[CacheBlock], bool]:
-        """
-        Get blocks for generation, applying COW if needed.
-        """
-        with self._lock:
-            blocks = []
-            was_copied = False
-
-            for i, block_id in enumerate(table.block_ids):
-                block = self.allocated_blocks.get(block_id)
-                if not block:
-                    continue
-
-                if block.is_shared():
-                    new_block = self._cow_copy_block(block)
-                    if new_block:
-                        table.block_ids[i] = new_block.block_id
-                        blocks.append(new_block)
-                        was_copied = True
-                        self.stats.cow_copies += 1
-                    else:
-                        blocks.append(block)
-                else:
-                    blocks.append(block)
-
-                block.touch()
-
-            return blocks, was_copied
-
-    def _cow_copy_block(self, source_block: CacheBlock) -> Optional[CacheBlock]:
-        """
-        Create a copy of a block for COW.
-
-        In paged SSD-only mode, we don't copy data - we just allocate a new block
-        with the same metadata. The actual KV data will be loaded from paged SSD
-        when needed.
-        """
-        new_block = self.allocate_block()
-        if not new_block:
-            return None
-
-        new_block.token_count = source_block.token_count
-        new_block.block_hash = source_block.block_hash
-
-        source_block.ref_count -= 1
-        if source_block.ref_count == 1:
-            self.stats.shared_blocks -= 1
-
-        logger.debug(
-            f"COW copy: block {source_block.block_id} -> {new_block.block_id}"
-        )
-
-        return new_block
-
-    # =========================================================================
-    # Legacy allocation methods (for backwards compatibility)
-    # =========================================================================
-
-    def allocate_blocks_for_tokens(self, num_tokens: int) -> List[CacheBlock]:
-        """Allocate enough blocks to hold num_tokens."""
-        num_blocks_needed = (num_tokens + self.block_size - 1) // self.block_size
-        return self.get_new_blocks(num_blocks_needed)
 
     # =========================================================================
     # Eviction
@@ -1418,7 +1247,6 @@ class PagedCacheManager(CacheManager):
         with self._lock:
             self.stats.hits = 0
             self.stats.misses = 0
-            self.stats.cow_copies = 0
             self.stats.evictions = 0
 
     def clear(self) -> int:

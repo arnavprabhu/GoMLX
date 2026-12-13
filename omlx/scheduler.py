@@ -31,7 +31,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -111,6 +111,9 @@ from .utils.sampling import (
 from .utils.sampling import make_sampler as omlx_make_sampler
 from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
 from .utils.tokenizer import create_streaming_detokenizer
+
+if TYPE_CHECKING:
+    from .cache.prefix_cache import PrefixLookupResult
 
 
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
@@ -256,7 +259,6 @@ class _VLMMTPDecodeState:
     request: Request
     prompt_cache: list[Any]
     sampler: Callable[[Any], Any]
-    state_machine: Any
     max_tokens: int
     # Plain stop-token set (EOS + request-specific) for direct membership
     # check; mlx-lm's StopSequences doesn't expose a "did the last
@@ -388,6 +390,7 @@ class _StopOutputState:
     visible_start: int = 0  # Parser visible text.
     answer_token_start: int = 0  # Output token ids.
     answer_token_prefix_chars: int = 0  # Chars before answer inside closing token.
+    pending_floor: int = 0  # Leading reasoning/close chars held in pending.
 
 
 def _safe_sync_stream(stream=None):
@@ -525,7 +528,6 @@ class PrefillEvictionRequest:
     current_bytes: int
     target_cap_bytes: int
     predicted_transient_bytes: int
-    requested_tokens: int
     reason: str
     stale_usage: bool = False
 
@@ -2537,10 +2539,6 @@ class SchedulerOutput:
     Contains information about what was scheduled and results.
     """
 
-    # Requests scheduled in this step
-    scheduled_request_ids: list[str] = field(default_factory=list)
-    # Total tokens scheduled
-    num_scheduled_tokens: int = 0
     # Requests that finished in this step
     finished_request_ids: set[str] = field(default_factory=set)
     # Request outputs (tokens generated)
@@ -3288,6 +3286,7 @@ class Scheduler:
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
+        self._pending_prefix_lookups: dict[str, PrefixLookupResult] = {}
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
@@ -3414,7 +3413,6 @@ class Scheduler:
         self._output_parser_factory: Any | None = None
         self._output_parser_kind: str | None = None
         self._output_parser_sessions: dict[str, Any] = {}
-        self._is_harmony_model: bool = False
         if HAS_OUTPUT_PARSER and detect_output_parser is not None:
             try:
                 model_config = None
@@ -3447,7 +3445,6 @@ class Scheduler:
                 )
                 if self._output_parser_factory is not None:
                     self._output_parser_kind = self._output_parser_factory.kind
-                    self._is_harmony_model = self._output_parser_kind == "harmony"
                     logger.info(
                         "Output parser detected: %s for %s, stop_tokens=%s",
                         self._output_parser_kind,
@@ -3458,7 +3455,6 @@ class Scheduler:
                 logger.warning(f"Error detecting output parser: {e}, assuming none")
                 self._output_parser_factory = None
                 self._output_parser_kind = None
-                self._is_harmony_model = False
 
         # Statistics
         self.num_requests_processed = 0
@@ -3491,7 +3487,7 @@ class Scheduler:
         self._deferred_clear_at: int | None = None
 
         # Cache XTC special tokens (newline + EOS) — stable per tokenizer.
-        # Must be after _is_harmony_model / _generation_config_eos init
+        # Must be after _generation_config_eos init
         # since _get_xtc_special_tokens() delegates to _get_stop_tokens().
         self._xtc_special_tokens: list[int] = self._get_xtc_special_tokens()
 
@@ -5896,7 +5892,6 @@ class Scheduler:
         current: int,
         target_cap: int,
         predicted_transient: int,
-        requested_tokens: int,
         reason: str,
     ) -> None:
         """Pause a request once so EngineCore can evict idle LRU models."""
@@ -5925,7 +5920,6 @@ class Scheduler:
             current_bytes=int(current),
             target_cap_bytes=int(target_cap),
             predicted_transient_bytes=int(predicted_transient),
-            requested_tokens=int(requested_tokens),
             reason=reason,
         )
         logger.info(
@@ -5998,7 +5992,6 @@ class Scheduler:
                     current=current,
                     target_cap=cap,
                     predicted_transient=int(min_transient),
-                    requested_tokens=min_chunk,
                     reason="prefill_safety_cap",
                 )
             logger.warning(
@@ -6268,7 +6261,6 @@ class Scheduler:
                     current=current,
                     target_cap=target,
                     predicted_transient=int(per_token * requested),
-                    requested_tokens=requested,
                     reason="adaptive_prefill_throttle",
                 )
             if self._prefill_speed_priority:
@@ -6723,6 +6715,7 @@ class Scheduler:
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
             prefetch.future.cancel()
+        self._pending_prefix_lookups.pop(request_id, None)
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
@@ -6770,7 +6763,6 @@ class Scheduler:
         prompt_cache: Any,
         tokens: list[int],
         sampler: Any,
-        sm: Any,
         logits_processors: Any,
         scheduled: list["Request"],
         *,
@@ -6784,7 +6776,6 @@ class Scheduler:
             prompt_cache,
             tokens,
             sampler,
-            sm,
             logits_processors=logits_processors,
         )
         if vlm_mtp_uid is None:
@@ -6794,7 +6785,6 @@ class Scheduler:
         if mark_positions:
             _mark_text_positions(self.model, request, vlm_mtp_uid)
         now = time.monotonic()
-        request.batch_uid = vlm_mtp_uid
         request.status = RequestStatus.RUNNING
         request.generation_started_at = now
         request.last_activity_at = now
@@ -8551,7 +8541,6 @@ class Scheduler:
             state.cache,
             state.last_token,
             state.sampler,
-            state.sm,
             state.per_row_lps,
             scheduled,
             mark_positions=True,
@@ -8608,7 +8597,6 @@ class Scheduler:
                 if request in scheduled:
                     scheduled.remove(request)
                 raise
-            request.batch_uid = uid
             request.status = RequestStatus.RUNNING
             _mark_generation_resumed(request, now)
             request.last_activity_at = now
@@ -9166,6 +9154,7 @@ class Scheduler:
             # string, so no prefix is held back and a held one is released.
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             ready.append(output)
             return ready
         if stop_prefix_chars is not None:
@@ -9179,6 +9168,7 @@ class Scheduler:
             if prefix and pending:
                 output.generated_at = pending[0][1].generated_at
             pending.clear()
+            state.pending_floor = 0
             return [output]
 
         pending.append((int(response.token), output))
@@ -9246,11 +9236,13 @@ class Scheduler:
             pending.append((int(response.token), terminal_output))
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             return ready
 
         if output.finished:
             ready = [pending_output for _, pending_output in pending]
             pending.clear()
+            state.pending_floor = 0
             return ready
 
         keep = 0
@@ -9279,6 +9271,9 @@ class Scheduler:
         ready = []
         while len(pending) > keep:
             _, pending_output = pending.popleft()
+            state.pending_floor = max(
+                0, state.pending_floor - len(pending_output.new_text)
+            )
             ready.append(pending_output)
         return ready
 
@@ -11862,7 +11857,11 @@ class Scheduler:
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
-        if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
+        if (
+            self.block_aware_cache is None
+            or self.paged_ssd_cache_manager is None
+            or self.paged_ssd_cache_manager.is_hot_cache_only is True
+        ):
             return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
@@ -11890,7 +11889,7 @@ class Scheduler:
         self._ssd_prefetches[rid] = None
         if self._model_has_unreconstructible_cache():
             return False
-        files = self.block_aware_cache.ssd_prefetch_candidates(
+        files, lookup = self.block_aware_cache.ssd_prefetch_candidates_with_lookup(
             request.prompt_token_ids,
             extra_keys=request.vlm_extra_keys_for_cache,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
@@ -11898,7 +11897,10 @@ class Scheduler:
         )
         n_bytes = sum(size for _path, size in files)
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
+            if lookup is not None:
+                self._pending_prefix_lookups[rid] = lookup
             return False
+        self._pending_prefix_lookups.pop(rid, None)
         if self._ssd_prefetch_executor is None:
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
@@ -12094,6 +12096,8 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
+        precomputed_lookup = self._pending_prefix_lookups.pop(request.request_id, None)
+
         # Check support before lookup, including partial prefix hits.
         if (
             self.block_aware_cache is not None
@@ -12109,6 +12113,7 @@ class Scheduler:
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     record_stats=False,
+                    precomputed_lookup=precomputed_lookup,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
             # A split GDN sidecar represents state at a full block boundary.
@@ -12586,7 +12591,6 @@ class Scheduler:
         prefilled_cache: list[Any],
         last_tokens: list[int],
         sampler: Callable[[Any], Any],
-        state_machine: Any,
         logits_processors: list[Any] | None = None,
     ) -> int | None:
         """Bypass BatchGenerator and stand up a vlm_mtp generator instead.
@@ -12822,7 +12826,6 @@ class Scheduler:
             request=request,
             prompt_cache=prefilled_cache,
             sampler=mtp_sampler,
-            state_machine=state_machine,
             max_tokens=request.sampling_params.max_tokens,
             stop_token_ids=set(eos_ids),
         )
@@ -13896,7 +13899,6 @@ class Scheduler:
                 current=current,
                 target_cap=hard_limit,
                 predicted_transient=peak,
-                requested_tokens=est.floor_chunk,
                 reason="prefill_preflight",
             )
 
@@ -13923,7 +13925,6 @@ class Scheduler:
                 predicted_transient=max(
                     0, int(safety_rejection.estimated_bytes) - int(current)
                 ),
-                requested_tokens=est.floor_chunk,
                 reason="prefill_safety_cap",
             )
             return safety_rejection
@@ -14200,7 +14201,6 @@ class Scheduler:
                 current_bytes=int(current),
                 target_cap_bytes=int(admission_limit + hot_cache_credit),
                 predicted_transient_bytes=int(est.kv_exact + est.transient),
-                requested_tokens=est.floor_chunk,
                 reason="prefill_preflight",
                 stale_usage=stale_usage,
             )
@@ -14221,7 +14221,6 @@ class Scheduler:
             predicted_transient_bytes=max(
                 0, int(safety_rejection.estimated_bytes) - int(current)
             ),
-            requested_tokens=est.floor_chunk,
             reason="prefill_safety_cap",
             stale_usage=stale_usage,
         )
@@ -14475,6 +14474,7 @@ class Scheduler:
 
             if self.batch_generator is None:
                 # Put back and try again later
+                self._pending_prefix_lookups.pop(request.request_id, None)
                 self.waiting.appendleft(request)
                 break
 
@@ -14566,10 +14566,6 @@ class Scheduler:
                     f"(cache status mismatch: batch={batch_cache_status}, request={request_has_cache})"
                 )
                 break
-
-            # Mark as Harmony model if applicable (before think detection)
-            if self._is_harmony_model:
-                request.is_harmony_model = True
 
             row_state = _requeue_row_state(request)
             if row_state is not None:
@@ -15054,7 +15050,6 @@ class Scheduler:
                 cache_to_use,
                 tokens_to_process,
                 sampler,
-                sm,
                 logits_processors,
                 scheduled,
             ):
@@ -15088,7 +15083,6 @@ class Scheduler:
                 self.request_id_to_uid[request.request_id] = uid
                 self.uid_to_request_id[uid] = request.request_id
                 now = time.monotonic()
-                request.batch_uid = uid
                 request.status = RequestStatus.RUNNING
                 _mark_generation_resumed(request, now)
                 request.last_activity_at = now
@@ -15228,7 +15222,7 @@ class Scheduler:
             # Stop strings skip the leading think block, including the token
             # that closes it (#3943).
             in_reasoning = False
-            if think is not None:
+            if stop_state is not None and think is not None:
                 if not is_stop:
                     closed_by_token = think.advance(response.token)
                     end_marker = (
@@ -15272,6 +15266,11 @@ class Scheduler:
                         else:
                             suffix_offset = len(new_text)
                         answer_chars = max(0, len(new_text) - suffix_offset)
+                        pending_len = sum(
+                            (len(chunk.new_text) for _, chunk in stop_state.pending),
+                            0,
+                        )
+                        stop_state.pending_floor = pending_len + suffix_offset
                         if answer_chars > 0:
                             in_reasoning = False
                             stop_state.answer_token_start = max(
@@ -15307,7 +15306,7 @@ class Scheduler:
                         else ""
                     )
                     full_text = pending_text + new_text
-                    floor = 0
+                    floor = state.pending_floor if state is not None else 0
                 else:
                     full_text = (
                         detokenizer.text if detokenizer is not None else new_text
@@ -15346,6 +15345,10 @@ class Scheduler:
                         new_text = prefix_text + new_text
                         if parser_session is not None:
                             request.output_text = prefix_text + request.output_text
+                            if stop_state is not None and stop_state.think is not None:
+                                stop_state.visible_start += len(prefix_text)
+                        if stop_state is not None and stop_state.pending_floor > 0:
+                            stop_state.pending_floor += len(prefix_text)
                     request.think_prefix_sent = True
 
             # Reduce the vocab-sized row to what the request asked for, then
@@ -15476,10 +15479,11 @@ class Scheduler:
                         else ""
                     )
                     final_text = pending_text + output.new_text
+                    final_floor = state.pending_floor if state is not None else 0
                     matches = [
                         (pos, ss)
                         for ss in stop_strs
-                        if ss and (pos := final_text.find(ss)) >= 0
+                        if ss and (pos := final_text.find(ss, final_floor)) >= 0
                     ]
                     earliest = min(matches, key=lambda item: item[0], default=None)
                     if earliest is not None:
@@ -16168,7 +16172,6 @@ class Scheduler:
         if drafter is not None:
             drafter.release_request(request.request_id)
         request.status = RequestStatus.WAITING
-        request.batch_uid = None
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -16177,7 +16180,6 @@ class Scheduler:
         request.shared_prefix_blocks = 0
         request.output_token_ids = []
         request.output_text = ""
-        request.num_computed_tokens = 0
         request._extracted_cache = None
         request._model_cache_config = None
         request.think_prefix_sent = False
@@ -16726,7 +16728,6 @@ class Scheduler:
         ):
             request.requeue_media_end = self._media_token_end(request.prompt_token_ids)
         request.status = RequestStatus.WAITING
-        request.batch_uid = None
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -16752,7 +16753,6 @@ class Scheduler:
         """
         self._pending_prefill_eviction_request = eviction
         request.status = RequestStatus.WAITING
-        request.batch_uid = None
         self.waiting.appendleft(request)
         logger.info(
             "Paused request %s for prefill LRU eviction (reason=%s)",
@@ -16857,8 +16857,6 @@ class Scheduler:
             # Merge chunked-prefill completions into the scheduled list.
             if chunked_scheduled:
                 scheduled = chunked_scheduled + scheduled
-            output.scheduled_request_ids = [r.request_id for r in scheduled]
-            output.num_scheduled_tokens = sum(r.num_prompt_tokens for r in scheduled)
             # A step that advanced chunked prefills is work even with no
             # decode running: without this the engine loop sleeps up to
             # step_interval between chunks. A step that merely HELD a
@@ -17208,6 +17206,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
+        self._pending_prefix_lookups.clear()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
@@ -17384,6 +17383,7 @@ class Scheduler:
             self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)
             self._ssd_prefetch_executor = None
             self._ssd_prefetches.clear()
+        self._pending_prefix_lookups.clear()
         if self._boundary_snapshot_store is not None:
             try:
                 self._boundary_snapshot_store.cleanup_all()

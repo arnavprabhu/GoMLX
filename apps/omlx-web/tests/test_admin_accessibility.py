@@ -5,7 +5,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2.exceptions import UndefinedError
 
 ROOT = Path(__file__).parents[1]
 BASE = (ROOT / "omlx_web/templates/base.html").read_text(encoding="utf-8")
@@ -382,16 +383,31 @@ def test_start_tags_close_before_the_next_element():
 
 SWITCH = re.compile(r"<button\b[^>]*\bw-11 h-6\b[^>]*>", re.DOTALL)
 DTYPE = re.compile(r"<button\b[^>]*\boqDtype\b[^>]*>", re.DOTALL)
+SEGMENTED_ITEM = re.compile(r"<button\b[^>]*\bsegmented__item\b[^>]*>", re.DOTALL)
+COMPOSER_SWITCH_BTN = re.compile(
+    r"<button\b[^>]*>(?:(?!</button>).)*?\bcomposer-switch\b(?:(?!</button>).)*?</button>",
+    re.DOTALL,
+)
 
 
 def test_toggle_controls_expose_their_state():
-    # Switches and the dtype buttons paint their state in colour only, so a
-    # screen reader hears "button" whatever their state.
+    # Switches, segmented options, and dtype buttons must expose their state
+    # programmatically so screen readers announce pressed/checked state.
     unexposed = []
     for page in PAGES:
+        if page.suffix != ".html":
+            continue
         source = page.read_text(encoding="utf-8")
         tags = [tag for tag in SWITCH.findall(source) if "aria-checked" not in tag]
         tags += [tag for tag in DTYPE.findall(source) if "aria-pressed" not in tag]
+        tags += [
+            tag for tag in SEGMENTED_ITEM.findall(source) if "aria-pressed" not in tag
+        ]
+        tags += [
+            tag
+            for tag in COMPOSER_SWITCH_BTN.findall(source)
+            if 'role="switch"' not in tag or "aria-checked" not in tag
+        ]
         unexposed += [
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
         ]
@@ -620,9 +636,17 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
         has_valid_labelledby = bool(labelledby_refs) and all(
             ref in valid_ids for ref in labelledby_refs
         )
+        has_dynamic_labelledby = bool(
+            attrs.get(":aria-labelledby", "").strip()
+            or attrs.get("x-bind:aria-labelledby", "").strip()
+        )
         has_label_for = bool(attrs.get("id", "").strip() in label_targets)
         if not (
-            has_aria_label or has_valid_labelledby or has_label_for or wrapped_in_label
+            has_aria_label
+            or has_valid_labelledby
+            or has_dynamic_labelledby
+            or has_label_for
+            or wrapped_in_label
         ):
             hint = (
                 attrs.get("x-model")
@@ -639,12 +663,119 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
 
 
 def test_base_defines_global_live_regions_and_announcer():
+    feedback_js = (ROOT / "omlx_web/static/js/feedback.js").read_text(encoding="utf-8")
     assert ".sr-only{" in TAILWIND
-    assert 'id="omlx-live-polite"' in BASE
+    assert 'id="omlx-sr-polite"' in BASE
     assert 'role="status" aria-live="polite" aria-atomic="true"' in BASE
-    assert 'id="omlx-live-assertive"' in BASE
+    assert 'id="omlx-sr-assertive"' in BASE
     assert 'role="alert" aria-live="assertive" aria-atomic="true"' in BASE
-    assert "window.omlxAnnounce" in BASE
+    assert "window.omlxAnnounce = omlxAnnounce;" in feedback_js
+    assert "omlxAnnounce(text, { politeness: style.live })" in feedback_js
+    assert "wrapper.addEventListener('mouseenter'" in feedback_js
+    assert "wrapper.addEventListener('mouseleave'" in feedback_js
+    assert "wrapper.addEventListener('focusin'" in feedback_js
+    assert "wrapper.addEventListener('focusout'" in feedback_js
+    assert "event.key !== 'Escape'" in feedback_js
+    assert "wrapper.setAttribute('role'" not in feedback_js
+    assert "wrapper.setAttribute('aria-live'" not in feedback_js
+
+
+def test_no_x_show_directly_on_live_regions_and_no_alert_role_on_buttons():
+    class _LiveRegionAuditParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.x_show_live = []
+            self.alert_buttons = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            role = attr_map.get("role")
+            if "x-show" in attr_map and role in {"alert", "status"}:
+                self.x_show_live.append(
+                    f"line {self.getpos()[0]}: <{tag} role={role!r}>"
+                )
+            if tag == "button" and role == "alert":
+                self.alert_buttons.append(
+                    f"line {self.getpos()[0]}: <button role='alert'>"
+                )
+
+    x_show_violations = []
+    button_violations = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _LiveRegionAuditParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        x_show_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.alert_buttons
+        ]
+
+    for template_name in ("dashboard.html", "chat.html", "login.html"):
+        parser = _LiveRegionAuditParser()
+        parser.feed(_render_template(template_name))
+        x_show_violations += [
+            f"rendered:{template_name} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"rendered:{template_name} {v}" for v in parser.alert_buttons
+        ]
+
+    assert not x_show_violations, (
+        "x-show must not be placed directly on role=alert/status elements:\n"
+        + "\n".join(x_show_violations)
+    )
+    assert (
+        not button_violations
+    ), "interactive <button> elements must not carry role=alert:\n" + "\n".join(
+        button_violations
+    )
+
+
+def test_shared_progress_bar_macro_and_async_progress_bars():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro progress_bar\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'role="progressbar"' in body
+    assert 'aria-valuemin="0"' in body
+    assert 'aria-valuemax="100"' in body
+    assert ":aria-valuenow=" in body
+    assert "aria-label=" in body
+
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    assert models.count("ui.progress_bar(") >= 3
+    assert settings.count("ui.progress_bar(") >= 2
+
+    class _RenderedProgressParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.bars = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "progressbar":
+                self.bars.append(attr_map)
+
+    parser = _RenderedProgressParser()
+    parser.feed(_render_template("dashboard.html"))
+    assert len(parser.bars) >= 9
+    for attrs in parser.bars:
+        assert attrs.get("aria-valuemin") == "0"
+        assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert attrs.get("aria-label") or attrs.get(":aria-label")
 
 
 def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
@@ -667,6 +798,32 @@ def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
 def test_status_banners_and_inline_errors_use_persistent_live_regions():
     expected_banners = {
         "omlx_web/templates/login.html": ["ui.status_banner('error'"],
+        "omlx_web/templates/dashboard.html": [
+            "ui.status_banner('dashboardStatusBanner.visible'",
+        ],
+        "omlx_web/templates/dashboard/_status.html": [
+            "ui.status_banner('statsStale'",
+            "ui.status_banner(\"restartServer.status === 'error' || restartServer.status === 'unsupported'\"",
+            "ui.status_banner('dashSaveError'",
+        ],
+        "omlx_web/templates/dashboard/_usage.html": [
+            "ui.status_banner('error'",
+            "ui.status_banner('disabled'",
+        ],
+        "omlx_web/templates/dashboard/_logs.html": [
+            "ui.status_banner('logError'",
+        ],
+        "omlx_web/templates/dashboard/_recommendations.html": [
+            "ui.status_banner('hfError'",
+            "ui.status_banner('hfSuccess'",
+            "ui.status_banner('recommendationsError && !recommendations'",
+        ],
+        "omlx_web/templates/dashboard/_cluster.html": [
+            "ui.status_banner('manualError'",
+            "ui.status_banner(\"join.state === 'error'\"",
+            "ui.status_banner(\"join.state === 'awaiting_approval' && join.error\"",
+            "ui.status_banner('pairing.error'",
+        ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
             "ui.status_banner('saveSuccess'",
@@ -675,25 +832,32 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('splashPath.error'",
             "ui.status_banner('splashOptionsError'",
             "ui.status_banner('transformersError'",
+            "ui.status_banner(\"transformersStatus.runtime.state === 'error'\"",
+            "ui.status_banner(\"latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)\"",
+            "ui.status_banner('latestTransformers.failure'",
             "ui.status_banner('webSearchTest.message'",
             "ui.status_banner('customThemeJsonError'",
             "ui.status_banner('customThemeSaved'",
             "ui.status_banner('customThemeError'",
             "ui.status_banner('!customThemeInputsValid'",
+            "ui.status_banner('themeImageError'",
         ],
         "omlx_web/templates/dashboard/_models.html": [
             "ui.status_banner('hfError'",
             "ui.status_banner('hfSuccess'",
             "ui.status_banner('msError'",
             "ui.status_banner('msSuccess'",
+            "ui.status_banner('task.error'",
             "ui.status_banner('oqError'",
             "ui.status_banner('oqSuccess'",
             "ui.status_banner('uploadError'",
             "ui.status_banner('uploadSuccess'",
+            "ui.status_banner(\"task.status === 'failed' && task.error\"",
         ],
         "omlx_web/templates/dashboard/_modal_model_settings.html": [
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
+            "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -701,6 +865,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         ],
         "omlx_web/templates/dashboard/_bench_accuracy.html": [
             "ui.status_banner('accError'"
+        ],
+        "omlx_web/templates/chat.html": [
+            "ui.status_banner('apiKeyError'",
+            "ui.status_banner('isTemporaryChat()'",
+            "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
+            "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
     }
     for rel_path, snippets in expected_banners.items():
@@ -734,9 +904,14 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
         "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')"
         in cluster_js
     )
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
     assert (
-        cluster_js.count(
-            "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')"
+        len(
+            re.findall(
+                r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+                cluster_js,
+            )
         )
         >= 2
     )
@@ -780,9 +955,14 @@ def test_benchmark_progress_bars_and_milestones():
         "acc_bench.progress.starting",
         "acc_bench.progress.completed",
         "acc_bench.progress.cancelled",
-        "cluster.common.copied",
     ):
         assert f"window.omlxAnnounce(window.t('{key}'), 'polite')" in dashboard_js
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        dashboard_js,
+    )
 
 
 def test_chat_streaming_and_warnings_expose_status_semantics():
@@ -808,8 +988,15 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
     )
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        chat_html,
+    )
     assert (
-        "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+        "window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite')"
+        in chat_html
     )
 
 
@@ -959,3 +1146,488 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_segmented_macros_fail_fast_without_accessible_group_name():
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_segmented"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.segmented([('a', 'A')], 'tab', \"tab = '{value}'\") }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_segmented_group"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            '{% call ui.segmented_group() %}<button type="button" class="segmented__item">A</button>{% endcall %}'
+        ).render()
+
+    rendered = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.segmented([('a', 'A')], 'tab', \"tab = '{value}'\", aria_labelledby='lbl', size='sm', extra_cls='w-fit', disabled_expr='busy') }}"
+    ).render()
+    assert 'class="segmented segmented--sm w-fit"' in rendered
+    assert 'role="group"' in rendered
+    assert 'aria-labelledby="lbl"' in rendered
+    assert ':disabled="busy"' in rendered
+    assert ":aria-pressed=\"tab === 'a' ? 'true' : 'false'\"" in rendered
+
+
+def test_dashboard_templates_have_no_hand_rolled_segmented_containers():
+    hand_rolled = []
+    for page in sorted((ROOT / "omlx_web/templates/dashboard").rglob("*.html")):
+        source = page.read_text(encoding="utf-8")
+        for line_no, line in enumerate(source.splitlines(), start=1):
+            if re.search(r'<div\b[^>]*class="[^"]*\bsegmented\b', line):
+                hand_rolled.append(
+                    f"{page.relative_to(ROOT)}:{line_no}: {line.strip()}"
+                )
+    assert not hand_rolled, (
+        "use ui.segmented or ui.segmented_group instead of hand-rolled .segmented divs:\n"
+        + "\n".join(hand_rolled)
+    )
+
+
+class _CustomControlAriaParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids: set[str] = set()
+        self.segmented_groups: list[dict] = []
+        self.composer_switches: list[dict] = []
+        self.buttons: list[dict] = []
+        self.groups: list[dict] = []
+        self._stack: list[tuple[str, dict[str, str], dict | None]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        line = self.getpos()[0]
+        elem_id = attr_map.get("id", "").strip()
+        if elem_id:
+            self.ids.add(elem_id)
+
+        classes = set(attr_map.get("class", "").split())
+        group_record = None
+        if "segmented" in classes:
+            group_record = {"line": line, "tag": tag, "attrs": attr_map, "items": []}
+            self.segmented_groups.append(group_record)
+        if attr_map.get("role") == "group":
+            self.groups.append(
+                {"line": line, "tag": tag, "attrs": attr_map, "classes": classes}
+            )
+
+        if tag == "button":
+            btn = {"line": line, "attrs": attr_map, "classes": classes}
+            self.buttons.append(btn)
+            if "segmented__item" in classes:
+                for _, _, ancestor_group in reversed(self._stack):
+                    if ancestor_group is not None:
+                        ancestor_group["items"].append(btn)
+                        break
+
+        if "composer-switch" in classes:
+            parent_btn = None
+            for p_tag, p_attrs, _ in reversed(self._stack):
+                if p_tag == "button":
+                    parent_btn = p_attrs
+                    break
+            self.composer_switches.append(
+                {"line": line, "attrs": attr_map, "parent_button": parent_btn}
+            )
+
+        self._stack.append((tag, attr_map, group_record))
+
+    def handle_endtag(self, tag):
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag:
+                del self._stack[idx:]
+                break
+
+
+@pytest.mark.parametrize("template_name", ["dashboard.html", "chat.html"])
+def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
+    template_name: str,
+):
+    parser = _CustomControlAriaParser()
+    parser.feed(_render_template(template_name))
+
+    def _has_group_name(attrs: dict[str, str]) -> bool:
+        if (
+            attrs.get("aria-label", "").strip()
+            or attrs.get(":aria-label", "").strip()
+            or attrs.get("x-bind:aria-label", "").strip()
+        ):
+            return True
+        labelledby = attrs.get("aria-labelledby", "").split()
+        return bool(labelledby) and all(ref in parser.ids for ref in labelledby)
+
+    for seg in parser.segmented_groups:
+        attrs = seg["attrs"]
+        assert (
+            attrs.get("role") == "group"
+        ), f"{template_name}:{seg['line']} .segmented missing role='group'"
+        assert _has_group_name(
+            attrs
+        ), f"{template_name}:{seg['line']} .segmented missing valid aria-label/aria-labelledby"
+        assert seg["items"], f"{template_name}:{seg['line']} .segmented has no items"
+        for btn in seg["items"]:
+            b_attrs = btn["attrs"]
+            assert (
+                b_attrs.get("type") == "button"
+            ), f"{template_name}:{btn['line']} .segmented__item missing type='button'"
+            assert (
+                ":aria-pressed" in b_attrs or "aria-pressed" in b_attrs
+            ), f"{template_name}:{btn['line']} .segmented__item missing aria-pressed"
+
+    if template_name == "dashboard.html":
+        assert len(parser.segmented_groups) >= 20
+        # Recommendations unlock disclosure exposes :aria-expanded
+        unlock_btns = [
+            b
+            for b in parser.buttons
+            if "recUnlockOpen()" in b["attrs"].get("@click", "")
+        ]
+        assert unlock_btns, "recommendations unlock button not found"
+        for b in unlock_btns:
+            assert ":aria-expanded" in b["attrs"]
+            controls = b["attrs"].get("aria-controls", "")
+            assert controls and controls in parser.ids
+
+        # Navbar desktop & mobile theme buttons expose :aria-pressed
+        theme_btns = [
+            b for b in parser.buttons if "setTheme(" in b["attrs"].get("@click", "")
+        ]
+        assert len(theme_btns) >= 6
+        for b in theme_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-pressed" in b["attrs"]
+
+        # Navbar mobile nav buttons expose :aria-current
+        mobile_nav_btns = [
+            b
+            for b in parser.buttons
+            if "setMainTab(" in b["attrs"].get("@click", "")
+            and "mobileMenuOpen = false" in b["attrs"].get("@click", "")
+        ]
+        assert len(mobile_nav_btns) >= 6
+        for b in mobile_nav_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-current" in b["attrs"]
+
+    if template_name == "chat.html":
+        assert len(parser.composer_switches) >= 2
+        for sw in parser.composer_switches:
+            assert sw["attrs"].get("aria-hidden") == "true"
+            parent = sw["parent_button"]
+            assert (
+                parent is not None
+            ), f"chat.html:{sw['line']} .composer-switch not inside <button>"
+            assert parent.get("type") == "button"
+            assert parent.get("role") == "switch"
+            assert ":aria-checked" in parent
+
+        # Response variants expose :aria-pressed inside a labeled group
+        variant_groups = [g for g in parser.groups if "response-tabs" in g["classes"]]
+        assert variant_groups and all(
+            _has_group_name(g["attrs"]) for g in variant_groups
+        )
+        variant_btns = [b for b in parser.buttons if "response-tab" in b["classes"]]
+        assert variant_btns and all(":aria-pressed" in b["attrs"] for b in variant_btns)
+
+        # Right sidebar tabs expose :aria-pressed
+        sidebar_tab_btns = [
+            b
+            for b in parser.buttons
+            if b["attrs"].get("@click", "")
+            in ("rightSidebarTab = 'profile'", "rightSidebarTab = 'chat'")
+        ]
+        assert len(sidebar_tab_btns) == 2
+        for b in sidebar_tab_btns:
+            assert b["attrs"].get("type") == "button"
+            assert ":aria-pressed" in b["attrs"]
+
+        # Timeline & error details disclosures expose :aria-expanded
+        disclosure_selectors = (
+            lambda b: "msg._perfVisible = !msg._perfVisible"
+            in b["attrs"].get("@click", ""),
+            lambda b: "toggleCurrentStreamTimeline()" in b["attrs"].get("@click", ""),
+            lambda b: "data-chat-error-details-toggle" in b["attrs"],
+        )
+        for matcher in disclosure_selectors:
+            matched = [b for b in parser.buttons if matcher(b)]
+            assert matched, "expected chat disclosure button not found"
+            for b in matched:
+                assert b["attrs"].get("type") == "button"
+                assert ":aria-expanded" in b["attrs"]
+
+
+def test_dark_neutral_channels_centralized_in_theme_css():
+    for channel in (
+        "--text-scale-300",
+        "--text-scale-400",
+        "--text-scale-500",
+        "--text-scale-600",
+        "--text-scale-700",
+        "--text-scale-800",
+        "--text-scale-900",
+        "--surface-scale-white",
+        "--surface-scale-50",
+        "--surface-scale-100",
+        "--surface-scale-200",
+        "--border-scale-100",
+        "--border-scale-200",
+        "--border-scale-300",
+    ):
+        assert f"{channel}:" not in DASHBOARD
+        _css_palette_channel(THEME, r'\[data-theme="dark"\]', channel)
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_text_500 = _css_palette_channel(
+        THEME, r'\[data-theme="dark"\]', "--text-scale-500"
+    )
+    assert _contrast_ratio(dark_text_500, dark_bg) >= 4.5
+
+
+def test_control_border_and_switch_tokens_meet_non_text_contrast():
+    surfaces = ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        border_ctrl = _css_color(THEME, selector, "--border-control")
+        for surface in surfaces:
+            bg = _css_color(THEME, selector, surface)
+            assert _contrast_ratio(border_ctrl, bg) >= 3.0
+
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    light_off_track = _css_color(THEME, r":root", "--switch-off-track")
+    light_knob_off = _css_color(THEME, r":root", "--switch-knob-off")
+    light_knob_on = _css_color(THEME, r":root", "--switch-knob-on")
+    light_switch_on = _css_color(THEME, r":root", "--switch-on")
+    light_accent = _css_color(THEME, r":root", "--timeline-accent")
+    assert _contrast_ratio(light_off_track, light_bg) >= 3.0
+    assert _contrast_ratio(light_knob_off, light_off_track) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_switch_on) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_accent) >= 3.0
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_off_track = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-off-track")
+    dark_border_ctrl = _css_color(THEME, r'\[data-theme="dark"\]', "--border-control")
+    dark_knob_off = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-off")
+    dark_knob_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-on")
+    dark_switch_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-on")
+    dark_accent = _css_color(THEME, r'\[data-theme="dark"\]', "--timeline-accent")
+    assert _contrast_ratio(dark_border_ctrl, dark_bg) >= 3.0
+    assert _contrast_ratio(dark_border_ctrl, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_off, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
+
+    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border: 1px solid var(--border-control);" in CHAT
+    assert "background: var(--switch-off-track);" in CHAT
+    assert "background: var(--switch-knob-on);" in CHAT
+    assert "switch-off" in UI_MACROS
+
+
+def test_amber_and_red_status_fallbacks_meet_aa_contrast():
+    light_amber = _status_fallback_color(r"\.text-amber-500")
+    amber_50 = _palette_hex("amber-50")
+    assert _contrast_ratio(light_amber, amber_50) >= 4.5
+
+    dark_amber = _status_fallback_color(r'\[data-theme="dark"\] \.text-amber-500')
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    assert _contrast_ratio(dark_amber, dark_bg) >= 4.5
+
+    light_red = _status_fallback_color(r"\.text-red-400")
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    assert _contrast_ratio(light_red, light_bg) >= 4.5
+
+    dark_red = _status_fallback_color(r'\[data-theme="dark"\] \.text-red-400')
+    assert _contrast_ratio(dark_red, dark_bg) >= 4.5
+
+
+def test_remediated_templates_do_not_dim_text_with_opacity():
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    cluster = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert "opacity-70" not in bench_acc
+    assert "opacity-60" not in cluster
+    assert "opacity:0.5;" not in CHAT
+
+
+class _NestedInteractiveParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.interactive_stack: list[tuple[int, str]] = []
+        self.nested: list[str] = []
+        self.log_rows: list[dict[str, str]] = []
+        self.log_triggers: list[dict[str, str]] = []
+        self.log_actions: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if "log-row" in classes:
+            self.log_rows.append(attr_map)
+        if "log-row__trigger" in classes:
+            self.log_triggers.append(attr_map)
+        if "log-action" in classes:
+            self.log_actions.append(attr_map)
+        is_interactive = tag in INTERACTIVE_TAGS or attr_map.get("role") == "button"
+        if is_interactive:
+            if self.interactive_stack:
+                parent_line, parent_tag = self.interactive_stack[-1]
+                self.nested.append(
+                    f"line {self.getpos()[0]}: <{tag}> nested inside <{parent_tag}> from line {parent_line}"
+                )
+            if tag != "input":
+                self.interactive_stack.append((self.getpos()[0], tag))
+
+    def handle_endtag(self, tag):
+        if self.interactive_stack and self.interactive_stack[-1][1] == tag:
+            self.interactive_stack.pop()
+
+
+def test_log_rows_separate_disclosure_button_from_action_controls():
+    logs_html = (ROOT / "omlx_web/templates/dashboard/_logs.html").read_text(
+        encoding="utf-8"
+    )
+    parser = _NestedInteractiveParser()
+    parser.feed(logs_html)
+
+    assert (
+        not parser.nested
+    ), "nested interactive controls in _logs.html:\n" + "\n".join(parser.nested)
+    assert len(parser.log_rows) == 1
+    assert parser.log_rows[0].get("role") != "button"
+    assert "tabindex" not in parser.log_rows[0]
+    assert len(parser.log_triggers) == 1
+    trigger = parser.log_triggers[0]
+    assert trigger.get("type") == "button"
+    assert ":aria-expanded" in trigger
+    assert trigger.get("@click") == "selectLogRow(row)"
+    assert len(parser.log_actions) == 1
+    assert parser.log_actions[0].get("type") == "button"
+
+    log_row_rule = re.search(r"\.log-row\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
+    assert log_row_rule is not None
+    assert "height: 30px;" in log_row_rule.group(1)
+    assert ".log-row__trigger {" in DASHBOARD
+    assert (
+        ".log-grid { grid-template-columns: 10.75rem 5.5rem minmax(0, 1fr); }"
+        in DASHBOARD
+    )
+
+
+def test_shared_fieldset_and_checkbox_chip_macros_adopted():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    bench = (ROOT / "omlx_web/templates/dashboard/_bench.html").read_text(
+        encoding="utf-8"
+    )
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert "macro fieldset_group(" in UI_MACROS
+    assert "<fieldset" in UI_MACROS and "<legend" in UI_MACROS
+    assert "macro checkbox_chip(" in UI_MACROS
+    assert 'class="checkbox-chip' in UI_MACROS
+    assert 'type="checkbox" class="sr-only"' in UI_MACROS
+
+    assert "ui.fieldset_group(" in settings
+    assert "settings.integrations.websearch.ddgs_backends" in settings
+    assert "ui.checkbox_chip(" in settings
+    assert "ui.fieldset_group('bench.config.single_request'" in bench
+    assert "ui.fieldset_group('bench.config.batch_tests'" in bench
+    assert "ui.fieldset_group('acc_bench.config.batch_size'" in bench_acc
+
+    assert ".checkbox-chip:has(input:focus-visible)" in DASHBOARD
+    assert ".checkbox-chip:focus-within" in DASHBOARD
+    assert "var(--focus-ring-color)" in DASHBOARD
+
+    rendered = _render_template("dashboard.html")
+    assert rendered.count("<fieldset") >= 4
+    assert rendered.count("<legend") >= 4
+
+
+def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_roles():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+
+    reset_btn = re.search(
+        r'<button[^>]*@click="resetThemeToken\(mode, token\)"[^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert reset_btn is not None
+    assert "settings.theme.token." in reset_btn.group(0)
+    assert "settings.theme.light" in reset_btn.group(0)
+    assert "settings.theme.dark" in reset_btn.group(0)
+
+    color_input = re.search(
+        r'<input type="color"[^>]*customThemeDraft\[mode\]\[token\][^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert color_input is not None
+    assert "settings.theme.token." in color_input.group(0)
+    assert "settings.theme.light" in color_input.group(0)
+    assert "settings.theme.dark" in color_input.group(0)
+
+    default_btn = re.search(
+        r"<button[^>]*updateModelSetting\(model\.id, \'is_default\', true\)[^>]*>",
+        settings,
+        re.DOTALL,
+    )
+    assert default_btn is not None
+    assert 'role="radio"' not in default_btn.group(0)
+    assert ":aria-pressed=\"model.is_default ? 'true' : 'false'\"" in default_btn.group(
+        0
+    )
+    assert "model.id" in default_btn.group(0)
+
+
+class _OrphanedLabelParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.label_stack: list[tuple[int, bool, bool]] = []
+        self.orphaned: list[int] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        if tag == "label":
+            has_for = bool(
+                attr_map.get("for", "").strip() or attr_map.get(":for", "").strip()
+            )
+            self.label_stack.append((self.getpos()[0], has_for, False))
+        elif tag in ("input", "select", "textarea") and self.label_stack:
+            line, has_for, _ = self.label_stack[-1]
+            self.label_stack[-1] = (line, has_for, True)
+
+    def handle_endtag(self, tag):
+        if tag == "label" and self.label_stack:
+            line, has_for, has_control = self.label_stack.pop()
+            if not has_for and not has_control:
+                self.orphaned.append(line)
+
+
+def test_no_orphaned_labels_in_remediated_templates():
+    for rel_path in (
+        "omlx_web/templates/dashboard/blocks/_api_endpoints.html",
+        "omlx_web/templates/dashboard/blocks/_engine_versions.html",
+    ):
+        parser = _OrphanedLabelParser()
+        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
+        assert (
+            not parser.orphaned
+        ), f"{rel_path} has orphaned <label> at lines {parser.orphaned}"
+
+    parser = _OrphanedLabelParser()
+    parser.feed(CHAT)
+    assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
