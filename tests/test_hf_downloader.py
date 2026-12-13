@@ -2076,6 +2076,202 @@ class TestHFDownloaderRoutes:
         assert exc_info.value.status_code == 400
         assert (target / "snapshots" / "abc123" / "model.safetensors").exists()
 
+    @pytest.mark.asyncio
+    async def test_list_hf_models_runs_fs_scan_off_event_loop_thread(self, tmp_path):
+        """list_hf_models offloads filesystem traversal to a worker thread."""
+        models_dir = tmp_path / "models"
+        model_a = models_dir / "model-a"
+        model_a.mkdir(parents=True)
+        (model_a / "config.json").write_text('{"model_type": "llama"}')
+        (model_a / "model.safetensors").write_bytes(b"a" * 256)
+
+        loop_thread = threading.get_ident()
+        scan_threads: list[int] = []
+        real_scandir = os.scandir
+
+        def tracked_scandir(*args, **kwargs):
+            scan_threads.append(threading.get_ident())
+            return real_scandir(*args, **kwargs)
+
+        patcher, _ = self._patch_route_state([models_dir])
+        with (
+            patcher,
+            patch("omlx.admin.routes.os.scandir", side_effect=tracked_scandir),
+        ):
+            result = await admin_routes.list_hf_models(is_admin=True)
+
+        assert [m["name"] for m in result["models"]] == ["model-a"]
+        assert result["models"][0]["size"] == 256 + len('{"model_type": "llama"}')
+        assert scan_threads
+        assert loop_thread not in scan_threads
+
+    @pytest.mark.asyncio
+    async def test_list_hf_models_ignores_vanished_file_during_size_scan(
+        self, tmp_path
+    ):
+        """A file disappearing mid-scan does not fail list_hf_models."""
+        models_dir = tmp_path / "models"
+        model_a = models_dir / "model-a"
+        model_a.mkdir(parents=True)
+        config_text = '{"model_type": "llama"}'
+        (model_a / "config.json").write_text(config_text)
+        (model_a / "vanishing.bin").write_bytes(b"x" * 128)
+
+        real_scandir = os.scandir
+
+        class _VanishingEntry:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.path = wrapped.path
+                self.name = wrapped.name
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return bool(self._wrapped.is_dir(follow_symlinks=follow_symlinks))
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                return bool(self._wrapped.is_file(follow_symlinks=follow_symlinks))
+
+            def stat(self, *, follow_symlinks: bool = True):
+                if self.name == "vanishing.bin":
+                    raise FileNotFoundError(self.path)
+                return self._wrapped.stat(follow_symlinks=follow_symlinks)
+
+        class _ScandirWrapper:
+            def __init__(self, ctx):
+                self._ctx = ctx
+
+            def __enter__(self):
+                return (_VanishingEntry(e) for e in self._ctx.__enter__())
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        patcher, _ = self._patch_route_state([models_dir])
+        with (
+            patcher,
+            patch(
+                "omlx.admin.routes.os.scandir",
+                side_effect=lambda *a, **kw: _ScandirWrapper(real_scandir(*a, **kw)),
+            ),
+        ):
+            result = await admin_routes.list_hf_models(is_admin=True)
+
+        assert [m["name"] for m in result["models"]] == ["model-a"]
+        assert result["models"][0]["size"] == len(config_text)
+
+    @pytest.mark.asyncio
+    async def test_delete_hf_model_runs_fs_io_off_event_loop_thread(self, tmp_path):
+        """delete_hf_model offloads lookup and rmtree while awaiting async steps on loop."""
+        models_dir = tmp_path / "models"
+        target = models_dir / "acme" / "model-a"
+        target.mkdir(parents=True)
+        (target / "config.json").write_text('{"model_type": "llama"}')
+
+        loop_thread = threading.get_ident()
+        lookup_threads: list[int] = []
+        rmtree_threads: list[int] = []
+        async_threads: list[int] = []
+
+        real_is_listed = admin_routes._is_listed_model_folder
+        real_rmtree = admin_routes._rmtree_ignore_apple_double
+
+        def tracked_is_listed(path: Path) -> bool:
+            lookup_threads.append(threading.get_ident())
+            return bool(real_is_listed(path))
+
+        def tracked_rmtree(path: Path) -> None:
+            rmtree_threads.append(threading.get_ident())
+            real_rmtree(path)
+
+        async def tracked_cancel(path: Path) -> None:
+            async_threads.append(threading.get_ident())
+
+        async def tracked_unload(model_id: str) -> None:
+            async_threads.append(threading.get_ident())
+
+        settings = MagicMock()
+        settings.get_effective_model_dirs.return_value = [models_dir]
+        pool = MagicMock()
+        pool.get_entry.return_value = None
+        pool.get_loaded_model_ids.return_value = ["model-a"]
+        pool._unload_engine = AsyncMock(side_effect=tracked_unload)
+        pool._entries = {}
+        downloader = MagicMock()
+        downloader.cancel_download_for_dir = AsyncMock(side_effect=tracked_cancel)
+
+        with patch.multiple(
+            admin_routes,
+            _get_global_settings=lambda: settings,
+            _get_engine_pool=lambda: pool,
+            _get_settings_manager=lambda: None,
+            _hf_downloader=downloader,
+            _is_listed_model_folder=tracked_is_listed,
+            _rmtree_ignore_apple_double=tracked_rmtree,
+        ):
+            result = await admin_routes.delete_hf_model(
+                model_name="model-a", is_admin=True
+            )
+
+        assert result == {"success": True, "message": "Model 'model-a' deleted"}
+        assert not (models_dir / "acme").exists()
+        assert lookup_threads and loop_thread not in lookup_threads
+        assert rmtree_threads and loop_thread not in rmtree_threads
+        assert async_threads == [loop_thread, loop_thread]
+
+    @pytest.mark.asyncio
+    async def test_delete_gguf_model_runs_fs_io_off_event_loop_thread(
+        self, tmp_path, write_gguf
+    ):
+        """_delete_gguf_model offloads GGUF discovery and removal to worker threads."""
+        models_dir = tmp_path / "models"
+        repo = models_dir / "unsloth" / "Q-GGUF"
+        write_gguf(repo / "Q-Q4_K_M.gguf", {"general.architecture": "qwen35"}, size=100)
+
+        pool = EnginePool()
+        settings = MagicMock()
+        settings.get_effective_model_dirs.return_value = [models_dir]
+
+        loop_thread = threading.get_ident()
+        find_threads: list[int] = []
+        rmtree_threads: list[int] = []
+        real_find_models = admin_routes.gguf.find_models
+        real_rmtree = admin_routes.shutil.rmtree
+
+        def tracked_find_models(*args, **kwargs):
+            find_threads.append(threading.get_ident())
+            return real_find_models(*args, **kwargs)
+
+        def tracked_rmtree(*args, **kwargs):
+            rmtree_threads.append(threading.get_ident())
+            return real_rmtree(*args, **kwargs)
+
+        with (
+            patch(
+                "omlx.engine_pool.get_global_settings",
+                return_value=SimpleNamespace(base_path=tmp_path / "base"),
+            ),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+                _hf_downloader=None,
+            ),
+        ):
+            pool.discover_models([str(models_dir)])
+            with (
+                patch.object(
+                    admin_routes.gguf, "find_models", side_effect=tracked_find_models
+                ),
+                patch.object(admin_routes.shutil, "rmtree", side_effect=tracked_rmtree),
+            ):
+                result = await admin_routes.delete_hf_model("Q-Q4_K_M", is_admin=True)
+
+        assert result == {"success": True, "message": "Model 'Q-Q4_K_M' deleted"}
+        assert not (models_dir / "unsloth").exists()
+        assert find_threads and loop_thread not in find_threads
+        assert rmtree_threads and loop_thread not in rmtree_threads
+
 
 # =============================================================================
 # Recommended Models Tests
