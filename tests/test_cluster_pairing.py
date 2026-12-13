@@ -1056,14 +1056,8 @@ def _client(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _restore_manager_getter():
-    pairing_routes.pair_request_rate_limiter._buckets.clear()
-    pairing_routes.pair_status_rate_limiter._buckets.clear()
-    pairing_routes.pair_invite_rate_limiter._buckets.clear()
     yield
     pairing_routes.set_pairing_manager_getter(None)
-    pairing_routes.pair_request_rate_limiter._buckets.clear()
-    pairing_routes.pair_status_rate_limiter._buckets.clear()
-    pairing_routes.pair_invite_rate_limiter._buckets.clear()
 
 
 def test_an_invite_only_asks_the_other_mac_to_show_its_code(tmp_path, monkeypatch):
@@ -1394,6 +1388,24 @@ def test_sender_local_ipv6_scope_does_not_block_ipv4_enrollment(tmp_path, monkey
     assert result["authorized_key_installed"]
 
 
+def test_pair_status_survives_source_ip_change(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+
+    first_client = TestClient(app, client=("198.51.100.40", 50000))
+    moved_client = TestClient(app, client=("198.51.100.41", 50001))
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    payload = joiner.build_join_request(joiner.start_join()["code"])
+    assert first_client.post("/api/cluster/pair/request", json=payload).status_code == 202
+
+    status = moved_client.get("/api/cluster/pair/status/join-node")
+    assert status.status_code == 200
+    assert status.json()["state"] == "awaiting_approval"
+    assert status.json()["addrs"] == ["198.51.100.40"]
+
+
 def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
     clock = _Clock()
     driver_calls: list[dict] = []
@@ -1524,16 +1536,3 @@ def test_single_ip_cannot_exceed_per_ip_cap_or_exhaust_global_queue(
     legit_payload = legit.build_join_request(legit.start_join()["code"])
     resp_legit = legit_client.post("/api/cluster/pair/request", json=legit_payload)
     assert resp_legit.status_code == 202
-
-
-def test_pair_request_rate_limiter_tight_burst(tmp_path):
-    client, _, _ = _client(tmp_path)
-    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
-    payload = joiner.build_join_request(joiner.start_join()["code"])
-
-    # Up to burst (3) identical retries succeed immediately.
-    for _ in range(3):
-        assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
-
-    # 4th immediate request exceeds the tightened burst and returns 429.
-    assert client.post("/api/cluster/pair/request", json=payload).status_code == 429

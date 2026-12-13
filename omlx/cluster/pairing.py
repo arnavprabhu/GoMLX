@@ -1680,13 +1680,21 @@ class PairingManager:
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
+            entries = self._pending_for_node(node_id)
             pending: _PendingRequest | None = None
-            if normalized_source is not None:
-                pending = self._pending.get((node_id, normalized_source))
-            else:
-                entries = self._pending_for_node(node_id)
-                if entries:
-                    pending = entries[0][1]
+            if len(entries) == 1:
+                # The source IP is only a tie-breaker: a joiner behind a
+                # changing NAT must keep seeing its single pending request.
+                pending = entries[0][1]
+            elif entries:
+                pending = next(
+                    (
+                        entry
+                        for key, entry in entries
+                        if key[1] == normalized_source
+                    ),
+                    None,
+                )
             denied = node_id in self._denied
         if pending is not None:
             return pending.to_dict(now)

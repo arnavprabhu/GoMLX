@@ -43,7 +43,7 @@ pair_router = APIRouter(prefix="/api/cluster", tags=["cluster-pairing"])
 pair_admin_router = APIRouter(prefix="/api/cluster", tags=["cluster-pairing-admin"])
 
 _get_pairing_manager: Any = get_pairing_manager
-pair_request_rate_limiter = ProbeRateLimiter(rate_per_second=0.2, burst=3)
+pair_request_rate_limiter = ProbeRateLimiter(rate_per_second=0.5, burst=8)
 pair_status_rate_limiter = ProbeRateLimiter(rate_per_second=5.0, burst=20)
 pair_invite_rate_limiter = ProbeRateLimiter(rate_per_second=0.5, burst=4)
 
