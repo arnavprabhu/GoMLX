@@ -149,18 +149,14 @@ def _register_chat_template_and_parser_modules() -> None:
     putting our modules under those qualified names keeps the upstream
     code path intact.
     """
-    import sys
+    from .._shared_layers import register_module_alias
+    from . import chat_template_v4 as _ct
+    from . import tool_parser_v4 as _tp
 
-    # chat_templates.deepseek_v4
-    if "mlx_lm.chat_templates.deepseek_v4" not in sys.modules:
-        from . import chat_template_v4 as _ct
-
-        sys.modules["mlx_lm.chat_templates.deepseek_v4"] = _ct
-    # tool_parsers.deepseek_v4
-    if "mlx_lm.tool_parsers.deepseek_v4" not in sys.modules:
-        from . import tool_parser_v4 as _tp
-
-        sys.modules["mlx_lm.tool_parsers.deepseek_v4"] = _tp
+    register_module_alias(
+        "mlx_lm.chat_templates.deepseek_v4", _ct, skip_if_present=True
+    )
+    register_module_alias("mlx_lm.tool_parsers.deepseek_v4", _tp, skip_if_present=True)
 
 
 def _is_deepseek_v4_model(model_path) -> bool:

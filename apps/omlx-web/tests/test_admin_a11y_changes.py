@@ -752,11 +752,197 @@ def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
     for selector in (
         'button[\\@click="sendMessage()"]',
         'button[\\@click="stopStreaming()"]',
-        'button[\\@click="sidebarOpen = true"]',
+        'button[\\@click="openLeftDrawer()"]',
     ):
         btn = page.locator(selector).first
         expect(btn).to_have_attribute("aria-label", re.compile(r".+"))
 
+
+def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+
+    # Collapsed sidebars use inert + visibility: hidden fallback
+    assert ':inert="!sidebarOpen"' in chat_html
+    assert ':inert="!rightSidebarOpen"' in chat_html
+    assert re.search(r"\.sidebar-hidden\s*\{[^}]*visibility:\s*hidden;", chat_html)
+    assert re.search(
+        r"\.right-sidebar-hidden\s*\{[^}]*visibility:\s*hidden;", chat_html
+    )
+
+    # Mobile left sidebar overlay uses dialog semantics and shared trapDialogFocus
+    assert 'x-ref="leftDrawer"' in chat_html
+    assert ":role=\"leftDrawerOverlay ? 'dialog' : null\"" in chat_html
+    assert ":aria-modal=\"leftDrawerOverlay ? 'true' : null\"" in chat_html
+    assert '@keydown.tab="leftDrawerOverlay && trapDialogFocus($event)"' in chat_html
+    assert '@click="openLeftDrawer()"' in chat_html
+
+    # Hover-only action rows also reveal on :focus-within
+    assert ".code-block-wrapper:focus-within .code-btn-row" in chat_html
+    assert ".user-message:focus-within .user-message-actions" in chat_html
+
+    # Composer wrapper border and slider thumb ring stay the focus indicators
+    assert re.search(
+        r"\.input-container:focus-within\s*\{[^}]*border-color:", chat_html
+    )
+    textarea_focus = re.search(
+        r"\.input-container\s+textarea:focus\s*\{([^}]*)\}", chat_html
+    )
+    assert textarea_focus is not None
+    assert "outline: none !important;" in textarea_focus.group(1)
+    assert re.search(
+        r'\.reasoning-slider\s+input\[type="range"\]:focus\s*\{[^}]*outline:\s*none\s*!important;',
+        chat_html,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("viewport", [(1440, 1000), (390, 844)])
+def test_chat_collapsed_sidebars_skipped_in_tab_order(chat_page, viewport):
+    page, expect = chat_page
+    page.set_viewport_size(dict(zip(("width", "height"), viewport)))
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.sidebarOpen = false;
+        app.rightSidebarOpen = false;
+    }""")
+    left = page.locator('[x-ref="leftDrawer"]')
+    right = page.locator('[x-ref="rightDrawer"]')
+    expect(left).to_have_js_property("inert", True)
+    expect(right).to_have_js_property("inert", True)
+    page.wait_for_function("""() => {
+            const l = document.querySelector('[x-ref="leftDrawer"]');
+            const r = document.querySelector('[x-ref="rightDrawer"]');
+            return getComputedStyle(l).visibility === 'hidden'
+                && getComputedStyle(r).visibility === 'hidden';
+        }""")
+
+    page.locator("#main-content").focus()
+    for _ in range(15):
+        page.keyboard.press("Tab")
+        in_hidden_sidebar = page.evaluate("""() => {
+            const active = document.activeElement;
+            const l = document.querySelector('[x-ref="leftDrawer"]');
+            const r = document.querySelector('[x-ref="rightDrawer"]');
+            return Boolean(active && (l.contains(active) || r.contains(active)));
+        }""")
+        assert not in_hidden_sidebar, "Tab focus entered a collapsed sidebar"
+
+
+@pytest.mark.integration
+def test_chat_mobile_left_drawer_dialog_focus_lifecycle(chat_page):
+    page, expect = chat_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.leftDrawerOverlay = true;
+        app.sidebarOpen = false;
+        app.showLeftToggle = true;
+        app.chatHistory = [{ id: 'c1', title: 'Focus Test Chat', updatedAt: new Date().toISOString() }];
+    }""")
+
+    opener = page.locator('button[\\@click="openLeftDrawer()"]')
+    drawer = page.locator('[x-ref="leftDrawer"]')
+    expect(opener).to_be_visible()
+    expect(drawer).to_have_js_property("inert", True)
+
+    opener.focus()
+    expect(opener).to_be_focused()
+    page.keyboard.press("Enter")
+
+    expect(drawer).to_have_attribute("role", "dialog")
+    expect(drawer).to_have_attribute("aria-modal", "true")
+    expect(drawer).to_have_js_property("inert", False)
+    page.wait_for_function(
+        "() => document.querySelector('[x-ref=\"leftDrawer\"]').contains(document.activeElement)"
+    )
+
+    # Tab wraps from last focusable control to first and Shift+Tab wraps back.
+    controls = drawer.locator(
+        "a[href]:visible, button:visible:enabled, input:visible:enabled"
+    )
+    first_ctrl = controls.first
+    last_ctrl = controls.last
+    last_ctrl.focus()
+    page.keyboard.press("Tab")
+    expect(first_ctrl).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(last_ctrl).to_be_focused()
+
+    # Escape closes mobile left drawer and restores focus to the open-sidebar trigger.
+    page.keyboard.press("Escape")
+    expect(drawer).to_have_js_property("inert", True)
+    expect(opener).to_be_visible()
+    expect(opener).to_be_focused()
+
+    # Desktop split-pane preserves non-modal <nav> without role=dialog or Tab trapping.
+    page.set_viewport_size({"width": 1440, "height": 1000})
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.leftDrawerOverlay = false;
+        app.sidebarOpen = true;
+    }""")
+    expect(drawer).not_to_have_attribute("role", "dialog")
+    expect(drawer).not_to_have_attribute("aria-modal", "true")
+    last_ctrl = drawer.locator(
+        "a[href]:visible, button:visible:enabled, input:visible:enabled"
+    ).last
+    last_ctrl.focus()
+    page.keyboard.press("Tab")
+    assert page.evaluate(
+        "() => !document.querySelector('[x-ref=\"leftDrawer\"]').contains(document.activeElement)"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_chat_focus_within_actions_and_composer_focus_visible(chat_page, theme):
+    page, expect = chat_page
+    page.evaluate(
+        """(theme) => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.setTheme(theme);
+            app.apiKeySet = true;
+            app.currentModel = 'sample-model';
+            app.currentChatId = 'chat-focus';
+            app.messages = [
+                { id: 'u1', role: 'user', content: 'Show me a code block', _web: {} },
+                { id: 'a1', role: 'assistant', content: '```python\\nprint("hello")\\n```', _web: {} },
+            ];
+            app._adminModelsList = [{ id: 'sample-model', reasoning_levels: ['off', 'low', 'medium', 'high'] }];
+            app.$nextTick(() => app.addCodeCopyButtons());
+        }""",
+        theme,
+    )
+    expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+    # Focusing a user-message action button reveals .user-message-actions at opacity 1.
+    user_action_btn = page.locator(
+        ".user-message .user-message-actions .user-message-action-btn"
+    ).first
+    user_action_btn.focus()
+    expect(user_action_btn).to_be_focused()
+    expect(page.locator(".user-message .user-message-actions").first).to_have_css(
+        "opacity", "1"
+    )
+
+    # Focusing a code block action button reveals .code-btn-row at opacity 1.
+    code_wrapper = page.locator(".code-block-wrapper:visible").first
+    code_btn = code_wrapper.locator(".code-btn-row button").first
+    expect(code_btn).to_be_attached()
+    code_btn.focus()
+    expect(code_btn).to_be_focused()
+    expect(code_wrapper.locator(".code-btn-row")).to_have_css("opacity", "1")
+
+    # Mouse click on a button hides outline via :focus:not(:focus-visible).
+    toolbar_btn = page.locator(".composer-toolbar button:enabled").first
+    toolbar_btn.click()
+    expect(toolbar_btn).to_be_focused()
+    assert (
+        page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle")
+        == "none"
+    )
 
 def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
     from jinja2 import Environment, FileSystemLoader, UndefinedError
