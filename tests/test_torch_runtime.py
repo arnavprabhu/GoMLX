@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 
 from omlx import torch_runtime as runtime_module
 from omlx.admin import routes as admin_routes
@@ -226,7 +226,12 @@ async def test_failed_download_or_import_check_leaves_nothing_to_turn_on(
     assert list(latest.root.glob("*")) == []
     switch = admin_routes.GlobalSettingsRequest(latest_transformers_enabled=True)
     with pytest.raises(HTTPException, match="passes the import check"):
-        await admin_routes.update_global_settings(request=switch, is_admin=True)
+        await admin_routes.update_global_settings(
+            request=switch,
+            is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
+        )
 
 
 def test_latest_goes_before_the_bundle_and_pytorch_after_it(

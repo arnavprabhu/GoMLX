@@ -157,6 +157,32 @@ final class AskAIConversation {
         return true
     }
 
+    /// Removes a failed turn and resends its original question and images.
+    /// Returns false when there is no profile, a turn is streaming, or the
+    /// target turn is missing or did not fail.
+    @discardableResult
+    func retry(
+        _ turnID: UUID,
+        gpuPowerLimitW: Int? = nil,
+        tools: [ChatTool] = [],
+        using client: some ChatStreaming,
+        runner: (any AskAIToolRunning)? = nil
+    ) -> Bool {
+        guard profile != nil, !isStreaming,
+              let index = turns.firstIndex(where: { $0.id == turnID }),
+              turns[index].error != nil
+        else { return false }
+        let failedTurn = turns.remove(at: index)
+        return send(
+            failedTurn.question,
+            images: failedTurn.images,
+            gpuPowerLimitW: gpuPowerLimitW,
+            tools: tools,
+            using: client,
+            runner: runner
+        )
+    }
+
     /// Streams one completion into the turn. Returns the text it wrote and
     /// the tool calls it asked for.
     private func streamRound(

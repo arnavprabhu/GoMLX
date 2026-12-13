@@ -5,7 +5,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateRuntimeError
 from jinja2.exceptions import UndefinedError
 
 ROOT = Path(__file__).parents[1]
@@ -429,8 +429,12 @@ def test_shared_sort_macros_render_native_buttons():
     assert "{{ ui.sort_button('name'" in models
     assert "{{ ui.sort_button('type'" in models
     assert "{{ ui.sort_button('size'" in models
+    assert "{{ ui.sort_button('status'" in models
+    assert "{{ ui.sort_button('pinned'" in models
+    assert "{{ ui.sort_button('is_hidden'" in models
+    assert "{{ ui.sort_button('is_default'" in models
     assert not re.search(r"<div\b[^>]*toggleManagerSort", models)
-    assert "{{ ui.sort_button(sort_col," in settings
+    assert "activeTab === 'models'" not in settings
     assert not re.search(r"<div\b[^>]*toggleSort\(", settings)
 
 
@@ -478,8 +482,10 @@ def test_remediated_clickables_use_native_buttons():
     assert not re.search(r"<div\b[^>]*loadChat\(chat\.id\)", chat)
     assert re.search(r'<button type="button"[^>]*@click="loadChat\(chat\.id\)"', chat)
     assert not re.search(r'<div\b[^>]*class="thinking-header"', chat)
+    # 1 in Jinja thinking_bubble macro, 1 in the JS _buildThinkingBlockHtml
+    # helper and 1 in _buildActiveThinkContainerHtml.
     assert (
-        len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 4
+        len(re.findall(r'<button type="button"[^>]*class="thinking-header"', chat)) == 3
     )
     timeline_btn = re.search(
         r'<button type="button"[^>]*@click="scrollToMessage\(dot\.index\)"[^>]*>',
@@ -636,9 +642,17 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
         has_valid_labelledby = bool(labelledby_refs) and all(
             ref in valid_ids for ref in labelledby_refs
         )
+        has_dynamic_labelledby = bool(
+            attrs.get(":aria-labelledby", "").strip()
+            or attrs.get("x-bind:aria-labelledby", "").strip()
+        )
         has_label_for = bool(attrs.get("id", "").strip() in label_targets)
         if not (
-            has_aria_label or has_valid_labelledby or has_label_for or wrapped_in_label
+            has_aria_label
+            or has_valid_labelledby
+            or has_dynamic_labelledby
+            or has_label_for
+            or wrapped_in_label
         ):
             hint = (
                 attrs.get("x-model")
@@ -835,10 +849,10 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('themeImageError'",
         ],
         "omlx_web/templates/dashboard/_models.html": [
-            "ui.status_banner('hfError'",
-            "ui.status_banner('hfSuccess'",
-            "ui.status_banner('msError'",
-            "ui.status_banner('msSuccess'",
+            "ui.status_banner(error_expr",
+            "ui.status_banner(success_expr",
+            "'hfError', 'hfSuccess'",
+            "'msError', 'msSuccess'",
             "ui.status_banner('task.error'",
             "ui.status_banner('oqError'",
             "ui.status_banner('oqSuccess'",
@@ -1139,6 +1153,196 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         + "\n".join(unhidden)
     )
 
+
+def test_credential_input_macro_enforces_required_args_and_autocomplete():
+    from omlx_web import routes as webui
+
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    env.globals["raise_template_error"] = webui.templates.env.globals[
+        "raise_template_error"
+    ]
+
+    def render_macro(call: str) -> str:
+        return str(
+            env.from_string('{% import "components/ui.html" as ui %}' + call).render()
+        )
+
+    rendered = render_macro(
+        "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='new-password', "
+        "invalid_expr='err', error_id='pw_err', hint_id='pw_hint') }}"
+    )
+    assert 'id="pw"' in rendered
+    assert 'x-model="secret"' in rendered
+    assert 'autocomplete="new-password"' in rendered
+    assert ":aria-invalid=\"err ? 'true' : 'false'\"" in rendered
+    assert ":aria-describedby=\"err ? 'pw_hint pw_err' : 'pw_hint'\"" in rendered
+
+    banner = render_macro(
+        "{% call ui.status_banner('err', kind='alert', id_attr='pw_err') %}Bad{% endcall %}"
+    )
+    assert 'role="alert" aria-live="assertive" aria-atomic="true"' in banner
+    assert 'id="pw_err" x-show="err"' in banner
+    assert banner.index("aria-live=") < banner.index('x-show="err"')
+
+    for invalid_call, message in (
+        (
+            "{{ ui.credential_input(id='', model_expr='secret', autocomplete='current-password') }}",
+            "credential_input requires id and model_expr",
+        ),
+        (
+            "{{ ui.credential_input(id='pw', model_expr='', autocomplete='current-password') }}",
+            "credential_input requires id and model_expr",
+        ),
+        (
+            "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='on') }}",
+            "credential_input autocomplete must be 'new-password', 'current-password' or 'off'",
+        ),
+    ):
+        with pytest.raises(TemplateRuntimeError, match=re.escape(message)):
+            render_macro(invalid_call)
+
+
+def test_auth_forms_use_credential_input_and_programmatic_error_links():
+    login_src = (ROOT / "omlx_web/templates/login.html").read_text(encoding="utf-8")
+    chat_src = (ROOT / "omlx_web/templates/chat.html").read_text(encoding="utf-8")
+
+    assert login_src.count("ui.credential_input(") == 3
+    assert "ui.credential_input(" in chat_src
+    assert "ui.status_banner('apiKeyError'" in chat_src
+    assert "this.apiKeyDismissed = false;" in chat_src
+
+    class _IdAttrParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.by_id: dict[str, tuple[str, dict[str, str]]] = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            elem_id = attr_map.get("id", "").strip()
+            if elem_id:
+                self.by_id[elem_id] = (tag, attr_map)
+
+    login_parser = _IdAttrParser()
+    login_parser.feed(_render_template("login.html"))
+    for expected_id in (
+        "setup_error",
+        "setup_api_key",
+        "setup_api_key_confirm",
+        "setup_api_key_hint",
+        "login_error",
+        "api_key",
+    ):
+        assert expected_id in login_parser.by_id, f"login.html missing #{expected_id}"
+
+    setup_key = login_parser.by_id["setup_api_key"][1]
+    assert setup_key["autocomplete"] == "off"
+    assert "errorField === 'setup_api_key'" in setup_key[":aria-invalid"]
+    assert "setup_api_key_hint" in setup_key[":aria-describedby"]
+    assert "setup_error" in setup_key[":aria-describedby"]
+    assert setup_key["@input"] == "clearError()"
+
+    setup_confirm = login_parser.by_id["setup_api_key_confirm"][1]
+    assert setup_confirm["autocomplete"] == "off"
+    assert "errorField === 'setup_api_key_confirm'" in setup_confirm[":aria-invalid"]
+    assert "setup_api_key_hint" in setup_confirm[":aria-describedby"]
+    assert "setup_error" in setup_confirm[":aria-describedby"]
+    assert setup_confirm["@input"] == "clearError()"
+
+    login_key = login_parser.by_id["api_key"][1]
+    assert login_key["autocomplete"] == "current-password"
+    assert login_key[":aria-invalid"] == "error ? 'true' : 'false'"
+    assert login_key[":aria-describedby"] == "error ? 'login_error' : null"
+    assert login_key["@input"] == "clearError()"
+
+    chat_parser = _IdAttrParser()
+    chat_parser.feed(_render_template("chat.html"))
+    assert "chat_api_key_error" in chat_parser.by_id
+    assert "chat_api_key" in chat_parser.by_id
+    chat_key = chat_parser.by_id["chat_api_key"][1]
+    assert chat_key["autocomplete"] == "current-password"
+    assert chat_key[":aria-invalid"] == "apiKeyError ? 'true' : 'false'"
+    assert chat_key[":aria-describedby"] == "apiKeyError ? 'chat_api_key_error' : null"
+    assert chat_key["@input"] == "apiKeyError = ''"
+
+
+def test_shared_target_size_css_and_macro_contracts():
+    log_action = re.search(r"\.log-action\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
+    assert log_action is not None
+    assert "min-width: 24px;" in log_action.group(1)
+    assert "min-height: 24px;" in log_action.group(1)
+
+    feedback_js = (ROOT / "omlx_web/static/js/feedback.js").read_text(encoding="utf-8")
+    assert "min-w-6 min-h-6" in feedback_js
+
+    for macro_name in ("section_copy", "icon_button", "sort_th", "sort_button"):
+        macro = re.search(
+            rf"\{{%-?\s*macro\s+{macro_name}\(.*?\)\s*-?%\}}(.*?)\{{%-?\s*endmacro\s*-?%\}}",
+            UI_MACROS,
+            re.DOTALL,
+        )
+        assert macro is not None, f"ui.{macro_name} macro missing"
+        body = macro.group(1)
+        assert "min-w-6" in body, f"ui.{macro_name} must enforce min-w-6"
+        assert "min-h-6" in body, f"ui.{macro_name} must enforce min-h-6"
+
+
+def test_modals_and_narrow_viewport_reflow_contracts():
+    assert ".max-w-\\[800px\\]{max-width:800px}" in TAILWIND
+
+    models_html = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert "w-full max-w-[800px]" in models_html
+    assert not re.search(r'style="[^"]*\bwidth:\s*800px', models_html)
+
+    # Ban hardcoded wide pixel widths (>320px) on inline styles inside modal dialogs.
+    fixed_modal_widths = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        source = page.read_text(encoding="utf-8")
+        for modal_match in re.finditer(
+            r"\{%\s*call\s+ui\.modal_dialog\(.*?\{%\s*endcall\s*%\}",
+            source,
+            re.DOTALL,
+        ):
+            for width_match in re.finditer(
+                r'style="[^"]*(?<!min-)(?<!max-)\bwidth:\s*(\d+)px',
+                modal_match.group(0),
+            ):
+                if int(width_match.group(1)) > 320:
+                    fixed_modal_widths.append(
+                        f"{page.relative_to(ROOT)}: width: {width_match.group(1)}px"
+                    )
+    assert (
+        not fixed_modal_widths
+    ), "modal dialogs must not hardcode fixed pixel widths > 320px:\n" + "\n".join(
+        fixed_modal_widths
+    )
+
+    serving_stats = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_serving_stats.html"
+    ).read_text(encoding="utf-8")
+    select_tag = re.search(
+        r'<select\b[^>]*x-model="selectedStatsModel"[^>]*>', serving_stats, re.DOTALL
+    )
+    assert select_tag is not None
+    for cls in ("w-full", "sm:w-auto", "max-w-full", "min-w-0"):
+        assert cls in select_tag.group(0), f"serving stats select missing {cls}"
+
+    toolbar = re.search(r'<div\b[^>]*class="[^"]*composer-toolbar[^"]*"[^>]*>', CHAT)
+    assert toolbar is not None
+    assert "flex-wrap" in toolbar.group(0)
+
+    right_sidebar = re.search(r"\.right-sidebar-width\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert right_sidebar is not None
+    assert "width: min(320px, 100vw);" in right_sidebar.group(1)
+    assert "min-width: 0;" in right_sidebar.group(1)
+
+    inline_edit = re.search(r"\.inline-edit-textarea\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert inline_edit is not None
+    assert "min-width: 0;" in inline_edit.group(1)
+    assert "max-width: 100%;" in inline_edit.group(1)
 
 def test_segmented_macros_fail_fast_without_accessible_group_name():
     env = Environment(
@@ -1448,3 +1652,181 @@ def test_remediated_templates_do_not_dim_text_with_opacity():
     assert "opacity-70" not in bench_acc
     assert "opacity-60" not in cluster
     assert "opacity:0.5;" not in CHAT
+
+
+class _NestedInteractiveParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.interactive_stack: list[tuple[int, str]] = []
+        self.nested: list[str] = []
+        self.log_rows: list[dict[str, str]] = []
+        self.log_triggers: list[dict[str, str]] = []
+        self.log_actions: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if "log-row" in classes:
+            self.log_rows.append(attr_map)
+        if "log-row__trigger" in classes:
+            self.log_triggers.append(attr_map)
+        if "log-action" in classes:
+            self.log_actions.append(attr_map)
+        is_interactive = tag in INTERACTIVE_TAGS or attr_map.get("role") == "button"
+        if is_interactive:
+            if self.interactive_stack:
+                parent_line, parent_tag = self.interactive_stack[-1]
+                self.nested.append(
+                    f"line {self.getpos()[0]}: <{tag}> nested inside <{parent_tag}> from line {parent_line}"
+                )
+            if tag != "input":
+                self.interactive_stack.append((self.getpos()[0], tag))
+
+    def handle_endtag(self, tag):
+        if self.interactive_stack and self.interactive_stack[-1][1] == tag:
+            self.interactive_stack.pop()
+
+
+def test_log_rows_separate_disclosure_button_from_action_controls():
+    logs_html = (ROOT / "omlx_web/templates/dashboard/_logs.html").read_text(
+        encoding="utf-8"
+    )
+    parser = _NestedInteractiveParser()
+    parser.feed(logs_html)
+
+    assert (
+        not parser.nested
+    ), "nested interactive controls in _logs.html:\n" + "\n".join(parser.nested)
+    assert len(parser.log_rows) == 1
+    assert parser.log_rows[0].get("role") != "button"
+    assert "tabindex" not in parser.log_rows[0]
+    assert len(parser.log_triggers) == 1
+    trigger = parser.log_triggers[0]
+    assert trigger.get("type") == "button"
+    assert ":aria-expanded" in trigger
+    assert trigger.get("@click") == "selectLogRow(row)"
+    assert len(parser.log_actions) == 1
+    assert parser.log_actions[0].get("type") == "button"
+
+    log_row_rule = re.search(r"\.log-row\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
+    assert log_row_rule is not None
+    assert "height: 30px;" in log_row_rule.group(1)
+    assert ".log-row__trigger {" in DASHBOARD
+    assert (
+        ".log-grid { grid-template-columns: 10.75rem 5.5rem minmax(0, 1fr); }"
+        in DASHBOARD
+    )
+
+
+def test_shared_fieldset_and_checkbox_chip_macros_adopted():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    bench = (ROOT / "omlx_web/templates/dashboard/_bench.html").read_text(
+        encoding="utf-8"
+    )
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert "macro fieldset_group(" in UI_MACROS
+    assert "<fieldset" in UI_MACROS and "<legend" in UI_MACROS
+    assert "macro checkbox_chip(" in UI_MACROS
+    assert 'class="checkbox-chip' in UI_MACROS
+    assert 'type="checkbox" class="sr-only"' in UI_MACROS
+
+    assert "ui.fieldset_group(" in settings
+    assert "settings.integrations.websearch.ddgs_backends" in settings
+    assert "ui.checkbox_chip(" in settings
+    assert "ui.fieldset_group('bench.config.single_request'" in bench
+    assert "ui.fieldset_group('bench.config.batch_tests'" in bench
+    assert "ui.fieldset_group('acc_bench.config.batch_size'" in bench_acc
+
+    assert ".checkbox-chip:has(input:focus-visible)" in DASHBOARD
+    assert ".checkbox-chip:focus-within" in DASHBOARD
+    assert "var(--focus-ring-color)" in DASHBOARD
+
+    rendered = _render_template("dashboard.html")
+    assert rendered.count("<fieldset") >= 4
+    assert rendered.count("<legend") >= 4
+
+
+def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_roles():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+
+    reset_btn = re.search(
+        r'<button[^>]*@click="resetThemeToken\(mode, token\)"[^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert reset_btn is not None
+    assert "settings.theme.token." in reset_btn.group(0)
+    assert "settings.theme.light" in reset_btn.group(0)
+    assert "settings.theme.dark" in reset_btn.group(0)
+
+    color_input = re.search(
+        r'<input type="color"[^>]*customThemeDraft\[mode\]\[token\][^>]*>',
+        settings,
+        re.DOTALL,
+    )
+    assert color_input is not None
+    assert "settings.theme.token." in color_input.group(0)
+    assert "settings.theme.light" in color_input.group(0)
+    assert "settings.theme.dark" in color_input.group(0)
+
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    default_btns = re.findall(
+        r"<button[^>]*updateModelSetting\(model\.name, 'is_default', true\)[^>]*>",
+        models,
+        re.DOTALL,
+    )
+    assert len(default_btns) == 2
+    for default_btn in default_btns:
+        assert 'role="radio"' not in default_btn
+        assert 'role="switch"' in default_btn
+        assert ":aria-checked=\"model.is_default ? 'true' : 'false'\"" in default_btn
+        assert "model.name" in default_btn
+
+
+class _OrphanedLabelParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.label_stack: list[tuple[int, bool, bool]] = []
+        self.orphaned: list[int] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k: (v or "") for k, v in attrs}
+        if tag == "label":
+            has_for = bool(
+                attr_map.get("for", "").strip() or attr_map.get(":for", "").strip()
+            )
+            self.label_stack.append((self.getpos()[0], has_for, False))
+        elif tag in ("input", "select", "textarea") and self.label_stack:
+            line, has_for, _ = self.label_stack[-1]
+            self.label_stack[-1] = (line, has_for, True)
+
+    def handle_endtag(self, tag):
+        if tag == "label" and self.label_stack:
+            line, has_for, has_control = self.label_stack.pop()
+            if not has_for and not has_control:
+                self.orphaned.append(line)
+
+
+def test_no_orphaned_labels_in_remediated_templates():
+    for rel_path in (
+        "omlx_web/templates/dashboard/blocks/_api_endpoints.html",
+        "omlx_web/templates/dashboard/blocks/_engine_versions.html",
+    ):
+        parser = _OrphanedLabelParser()
+        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
+        assert (
+            not parser.orphaned
+        ), f"{rel_path} has orphaned <label> at lines {parser.orphaned}"
+
+    parser = _OrphanedLabelParser()
+    parser.feed(CHAT)
+    assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"

@@ -10,11 +10,17 @@ expert GEMMs the MiniMax family already ships. A kernel is used only after
 
 from __future__ import annotations
 
-import functools
 import logging
 
 import mlx.core as mx
 
+from .._kernel_base import (
+    CUDA_FUNCTORS_HEADER,
+    CUDA_SCALAR_HEADER,
+    cached_kernel,
+    cuda_available,
+    rel_l2_error,
+)
 from ..deepseek_v41 import kernels as deepseek
 from ..minimax_m3_vl import kernels as minimax
 from . import layers
@@ -29,10 +35,11 @@ _FORMATS = ("nvfp4", "mxfp8")
 # writes for Inkling 2 experts below 4 bits, and requantized MXFP8 layers.
 _AFFINE_BITS = (2, 3, 4, 8)
 _on: set[str] = set()
+_KERNELS: dict[object, object] = {}
 
 
 def available() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def enabled(name: str) -> bool:
@@ -233,9 +240,10 @@ for (int n = 0; n < D / 8; ++n) {
 """
 
 
-@functools.cache
 def _attention_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "attention",
         name="omlx_inkling2_attention",
         input_names=["q", "k", "v", "rel", "sink", "dims", "scale"],
         output_names=["out"],
@@ -344,11 +352,12 @@ for (int c = tid; c < H; c += TG) {
 """
 
 
-@functools.cache
 def _mix_kernel(sources: int, queries: int):
     names = [f"b{i}" for i in range(sources - 1)] + ["p"]
     loads = " ".join(f"s[{i}] = {n}[base + c];" for i, n in enumerate(names))
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("mix", sources, queries),
         name=f"omlx_inkling2_mix_{sources}_{queries}",
         input_names=[*names, "query", "scale"],
         output_names=["out"],
@@ -427,9 +436,10 @@ if (lane == 0) {
 """
 
 
-@functools.cache
 def _route_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "route",
         name="omlx_inkling2_route",
         input_names=["logits", "bias", "route_scale", "rows"],
         output_names=["inds", "weights"],
@@ -492,9 +502,10 @@ for (int r = 0; r < ROWS; ++r)
 _ROUTER_ROWS = 4
 
 
-@functools.cache
 def _router_kernel(shared: int):
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        ("router", shared),
         name="omlx_inkling2_router",
         input_names=["x", "w", "runs"],
         output_names=["out"],
@@ -520,11 +531,6 @@ def router_logits(x: mx.array, columns: mx.array) -> mx.array:
     )[0]
 
 
-# MLX's own sigmoid and tanh, so the fused ops round as the plain ones do.
-_MLX_OPS = """
-#include "mlx/backend/cuda/device/unary_ops.cuh"
-#include <cuda_bf16.h>
-"""
 # The NVFP4 post-scale (the product rounds to BF16) and the softcapped SwiGLU
 # of the interleaved gate (even) and up (odd) columns, one output each.
 _ACTIVATION = """
@@ -548,14 +554,15 @@ act[id] = __float2bfloat16_rn(out);
 """
 
 
-@functools.cache
 def _activation_kernel():
-    return mx.fast.cuda_kernel(
+    return cached_kernel(
+        _KERNELS,
+        "activation",
         name="omlx_inkling2_activation",
         input_names=["y", "experts", "post", "caps"],
         output_names=["act"],
         source=_ACTIVATION,
-        header=_MLX_OPS,
+        header=CUDA_FUNCTORS_HEADER,
     )
 
 
@@ -581,53 +588,41 @@ def activation(y: mx.array, experts: mx.array, post, caps) -> mx.array:
 
 # ``layers.static_conv`` in one launch: the taps multiply and add separately
 # in float32, round to the weight dtype, add the input and scale.
-_CONV_HEADER = """
-#include <cuda_bf16.h>
-__device__ inline float ink_f(float x) { return x; }
-__device__ inline float ink_f(__nv_bfloat16 x) { return __bfloat162float(x); }
-__device__ inline void ink_put(float x, float* out) { *out = x; }
-__device__ inline void ink_put(float x, __nv_bfloat16* out) { *out = __float2bfloat16_rn(x); }
-__device__ inline float ink_round(float x, float) { return x; }
-__device__ inline float ink_round(float x, __nv_bfloat16) {
-  return __bfloat162float(__float2bfloat16_rn(x));
-}
-"""
 _CONV = """
 const int L = x_shape[1], C = x_shape[2];
 const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 if (id >= (size_t)(L + TAPS - 1) * C) return;
 const int t = id / C, c = id % C;
 auto xp = [&](int j) -> float {
-  return j < TAPS - 1 ? state[(size_t)j * C + c] : ink_f(x[(size_t)(j - TAPS + 1) * C + c]);
+  return j < TAPS - 1 ? state[(size_t)j * C + c] : to_float(x[(size_t)(j - TAPS + 1) * C + c]);
 };
 if (t >= L) {
   // The last TAPS - 1 rows of [state, x] are the next state.
   window[(size_t)(t - L) * C + c] = xp(t);
   return;
 }
-float acc = __fmul_rn(ink_f(w[(size_t)c * TAPS]), xp(t));
+float acc = __fmul_rn(to_float(w[(size_t)c * TAPS]), xp(t));
 #pragma unroll
-for (int j = 1; j < TAPS; ++j) acc = __fadd_rn(acc, __fmul_rn(ink_f(w[(size_t)c * TAPS + j]), xp(t + j)));
-const float rounded = ink_round(acc, w[0]);
-ink_put(__fmul_rn(__fadd_rn(rounded, xp(t + TAPS - 1)), scale[0]), y + id);
+for (int j = 1; j < TAPS; ++j) acc = __fadd_rn(acc, __fmul_rn(to_float(w[(size_t)c * TAPS + j]), xp(t + j)));
+const float conv = rounded(acc, w);
+from_float(__fmul_rn(__fadd_rn(conv, xp(t + TAPS - 1)), scale[0]), y + id);
 """
-_CONV_KERNELS: dict = {}
 
 
 def static_conv(x, w, state, scale: float):
     """(``layers.static_conv`` output, the next state [1, K - 1, C])."""
     key = (x.dtype, w.dtype)
-    kernel = _CONV_KERNELS.get(key)
-    if kernel is None:
-        # A kernel object compiles for the dtypes of its first call only.
-        names = "_".join(str(d).rsplit(".", 1)[-1] for d in key)
-        kernel = _CONV_KERNELS[key] = mx.fast.cuda_kernel(
-            name=f"omlx_inkling2_conv_{names}",
-            input_names=["x", "w", "state", "scale"],
-            output_names=["y", "window"],
-            source=_CONV,
-            header=_CONV_HEADER,
-        )
+    # A kernel object compiles for the dtypes of its first call only.
+    names = "_".join(str(d).rsplit(".", 1)[-1] for d in key)
+    kernel = cached_kernel(
+        _KERNELS,
+        ("conv", *key),
+        name=f"omlx_inkling2_conv_{names}",
+        input_names=["x", "w", "state", "scale"],
+        output_names=["y", "window"],
+        source=_CONV,
+        header=CUDA_SCALAR_HEADER,
+    )
     _, length, channels = x.shape
     taps = w.shape[-1]
     count = (length + taps - 1) * channels
@@ -677,11 +672,6 @@ def weighted_sum(down: mx.array, inverse: mx.array, weights: mx.array) -> mx.arr
     return minimax.weighted_sum(down, inverse, weights)
 
 
-def _relative(got: mx.array, want: mx.array) -> float:
-    a, b = got.astype(mx.float32), want.astype(mx.float32)
-    return (mx.linalg.norm(a - b) / mx.maximum(mx.linalg.norm(b), 1e-30)).item()
-
-
 def _check(name: str, ok: bool, detail: str) -> None:
     if ok:
         _on.add(name)
@@ -715,7 +705,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         want = layers.masked_attention(
             q.transpose(0, 2, 1, 3), k, v, rel, sink, dim**-0.5, window
         ).transpose(0, 2, 1, 3)
-        worst = max(worst, _relative(got, want))
+        worst = max(worst, rel_l2_error(got, want))
     _check("attention", worst <= 1e-2, f"relative error {worst:.2e}")
     # Depth mix: a full layer's three queries over every block.
     blocks = [
@@ -727,7 +717,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
     scale = cfg.hidden**-0.5
     src = mx.stack([*blocks, partial], axis=-2)
     weights = mx.softmax((src @ query.T) * scale, axis=-2, precise=True)
-    error = _relative(
+    error = rel_l2_error(
         mix(blocks, partial, query, scale), weights.swapaxes(-1, -2) @ src
     )
     _check("mix", error <= 1e-5, f"relative error {error:.2e}")
@@ -740,7 +730,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
     want_w = mx.take_along_axis(scores, order, axis=-1)
     want_w = want_w / (mx.sum(want_w, axis=-1, keepdims=True) + 1e-20) * cfg.route_scale
     same = mx.array_equal(inds, order.astype(mx.uint32)).item()
-    error = _relative(w, want_w)
+    error = rel_l2_error(w, want_w)
     _check("route", same and error <= 1e-6, f"same={same}, error {error:.2e}")
     # Router logits: the MiniMax kernel's sums, a few rows per block.
     x = mx.random.normal((70, cfg.hidden)).astype(dtype)
@@ -785,7 +775,7 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         quant = layers.expert_spec(spec if spec["mode"] == "affine" else spec["mode"])
         bank = layers.Experts.Bank(named, "b", quant)
         want = bank(x[:, None], rows)[:, 0]
-        error = _relative(gather(x, bank, rows), want)
+        error = rel_l2_error(gather(x, bank, rows), want)
         _check(f"experts:{_format(bank)}", error <= 1e-3, f"relative error {error:.2e}")
     # The weighted sum of each token's expert rows, a thread per 8 columns.
     if cfg.hidden <= 8192 and cfg.hidden % 8 == 0:
@@ -794,5 +784,5 @@ def enable(cfg, dtype: mx.Dtype) -> None:
         weights = mx.random.uniform(0.1, 2.0, (70, cfg.top_k))
         want = down[inverse].reshape(70, cfg.top_k, -1).astype(mx.float32)
         want = mx.sum(want * weights[..., None], axis=-2).astype(dtype)
-        error = _relative(weighted_sum(down, inverse, weights), want)
+        error = rel_l2_error(weighted_sum(down, inverse, weights), want)
         _check("weighted_sum", error <= 1e-3, f"relative error {error:.2e}")

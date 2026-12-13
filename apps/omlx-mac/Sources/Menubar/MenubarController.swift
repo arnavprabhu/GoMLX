@@ -73,6 +73,7 @@ final class MenubarController: NSObject {
     private var models: [ModelDTO] = []
     private var unloadingIDs: Set<String> = []
     private var loadingIDs: Set<String> = []
+    private var modelActionErrors: [String: ModelActionError] = [:]
     /// False until the first successful model-list fetch after a server start,
     /// so the empty submenu can say "Loading…" instead of "No models available"
     /// while the initial fetch is still in flight.
@@ -825,6 +826,7 @@ final class MenubarController: NSObject {
             models = []
             unloadingIDs.removeAll()
             loadingIDs.removeAll()
+            modelActionErrors.removeAll()
             modelsFetched = false
             metricsStore.markServerStopped()
         default:
@@ -1069,8 +1071,13 @@ final class MenubarController: NSObject {
         guard serverIsRunning else { return }
         let host = MenubarController.displayHost(server: server, fallback: config.host)
         let port = MenubarController.displayPort(server: server, fallback: config.port)
-        guard let url = MenubarController.webAdminURL(host: host, port: port, apiKey: config.apiKey) else { return }
-        NSWorkspace.shared.open(url)
+        let apiKey = config.apiKey
+        Task { @MainActor in
+            guard let url = await MenubarController.webAdminURL(
+                host: host, port: port, apiKey: apiKey
+            ) else { return }
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openChat() {
@@ -1188,15 +1195,74 @@ final class MenubarController: NSObject {
         }
         // Native checkmark marks loaded models; the raw id lives in the
         // tooltip since the title shows the (possibly aliased) display name.
+        let actionError = modelActionErrors[m.id]
         parentItem.state = m.loaded ? .on : .off
-        parentItem.toolTip = m.id
+        if let actionError {
+            if let warnImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) {
+                warnImg.isTemplate = true
+                parentItem.image = warnImg
+            }
+            parentItem.toolTip = "\(m.id)\n\(actionError.message)"
+        } else {
+            parentItem.toolTip = m.id
+        }
         parentItem.isEnabled = true
 
         let sub = NSMenu()
         sub.autoenablesItems = false
 
+        let state = MenubarController.toggleState(for: m, unloading: unloadingIDs, loading: loadingIDs)
+
+        if let actionError {
+            let errorItem = item(
+                MenubarController.formattedErrorMenuTitle(for: actionError),
+                action: nil,
+                symbol: "exclamationmark.triangle.fill"
+            )
+            errorItem.toolTip = actionError.message
+            errorItem.isEnabled = false
+            sub.addItem(errorItem)
+
+            let retryTitle: String
+            let retrySelector: Selector
+            switch actionError.action {
+            case .load:
+                retryTitle = String(
+                    localized: "menubar.models.retry_load",
+                    defaultValue: "Retry Load",
+                    comment: "Menu item to retry a failed model load from the menubar"
+                )
+                retrySelector = #selector(loadModelAction(_:))
+            case .unload:
+                retryTitle = String(
+                    localized: "menubar.models.retry_unload",
+                    defaultValue: "Retry Unload",
+                    comment: "Menu item to retry a failed model unload from the menubar"
+                )
+                retrySelector = #selector(unloadModelAction(_:))
+            }
+            let retryItem = item(retryTitle, action: retrySelector, symbol: "arrow.clockwise")
+            retryItem.representedObject = m.id
+            retryItem.isEnabled = (state == .load || state == .unload)
+            sub.addItem(retryItem)
+
+            let clearItem = item(
+                String(
+                    localized: "menubar.models.clear_error",
+                    defaultValue: "Clear Error",
+                    comment: "Menu item to dismiss a model load or unload error in the menubar"
+                ),
+                action: #selector(clearModelErrorAction(_:)),
+                symbol: "xmark.circle"
+            )
+            clearItem.representedObject = m.id
+            clearItem.isEnabled = true
+            sub.addItem(clearItem)
+            sub.addItem(.separator())
+        }
+
         let toggleItem: NSMenuItem
-        switch MenubarController.toggleState(for: m, unloading: unloadingIDs, loading: loadingIDs) {
+        switch state {
         case .unloading:
             toggleItem = item(String(localized: "menubar.models.unloading",
                                      defaultValue: "Unloading model…",
@@ -1268,6 +1334,7 @@ final class MenubarController: NSObject {
         modelsFetched = true
         unloadingIDs = MenubarController.reconcileUnloading(unloadingIDs, against: models)
         loadingIDs = MenubarController.reconcileLoading(loadingIDs, against: models)
+        modelActionErrors = MenubarController.reconcileActionErrors(modelActionErrors, against: models)
         rebuildModelsSubmenu()
     }
 
@@ -1275,6 +1342,7 @@ final class MenubarController: NSObject {
 
     @objc private func loadModelAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
         loadingIDs.insert(id)
         rebuildModelsSubmenu()
         // The load POST runs in its own task so it isn't cancelled when the menu
@@ -1282,24 +1350,43 @@ final class MenubarController: NSObject {
         Task {
             // A failed load must drop the pending id so the entry falls back
             // to "Load model" instead of sticking on the in-progress state.
-            do { _ = try await client?.loadModel(id: id) }
-            catch { loadingIDs.remove(id) }
+            do {
+                _ = try await client?.loadModel(id: id)
+                modelActionErrors.removeValue(forKey: id)
+            } catch {
+                loadingIDs.remove(id)
+                modelActionErrors[id] = ModelActionError(action: .load, message: error.omlxDescription)
+                rebuildModelsSubmenu()
+            }
             scheduleModelsRefresh()
         }
     }
 
     @objc private func unloadModelAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
         unloadingIDs.insert(id)
         rebuildModelsSubmenu()
         Task {
             // A failed unload (500, timeout) must drop the pending id, or
             // reconcileUnloading keeps the entry wedged on "Unloading model…"
             // for as long as the server still reports the model loaded.
-            do { _ = try await client?.unloadModel(id: id) }
-            catch { unloadingIDs.remove(id) }
+            do {
+                _ = try await client?.unloadModel(id: id)
+                modelActionErrors.removeValue(forKey: id)
+            } catch {
+                unloadingIDs.remove(id)
+                modelActionErrors[id] = ModelActionError(action: .unload, message: error.omlxDescription)
+                rebuildModelsSubmenu()
+            }
             scheduleModelsRefresh()
         }
+    }
+
+    @objc private func clearModelErrorAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        modelActionErrors.removeValue(forKey: id)
+        rebuildModelsSubmenu()
     }
 
     @objc private func openModelSettingsAction(_ sender: NSMenuItem) {
@@ -1344,6 +1431,44 @@ final class MenubarController: NSObject {
             guard let m = models.first(where: { $0.id == id }) else { return false }
             return !m.loaded && !m.isLoading
         }
+    }
+
+    /// Drops menubar model action errors once the model disappears or reaches
+    /// its target state (`loaded` for load errors, unloaded for unload errors).
+    nonisolated static func reconcileActionErrors(
+        _ errors: [String: ModelActionError],
+        against models: [ModelDTO]
+    ) -> [String: ModelActionError] {
+        ModelActionError.reconcile(errors, against: models)
+    }
+
+    /// Formats a single-line error summary for a model's menubar submenu.
+    nonisolated static func formattedErrorMenuTitle(
+        for error: ModelActionError,
+        maxLength: Int = 64
+    ) -> String {
+        let prefix: String
+        switch error.action {
+        case .load:
+            prefix = String(
+                localized: "menubar.models.error_prefix.load",
+                defaultValue: "Load failed",
+                comment: "Prefix for a load error summary item in the menubar model submenu"
+            )
+        case .unload:
+            prefix = String(
+                localized: "menubar.models.error_prefix.unload",
+                defaultValue: "Unload failed",
+                comment: "Prefix for an unload error summary item in the menubar model submenu"
+            )
+        }
+        let compact = error.message
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let full = compact.isEmpty ? prefix : "\(prefix): \(compact)"
+        guard maxLength > 1, full.count > maxLength else { return full }
+        return String(full.prefix(maxLength - 1)) + "…"
     }
 
     /// Menu-visible models: virtual builtin entries (e.g. the MarkItDown
@@ -1450,23 +1575,20 @@ extension MenubarController {
         server?.host ?? fallback
     }
 
-    /// Builds the browser URL for the web admin dashboard. Uses the
-    /// `/admin/auto-login` endpoint so the dashboard opens without the
-    /// manual login form: the server validates the main API key, sets the
-    /// session cookie, then redirects to `redirect`. A missing/stale key
-    /// makes the endpoint redirect to the login page instead — a graceful
-    /// fallback, so we still emit the URL.
-    ///
-    /// `URLComponents.queryItems` percent-encodes the key, so a key
-    /// containing `&`, `=`, `/`, spaces etc. is transmitted intact. The one
-    /// exception is `+`: URLComponents leaves it unescaped and servers
-    /// decode `+` as a space (form-urlencoded semantics), which would
-    /// corrupt a key containing `+`. We escape it explicitly below.
+    private struct AutoLoginCodeResponse: Decodable {
+        let code: String
+    }
+
+    /// Builds the browser URL for the web admin dashboard using a short-lived
+    /// one-time auto-login code rather than the long-lived main API key.
     ///
     /// Internal (not private) so `MenubarControllerPortTests` can exercise
     /// it without a live `NSStatusBar`.
     static func webAdminURL(
-        host: String, port: Int, apiKey: String?, redirect: String = "/admin/dashboard"
+        host: String,
+        port: Int,
+        autoLoginCode: String? = nil,
+        redirect: String = "/admin/dashboard"
     ) -> URL? {
         guard let baseURL = AppConfig.httpURL(
             host: AppConfig.connectableHost(for: host),
@@ -1478,13 +1600,46 @@ extension MenubarController {
         }
         comps.path = "/admin/auto-login"
         var items = [URLQueryItem(name: "redirect", value: redirect)]
-        if let key = apiKey, !key.isEmpty {
-            items.append(URLQueryItem(name: "key", value: key))
+        if let code = autoLoginCode, !code.isEmpty {
+            items.append(URLQueryItem(name: "code", value: code))
         }
         comps.queryItems = items
         comps.percentEncodedQuery = comps.percentEncodedQuery?
             .replacingOccurrences(of: "+", with: "%2B")
         return comps.url
+    }
+
+    /// Mints a short-lived one-time code via `POST /admin/api/auto-login-code`
+    /// using `Authorization: Bearer` and returns the `/admin/auto-login` URL.
+    /// Falls back to a codeless URL (which redirects to the manual login page)
+    /// when no API key is configured or the mint request fails.
+    static func webAdminURL(
+        host: String,
+        port: Int,
+        apiKey: String?,
+        redirect: String = "/admin/dashboard",
+        session: URLSession = .shared
+    ) async -> URL? {
+        var mintedCode: String?
+        if let key = apiKey, !key.isEmpty,
+           let endpoint = AppConfig.httpURL(
+               host: AppConfig.connectableHost(for: host),
+               port: port,
+               path: "/admin/api/auto-login-code"
+           ) {
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.timeoutInterval = 5
+            if let (data, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(AutoLoginCodeResponse.self, from: data),
+               !decoded.code.isEmpty {
+                mintedCode = decoded.code
+            }
+        }
+        return webAdminURL(host: host, port: port, autoLoginCode: mintedCode, redirect: redirect)
     }
 
     static func shouldShowGenericFailureAlert(message: String) -> Bool {

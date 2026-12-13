@@ -20,6 +20,7 @@ import pytest
 from omlx._distribution import (
     DEFAULT_REPO_SLUG,
     HOMEBREW_INSTALL_COMMAND,
+    HOMEBREW_KERNEL_REINSTALL_COMMAND,
     HOMEBREW_UPGRADE_COMMAND,
     PRODUCT_NAME,
     RELEASE_REPO_ENV_VAR,
@@ -70,6 +71,7 @@ USER_FACING_FILES = [
     "packaging/README.md",
     "Formula/omlx.rb",
     "omlx/cli.py",
+    "omlx/custom_kernels/__init__.py",
     "omlx/admin/routes.py",
     "omlx/admin/hf_uploader.py",
     ".github/ISSUE_TEMPLATE/config.yml",
@@ -272,7 +274,11 @@ class TestDistributionMetadata:
         assert PRODUCT_NAME == "GoMLX"
         assert DEFAULT_REPO_SLUG == "arnavprabhu/GoMLX"
         assert REPO_URL == "https://github.com/arnavprabhu/GoMLX"
-        assert HOMEBREW_INSTALL_COMMAND == "brew install arnavprabhu/GoMLX/omlx"
+        assert HOMEBREW_INSTALL_COMMAND == "brew install --HEAD arnavprabhu/GoMLX/omlx"
+        assert (
+            HOMEBREW_KERNEL_REINSTALL_COMMAND
+            == "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
+        )
         assert HOMEBREW_UPGRADE_COMMAND == "brew upgrade arnavprabhu/GoMLX/omlx"
 
     def test_releases_api_url_default_and_env_override(self, monkeypatch):
