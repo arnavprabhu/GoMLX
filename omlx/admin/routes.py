@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -25,7 +26,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -120,6 +121,7 @@ from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
+from ..quant_preflight import get_host_disk_free_bytes
 from ..request import live_decode_rate
 from ..settings import (
     BURST_DECODE_MODES,
@@ -159,14 +161,21 @@ from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
 from ._path_confinement import resolve_confined_model_path
 from .auth import (
+    AUTO_LOGIN_CODE_TTL_SECONDS,
     REMEMBER_ME_MAX_AGE,
     SESSION_MAX_AGE,
-    KeyLockout,
+    _bearer_token,
     check_api_key,
+    clear_session_cookie,
     compare_keys,
+    consume_auto_login_code,
+    create_auto_login_code,
     create_session_token,
+    get_session_remember,
+    init_auth,
     is_local_origin,
     require_admin,
+    set_session_cookie,
     validate_api_key,
     verify_api_key,
     verify_session,
@@ -2202,6 +2211,14 @@ def set_admin_getters(
     _get_global_settings = global_settings_getter
 
 
+def _sync_downloader_peers() -> None:
+    peers = [dl for dl in (_hf_downloader, _ms_downloader) if dl is not None]
+    for dl in peers:
+        setter = getattr(dl, "set_peer_downloaders", None)
+        if callable(setter):
+            setter(peers)
+
+
 def set_hf_downloader(downloader):
     """Set the HFDownloader instance for admin routes.
 
@@ -2210,6 +2227,7 @@ def set_hf_downloader(downloader):
     """
     global _hf_downloader
     _hf_downloader = downloader
+    _sync_downloader_peers()
 
 
 def set_ms_downloader(downloader):
@@ -2220,6 +2238,7 @@ def set_ms_downloader(downloader):
     """
     global _ms_downloader
     _ms_downloader = downloader
+    _sync_downloader_peers()
 
 
 def set_oq_manager(manager):
@@ -2268,6 +2287,20 @@ def is_admin_request(request: Request) -> bool:
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
         and is_loopback_bind(_active_bind_host(global_settings))
+        and is_local_origin(request)
+    )
+
+
+def can_setup_keyless_local(request: Request) -> bool:
+    """Return whether initial loopback-only keyless setup is allowed for this request."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is None or global_settings.auth.api_key:
+        return False
+    peer_host = getattr(getattr(request, "client", None), "host", None)
+    return bool(
+        is_loopback_bind(_active_bind_host(global_settings))
+        and isinstance(peer_host, str)
+        and is_loopback_bind_host(peer_host)
         and is_local_origin(request)
     )
 
@@ -2486,15 +2519,9 @@ async def login(request: LoginRequest, response: Response, http_request: Request
         )
 
     # Create session token and set cookie
-    token = create_session_token(remember=request.remember)
+    token = create_session_token(remember=request.remember, api_key=server_api_key)
     cookie_max_age = REMEMBER_ME_MAX_AGE if request.remember else SESSION_MAX_AGE
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=cookie_max_age,
-    )
+    set_session_cookie(response, token, http_request, max_age=cookie_max_age)
 
     return {"success": True}
 
@@ -2564,16 +2591,44 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    token = create_session_token()
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,
-    )
+    token = create_session_token(api_key=request.api_key)
+    set_session_cookie(response, token, http_request)
 
     return {"success": True, "message": "API key configured successfully"}
+
+
+@router.post("/api/setup-keyless-local")
+async def setup_keyless_local(http_request: Request):
+    """Enable loopback-only keyless access during initial setup."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    if global_settings.auth.api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="API key is already configured. Use settings to change it.",
+        )
+
+    if not can_setup_keyless_local(http_request):
+        raise HTTPException(
+            status_code=403,
+            detail="Keyless local setup is only available over loopback.",
+        )
+
+    previous_skip = global_settings.auth.skip_api_key_verification
+    global_settings.auth.skip_api_key_verification = True
+
+    try:
+        await _save_global_settings_async(global_settings)
+    except Exception as e:
+        global_settings.auth.skip_api_key_verification = previous_skip
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save settings: {e}"
+        ) from e
+
+    logger.info("Loopback keyless access enabled via initial setup")
+    return {"success": True, "message": "Keyless local access enabled"}
 
 
 @router.post("/api/auth/api-key")
@@ -2586,67 +2641,103 @@ async def reveal_api_key(is_admin: bool = Depends(require_admin)):
 
 
 @router.post("/api/logout")
-async def logout(response: Response):
+async def logout(response: Response, http_request: Request):
     """
     Clear session cookie and logout.
 
     Args:
         response: FastAPI response object for clearing cookies.
+        http_request: Incoming request used to match cookie security flags.
 
     Returns:
         JSON response with success status.
     """
-    response.delete_cookie(key="omlx_admin_session")
+    clear_session_cookie(response, http_request)
     return {"success": True}
+
+
+@router.post("/api/auto-login-code")
+async def create_auto_login_handoff_code(http_request: Request):
+    """Issue a short-lived, single-use auto-login code for local desktop apps.
+
+    Authenticated with the main admin API key via Authorization: Bearer or
+    X-API-Key.
+    """
+    global_settings = _get_global_settings() if callable(_get_global_settings) else None
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    if not is_local_origin(http_request):
+        raise HTTPException(
+            status_code=403,
+            detail="Auto-login code generation is only available from this server.",
+        )
+
+    server_api_key = global_settings.auth.api_key
+    if not server_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="No API key configured. Please set up an API key first.",
+        )
+
+    provided_key = _bearer_token(http_request)
+    if provided_key is None:
+        raw_header_key = http_request.headers.get("x-api-key")
+        provided_key = (
+            raw_header_key.strip() if isinstance(raw_header_key, str) else None
+        )
+
+    if not provided_key or not check_api_key(
+        http_request, lambda: verify_api_key(provided_key, server_api_key)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid API key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    code = create_auto_login_code()
+    return JSONResponse(
+        {"code": code, "expires_in": AUTO_LOGIN_CODE_TTL_SECONDS},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/auto-login")
 async def auto_login(
-    http_request: Request, key: str = "", redirect: str = "/admin/dashboard"
+    http_request: Request, code: str = "", redirect: str = "/admin/dashboard"
 ):
     """
-    Auto-login using API key and redirect to the target admin page.
+    Auto-login using a single-use handoff code and redirect to the target admin page.
 
     Used by the macOS menubar app to open admin pages with automatic
-    authentication, bypassing the manual login form.
+    authentication without placing the main API key in URL query strings.
 
     Args:
-        http_request: Incoming request, used for the client's key budget.
-        key: The API key for authentication.
+        http_request: Incoming request used for query inspection and cookie flags.
+        code: Short-lived, single-use code minted via POST /admin/api/auto-login-code.
         redirect: The path to redirect to after login. Must start with /admin.
 
     Returns:
-        HTTP 302 redirect with session cookie set.
+        HTTP 302 redirect with session cookie set on valid code redemption.
     """
     if not web_ui_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
     if not redirect.startswith("/admin"):
         raise HTTPException(status_code=400, detail="Invalid redirect path")
 
-    global_settings = _get_global_settings()
-    server_api_key = global_settings.auth.api_key if global_settings else None
-
-    # Main key only — sub keys must not grant admin login
-    try:
-        key_ok = (
-            bool(key)
-            and bool(server_api_key)
-            and check_api_key(http_request, lambda: verify_api_key(key, server_api_key))
-        )
-    except KeyLockout:
-        key_ok = False
-    if not key_ok:
+    query_params = getattr(http_request, "query_params", {})
+    if "key" in query_params:
         return RedirectResponse(url="/admin", status_code=302)
 
-    token = create_session_token()
+    global_settings = _get_global_settings()
+    server_api_key = global_settings.auth.api_key if global_settings else None
+    if not server_api_key or not code or not consume_auto_login_code(code):
+        return RedirectResponse(url="/admin", status_code=302)
+
+    token = create_session_token(api_key=server_api_key)
     response = RedirectResponse(url=redirect, status_code=302)
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,
-    )
+    set_session_cookie(response, token, http_request)
     return response
 
 
@@ -5853,6 +5944,8 @@ _GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
 @router.post("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
+    response: Response,
+    http_request: Request,
     is_admin: bool = Depends(require_admin),
 ):
     """Update global server settings."""
@@ -6493,7 +6586,20 @@ async def update_global_settings(
     if "idle_timeout_seconds" in sent:
         global_settings.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
         runtime_applied.append("idle_timeout_seconds")
+    previous_api_key = global_settings.auth.api_key
+    previous_server_api_key = getattr(_server_state, "api_key", None)
+    previous_secret_key = global_settings.auth.secret_key
+    new_secret_key: str | None = None
+    caller_session_remember: bool | None = None
+    api_key_changed = False
     if request.api_key is not None:
+        api_key_changed = previous_api_key is None or not compare_keys(
+            request.api_key, previous_api_key
+        )
+        if api_key_changed:
+            caller_session_remember = get_session_remember(http_request)
+            new_secret_key = secrets.token_hex(32)
+            global_settings.auth.secret_key = new_secret_key
         global_settings.auth.api_key = request.api_key
         _server_state.api_key = request.api_key
         runtime_applied.append("api_key")
@@ -6520,6 +6626,10 @@ async def update_global_settings(
             global_settings.scheduler.max_concurrent_requests = (
                 previous_max_concurrent_requests
             )
+        if api_key_changed:
+            global_settings.auth.api_key = previous_api_key
+            _server_state.api_key = previous_server_api_key
+            global_settings.auth.secret_key = previous_secret_key
 
     errors = global_settings.validate()
     if errors:
@@ -6530,6 +6640,23 @@ async def update_global_settings(
     except Exception as e:
         _rollback_pending()
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
+
+    if api_key_changed and new_secret_key is not None:
+        init_auth(new_secret_key)
+        if caller_session_remember is not None:
+            refreshed_token = create_session_token(
+                remember=caller_session_remember,
+                api_key=request.api_key,
+            )
+            cookie_max_age = (
+                REMEMBER_ME_MAX_AGE if caller_session_remember else SESSION_MAX_AGE
+            )
+            set_session_cookie(
+                response,
+                refreshed_token,
+                http_request,
+                max_age=cookie_max_age,
+            )
 
     if pending_max_concurrent_requests is not None:
         if pool is not None:
@@ -6730,73 +6857,23 @@ async def test_web_search(
 # =============================================================================
 
 
-def _tail_file(file_path: Path, num_lines: int) -> tuple[str, int]:
-    """
-    Read the last N lines of a file efficiently.
-
-    Uses a deque to efficiently keep only the last N lines in memory.
-
-    Args:
-        file_path: Path to the log file.
-        num_lines: Number of lines to return.
-
-    Returns:
-        Tuple of (content_string, total_line_count)
-    """
-    if not file_path.exists():
-        return "", 0
-
-    # Use deque for efficient tail operation
-    lines = deque(maxlen=num_lines)
-    total_lines = 0
-
-    with open(file_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            lines.append(line)
-            total_lines += 1
-
-    return "".join(lines), total_lines
-
-
-def _get_available_log_files(log_dir: Path) -> list[str]:
-    """
-    Get list of available log files sorted by modification time.
-
-    Args:
-        log_dir: Directory containing log files.
-
-    Returns:
-        List of log file names, newest first.
-    """
-    if not log_dir.exists():
-        return []
-
-    files = []
-    for f in log_dir.iterdir():
-        # Match server.log and server.log.YYYY-MM-DD patterns
-        if f.name.startswith("server") and (f.suffix == ".log" or ".log." in f.name):
-            files.append(f.name)
-
-    # Sort by modification time (newest first)
-    files.sort(key=lambda x: (log_dir / x).stat().st_mtime, reverse=True)
-    return files
-
-
 @router.get("/api/logs")
 async def get_logs(
     lines: int = 100,
     file: str | None = None,
+    q: str | None = None,
     is_admin: bool = Depends(require_admin),
 ):
     """
     Get server logs.
 
     Returns the last N lines of the specified log file (or current log).
-    Supports viewing historical rotated log files.
+    Supports viewing historical rotated log files and optional substring filtering.
 
     Args:
         lines: Number of lines to return (default: 100, max: 10000).
         file: Optional specific log file name. If not specified, uses current log.
+        q: Optional case-insensitive substring filter applied to returned lines.
 
     Returns:
         JSON response with log content and metadata:
@@ -6809,6 +6886,13 @@ async def get_logs(
         HTTPException: 401 if not authenticated, 503 if server not initialized,
                       400 if invalid file name, 404 if log file not found.
     """
+    from ..diagnostics import (
+        filter_log_lines,
+        list_log_files,
+        tail_log_file,
+        validate_log_filename,
+    )
+
     global_settings = _get_global_settings()
 
     if global_settings is None:
@@ -6820,14 +6904,15 @@ async def get_logs(
     log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
 
     # Get available log files
-    available_files = await asyncio.to_thread(_get_available_log_files, log_dir)
+    available_files = await asyncio.to_thread(list_log_files, log_dir)
 
     # Determine which file to read
     if file:
-        # Validate file name (prevent path traversal)
-        if "/" in file or "\\" in file or ".." in file:
-            raise HTTPException(status_code=400, detail="Invalid file name")
-        log_file = log_dir / file
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+        log_file = log_dir / safe_name
         if not log_file.exists():
             raise HTTPException(status_code=404, detail=f"Log file not found: {file}")
     else:
@@ -6836,10 +6921,13 @@ async def get_logs(
 
     # Read log content
     if log_file.exists():
-        content, total_lines = await asyncio.to_thread(_tail_file, log_file, lines)
+        content, total_lines = await asyncio.to_thread(tail_log_file, log_file, lines)
     else:
         content = ""
         total_lines = 0
+
+    if q:
+        content = filter_log_lines(content, q)
 
     return {
         "logs": content,
@@ -6847,6 +6935,93 @@ async def get_logs(
         "log_file": log_file.name,
         "available_files": available_files,
     }
+
+
+@router.get("/api/logs/download")
+async def download_log(
+    file: str | None = None,
+    redact: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Download a server log file as an attachment, optionally redacted."""
+    from ..diagnostics import (
+        collect_known_secrets,
+        redact_text,
+        validate_log_filename,
+    )
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
+
+    if file:
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+    else:
+        safe_name = "server.log"
+
+    log_file = log_dir / safe_name
+    if not log_file.exists():
+        raise HTTPException(status_code=404, detail=f"Log file not found: {safe_name}")
+
+    def _read_log() -> bytes:
+        text: str = log_file.read_text(encoding="utf-8", errors="replace")
+        if redact:
+            text = redact_text(text, collect_known_secrets(global_settings))
+        return text.encode("utf-8")
+
+    payload = await asyncio.to_thread(_read_log)
+    return Response(
+        content=payload,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/api/diagnostics/bundle")
+async def export_diagnostic_bundle(
+    lines: int = 2000,
+    include_logs: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Stream a redacted diagnostic .zip archive with system, kernel, settings, and logs."""
+    import io
+
+    from fastapi.responses import StreamingResponse
+
+    from ..diagnostics import build_diagnostic_bundle, default_bundle_filename
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    zip_bytes, _ = await asyncio.to_thread(
+        build_diagnostic_bundle,
+        settings=global_settings,
+        lines=lines,
+        include_logs=include_logs,
+    )
+    assert zip_bytes is not None
+    filename = default_bundle_filename()
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # =============================================================================
@@ -8469,8 +8644,35 @@ async def _dl_retry(downloader, label: str, task_id: str, token: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _dl_remove(downloader, label: str, task_id: str):
-    if not _require_downloader(downloader, label).remove_task(task_id):
+def _completed_model_paths() -> set[Path]:
+    paths: set[Path] = set()
+    engine_pool = _get_engine_pool() if _get_engine_pool is not None else None
+    if engine_pool is None:
+        return paths
+    status = engine_pool.get_status()
+    for entry in status.get("models", []):
+        raw_path = entry.get("model_path") if isinstance(entry, dict) else None
+        if not raw_path:
+            continue
+        try:
+            paths.add(Path(raw_path).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return paths
+
+
+def _dl_remove(downloader, label: str, task_id: str, *, delete_files: bool = False):
+    dl = _require_downloader(downloader, label)
+    completed_paths = _completed_model_paths() if delete_files else None
+    try:
+        removed = dl.remove_task(
+            task_id,
+            delete_files=delete_files,
+            completed_model_paths=completed_paths,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if not removed:
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
 
@@ -8507,7 +8709,14 @@ def _register_downloader_queue_routes(
         )
 
     async def _tasks(is_admin: bool = Depends(require_admin)):
-        return {"tasks": _require_downloader(_dl(), not_init).get_tasks()}
+        dl = _require_downloader(_dl(), not_init)
+        return {
+            "tasks": dl.get_tasks(),
+            "disk_free_bytes": await asyncio.to_thread(
+                get_host_disk_free_bytes, dl.model_dir
+            ),
+            "disk_reserved_bytes": dl.reserved_bytes(),
+        }
 
     async def _cancel(task_id: str, is_admin: bool = Depends(require_admin)):
         return await _dl_cancel(_dl(), not_init, task_id)
@@ -8520,8 +8729,12 @@ def _register_downloader_queue_routes(
         req = await _parse(http_request, retry_model, optional=True)
         return await _dl_retry(_dl(), not_init, task_id, getattr(req, token_field))
 
-    async def _remove(task_id: str, is_admin: bool = Depends(require_admin)):
-        return _dl_remove(_dl(), not_init, task_id)
+    async def _remove(
+        task_id: str,
+        delete_files: bool = False,
+        is_admin: bool = Depends(require_admin),
+    ):
+        return _dl_remove(_dl(), not_init, task_id, delete_files=delete_files)
 
     router.add_api_route(f"/api/{prefix}/download", _start, methods=["POST"])
     router.add_api_route(f"/api/{prefix}/tasks", _tasks, methods=["GET"])
@@ -8576,13 +8789,8 @@ async def get_recommended_models(
 
 def _free_disk_bytes(path: str | Path) -> int:
     """Free bytes on the volume holding `path` (or its nearest existing parent)."""
-    try:
-        check_path = Path(path).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
-    except OSError:
-        return 0
+    free = get_host_disk_free_bytes(path)
+    return free if free is not None else 0
 
 
 @router.get("/api/hf/recommendations")
@@ -8689,7 +8897,7 @@ async def get_hf_model_info(
         raise HTTPException(status_code=502, detail=str(e))
     if _hf_downloader is not None:
         result["disk_free"] = await asyncio.to_thread(
-            _free_disk_bytes, _hf_downloader.model_dir
+            get_host_disk_free_bytes, _hf_downloader.model_dir
         )
         # An unfinished download resumes with Retry, not as an update.
         if _hf_downloader.has_unfinished_download(repo_id):
@@ -9260,7 +9468,7 @@ async def get_ms_model_info(
     from .ms_downloader import MSDownloader
 
     try:
-        return await MSDownloader.get_model_info(model_id=model_id.strip())
+        result = await MSDownloader.get_model_info(model_id=model_id.strip())
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -9274,6 +9482,11 @@ async def get_ms_model_info(
                 status_code=404, detail=f"Model '{model_id.strip()}' not found"
             )
         raise HTTPException(status_code=502, detail=str(e))
+    if _ms_downloader is not None:
+        result["disk_free"] = await asyncio.to_thread(
+            get_host_disk_free_bytes, _ms_downloader.model_dir
+        )
+    return result
 
 
 # =============================================================================

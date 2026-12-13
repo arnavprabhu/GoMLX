@@ -32,9 +32,6 @@ MARKITDOWN_MODEL_ID = "MarkItDown"
 MARKITDOWN_MODEL_ALIASES = {"markitdown"}
 MARKITDOWN_SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx"}
 PLAIN_TEXT_SUPPORTED_EXTENSIONS = {".txt", ".md"}
-SUPPORTED_ATTACHMENT_EXTENSIONS = (
-    MARKITDOWN_SUPPORTED_EXTENSIONS | PLAIN_TEXT_SUPPORTED_EXTENSIONS
-)
 MARKITDOWN_UNSUPPORTED_SPREADSHEET_EXTENSIONS = {".xls", ".xlsx"}
 DOCX_MIME_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -48,9 +45,6 @@ MARKITDOWN_SUPPORTED_MIME_TYPES = {
     PPTX_MIME_TYPE,
 }
 PLAIN_TEXT_SUPPORTED_MIME_TYPES = {"text/plain", "text/markdown", "text/x-markdown"}
-SUPPORTED_ATTACHMENT_MIME_TYPES = (
-    MARKITDOWN_SUPPORTED_MIME_TYPES | PLAIN_TEXT_SUPPORTED_MIME_TYPES
-)
 MARKITDOWN_SPREADSHEET_MIME_TYPES = {
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -232,7 +226,6 @@ def markitdown_attachment_capabilities(
     return {
         "document_extensions": sorted(MARKITDOWN_SUPPORTED_EXTENSIONS),
         "blocked_extensions": sorted(MARKITDOWN_UNSUPPORTED_SPREADSHEET_EXTENSIONS),
-        "utf8_text_sniffing": True,
         "max_file_size_mb": max_file_size_mb,
         "max_files_per_request": max_files_per_request,
     }

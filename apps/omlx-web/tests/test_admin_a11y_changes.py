@@ -929,6 +929,191 @@ def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
         expect(btn).to_have_attribute("aria-label", re.compile(r".+"))
 
 
+@pytest.mark.integration
+def test_auth_credential_inputs_validation_and_focus_recovery():
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+
+        # 1. Setup screen validation and focus recovery
+        setup_html = _render_template("login.html", api_key_configured=False)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_setup(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/setup-api-key":
+                route.fulfill(
+                    status=400,
+                    json={"detail": "Server rejected key"},
+                )
+            else:
+                _route_static_and_html(setup_html)(route)
+
+        page.route("**/*", route_setup)
+        page.goto("http://omlx.test/admin/login")
+
+        setup_key = page.locator("#setup_api_key")
+        setup_confirm = page.locator("#setup_api_key_confirm")
+        setup_error = page.locator("#setup_error")
+        submit_btn = page.locator('button[type="submit"]')
+
+        playwright.expect(setup_key).to_have_attribute("autocomplete", "off")
+        playwright.expect(setup_confirm).to_have_attribute("autocomplete", "off")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_error).not_to_be_visible()
+
+        # Length error -> focuses #setup_api_key
+        setup_key.fill("abc")
+        setup_confirm.fill("abc")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_key).to_be_focused()
+
+        # Input clears error state
+        setup_key.type("d")
+        playwright.expect(setup_error).not_to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+
+        # Whitespace error -> focuses #setup_api_key
+        setup_key.fill("bad key")
+        setup_confirm.fill("bad key")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_be_focused()
+
+        # Confirmation mismatch -> focuses #setup_api_key_confirm
+        setup_key.fill("valid-key-1234")
+        setup_confirm.fill("different-key-5678")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_confirm).to_be_focused()
+
+        # Server error -> focuses #setup_api_key
+        setup_confirm.fill("valid-key-1234")
+        submit_btn.click()
+        playwright.expect(setup_error).to_have_text("Server rejected key")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_be_focused()
+        page.close()
+        assert not errors
+
+        # 2. Login screen error binding and focus recovery
+        login_html = _render_template("login.html", api_key_configured=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_login(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/login":
+                route.fulfill(status=401, json={"detail": "Invalid API key"})
+            else:
+                _route_static_and_html(login_html)(route)
+
+        page.route("**/*", route_login)
+        page.goto("http://omlx.test/admin/login")
+
+        api_key = page.locator("#api_key")
+        login_error = page.locator("#login_error")
+        playwright.expect(api_key).to_have_attribute("autocomplete", "current-password")
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+
+        api_key.fill("wrong-key")
+        page.locator('button[type="submit"]').click()
+        playwright.expect(login_error).to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(api_key).to_have_attribute("aria-describedby", "login_error")
+        playwright.expect(api_key).to_be_focused()
+
+        api_key.type("x")
+        playwright.expect(login_error).not_to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+        page.close()
+        assert not errors
+
+        # 3. Chat API key modal HTTP 401 reopening and focus recovery
+        chat_html = _render_template("chat.html", api_key="")
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_chat_401(route):
+            path = urlparse(route.request.url).path
+            if path == "/v1/models":
+                route.fulfill(status=401, json={"detail": "Unauthorized"})
+            else:
+                _route_static_and_html(chat_html)(route)
+
+        page.route("**/*", route_chat_401)
+        page.goto("http://omlx.test/admin/chat")
+
+        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+        chat_key = page.locator("#chat_api_key")
+        chat_error = page.locator("#chat_api_key_error")
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_key).to_have_attribute(
+            "autocomplete", "current-password"
+        )
+
+        # Dismiss modal, then trigger loadModels() 401 -> must reopen and focus #chat_api_key
+        page.keyboard.press("Escape")
+        playwright.expect(dialog).not_to_be_visible()
+        page.evaluate(
+            "() => Alpine.$data(document.querySelector('[x-data=\"chatApp()\"]')).loadModels()"
+        )
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_error).to_be_visible()
+        assert chat_error.evaluate(
+            "el => el.parentElement.getAttribute('role') === 'alert' "
+            "&& el.parentElement.getAttribute('aria-live') === 'assertive'"
+        )
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(chat_key).to_have_attribute(
+            "aria-describedby", "chat_api_key_error"
+        )
+        playwright.expect(chat_key).to_be_focused()
+
+        chat_key.type("k")
+        playwright.expect(chat_error).not_to_be_visible()
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "false")
+        assert chat_key.get_attribute("aria-describedby") is None
+
+        page.close()
+        browser.close()
+        assert not errors
+
+
+
 def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
     chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
 
@@ -1337,3 +1522,78 @@ def test_activity_state_and_image_preview_alt_js_helpers():
     """
     res = subprocess.run([node], input=script, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.integration
+def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
+    page, expect = keyboard_page
+    page.locator("#tab-status").click()
+    expect(page.locator("#panel-status")).to_be_visible()
+
+    # Initialize default layout and enter edit mode on the Status tab.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.dashLayout = DashboardLayout.defaultLayout();
+        app.ensureDashboardGrid();
+        app.startDashboardEdit();
+    }""")
+    expect(page.locator(".dash-tray")).to_be_visible()
+    page.wait_for_function(
+        "() => document.querySelectorAll('.dash-block-actions svg.lucide').length > 0"
+    )
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # Remove Engine Versions block so it appears in the Available blocks tray, then add it back via keyboard.
+    engine_block = page.locator('.dash-block[data-block="engine_versions"]')
+    engine_block.locator('[data-dash-action="remove"]').click()
+    tray_add = page.locator(
+        '.dash-tray-pill[data-block="engine_versions"] button.dash-tray-add'
+    )
+    expect(tray_add).to_be_visible()
+    expect(tray_add).to_have_attribute("aria-label", "Add Engine Versions to dashboard")
+    tray_add.focus()
+    expect(tray_add).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(engine_block).to_be_visible()
+    expect(tray_add).not_to_be_visible()
+
+    # Resize and move Serving Stats using native buttons.
+    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
+    expect(serving_block.locator('[data-dash-action="wider"]')).to_be_disabled()
+    narrower = serving_block.locator('[data-dash-action="narrower"]')
+    narrower.focus()
+    page.keyboard.press("Enter")
+    expect(serving_block.locator('[data-dash-action="wider"]')).to_be_enabled()
+    expect(serving_block.locator('[data-dash-action="move-right"]')).to_be_enabled()
+
+    # Open Customize tiles popover and reorder a tile with keyboard while preserving focus.
+    tiles_btn = serving_block.locator(
+        'button[\\@click="dashTilePickerOpen = !dashTilePickerOpen"]'
+    )
+    tiles_btn.click()
+    picker = serving_block.locator(".dash-tile-picker")
+    expect(picker).to_be_visible()
+    _assert_rendered_svgs_hidden(page)
+    _assert_visible_icon_buttons_named(page)
+
+    # First tile cannot move up; moving second tile up updates order and keeps focus inside picker.
+    expect(picker.locator('[data-dash-tile-move="requests:up"]')).to_be_disabled()
+    move_up_prefill = picker.locator('[data-dash-tile-move="prefill_tokens:up"]')
+    move_up_prefill.focus()
+    expect(move_up_prefill).to_be_focused()
+    page.keyboard.press("Enter")
+    order = page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        return app.dashDraft.servingTileOrder;
+    }""")
+    assert order[0] == "prefill_tokens"
+    assert order[1] == "requests"
+    # Since prefill_tokens is now first, its up button is disabled and focus moves to its down button.
+    expect(
+        picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
+    ).to_be_focused()
+    live_text = page.locator(
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
+    ).inner_text()
+    assert "Prefill Tokens" in live_text

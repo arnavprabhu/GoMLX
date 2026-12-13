@@ -92,19 +92,88 @@
         'muse_glimmer_assistant',
     ]);
     const DASHBOARD_MAIN_TABS = new Set(['status', 'cluster', 'settings', 'models', 'logs', 'bench']);
-    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'models', 'theme']);
+    const DASHBOARD_SETTINGS_TABS = new Set(['global', 'integrations', 'theme']);
     const DASHBOARD_MODELS_TABS = new Set(['manager', 'downloader', 'quantizer', 'uploader']);
     const DASHBOARD_BENCH_TABS = new Set(['throughput', 'accuracy', 'context']);
     const DASHBOARD_DOWNLOADER_SOURCES = new Set(['hf', 'ms', 'recommended']);
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ENHANCED_READABILITY_KEY = 'omlx-enhanced-readability';
 
-    // Default sort for the settings and manager model tables. Also the target
-    // state for the "reset sort" action.
-    const MODELS_SORT_DEFAULT = { by: 'id', order: 'asc' };
+    // Default sort for the manager model table. Also the target state for the "reset sort" action.
     const MANAGER_SORT_DEFAULT = { by: 'name', order: 'asc' };
     // A global settings section anchor, e.g. `settings-server`.
     const SETTINGS_SECTION_ID = /^settings-[a-z][a-z-]*$/;
+    const GLOBAL_SETTINGS_SECTION_LABEL_KEYS = {
+        'settings-auth': 'settings.auth.section_label',
+        'settings-server': 'settings.server.section_label',
+        'settings-tls': 'settings.tls.section_label',
+        'settings-model': 'settings.model.section_label',
+        'settings-resource': 'settings.resource.section_label',
+        'settings-cache': 'settings.cache.section_label',
+        'settings-generation': 'settings.generation.section_label',
+        'settings-mcp': 'settings.mcp.section_label',
+        'settings-usage': 'settings.usage.section_label',
+        'settings-network': 'settings.network.section_label',
+        'settings-advanced': 'settings.advanced.section_label',
+    };
+    // Global Settings fields: rail section, settings group/key and POST field.
+    // Dirty tracking, discard and the save payload all read this one table.
+    const GLOBAL_SETTINGS_FIELDS = [
+        ['settings-auth', 'auth', 'api_key', 'api_key'],
+        ['settings-auth', 'auth', 'skip_api_key_verification', 'skip_api_key_verification'],
+        ['settings-auth', 'auth', 'allow_unauthenticated_inference', 'allow_unauthenticated_inference'],
+        ['settings-server', 'server', 'host', 'host'],
+        ['settings-server', 'server', 'port', 'port'],
+        ['settings-server', 'server', 'log_level', 'log_level'],
+        ['settings-tls', 'tls', 'enabled', 'tls_enabled'],
+        ['settings-tls', 'tls', 'port', 'tls_port'],
+        ['settings-tls', 'tls', 'cert_file', 'tls_cert_file'],
+        ['settings-tls', 'tls', 'key_file', 'tls_key_file'],
+        ['settings-model', 'model', 'model_fallback', 'model_fallback'],
+        ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
+        ['settings-model', 'model', 'model_dirs', 'model_dirs'],
+        ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
+        ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
+        ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
+        ['settings-resource', 'cache', 'hot_cache_max_size', 'hot_cache_max_size'],
+        ['settings-resource', 'cache', 'ssd_cache_max_size', 'ssd_cache_max_size'],
+        ['settings-resource', 'scheduler', 'max_concurrent_requests', 'max_concurrent_requests'],
+        ['settings-resource', 'scheduler', 'embedding_batch_size', 'embedding_batch_size'],
+        ['settings-resource', 'scheduler', 'chunked_prefill', 'chunked_prefill'],
+        ['settings-resource', 'scheduler', 'concurrent_priority', 'concurrent_priority'],
+        ['settings-resource', 'scheduler', 'prefill_priority', 'prefill_priority'],
+        ['settings-resource', 'idle_timeout', 'idle_timeout_seconds', 'idle_timeout_seconds'],
+        ['settings-cache', 'cache', 'enabled', 'cache_enabled'],
+        ['settings-cache', 'cache', 'hot_cache_only', 'hot_cache_only'],
+        ['settings-cache', 'cache', 'ssd_cache_dir', 'ssd_cache_dir'],
+        ['settings-generation', 'sampling', 'max_context_window_policy', 'sampling_max_context_window_policy'],
+        ['settings-generation', 'sampling', 'max_context_window', 'sampling_max_context_window'],
+        ['settings-generation', 'sampling', 'max_tokens', 'sampling_max_tokens'],
+        ['settings-generation', 'sampling', 'temperature', 'sampling_temperature'],
+        ['settings-generation', 'sampling', 'top_p', 'sampling_top_p'],
+        ['settings-generation', 'sampling', 'top_k', 'sampling_top_k'],
+        ['settings-generation', 'sampling', 'repetition_penalty', 'sampling_repetition_penalty'],
+        ['settings-mcp', 'mcp', 'config_path', 'mcp_config'],
+        ['settings-mcp', 'mcp', 'expose_tools', 'mcp_expose_tools'],
+        ['settings-usage', 'usage', 'usage_history', 'usage_history'],
+        ['settings-network', 'network', 'http_proxy', 'network_http_proxy'],
+        ['settings-network', 'network', 'https_proxy', 'network_https_proxy'],
+        ['settings-network', 'network', 'no_proxy', 'network_no_proxy'],
+        ['settings-network', 'network', 'ca_bundle', 'network_ca_bundle'],
+        ['settings-advanced', 'server', 'distributed_inference_enabled', 'distributed_inference_enabled'],
+        ['settings-advanced', 'server', 'burst_decode_mode', 'burst_decode_mode'],
+        ['settings-advanced', 'server', 'preserve_mid_system_cache', 'preserve_mid_system_cache'],
+        ['settings-advanced', 'server', 'gpu_keep_warm_idle_window', 'gpu_keep_warm_idle_window'],
+        ['settings-advanced', 'cache', 'initial_cache_blocks', 'initial_cache_blocks'],
+        ['settings-advanced', 'cache', 'hot_cache_write_through', 'hot_cache_write_through'],
+        ['settings-advanced', 'cache', 'ane_compile_cache', 'ane_compile_cache'],
+        ['settings-advanced', 'cache', 'gdn_snapshot_storage', 'gdn_snapshot_storage'],
+        ['settings-advanced', 'cache', 'gdn_ssd_pending_max_size', 'gdn_ssd_pending_max_size'],
+        ['settings-advanced', 'cache', 'gdn_sidecar_precision', 'gdn_sidecar_precision'],
+        ['settings-advanced', 'server', 'max_audio_upload_size', 'max_audio_upload_size'],
+        ['settings-advanced', 'server', 'sse_keepalive_mode', 'sse_keepalive_mode'],
+    ];
     // Log rows mounted above and below the visible ones.
     const LOG_OVERSCAN = 8;
     // Serving Stats tiles by id (see DashboardLayout.SERVING_TILE_IDS).
@@ -280,13 +349,8 @@
             // Models
             models: [],
             modelActionErrors: {},
-            loadingModels: false,
             reloading: false,
-            // Sort state persists across refreshes/restarts via localStorage.
-            sortBy: localStorage.getItem('omlx_models_sort_by') || MODELS_SORT_DEFAULT.by,
-            sortOrder: localStorage.getItem('omlx_models_sort_order') || MODELS_SORT_DEFAULT.order,
-            modelSearch: '',
-            // Manager tab (Browse Models > Local) sort + search state.
+            // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
             managerSearch: '',
@@ -490,6 +554,8 @@
             dashEditAvailable: true,
             dashTilePickerOpen: false,
             dashTileDragId: null,
+            dashLayoutRevision: 0,
+            dashAnnouncement: '',
             selectedStatsModel: '',
             showClearStatsConfirm: false,
             showClearAlltimeConfirm: false,
@@ -517,6 +583,9 @@
             logTotalLines: 0,
             logLastUpdated: '',
             logMinLevel: 'TRACE',
+            logSearch: '',
+            logDownloading: false,
+            logExporting: false,
             _logRefreshTimer: null,
 
             // Models sub-tab state
@@ -540,6 +609,9 @@
             hfToken: '',
             hfDownloading: false,
             hfTasks: [],
+            hfDiskFree: null,
+            hfDiskReserved: 0,
+            queueRemoveMenuTaskId: null,
             hfModels: [],
             hfModelsLoaded: false,
             hfError: '',
@@ -625,6 +697,8 @@
             msToken: '',
             msDownloading: false,
             msTasks: [],
+            msDiskFree: null,
+            msDiskReserved: 0,
             msError: '',
             msSuccess: '',
             _msRefreshTimer: null,
@@ -931,12 +1005,25 @@
                     }
                 });
 
-                window.addEventListener('popstate', () => {
+                window.addEventListener('popstate', async () => {
+                    const target = this.tabTargetFromUrl(new URLSearchParams(window.location.search));
+                    const staysOnGlobalSettings = target.mainTab === 'settings' && target.activeTab === 'global';
+                    if (!staysOnGlobalSettings && !(await this.confirmLeaveGlobalSettings())) {
+                        this.syncTabStateToUrl();
+                        return;
+                    }
                     this.applyTabStateFromUrl();
                     this.settingsScrollToHash();
                 });
 
                 window.addEventListener('focus', () => this.refreshOpenModelSettings());
+
+                this._handleBeforeUnload = (event) => {
+                    if (!this.globalSettingsDirty) return;
+                    event.preventDefault();
+                    event.returnValue = '';
+                };
+                window.addEventListener('beforeunload', this._handleBeforeUnload);
 
                 // Pause stats polling when tab is hidden to reduce server load
                 document.addEventListener('visibilitychange', () => {
@@ -1010,29 +1097,57 @@
                 }
             },
 
-            applyTabStateFromUrl() {
-                const params = new URLSearchParams(window.location.search);
+            tabTargetFromUrl(params) {
                 const mainTab = params.get('tab');
                 const settingsTab = params.get('settingsTab');
-                const modelsTab = params.get('modelsTab');
+                const section = window.location.hash.slice(1);
+                if (settingsTab === 'models' && (!mainTab || mainTab === 'settings')) {
+                    return {
+                        mainTab: 'models',
+                        activeTab: 'global',
+                        section: '',
+                        legacySettingsModels: true,
+                    };
+                }
+                // A section anchor opens global settings unless the URL names another tab.
+                if (SETTINGS_SECTION_ID.test(section) && (!mainTab || mainTab === 'settings')) {
+                    return {
+                        mainTab: 'settings',
+                        activeTab: 'global',
+                        section,
+                        legacySettingsModels: false,
+                    };
+                }
+                return {
+                    mainTab: DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status',
+                    activeTab: DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global',
+                    section: '',
+                    legacySettingsModels: false,
+                };
+            },
 
+            applyTabStateFromUrl() {
+                const params = new URLSearchParams(window.location.search);
+                const target = this.tabTargetFromUrl(params);
+                const modelsTab = params.get('modelsTab');
                 const benchTab = params.get('benchTab');
 
-                this.mainTab = DASHBOARD_MAIN_TABS.has(mainTab) ? mainTab : 'status';
-                this.activeTab = DASHBOARD_SETTINGS_TABS.has(settingsTab) ? settingsTab : 'global';
+                this.mainTab = target.mainTab;
+                this.activeTab = target.activeTab;
+                if (target.section) this.settingsActiveSection = target.section;
+                if (target.legacySettingsModels) {
+                    this.modelsTab = 'manager';
+                    this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
+                    const source = params.get('source');
+                    if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
+                    this.syncTabStateToUrl();
+                    return;
+                }
                 if (this.activeTab === 'theme') this.initCustomThemeEditor();
                 this.modelsTab = DASHBOARD_MODELS_TABS.has(modelsTab) ? modelsTab : 'manager';
                 this.benchTab = DASHBOARD_BENCH_TABS.has(benchTab) ? benchTab : 'throughput';
                 const source = params.get('source');
                 if (DASHBOARD_DOWNLOADER_SOURCES.has(source)) this.downloaderSource = source;
-
-                // A section anchor opens global settings unless the URL names another tab.
-                const section = window.location.hash.slice(1);
-                if (SETTINGS_SECTION_ID.test(section) && (!mainTab || mainTab === 'settings')) {
-                    this.mainTab = 'settings';
-                    this.activeTab = 'global';
-                    this.settingsActiveSection = section;
-                }
             },
 
             syncTabStateToUrl() {
@@ -1073,9 +1188,13 @@
                 window.history.replaceState({}, '', url);
             },
 
-            setMainTab(tab) {
+            async setMainTab(tab) {
                 if (!DASHBOARD_MAIN_TABS.has(tab)) return;
                 if (tab === 'cluster' && !this.globalSettings.server.distributed_inference_active) return;
+                if (tab === this.mainTab) return;
+                if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                    if (!(await this.confirmLeaveGlobalSettings())) return;
+                }
                 this.mainTab = tab;
                 this.syncTabStateToUrl();
             },
@@ -1233,8 +1352,19 @@
                 buttons[next].focus();
             },
 
-            setSettingsTab(tab) {
+            async setSettingsTab(tab) {
+                if (tab === 'models') {
+                    if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                        if (!(await this.confirmLeaveGlobalSettings())) return;
+                    }
+                    this.setModelsTab('manager');
+                    return;
+                }
                 if (!DASHBOARD_SETTINGS_TABS.has(tab)) return;
+                if (this.mainTab === 'settings' && this.activeTab === tab) return;
+                if (tab !== 'global' && this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
+                    if (!(await this.confirmLeaveGlobalSettings())) return;
+                }
                 this.activeTab = tab;
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
@@ -1571,6 +1701,157 @@
             showGlobalResetNotice: false,
             globalResetSnapshot: null,
             globalDefaultsPending: false,
+            globalSettingsSnapshot: null,
+            _savedUiLanguage: 'en',
+            _integrationsSavedSnapshot: null,
+            _integrationSaveSeq: 0,
+
+            _normalizeTrackedSettingValue(group, key, value) {
+                if (group === 'cache' && key === 'hot_cache_max_size') {
+                    return this.normalizeHotCacheMaxSize(value);
+                }
+                if (group === 'model' && key === 'model_dirs') {
+                    return Array.isArray(value) ? [...value] : [''];
+                }
+                if (group === 'sampling' && key === 'max_context_window_policy') {
+                    return value === '' || value == null || Number.isNaN(value) ? null : Number(value);
+                }
+                if (group === 'idle_timeout' && key === 'idle_timeout_seconds') {
+                    return value === '' || value == null || Number.isNaN(value) ? null : Number(value);
+                }
+                if (group === 'memory' && key === 'memory_guard_custom_ceiling_gb') {
+                    return value === '' || value == null || Number.isNaN(value) ? 0 : Number(value);
+                }
+                return value;
+            },
+
+            globalSettingsPayload() {
+                const payload = {};
+                for (const [, group, key, field] of GLOBAL_SETTINGS_FIELDS) {
+                    payload[field] = this.globalSettings[group]?.[key];
+                }
+                payload.model_dirs = (payload.model_dirs || []).filter(d => d.trim());
+                payload.hot_cache_max_size = this.normalizeHotCacheMaxSize(payload.hot_cache_max_size);
+                payload.sampling_max_context_window_policy = payload.sampling_max_context_window_policy || null;
+                payload.idle_timeout_seconds = payload.idle_timeout_seconds ?? null;
+                if (!payload.api_key) delete payload.api_key;
+                if (this.globalDefaultsPending) payload.ui_language = this.globalSettings.ui.language;
+                return payload;
+            },
+
+            snapshotGlobalSettings() {
+                const snapshot = {};
+                for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
+                    if (!snapshot[group]) snapshot[group] = {};
+                    const raw = this.globalSettings[group]?.[key];
+                    snapshot[group][key] = this._normalizeTrackedSettingValue(group, key, raw);
+                }
+                this.globalSettingsSnapshot = snapshot;
+                this._savedUiLanguage = this.globalSettings.ui?.language || 'en';
+                this._integrationsSavedSnapshot = JSON.parse(JSON.stringify(this.globalSettings.integrations || {}));
+            },
+
+            get globalSettingsChangedCount() {
+                if (!this.globalSettingsSnapshot) return 0;
+                let count = 0;
+                for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
+                    const current = this._normalizeTrackedSettingValue(group, key, this.globalSettings[group]?.[key]);
+                    const saved = this.globalSettingsSnapshot[group]?.[key];
+                    if (JSON.stringify(current) !== JSON.stringify(saved)) {
+                        count += 1;
+                    }
+                }
+                return count;
+            },
+
+            get globalSettingsDirtySections() {
+                if (!this.globalSettingsSnapshot) return [];
+                const sections = [];
+                const seen = new Set();
+                for (const [section, group, key] of GLOBAL_SETTINGS_FIELDS) {
+                    if (seen.has(section)) continue;
+                    const current = this._normalizeTrackedSettingValue(group, key, this.globalSettings[group]?.[key]);
+                    const saved = this.globalSettingsSnapshot[group]?.[key];
+                    if (JSON.stringify(current) !== JSON.stringify(saved)) {
+                        seen.add(section);
+                        sections.push(section);
+                    }
+                }
+                return sections;
+            },
+
+            get globalSettingsDirty() {
+                return this.globalSettingsChangedCount > 0 || this.globalDefaultsPending;
+            },
+
+            isSettingsSectionDirty(sectionId) {
+                return this.globalSettingsDirtySections.includes(sectionId);
+            },
+
+            get globalSettingsDirtySummary() {
+                const count = this.globalSettingsChangedCount;
+                const sections = this.globalSettingsDirtySections
+                    .map(id => window.t(GLOBAL_SETTINGS_SECTION_LABEL_KEYS[id] || id));
+                if (count === 0 || sections.length === 0) {
+                    return window.t('settings.save.unsaved_generic');
+                }
+                const key = count === 1 ? 'settings.save.unsaved_one_in' : 'settings.save.unsaved_many_in';
+                return window.t(key)
+                    .replace('{count}', String(count))
+                    .replace('{sections}', sections.join(', '));
+            },
+
+            discardGlobalSettings() {
+                if (this.globalSettingsSnapshot) {
+                    for (const [, group, key] of GLOBAL_SETTINGS_FIELDS) {
+                        const saved = this.globalSettingsSnapshot[group]?.[key];
+                        this.globalSettings[group][key] = Array.isArray(saved) ? [...saved] : saved;
+                    }
+                }
+                if (this.globalDefaultsPending && this.globalSettings.ui) {
+                    this.globalSettings.ui.language = this._savedUiLanguage;
+                }
+                this.idleTimeoutValue = this.globalSettings.idle_timeout?.idle_timeout_seconds != null
+                    ? String(this.globalSettings.idle_timeout.idle_timeout_seconds)
+                    : '';
+                this.cachePercent = this.parseCacheToPercent(
+                    this.globalSettings.cache.ssd_cache_max_size,
+                    this.globalSettings.system.ssd_total_bytes
+                );
+                this.hotCachePercent = this.parseHotCacheToPercent(
+                    this.globalSettings.cache.hot_cache_max_size,
+                    this.globalSettings.system.total_memory_bytes
+                );
+                this.showApiKey = false;
+                this.revealedStoredApiKey = '';
+                this.saveError = '';
+                this.saveSuccess = false;
+                this.globalDefaultsPending = false;
+                this.globalResetSnapshot = null;
+                this.showGlobalResetNotice = false;
+                if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                    window.dispatchEvent(new CustomEvent('global-settings-discarded'));
+                }
+            },
+
+            async confirmDiscardGlobalSettings() {
+                if (typeof window.omlxConfirm !== 'function') return true;
+                return Boolean(await window.omlxConfirm({
+                    title: window.t('settings.save.unsaved_dialog_title'),
+                    message: window.t('settings.save.unsaved_dialog_message'),
+                    confirmLabel: window.t('settings.save.discard_and_leave'),
+                    cancelLabel: window.t('settings.save.stay'),
+                    variant: 'danger',
+                }));
+            },
+
+            async confirmLeaveGlobalSettings() {
+                if (this.mainTab !== 'settings' || this.activeTab !== 'global' || !this.globalSettingsDirty) return true;
+                const confirmed = await this.confirmDiscardGlobalSettings();
+                if (!confirmed) return false;
+                this.discardGlobalSettings();
+                return true;
+            },
 
             async resetGlobalSettingsDefaults() {
                 if (this.saving || this.loadingGlobalSettings || this.resettingGlobalSettings || this.showGlobalResetNotice) return;
@@ -1703,6 +1984,7 @@
                             this.globalSettings.cache.hot_cache_max_size,
                             this.globalSettings.system.total_memory_bytes
                         );
+                        this.snapshotGlobalSettings();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     }
@@ -1811,65 +2093,7 @@
                     const response = await fetch('/admin/api/global-settings', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            ...(this.globalDefaultsPending ? { ui_language: s.ui.language } : {}),
-                            host: this.globalSettings.server.host,
-                            port: this.globalSettings.server.port,
-                            log_level: this.globalSettings.server.log_level,
-                            sse_keepalive_mode: this.globalSettings.server.sse_keepalive_mode,
-                            burst_decode_mode: this.globalSettings.server.burst_decode_mode,
-                            preserve_mid_system_cache: this.globalSettings.server.preserve_mid_system_cache,
-                            gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
-                            distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
-                            max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
-                            tls_enabled: this.globalSettings.tls.enabled,
-                            tls_port: this.globalSettings.tls.port,
-                            tls_cert_file: this.globalSettings.tls.cert_file,
-                            tls_key_file: this.globalSettings.tls.key_file,
-                            model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
-                            model_fallback: this.globalSettings.model.model_fallback,
-                            hide_helper_models: this.globalSettings.model.hide_helper_models,
-                            memory_prefill_memory_guard: this.globalSettings.memory.prefill_memory_guard,
-                            memory_guard_tier: this.globalSettings.memory.memory_guard_tier,
-                            memory_guard_custom_ceiling_gb: this.globalSettings.memory.memory_guard_custom_ceiling_gb,
-                            max_concurrent_requests: this.globalSettings.scheduler.max_concurrent_requests,
-                            embedding_batch_size: this.globalSettings.scheduler.embedding_batch_size,
-                            chunked_prefill: this.globalSettings.scheduler.chunked_prefill,
-                            prefill_priority: this.globalSettings.scheduler.prefill_priority,
-                            concurrent_priority: this.globalSettings.scheduler.concurrent_priority,
-                            cache_enabled: this.globalSettings.cache.enabled,
-                            ssd_cache_dir: this.globalSettings.cache.ssd_cache_dir,
-                            ssd_cache_max_size: this.globalSettings.cache.ssd_cache_max_size,
-                            hot_cache_max_size: this.normalizeHotCacheMaxSize(
-                                this.globalSettings.cache.hot_cache_max_size
-                            ),
-                            initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
-                            hot_cache_only: this.globalSettings.cache.hot_cache_only,
-                            hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
-                            ane_compile_cache: this.globalSettings.cache.ane_compile_cache,
-                            gdn_snapshot_storage: this.globalSettings.cache.gdn_snapshot_storage,
-                            gdn_ssd_pending_max_size: this.globalSettings.cache.gdn_ssd_pending_max_size,
-                            gdn_sidecar_precision: this.globalSettings.cache.gdn_sidecar_precision,
-                            sampling_max_context_window: this.globalSettings.sampling.max_context_window,
-                            sampling_max_context_window_policy: this.globalSettings.sampling.max_context_window_policy || null,
-                            sampling_max_tokens: this.globalSettings.sampling.max_tokens,
-                            sampling_temperature: this.globalSettings.sampling.temperature,
-                            sampling_top_p: this.globalSettings.sampling.top_p,
-                            sampling_top_k: this.globalSettings.sampling.top_k,
-                            sampling_repetition_penalty: this.globalSettings.sampling.repetition_penalty,
-                            mcp_config: this.globalSettings.mcp.config_path,
-                            mcp_expose_tools: this.globalSettings.mcp.expose_tools,
-                            usage_history: this.globalSettings.usage.usage_history,
-                            hf_cache_enabled: this.globalSettings.huggingface.hf_cache_enabled,
-                            network_http_proxy: this.globalSettings.network.http_proxy,
-                            network_https_proxy: this.globalSettings.network.https_proxy,
-                            network_no_proxy: this.globalSettings.network.no_proxy,
-                            network_ca_bundle: this.globalSettings.network.ca_bundle,
-                            ...(this.globalSettings.auth.api_key ? { api_key: this.globalSettings.auth.api_key } : {}),
-                            skip_api_key_verification: this.globalSettings.auth.skip_api_key_verification,
-                            allow_unauthenticated_inference: this.globalSettings.auth.allow_unauthenticated_inference,
-                            idle_timeout_seconds: this.globalSettings.idle_timeout?.idle_timeout_seconds ?? null,
-                        }),
+                        body: JSON.stringify(this.globalSettingsPayload()),
                     });
 
                     if (response.ok) {
@@ -1878,6 +2102,7 @@
                         this.saveMessage = data.message || window.t('js.success.settings_saved');
                         // Refresh settings, stats and model list (cache changes unload models)
                         await this.loadGlobalSettings();
+                        this.snapshotGlobalSettings();
                         await this.loadStats();
                         await this.loadModels();
                         setTimeout(() => { this.saveSuccess = false; }, 5000);
@@ -1974,13 +2199,8 @@
             },
 
             async loadModels() {
-                this.loadingModels = true;
-                try {
-                    const res = await this._apiJson('/admin/api/models');
-                    if (res.ok) this.models = res.data.models || [];
-                } finally {
-                    this.loadingModels = false;
-                }
+                const res = await this._apiJson('/admin/api/models');
+                if (res.ok) this.models = res.data.models || [];
             },
 
             async reloadModels() {
@@ -2007,9 +2227,15 @@
                 const key = field === 'is_pinned' ? 'pinned' : field;
                 if (key === 'is_default' && value === true) {
                     this.models.forEach(m => { m.is_default = (m.id === modelId); });
+                    if (this.selectedModel) {
+                        this.selectedModel.is_default = (this.selectedModel.id === modelId);
+                    }
                 } else {
                     const model = this.models.find(m => m.id === modelId);
                     if (model) model[key] = value;
+                    if (this.selectedModel && this.selectedModel.id === modelId) {
+                        this.selectedModel[key] = value;
+                    }
                 }
             },
 
@@ -4847,6 +5073,52 @@
             dashTileDragEnd() {
                 this.dashTileDragId = null;
             },
+            _dashAnnounce(message) {
+                if (!message) return;
+                if (this.dashAnnouncement === message && typeof this.$nextTick === 'function') {
+                    this.dashAnnouncement = '';
+                    this.$nextTick(() => { this.dashAnnouncement = message; });
+                    return;
+                }
+                this.dashAnnouncement = message;
+            },
+            _dashFocusAction(el, preferredAction, fallbackAction) {
+                if (!el || typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const pick = action => el.querySelector(`[data-dash-action="${action}"]:not([disabled])`);
+                    const target = pick(preferredAction)
+                        || (fallbackAction ? pick(fallbackAction) : null)
+                        || el.querySelector('.dash-block-actions button:not([disabled])');
+                    target?.focus?.();
+                });
+            },
+            dashMoveTile(id, delta) {
+                const order = this.dashDraft?.servingTileOrder;
+                if (!this.dashEditing || !order || !delta) return;
+                const index = order.indexOf(id);
+                const target = index + delta;
+                if (index < 0 || target < 0 || target >= order.length) return;
+                const next = [...order];
+                [next[index], next[target]] = [next[target], next[index]];
+                this.dashDraft.servingTileOrder = next;
+                this._dashAnnounce(
+                    window.t('status.layout.announce_tile_moved')
+                        .replace('{tile}', this.dashTileLabel(id))
+                        .replace('{position}', String(target + 1))
+                        .replace('{total}', String(next.length)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    const dir = delta < 0 ? 'up' : 'down';
+                    const opposite = delta < 0 ? 'down' : 'up';
+                    this.$nextTick(() => {
+                        const picker = this.$refs.dashGrid?.querySelector('.dash-tile-picker');
+                        if (!picker) return;
+                        const btn = picker.querySelector(`[data-dash-tile-move="${id}:${dir}"]:not([disabled])`)
+                            || picker.querySelector(`[data-dash-tile-move="${id}:${opposite}"]:not([disabled])`);
+                        btn?.focus?.();
+                    });
+                }
+            },
             _dashBlockEl(id) {
                 return this.$refs.dashGrid?.querySelector(`.dash-block[data-block="${id}"]`) || null;
             },
@@ -4881,7 +5153,10 @@
                     },
                 }, el);
                 dashGrid.on('dropped', (event, previous, node) => this._onDashTrayDrop(node));
-                dashGrid.on('dragstop resizestop', () => this.refitDashboardBlocks());
+                dashGrid.on('dragstop resizestop', () => {
+                    this.dashLayoutRevision += 1;
+                    this.refitDashboardBlocks();
+                });
                 GridStack.setupDragIn('.dash-tray-pill', { appendTo: 'body', helper: 'clone' });
                 if (typeof ResizeObserver !== 'undefined') {
                     dashObserver = new ResizeObserver(() => this.refitDashboardBlocks());
@@ -4917,6 +5192,7 @@
             _dashPark(el) {
                 dashGrid.removeWidget(el, false, false);
                 el.classList.add('dash-block-parked');
+                this.dashLayoutRevision += 1;
             },
             _dashPlace(id, pos) {
                 const lib = this._dashLayoutLib();
@@ -4926,7 +5202,129 @@
                 dashGrid.makeWidget(el, { id, x: pos.x, y: pos.y, w: pos.w, h: 1, minW: lib.MIN_W });
                 dashGrid.resizeToContent(el);
                 if (!this.dashPlacedIds.includes(id)) this.dashPlacedIds = [...this.dashPlacedIds, id];
+                this.dashLayoutRevision += 1;
                 return el;
+            },
+            _dashBlockPos(id) {
+                const lib = this._dashLayoutLib();
+                const node = this._dashBlockEl(id)?.gridstackNode;
+                if (!node || !lib) return null;
+                return {
+                    x: node.x ?? 0,
+                    y: node.y ?? 0,
+                    w: node.w ?? lib.COLUMNS,
+                    h: node.h ?? 1,
+                };
+            },
+            dashCanMoveBlock(id, direction) {
+                void this.dashLayoutRevision;
+                const lib = this._dashLayoutLib();
+                if (!this.dashEditing || !dashGrid || !lib) return false;
+                const pos = this._dashBlockPos(id);
+                if (!pos) return false;
+                if (direction === 'left') return pos.x > 0;
+                if (direction === 'right') return pos.x + pos.w < lib.COLUMNS;
+                if (direction === 'up') return pos.y > 0;
+                if (direction === 'down') {
+                    const others = dashGrid.getGridItems()
+                        .map(item => item.gridstackNode)
+                        .filter(node => node && node.id !== id);
+                    return others.some(node => (node.y ?? 0) >= pos.y);
+                }
+                return false;
+            },
+            dashCanResizeBlock(id, deltaW) {
+                void this.dashLayoutRevision;
+                const lib = this._dashLayoutLib();
+                if (!this.dashEditing || !dashGrid || !lib || !deltaW) return false;
+                const pos = this._dashBlockPos(id);
+                if (!pos) return false;
+                return deltaW < 0 ? pos.w > lib.MIN_W : pos.w < lib.COLUMNS;
+            },
+            dashAddBlock(id) {
+                const lib = this._dashLayoutLib();
+                if (!dashGrid || !lib || !this.dashEditing || !lib.BLOCK_IDS.includes(id)) return;
+                if (this.dashPlaced(id) || this._dashBlockEl(id)?.gridstackNode) return;
+                const nextY = dashGrid.getGridItems().reduce(
+                    (max, item) => Math.max(max, (item.gridstackNode?.y || 0) + (item.gridstackNode?.h || 1)),
+                    0,
+                );
+                const el = this._dashPlace(id, { x: 0, y: nextY, w: lib.COLUMNS });
+                if (!el) return;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_added')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                this._dashFocusAction(el, 'move-up', 'remove');
+            },
+            dashMoveBlock(id, direction) {
+                const lib = this._dashLayoutLib();
+                const el = this._dashBlockEl(id);
+                if (!dashGrid || !lib || !this.dashEditing || !el?.gridstackNode) return;
+                if (!this.dashCanMoveBlock(id, direction)) return;
+                const STEP = 6;
+                const pos = this._dashBlockPos(id);
+                const others = dashGrid.getGridItems()
+                    .map(item => item.gridstackNode)
+                    .filter(node => node && node.id !== id);
+                let nextX = pos.x;
+                let nextY = pos.y;
+                if (direction === 'left') {
+                    nextX = Math.max(0, pos.x - STEP);
+                } else if (direction === 'right') {
+                    nextX = Math.min(lib.COLUMNS - pos.w, pos.x + STEP);
+                } else if (direction === 'up') {
+                    const above = others.filter(node => (node.y ?? 0) < pos.y);
+                    nextY = above.length ? Math.max(...above.map(node => node.y ?? 0)) : 0;
+                } else if (direction === 'down') {
+                    const below = others.filter(node => (node.y ?? 0) > pos.y);
+                    if (below.length) {
+                        const nextRowY = Math.min(...below.map(node => node.y ?? 0));
+                        const nextRowBottom = Math.max(
+                            ...below
+                                .filter(node => (node.y ?? 0) === nextRowY)
+                                .map(node => (node.y ?? 0) + (node.h || 1)),
+                        );
+                        nextY = nextRowBottom;
+                    } else {
+                        const sameRow = others.filter(node => (node.y ?? 0) === pos.y);
+                        nextY = pos.y + Math.max(pos.h, ...sameRow.map(node => node.h || 1));
+                    }
+                }
+                dashGrid.update(el, { x: nextX, y: nextY });
+                dashGrid.compact();
+                this.dashLayoutRevision += 1;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_moved')
+                        .replace('{block}', window.t(`status.layout.block.${id}`))
+                        .replace('{direction}', window.t(`status.layout.dir_${direction}`)),
+                );
+                const opposites = { up: 'down', down: 'up', left: 'right', right: 'left' };
+                this._dashFocusAction(el, `move-${direction}`, `move-${opposites[direction]}`);
+            },
+            dashResizeBlock(id, deltaW) {
+                const lib = this._dashLayoutLib();
+                const el = this._dashBlockEl(id);
+                if (!dashGrid || !lib || !this.dashEditing || !el?.gridstackNode) return;
+                if (!this.dashCanResizeBlock(id, deltaW)) return;
+                const pos = this._dashBlockPos(id);
+                const nextW = Math.min(lib.COLUMNS, Math.max(lib.MIN_W, pos.w + deltaW));
+                const nextX = Math.min(lib.COLUMNS - nextW, Math.max(0, pos.x));
+                dashGrid.update(el, { x: nextX, w: nextW });
+                dashGrid.compact();
+                this.dashLayoutRevision += 1;
+                this.refitDashboardBlocks();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_resized')
+                        .replace('{block}', window.t(`status.layout.block.${id}`))
+                        .replace('{width}', String(nextW))
+                        .replace('{columns}', String(lib.COLUMNS)),
+                );
+                const preferred = deltaW < 0 ? 'narrower' : 'wider';
+                const fallback = deltaW < 0 ? 'wider' : 'narrower';
+                this._dashFocusAction(el, preferred, fallback);
             },
             applyDashboardLayout(layout) {
                 const lib = this._dashLayoutLib();
@@ -4990,8 +5388,10 @@
                     ...this._dashServingTileDraft(this.dashLayout.serving_stats_tiles),
                 };
                 this.dashSaveError = '';
+                this.dashAnnouncement = '';
                 this.dashTilePickerOpen = false;
                 this.dashEditing = true;
+                this.dashLayoutRevision += 1;
                 dashGrid.enable();
                 this._dashAfterLayoutChange();
             },
@@ -5000,6 +5400,7 @@
                 this.dashEditing = false;
                 this.dashDraft = null;
                 this.dashSaveError = '';
+                this.dashAnnouncement = '';
                 this.dashTilePickerOpen = false;
                 if (dashGrid) {
                     dashGrid.disable();
@@ -5191,7 +5592,36 @@
                     console.error('Failed to save integration settings:', err);
                     return String(err);
                 }
+                this._integrationsSavedSnapshot = JSON.parse(JSON.stringify(this.globalSettings.integrations || {}));
                 return '';
+            },
+
+            parseIntegrationNumber(value) {
+                return value === '' || value === null || value === undefined ? '' : Number(value);
+            },
+
+            async updateIntegrationSetting(key, value, options = {}) {
+                if (!this._integrationsSavedSnapshot) {
+                    this._integrationsSavedSnapshot = JSON.parse(JSON.stringify(this.globalSettings.integrations || {}));
+                }
+                const seq = ++this._integrationSaveSeq;
+                this.globalSettings.integrations[key] = value;
+                const error = await this.saveIntegrationSettings();
+                if (seq !== this._integrationSaveSeq) return false;
+                if (error) {
+                    this.globalSettings.integrations = JSON.parse(JSON.stringify(this._integrationsSavedSnapshot));
+                    const targetEl = options.targetEl;
+                    if (targetEl) {
+                        const restored = this.globalSettings.integrations[key];
+                        targetEl.value = restored ?? '';
+                    }
+                    window.omlxToast?.('error', error, { dedupeKey: 'integration-save-error' });
+                    return false;
+                }
+                if (options.reloadModels) {
+                    await this.loadModels();
+                }
+                return true;
             },
 
             // Number inputs where an empty field means "automatic".
@@ -5429,8 +5859,7 @@
                 const next = current.includes(name)
                     ? current.filter(b => b !== name)
                     : [...current, name];
-                this.globalSettings.integrations.web_search_ddgs_backends = next.join(',');
-                this.saveIntegrationSettings();
+                return this.updateIntegrationSetting('web_search_ddgs_backends', next.join(','));
             },
 
             async testWebSearch() {
@@ -7288,16 +7717,36 @@
 
             // Log viewer functions
             filteredLogContent() {
+                if (window.OmlxLogs && window.OmlxLogs.filterRawText) {
+                    return window.OmlxLogs.filterRawText(this.logContent, this.logMinLevel, this.logSearch);
+                }
                 const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
                 const minIdx = LEVELS.indexOf(this.logMinLevel);
-                if (minIdx <= 0) return this.logContent;
+                const needle = (this.logSearch || '').trim().toLowerCase();
+                if (minIdx <= 0 && !needle) return this.logContent;
                 const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
                 let visible = true;
                 return this.logContent.split('\n').filter(line => {
                     const m = line.match(levelRe);
                     if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
-                    return visible;
+                    return visible && (!needle || line.toLowerCase().includes(needle));
                 }).join('\n');
+            },
+
+            get logIsFiltered() {
+                return this.logMinLevel !== 'TRACE' || Boolean((this.logSearch || '').trim());
+            },
+
+            get logShownLineCount() {
+                if (!this.logIsFiltered) return Math.min(this.logLines, this.logTotalLines);
+                if (this.logView === 'table') {
+                    return this.logRows.reduce((sum, row) => sum + ((row.lines || 1) * (row.count || 1)), 0);
+                }
+                const text = this.filteredLogContent();
+                if (!text) return 0;
+                const lines = text.split('\n');
+                if (lines.length && lines[lines.length - 1] === '') lines.pop();
+                return lines.length;
             },
 
             get logWindow() {
@@ -7365,9 +7814,98 @@
             },
 
             rebuildLogRows() {
-                this.logRows = window.OmlxLogs.aggregateLogRows(this._logRecords, this.logMinLevel, this.logRows);
+                this.logRows = window.OmlxLogs.aggregateLogRows(
+                    this._logRecords, this.logMinLevel, this.logRows, this.logSearch
+                );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
                     this.logSelectedKey = '';
+                }
+            },
+
+            onLogSearchInput() {
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+            },
+
+            clearLogSearch() {
+                this.logSearch = '';
+                this.onLogSearchInput();
+            },
+
+            _filenameFromDisposition(header, fallback) {
+                if (!header) return fallback;
+                const match = header.match(/filename="?([^";]+)"?/i);
+                return match && match[1] ? match[1] : fallback;
+            },
+
+            async downloadLog() {
+                if (this.logDownloading) return;
+                this.logDownloading = true;
+                this.logError = '';
+                try {
+                    const params = new URLSearchParams({ redact: 'true' });
+                    if (this.logFile) params.append('file', this.logFile);
+                    const response = await fetch(`/admin/api/logs/download?${params}`);
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.download_log_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        this.logFile || 'server.log'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to download log:', err);
+                    this.logError = window.t('js.error.download_log_failed');
+                } finally {
+                    this.logDownloading = false;
+                }
+            },
+
+            async exportDiagnostics() {
+                if (this.logExporting) return;
+                this.logExporting = true;
+                this.logError = '';
+                try {
+                    const response = await fetch('/admin/api/diagnostics/bundle');
+                    if (response.status === 401) {
+                        window.location.href = '/admin';
+                        return;
+                    }
+                    if (!response.ok) {
+                        const data = await response.json().catch(() => ({}));
+                        this.logError = data.detail || window.t('js.error.export_diagnostics_failed');
+                        return;
+                    }
+                    const blob = await response.blob();
+                    const filename = this._filenameFromDisposition(
+                        response.headers.get('Content-Disposition'),
+                        'omlx-diagnostics.zip'
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                } catch (err) {
+                    console.error('Failed to export diagnostics:', err);
+                    this.logError = window.t('js.error.export_diagnostics_failed');
+                } finally {
+                    this.logExporting = false;
                 }
             },
 
@@ -7776,82 +8314,53 @@
                 return `${gb}GB`;
             },
 
-            // Filter + sort models
-            get sortedModels() {
-                return [...this.filterModelsByName(this.models, this.modelSearch)].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const favDiff = (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0);
-                    if (favDiff !== 0) return favDiff;
+            // ---- Manager (Models > Manager) unified list, filter + sort ----
 
-                    let aVal, bVal;
-
-                    switch (this.sortBy) {
-                        case 'id':
-                            aVal = (a.display_name || a.id || '').toLowerCase();
-                            bVal = (b.display_name || b.id || '').toLowerCase();
-                            break;
-                        case 'type':
-                            aVal = (a.model_type || 'llm').toLowerCase();
-                            bVal = (b.model_type || 'llm').toLowerCase();
-                            break;
-                        case 'size':
-                            aVal = a.estimated_size || 0;
-                            bVal = b.estimated_size || 0;
-                            break;
-                        case 'loaded':
-                            aVal = a.loaded ? 1 : 0;
-                            bVal = b.loaded ? 1 : 0;
-                            break;
-                        case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
-                            break;
-                        case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
-                            break;
-                        case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
-                            break;
-                        default:
-                            return 0;
-                    }
-
-                    if (aVal < bVal) return this.sortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.sortOrder === 'asc' ? 1 : -1;
-                    return 0;
-                });
-            },
-
-            toggleSort(column) {
-                if (this.sortBy === column) {
-                    this.sortOrder = this.sortOrder === 'asc' ? 'desc' : 'asc';
-                } else {
-                    this.sortBy = column;
-                    this.sortOrder = 'asc';
+            // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
+            // (runtime state, settings, virtual models) into a single list.
+            get unifiedManagerModels() {
+                const modelsById = new Map();
+                for (const m of this.models || []) {
+                    if (m && m.id) modelsById.set(m.id, m);
                 }
-                this.persistSort('omlx_models_sort_by', this.sortBy, 'omlx_models_sort_order', this.sortOrder);
+                const seen = new Set();
+                const merged = [];
+                for (const hf of this.hfModels || []) {
+                    if (!hf || !hf.name || seen.has(hf.name)) continue;
+                    seen.add(hf.name);
+                    const info = modelsById.get(hf.name);
+                    merged.push({
+                        ...(info || {}),
+                        ...hf,
+                        id: hf.name,
+                        name: hf.name,
+                        display_name: hf.display_name || info?.display_name || hf.name,
+                        model_format: hf.model_format || info?.model_format || null,
+                        size: hf.size ?? info?.estimated_size ?? 0,
+                        size_formatted: hf.size_formatted || info?.estimated_size_formatted || '-',
+                        estimated_size: info?.estimated_size ?? hf.size ?? 0,
+                        estimated_size_formatted: info?.estimated_size_formatted || hf.size_formatted || '-',
+                        actual_size_formatted: info?.actual_size_formatted || null,
+                        has_disk_entry: true,
+                    });
+                }
+                for (const m of this.models || []) {
+                    if (!m || !m.id || seen.has(m.id)) continue;
+                    seen.add(m.id);
+                    merged.push({
+                        ...m,
+                        name: m.id,
+                        display_name: m.display_name || m.id,
+                        size: m.estimated_size || 0,
+                        size_formatted: m.estimated_size_formatted || '-',
+                        repo_id: m.source_repo_id || null,
+                        source_type: m.source_type || 'local',
+                        has_disk_entry: false,
+                    });
+                }
+                return merged;
             },
 
-            resetSort() {
-                this.sortBy = MODELS_SORT_DEFAULT.by;
-                this.sortOrder = MODELS_SORT_DEFAULT.order;
-                try {
-                    localStorage.removeItem('omlx_models_sort_by');
-                    localStorage.removeItem('omlx_models_sort_order');
-                } catch (e) { /* storage disabled */ }
-            },
-
-            get isModelsSortDefault() {
-                return this.sortBy === MODELS_SORT_DEFAULT.by
-                    && this.sortOrder === MODELS_SORT_DEFAULT.order;
-            },
-
-            // ---- Manager (Browse Models > Local) filter + sort ----
-
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
             // Loaded state of a manager row. Requests can load and unload models
             // on their own, so the list refreshes while the Models tab is open.
             managerModelStatus(name) {
@@ -7898,11 +8407,11 @@
             },
 
             get sortedManagerModels() {
-                const list = this.filterModelsByName(this.hfModels, this.managerSearch);
+                const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
                 return [...list].sort((a, b) => {
                     // Favorites always sort first, regardless of the active column.
-                    const aFav = this.managerModelInfo(a.name)?.is_favorite ? 1 : 0;
-                    const bFav = this.managerModelInfo(b.name)?.is_favorite ? 1 : 0;
+                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
+                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
                     if (aFav !== bFav) return bFav - aFav;
 
                     let aVal, bVal;
@@ -7912,12 +8421,12 @@
                             bVal = (b.display_name || b.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (this.managerModelInfo(a.name)?.model_type || 'llm').toLowerCase();
-                            bVal = (this.managerModelInfo(b.name)?.model_type || 'llm').toLowerCase();
+                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
+                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || 0;
-                            bVal = b.size || 0;
+                            aVal = a.size || a.estimated_size || 0;
+                            bVal = b.size || b.estimated_size || 0;
                             break;
                         case 'status': {
                             const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
@@ -7925,6 +8434,18 @@
                             bVal = rank(this.managerModelStatus(b.name));
                             break;
                         }
+                        case 'pinned':
+                            aVal = a.pinned ? 1 : 0;
+                            bVal = b.pinned ? 1 : 0;
+                            break;
+                        case 'is_hidden':
+                            aVal = a.is_hidden ? 1 : 0;
+                            bVal = b.is_hidden ? 1 : 0;
+                            break;
+                        case 'is_default':
+                            aVal = a.is_default ? 1 : 0;
+                            bVal = b.is_default ? 1 : 0;
+                            break;
                         default:
                             return 0;
                     }
@@ -8467,7 +8988,7 @@
                 });
             },
 
-            async _submitHubDownload(kind, { repoId, body, timeoutMs, onSuccess } = {}) {
+            async _submitHubDownload(kind, { repoId, body, timeoutMs = 15000, onSuccess = null } = {}) {
                 const errorKey = `${kind}Error`;
                 const successKey = `${kind}Success`;
                 const downloadingKey = `${kind}Downloading`;
@@ -8506,7 +9027,7 @@
                     } else {
                         this[errorKey] = window.t('js.error.start_download_connection');
                     }
-                    console.error(`Failed to start ${kind} download:`, err);
+                    console.error(`Failed to start ${kind.toUpperCase()} download:`, err);
                 } finally {
                     clearTimeout(timeoutId);
                     this[downloadingKey] = false;
@@ -8521,6 +9042,8 @@
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/tasks`);
                 if (!ok) return;
                 this[tasksKey] = data.tasks || [];
+                this[`${kind}DiskFree`] = data.disk_free_bytes ?? null;
+                this[`${kind}DiskReserved`] = data.disk_reserved_bytes || 0;
                 const hasActive = this[tasksKey].some(t => t.status === 'pending' || t.status === 'downloading');
                 if (!hasActive) {
                     this[stopFn]();
@@ -8531,12 +9054,24 @@
                 }
             },
 
-            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, body = null } = {}) {
+            formatQueueDiskSummary(freeBytes, reservedBytes) {
+                if (freeBytes == null) return '';
+                const freeLabel = (window.t('models.queue.disk_free') || '{size} free')
+                    .replace('{size}', this.formatFileSize(freeBytes) || '0 B');
+                if (reservedBytes > 0) {
+                    const reservedLabel = (window.t('models.queue.disk_reserved') || '{size} reserved')
+                        .replace('{size}', this.formatFileSize(reservedBytes));
+                    return `${freeLabel} \u00b7 ${reservedLabel}`;
+                }
+                return freeLabel;
+            },
+
+            async _hubTaskAction(kind, method, path, { refresh = false, retryError = false, showError = false, body = null } = {}) {
                 const { ok, data } = await this._apiJson(`/admin/api/${kind}/${path}`, { method, ...(body !== null ? { body } : {}), redirectOn401: false });
                 if (ok) {
                     await this._loadHubTasks(kind);
                     if (refresh) this[kind === 'hf' ? 'startHFRefresh' : 'startMSRefresh']();
-                } else if (retryError) {
+                } else if (retryError || showError) {
                     this.setTimedError(`${kind}Error`, data.detail || window.t('js.error.retry_failed'));
                 }
             },
@@ -8612,8 +9147,10 @@
                 return this._hubTaskAction('hf', 'POST', `retry/${taskId}`, { refresh: true, retryError: true });
             },
 
-            async removeHFTask(taskId) {
-                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}`);
+            async removeHFTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('hf', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             async deleteHFModel(modelName) {
@@ -9923,9 +10460,18 @@
                 return this.hfModelDetail?.download_all_size || 0;
             },
 
+            fitsDisk(bytes, diskFree) {
+                if (diskFree == null || !bytes || bytes <= 0) return true;
+                if (diskFree <= 0) return false;
+                return Math.ceil(bytes * 1.05) <= diskFree;
+            },
+
             hfFitsDisk(bytes) {
-                const free = this.hfModelDetail?.disk_free;
-                return !free || bytes <= free;
+                return this.fitsDisk(bytes, this.hfModelDetail?.disk_free);
+            },
+
+            msFitsDisk(bytes) {
+                return this.fitsDisk(bytes, this.msModelDetail?.disk_free);
             },
 
             formatFileSize(bytes) {
@@ -9996,8 +10542,10 @@
                 });
             },
 
-            async removeMSTask(taskId) {
-                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}`);
+            async removeMSTask(taskId, deleteFiles = false) {
+                this.queueRemoveMenuTaskId = null;
+                const qs = deleteFiles ? '?delete_files=true' : '';
+                return this._hubTaskAction('ms', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
             startMSRefresh() {

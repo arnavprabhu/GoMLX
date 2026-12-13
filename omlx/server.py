@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -51,7 +52,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -99,7 +100,6 @@ from .api.anthropic_utils import (
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
-    truncate_tool_result,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
@@ -147,6 +147,7 @@ from .api.openai_models import (
     CompletionTokensDetails,
     DetokenizeRequest,
     DetokenizeResponse,
+    Message,
     ModelInfo,
     PromptTokensDetails,
     TokenizeChatRequest,
@@ -207,6 +208,8 @@ from .api.thinking import (
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
+    resolve_thinking_budget,
+    resolve_thinking_intent_and_budget,
 )
 from .api.tool_calling import (
     ToolCallExtraction,
@@ -230,7 +233,6 @@ from .api.utils import (
     extract_text_content,
     find_lone_surrogate,
     has_nonleading_system_message,
-    merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
     uses_native_reasoning_content,
 )
@@ -257,7 +259,6 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
-    merge_chat_template_request_kwargs,
     specprefill_draft,
 )
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -966,6 +967,7 @@ else:
         PRODUCT_NAME,
         REPO_URL,
     )
+    from .admin.routes import can_setup_keyless_local
 
     _web_ui.set_host(
         _web_ui.WebUIHost(
@@ -976,6 +978,7 @@ else:
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
             accepts_keyless_api=_accepts_requests_without_key,
+            can_setup_keyless_local=can_setup_keyless_local,
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
@@ -2086,20 +2089,8 @@ def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     """Resolve thinking budget: request param > model settings > None."""
-    thinking = getattr(request, "thinking", None)
-    if getattr(thinking, "type", None) == "disabled":
-        return None
-    # Check request-level override (OpenAI format)
-    req_budget = getattr(request, "thinking_budget", None)
-    # For Anthropic: check thinking.budget_tokens
-    if req_budget is None and thinking:
-        req_budget = getattr(thinking, "budget_tokens", None)
-    if req_budget is not None:
-        return req_budget
     ms = get_model_settings_for_request(model_id)
-    if ms and ms.thinking_budget_enabled and ms.thinking_budget_tokens:
-        return ms.thinking_budget_tokens
-    return None
+    return resolve_thinking_budget(request, ms)
 
 
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
@@ -3309,6 +3300,7 @@ async def _with_json_keepalive(
                 try:
                     disconnected = await http_request.is_disconnected()
                     if disconnected:
+                        get_server_metrics().record_stream_abort("client_disconnect")
                         logger.info(
                             "Client disconnected during non-streaming response, cancelling"
                         )
@@ -3327,21 +3319,31 @@ async def _with_json_keepalive(
         try:
             result = task.result()
         except PrefillMemoryExceededError as e:
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, 400)
             logger.warning(f"JSON keepalive prefill rejected: {e}")
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except RequestAbortedError as e:
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, 409)
             logger.warning("JSON keepalive request aborted: %s", e)
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except HTTPException as e:
             # Headers are already sent; preserve the API error in the body.
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, e.status_code)
             logger.warning(
                 "JSON keepalive request failed (%d): %s", e.status_code, e.detail
             )
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except Exception as e:
+            _record_stream_exception(e)
             if (
                 http_request is not None
                 and hasattr(http_request, "url")
@@ -3359,6 +3361,8 @@ async def _with_json_keepalive(
                     response = await handler(http_request, e)
                     yield response.body.decode()
                     return
+            if http_request is not None:
+                _record_http_error(http_request, 500)
             logger.error("JSON keepalive request error: %s", e)
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
@@ -3441,6 +3445,7 @@ async def _json_response_or_keepalive(
         try:
             result = task.result()
         except PrefillMemoryExceededError as e:
+            _record_http_error(http_request, 400)
             logger.warning(f"JSON keepalive prefill rejected (fast path): {e}")
             return JSONResponse(
                 status_code=400,
@@ -4877,6 +4882,7 @@ def _resolve_nonstream_tool_calls(
     tools: object,
     *,
     start_in_thinking: bool,
+    route_group: str = "other",
 ) -> tuple[str, list | None, str]:
     if output.tool_calls:
         return (
@@ -4907,6 +4913,7 @@ def _resolve_nonstream_tool_calls(
         withheld_payload=withheld_payload,
         finish_reason=output.finish_reason,
     ):
+        get_server_metrics().record_tool_failure(route_group)
         raise _ToolCallGenerationError(failure["error"])
     return cleaned_text, extraction.tool_calls, extraction.cleaned_thinking
 
@@ -5091,9 +5098,9 @@ def _record_stream_generation_metrics(
 
 def _apply_message_extractor(
     engine: BaseEngine,
-    messages: list,
+    messages: Sequence[Any],
     max_tool_result_tokens: int | None,
-) -> list | None:
+) -> list[dict[str, Any]] | None:
     extractor = getattr(engine, "message_extractor", None)
     if extractor is None:
         return None
@@ -5298,6 +5305,7 @@ def _finalize_nonstream_tool_calls_and_json(
     response_format=None,
     resolved_model: str | None = None,
     restore_before_json: bool = False,
+    route_group: str = "other",
 ) -> tuple[str, list | None, str]:
     cleaned_text, tool_calls, cleaned_thinking = _resolve_nonstream_tool_calls(
         engine,
@@ -5306,6 +5314,7 @@ def _finalize_nonstream_tool_calls_and_json(
         regular_content,
         tools,
         start_in_thinking=start_in_thinking,
+        route_group=route_group,
     )
     if restore_before_json:
         _restore_gemma_tool_calls(tool_calls, resolved_model)
@@ -5344,6 +5353,7 @@ async def _run_nonstream_chat_and_extract(
     tools: object,
     response_format=None,
     restore_before_json: bool = False,
+    route_group: str = "other",
 ) -> _NonstreamChatResult:
     await _raise_if_llm_lease_abort_requested(lease)
     start_time = time.perf_counter()
@@ -5391,6 +5401,7 @@ async def _run_nonstream_chat_and_extract(
             response_format=response_format,
             resolved_model=resolved_model,
             restore_before_json=restore_before_json,
+            route_group=route_group,
         )
     )
     return _NonstreamChatResult(
@@ -5698,28 +5709,8 @@ def _merge_chat_template_kwargs(
     request, ms, *, effort: str | None = None
 ) -> tuple[dict, int | None]:
     """Return the merged chat template kwargs and the thinking budget."""
-    if effort is None:
-        effort = getattr(request, "reasoning_effort", None)
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs,
-            effort,
-        ),
-    )
-
-    # Auto-set enable_thinking in chat template kwargs when a positive thinking
-    # budget is active (from request or model settings).  Some chat
-    # templates (e.g. Gemma 4) explicitly suppress thinking unless this
-    # kwarg is True.  Set it before grammar compilation, which reads the
-    # thinking state to build the reasoning phase.
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
-    return merged_ct_kwargs, thinking_budget
+    resolved = resolve_thinking_intent_and_budget(request, ms, effort=effort)
+    return resolved.chat_template_kwargs, resolved.thinking_budget
 
 
 @dataclass
@@ -5757,25 +5748,33 @@ def _resolve_native_reasoning(
     )
 
 
-def _extract_chat_messages(
-    request: ChatCompletionRequest,
+def _normalize_messages_for_engine(
+    raw_messages: Sequence[Message | dict[str, Any]],
     engine: BaseEngine,
     resolved_model: str | None,
     max_tool_result_tokens: int | None,
-) -> _ChatTemplateMessages:
-    """Convert request messages into the dicts the engine chat template takes."""
-    # Extract messages - different engines need different content handling.
-    # Templates that expose message.reasoning_content natively (Qwen 3.6+)
-    # get reasoning as a separate field; others fall back to <think> inlined
-    # in content.
+    *,
+    strip_gpt_oss_reasoning: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
     native_reasoning = _resolve_native_reasoning(resolved_model, engine)
-    extracted = _apply_message_extractor(engine, request.messages, max_tool_result_tokens)
+    extracted = _apply_message_extractor(engine, raw_messages, max_tool_result_tokens)
     if extracted is not None:
-        messages = extracted
-    elif _engine_accepts_images(engine):
-        # VLM: preserve image_url content parts
+        return extracted, native_reasoning
+    normalized_input: Sequence[Message | dict[str, Any]] = raw_messages
+    if strip_gpt_oss_reasoning and getattr(engine, "model_type", None) == "gpt_oss":
+        # Same history shape as extract_harmony_messages. The Harmony template
+        # can reject reasoning_content, which transformers renders as thinking.
+        normalized_input = [
+            (
+                {k: v for k, v in msg.items() if k != "reasoning_content"}
+                if isinstance(msg, dict)
+                else msg
+            )
+            for msg in raw_messages
+        ]
+    if _engine_accepts_images(engine):
         messages = extract_multimodal_content(
-            request.messages,
+            normalized_input,
             max_tool_result_tokens,
             engine.tokenizer,
             native_reasoning_content=native_reasoning,
@@ -5783,12 +5782,28 @@ def _extract_chat_messages(
         )
     else:
         messages = extract_text_content(
-            request.messages,
+            normalized_input,
             max_tool_result_tokens,
             engine.tokenizer,
             native_reasoning_content=native_reasoning,
             consolidate_system_messages=False,
         )
+    return messages, native_reasoning
+
+
+def _extract_chat_messages(
+    request: ChatCompletionRequest,
+    engine: BaseEngine,
+    resolved_model: str | None,
+    max_tool_result_tokens: int | None,
+) -> _ChatTemplateMessages:
+    """Convert request messages into the dicts the engine chat template takes."""
+    messages, native_reasoning = _normalize_messages_for_engine(
+        request.messages,
+        engine,
+        resolved_model,
+        max_tool_result_tokens,
+    )
 
     # Detect and strip partial mode at the API boundary — exactly once,
     # before any chat template application.  The boolean result is forwarded
@@ -6055,6 +6070,7 @@ async def create_chat_completion(
                 resolved_model=resolved_model,
                 tools=tools_for_template,
                 response_format=response_format,
+                route_group="chat",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -8201,32 +8217,20 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
-    effort = request.output_config.effort if request.output_config else None
-    if getattr(request.thinking, "type", None) == "disabled":
-        effort = None
-    merged_ct_kwargs = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs, effort
-        ),
-    )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    if hasattr(request, "thinking") and request.thinking:
-        if "enable_thinking" not in forced_keys:
-            thinking_type = getattr(request.thinking, "type", None)
-            if thinking_type in ("enabled", "adaptive"):
-                merged_ct_kwargs["enable_thinking"] = True
-            elif thinking_type == "disabled":
-                merged_ct_kwargs["enable_thinking"] = False
-            if (
-                thinking_type == "adaptive"
-                and "thinking_mode" not in forced_keys
-                and getattr(_entry, "config_model_type", None)
-                in _lazy_import("MINIMAX_M3_MODEL_TYPES")
-            ):
-                merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
+    resolved_thinking = resolve_thinking_intent_and_budget(request, ms)
+    merged_ct_kwargs = resolved_thinking.chat_template_kwargs
+    thinking_budget = resolved_thinking.thinking_budget
+    if (
+        getattr(request.thinking, "type", None) == "adaptive"
+        and "enable_thinking" not in forced_keys
+        and "thinking_mode" not in forced_keys
+        and getattr(_entry, "config_model_type", None)
+        in _lazy_import("MINIMAX_M3_MODEL_TYPES")
+    ):
+        merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
 
     logger.debug(
         f"Tool result truncation config: max_tokens={max_tool_result_tokens}, "
@@ -8265,16 +8269,6 @@ async def _prepare_anthropic_prompt(
 
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
-
-    # Auto-set enable_thinking in chat template kwargs when a thinking budget
-    # is active but enable_thinking was not already set (e.g. via the
-    # Anthropic thinking.type field above or model settings).
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None and "enable_thinking" not in merged_ct_kwargs:
-        if thinking_budget > 0:
-            merged_ct_kwargs["enable_thinking"] = True
-        elif thinking_budget == 0:
-            merged_ct_kwargs["enable_thinking"] = False
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
@@ -8460,6 +8454,7 @@ async def create_anthropic_message(
                 chat_kwargs,
                 resolved_model=resolved_model,
                 tools=internal_tools,
+                route_group="messages",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -8835,7 +8830,7 @@ def _store_response_state(
         input_messages=input_messages,
         output_messages=output_messages,
     )
-    _server_state.responses_store.put(public_response["id"], record)
+    _server_state.responses_store.put(public_response["id"], record, copy_record=False)
 
 
 @app.post("/v1/responses")
@@ -8865,11 +8860,15 @@ async def create_response(
         # can extract them; text engines get a placeholder instead so base64
         # payloads never reach the prompt (#2989).
         preserve_tool_images = _engine_accepts_images(engine)
+        should_store = _should_store_response(request.store)
 
-        current_input_messages = convert_responses_input_to_messages(
+        converted_input_messages = convert_responses_input_to_messages(
             request.input,
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
+        )
+        current_input_messages = (
+            copy.deepcopy(converted_input_messages) if should_store else []
         )
 
         # Build previous context from previous_response_id
@@ -8879,14 +8878,12 @@ async def create_response(
                 request.previous_response_id
             )
 
-        # Convert Responses API input → internal messages
-        messages = convert_responses_input_to_messages(
-            request.input,
-            request.instructions,
-            previous_messages,
-            consolidate_system_messages=False,
-            preserve_images=preserve_tool_images,
-        )
+        messages: list[dict[str, Any]] = []
+        if request.instructions:
+            messages.append({"role": "system", "content": request.instructions})
+        if previous_messages:
+            messages.extend(previous_messages)
+        messages.extend(converted_input_messages)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
@@ -8896,25 +8893,13 @@ async def create_response(
 
         ms = get_model_settings_for_request(request.model)
         max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
-        extracted = _apply_message_extractor(engine, messages, max_tool_result_tokens)
-        if extracted is not None:
-            messages = extracted
-        else:
-            if engine.model_type == "gpt_oss":
-                # Same history shape as extract_harmony_messages. The Harmony template
-                # can reject reasoning_content, which transformers renders as thinking.
-                for msg in messages:
-                    msg.pop("reasoning_content", None)
-            if max_tool_result_tokens and engine.tokenizer:
-                for msg in messages:
-                    if (
-                        msg.get("role") == "tool"
-                        and isinstance(msg.get("content"), str)
-                        and msg["content"]
-                    ):
-                        msg["content"] = truncate_tool_result(
-                            msg["content"], max_tool_result_tokens, engine.tokenizer
-                        )
+        messages, _ = _normalize_messages_for_engine(
+            messages,
+            engine,
+            resolved_model,
+            max_tool_result_tokens,
+            strip_gpt_oss_reasoning=True,
+        )
 
         if (
             getattr(engine, "is_diffusion_model", False)
@@ -9039,7 +9024,7 @@ async def create_response(
                     messages,
                     request,
                     input_messages=current_input_messages,
-                    store_response=_should_store_response(request.store),
+                    store_response=should_store,
                     model_load_duration=model_load_duration,
                     resolved_model=resolved_model,
                     response_format=response_format,
@@ -9075,6 +9060,7 @@ async def create_response(
                 tools=tools_for_template,
                 response_format=response_format,
                 restore_before_json=True,
+                route_group="responses",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -9145,7 +9131,7 @@ async def create_response(
             )
 
             # Store response
-            if _should_store_response(request.store):
+            if should_store:
                 _store_response_state(
                     response_obj.model_dump(exclude_none=True),
                     input_messages=current_input_messages,

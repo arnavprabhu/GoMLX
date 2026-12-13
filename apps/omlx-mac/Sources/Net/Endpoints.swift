@@ -21,6 +21,7 @@ enum AdminAPI {
     static let ssdCacheClear   = "\(prefix)/ssd-cache/clear"
     static let hotCacheClear   = "\(prefix)/hot-cache/clear"
     static let logs            = "\(prefix)/logs"
+    static let diagnosticsBundle = "\(prefix)/diagnostics/bundle"
 
     static let models          = "\(prefix)/models"
     static func loadModel(_ id: String) -> String   { "\(models)/\(id)/load" }
@@ -95,6 +96,7 @@ enum AdminAPI {
 
     // PR 9
     static let setupApiKey     = "\(prefix)/setup-api-key"
+    static let setupKeylessLocal = "\(prefix)/setup-keyless-local"
     static let revealApiKey    = "\(prefix)/auth/api-key"
     static let subKeys         = "\(prefix)/sub-keys"
 

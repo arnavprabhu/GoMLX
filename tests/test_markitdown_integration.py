@@ -1308,7 +1308,6 @@ def test_admin_settings_exposes_markitdown_attachment_capabilities():
     assert caps == {
         "document_extensions": [".docx", ".pdf", ".pptx"],
         "blocked_extensions": [".xls", ".xlsx"],
-        "utf8_text_sniffing": True,
         "max_file_size_mb": 40,
         "max_files_per_request": 8,
     }

@@ -11,7 +11,7 @@ def test_dashboard_profile_ui_round_trips_expose_as_model_flag():
     html = (
         root / "omlx_web/templates/dashboard/_modal_model_settings.html"
     ).read_text()
-    settings_html = (root / "omlx_web/templates/dashboard/_settings.html").read_text()
+    models_html = (root / "omlx_web/templates/dashboard/_models.html").read_text()
     dashboard_html = (root / "omlx_web/templates/dashboard.html").read_text()
     en = (root / "omlx_web/i18n/en.json").read_text()
 
@@ -43,13 +43,13 @@ def test_dashboard_profile_ui_round_trips_expose_as_model_flag():
     assert "updateProfileSettingsFromForm(p)" in html
     assert "_editDescription" in html
     assert "_editExposeAsModel" in html
-    assert "profileTooltip(profile)" in settings_html
-    assert "model.exposed_profiles" in settings_html
-    assert "profile.api_name || profile.name" in settings_html
-    assert settings_html.index("profile.has_engine_fields") < settings_html.index(
+    assert "profileTooltip(profile)" in models_html
+    assert "model.exposed_profiles" in models_html
+    assert "profile.api_name || profile.name" in models_html
+    assert models_html.index("profile.has_engine_fields") < models_html.index(
         "profile.api_name || profile.name"
     )
-    assert 'x-text="model.settings.active_profile_name"' not in settings_html
+    assert 'x-text="model.settings.active_profile_name"' not in models_html
     assert "profileTooltip" in js
     assert "whitespace-pre-line" in dashboard_html
     assert "modal.model_settings.profiles.expose_as_model" in html

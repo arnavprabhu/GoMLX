@@ -7,6 +7,8 @@ guard surfaces in production, so a refactor that changes either the
 error body shape or the HTTP code will be caught here.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -140,6 +142,8 @@ class TestPostCommitPrefillMemorySurface:
         import omlx.server as srv
 
         class _Request:
+            url = SimpleNamespace(path="/v1/chat/completions")
+
             async def is_disconnected(self):
                 return False
 
@@ -195,6 +199,8 @@ class TestJsonResponseOrKeepaliveFastPath:
     """
 
     class _Request:
+        url = SimpleNamespace(path="/v1/chat/completions")
+
         async def is_disconnected(self):
             return False
 
@@ -507,7 +513,7 @@ class TestJsonResponseOrKeepaliveFastPath:
 
     @pytest.mark.asyncio
     async def test_admin_settings_api_updates_json_keepalive_mode(self, monkeypatch):
-        from fastapi import HTTPException
+        from fastapi import HTTPException, Request, Response
 
         from omlx.admin import routes as admin_routes
         from omlx.settings import GlobalSettings
@@ -521,6 +527,8 @@ class TestJsonResponseOrKeepaliveFastPath:
         resp = await admin_routes.update_global_settings(
             admin_routes.GlobalSettingsRequest(json_keepalive_mode="space"),
             is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
         assert resp["success"] is True
         assert settings.server.json_keepalive_mode == "space"
@@ -536,6 +544,8 @@ class TestJsonResponseOrKeepaliveFastPath:
             await admin_routes.update_global_settings(
                 admin_routes.GlobalSettingsRequest(json_keepalive_mode="invalid"),
                 is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
             )
         assert exc_info.value.status_code == 400
 

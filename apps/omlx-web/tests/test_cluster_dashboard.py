@@ -28,9 +28,9 @@ def test_dashboard_renders_only_the_cluster_flow():
 
 
 def test_cluster_navigation_exists_for_desktop_and_mobile():
-    navbar = (
-        ROOT / "omlx_web/templates/dashboard/_navbar.html"
-    ).read_text(encoding="utf-8")
+    navbar = webui.templates.get_template("dashboard/_navbar.html").render(
+        t=lambda k: k, version="0.0.0"
+    )
 
     assert navbar.count("setMainTab('cluster')") == 2
     assert navbar.count("mainTab === 'cluster'") == 4

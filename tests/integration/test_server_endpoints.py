@@ -906,6 +906,9 @@ class TestResponsesEndpoint:
                 MockGenerationOutput(text="Done.", finish_reason="stop"),
             ]
         )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         original_pool = _server_state.engine_pool
@@ -992,6 +995,9 @@ class TestResponsesEndpoint:
         from omlx.server import app, _server_state
 
         engine = RecordingResponsesEngine(outputs=[MockGenerationOutput(text="Done.")])
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
+        )
         pool = MockEnginePool(llm_engine=engine)
 
         def tool_turn(call_id, reasoning, text=None):
@@ -1314,6 +1320,9 @@ class TestResponsesEndpoint:
             outputs=[MockGenerationOutput(text="Done.")],
             message_extractor=None,
             model_type="llama",
+        )
+        engine.tokenizer.chat_template = (
+            "{% if m.role == 'tool' %}{{ m.tool_calls }}{% endif %}"
         )
         pool = MockEnginePool(llm_engine=engine)
         monkeypatch.setattr(
@@ -1829,7 +1838,7 @@ class TestChatCompletionEndpoint:
     def test_zero_thinking_budget_does_not_enable_template_thinking(
         self, client, mock_llm_engine
     ):
-        """Zero is forwarded as a clamp, not as a request to turn thinking on."""
+        """Zero thinking budget disables template thinking when not explicitly overridden."""
         recorded_chat_kwargs = []
 
         async def chat(messages, **kwargs):
@@ -1848,9 +1857,29 @@ class TestChatCompletionEndpoint:
 
         assert response.status_code == 200
         assert recorded_chat_kwargs[0]["thinking_budget"] == 0
-        assert "enable_thinking" not in recorded_chat_kwargs[0].get(
-            "chat_template_kwargs", {}
+        assert (
+            recorded_chat_kwargs[0]
+            .get("chat_template_kwargs", {})
+            .get("enable_thinking")
+            is False
         )
+
+    def test_anthropic_negative_thinking_budget_rejected_at_api_boundary(self, client):
+        """Negative ThinkingConfig.budget_tokens must be rejected by Pydantic validation."""
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": -500},
+            },
+        )
+        # Anthropic routes map FastAPI RequestValidationError (422) to 400 invalid_request_error.
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "budget_tokens" in body["error"]["message"]
 
     def test_chat_completion_includes_cached_tokens_on_cache_hit(
         self, client, mock_llm_engine
@@ -2346,6 +2375,64 @@ class TestAnthropicMessagesEndpoint:
         finally:
             _server_state.engine_pool = original_pool
             _server_state.default_model = original_default
+
+    def test_anthropic_messages_tool_failure_records_route_group(self, monkeypatch):
+        """A non-streaming tool-call failure is counted under the messages route."""
+        import omlx.server as srv
+        from omlx.server import _server_state, app
+        from omlx.server_metrics import get_server_metrics, reset_server_metrics
+
+        reset_server_metrics()
+        engine = RecordingResponsesEngine(
+            outputs=[MockGenerationOutput(text="<tool_call>{broken")],
+            model_type="llama",
+        )
+        pool = MockEnginePool(llm_engine=engine)
+        monkeypatch.setattr(
+            srv,
+            "_tool_call_failure",
+            lambda *args, **kwargs: {
+                "error": {
+                    "message": "malformed tool call",
+                    "type": "server_error",
+                    "code": "tool_call_parse_error",
+                }
+            },
+        )
+
+        original_pool = _server_state.engine_pool
+        original_default = _server_state.default_model
+        try:
+            _server_state.engine_pool = pool
+            _server_state.default_model = "test-model"
+            client = TestClient(app)
+
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Run the tool."}],
+                    "tools": [
+                        {
+                            "name": "exec",
+                            "description": "Run a command",
+                            "input_schema": {"type": "object", "properties": {}},
+                        }
+                    ],
+                },
+            )
+
+            assert response.status_code == 500
+            tool_failures = get_server_metrics().get_snapshot()["reliability"][
+                "tool_failures"
+            ]
+            assert tool_failures["total"] == 1
+            assert tool_failures["by_route"]["messages"] == 1
+        finally:
+            _server_state.engine_pool = original_pool
+            _server_state.default_model = original_default
+            reset_server_metrics()
 
     def test_anthropic_messages_sanitize_thinking_tool_call_markup(
         self, client, mock_llm_engine

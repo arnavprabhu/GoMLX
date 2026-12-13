@@ -763,6 +763,35 @@ class TestModelSettingsManager:
 
         assert merged == {"enable_thinking": True, "custom_flag": "request"}
 
+    @pytest.mark.parametrize("forced", [[], ["chat_template"]])
+    @pytest.mark.parametrize("template_value", ["{{ messages }}", "", None])
+    def test_merge_chat_template_request_kwargs_strips_chat_template_override(
+        self, forced, template_value
+    ):
+        """Request-level chat_template overrides never reach the template renderer."""
+        from omlx.model_settings import (
+            merge_chat_template_kwargs,
+            merge_chat_template_request_kwargs,
+        )
+
+        settings = ModelSettings(
+            chat_template_kwargs={"enable_thinking": True},
+            forced_ct_kwargs=forced,
+        )
+
+        merged = merge_chat_template_request_kwargs(
+            settings,
+            {"chat_template": template_value, "enable_thinking": False},
+        )
+        assert "chat_template" not in merged
+        assert merged["enable_thinking"] is False
+
+        merged_kwargs = merge_chat_template_kwargs(
+            None,
+            {"chat_template": template_value},
+        )
+        assert "chat_template" not in merged_kwargs
+
     @pytest.mark.parametrize("budget", [None, 0, 1])
     @pytest.mark.parametrize("enabled", [None, True, False])
     def test_budget_respects_explicit_thinking_mode(self, budget, enabled):
