@@ -4141,7 +4141,8 @@ class TestInkling2LiteralImageTokenGuardEngine:
         assert seen_embed_ids == [[1, 2, 11, 1, 10, 10, 3, 11, 4, 11]]
         # Returned token_ids restored all literal occurrences back to 10.
         assert token_ids == [1, 2, 10, 1, 10, 10, 3, 10, 4, 10]
-        # Prefix before message 1 is "user: hello <|unused_200054|>" -> 3 tokens.
-        assert image_cache_key_start == 3
+        # Real image token run starts at index 4 ([1, 2, 11, 1, 10, 10, ...]),
+        # skipping the literal <|unused_200054|> token at index 2.
+        assert image_cache_key_start == 4
         assert len(image_cache_key_ranges) == 1
-        assert image_cache_key_ranges[0][0] == 3
+        assert image_cache_key_ranges[0][0] == 4

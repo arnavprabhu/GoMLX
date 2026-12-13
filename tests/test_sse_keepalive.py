@@ -2,6 +2,7 @@
 """Tests for _with_sse_keepalive SSE wrapper."""
 
 import asyncio
+import gc
 import json
 import socket
 import time
@@ -15,6 +16,7 @@ from fastapi import HTTPException
 from omlx import server
 from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import GenerationOutput
+from omlx.exceptions import RequestAbortedError
 from omlx.server import (
     ClientDisconnectTrackingMiddleware,
     _ResponsesStreamState,
@@ -143,6 +145,220 @@ class TestSSEKeepaliveExceptionHandling:
 
         assert items[0] == ": keep-alive\n\n"
         assert request.checks == 2
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_disconnect_poll_request_aborted_closes_iterator(self):
+        """RequestAbortedError during disconnect cancel must not escape or skip aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class AbortingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RequestAbortedError(
+                        "client disconnected", request_id="req-poll"
+                    ) from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        items = await asyncio.wait_for(
+            _collect(
+                _with_sse_keepalive(
+                    AbortingIterator(),
+                    http_request=Request(),
+                    interval=10.0,
+                    disconnect_poll=0.01,
+                )
+            ),
+            timeout=1.0,
+        )
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_response_scope_request_aborted_closes_iterator(self):
+        """RequestAbortedError during cancelled scope unwind must still run aclose."""
+        started = asyncio.Event()
+        blocked = asyncio.Event()
+        closed = asyncio.Event()
+
+        class AbortingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                started.set()
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RequestAbortedError(
+                        "scope cancelled", request_id="req-scope"
+                    ) from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                closed.set()
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(
+                _collect,
+                _with_sse_keepalive(AbortingIterator(), keepalive_chunk=None),
+            )
+            await started.wait()
+            task_group.cancel_scope.cancel()
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_teardown_closes_iterator_when_task_fails_on_unwind(self):
+        """Unexpected Exception raised while draining task must not skip aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class FailingUnwindIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise RuntimeError("unwind failure") from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        items = await asyncio.wait_for(
+            _collect(
+                _with_sse_keepalive(
+                    FailingUnwindIterator(),
+                    http_request=Request(),
+                    interval=10.0,
+                    disconnect_poll=0.01,
+                )
+            ),
+            timeout=1.0,
+        )
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RequestAbortedError("aborted during poll", request_id="req-race"),
+            RuntimeError("failed during poll"),
+        ],
+    )
+    async def test_disconnect_poll_retrieves_exception_from_completed_task(self, exc):
+        """Task finishing with an exception during is_disconnected must be drained and closed."""
+        trigger_fail = asyncio.Event()
+        raising = asyncio.Event()
+        closed = asyncio.Event()
+
+        class RacingIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await trigger_fail.wait()
+                raising.set()
+                raise exc
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                trigger_fail.set()
+                await raising.wait()
+                await asyncio.sleep(0)
+                return True
+
+        loop = asyncio.get_running_loop()
+        loop_exceptions: list[dict] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_exceptions.append(ctx))
+        try:
+            items = await asyncio.wait_for(
+                _collect(
+                    _with_sse_keepalive(
+                        RacingIterator(),
+                        http_request=Request(),
+                        interval=10.0,
+                        disconnect_poll=0.01,
+                    )
+                ),
+                timeout=1.0,
+            )
+            gc.collect()
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+        assert items == [": keep-alive\n\n"]
+        assert closed.is_set()
+        assert loop_exceptions == []
+
+    @pytest.mark.asyncio
+    async def test_teardown_propagates_non_cancelled_base_exception_after_aclose(self):
+        """Non-CancelledError BaseException must propagate after running aclose."""
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+
+        class _FatalBaseException(BaseException):
+            pass
+
+        class FatalUnwindIterator:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    await blocked.wait()
+                except asyncio.CancelledError as err:
+                    raise _FatalBaseException("fatal") from err
+                return "data: unreachable\n\n"
+
+            async def aclose(self):
+                closed.set()
+
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        with pytest.raises(_FatalBaseException, match="fatal"):
+            await asyncio.wait_for(
+                _collect(
+                    _with_sse_keepalive(
+                        FatalUnwindIterator(),
+                        http_request=Request(),
+                        interval=10.0,
+                        disconnect_poll=0.01,
+                    )
+                ),
+                timeout=1.0,
+            )
+
         assert closed.is_set()
 
 
