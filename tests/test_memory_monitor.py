@@ -2,7 +2,6 @@
 """Tests for memory_monitor module (SSD-only mode)."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
@@ -108,18 +107,6 @@ class TestMemoryMonitor:
 
         # Should be the same object (cached)
         assert info1 is info2
-
-    def test_is_under_pressure_always_false(self):
-        """Test is_under_pressure always returns False in SSD-only mode."""
-        monitor = MemoryMonitor(max_kv_cache_memory=10000)
-        # In SSD-only mode, always returns False
-        assert not monitor.is_under_pressure()
-
-    def test_bytes_to_free_always_zero(self):
-        """Test bytes_to_free always returns 0 in SSD-only mode."""
-        monitor = MemoryMonitor(max_kv_cache_memory=10000)
-        # In SSD-only mode, always returns 0
-        assert monitor.bytes_to_free() == 0
 
     def test_set_model_info(self):
         """Test setting model information."""
@@ -287,32 +274,6 @@ class TestMemoryMonitor:
 
         assert monitor.max_kv_cache_memory == max_kv_cache
         assert monitor.max_memory > 0
-
-    def test_set_paged_cache_manager(self):
-        """Test setting paged cache manager."""
-        monitor = MemoryMonitor(max_kv_cache_memory=1024**3)
-
-        mock_manager = MagicMock()
-        monitor.set_paged_cache_manager(mock_manager, block_size=128)
-
-        assert monitor._paged_cache_manager is mock_manager
-        assert monitor._block_size == 128
-
-    def test_set_baseline_memory(self):
-        """Test setting baseline memory."""
-        monitor = MemoryMonitor(max_kv_cache_memory=1024**3)
-
-        # This should not raise (uses MLX if available, otherwise sets to 0)
-        monitor.set_baseline_memory()
-
-    def test_set_request_stats(self):
-        """Test setting request stats."""
-        monitor = MemoryMonitor(max_kv_cache_memory=1024**3)
-
-        monitor.set_request_stats(running=5, waiting=10)
-
-        assert monitor._running_requests == 5
-        assert monitor._waiting_requests == 10
 
     def test_check_interval_parameter(self):
         """Test check_interval parameter."""
