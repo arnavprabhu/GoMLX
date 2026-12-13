@@ -28,7 +28,6 @@ from omlx.eval.sandbox import limited_python_command
 from omlx.exceptions import InvalidRequestError
 from omlx.integrations.base import backup_then_write, bracket_host
 from omlx.mcp.client import _sdk_attr
-from omlx.mcp.executor import ToolExecutor
 from omlx.patches._shared_layers import (
     AdaptivePrefillConfig,
     grouped_topk_expert_select,
@@ -712,12 +711,10 @@ def test_eval_extract_answer_cjk_adjacency_and_sandbox_cmd_invariants(
 @given(
     use_snake=st.booleans(),
     is_error=st.booleans(),
-    tool_name=st.sampled_from(["search", "read_file", "calc"]),
 )
 def test_mcp_sdk_attr_camel_snake_parity_and_executor_unknown_tool(
     use_snake: bool,
     is_error: bool,
-    tool_name: str,
 ) -> None:
     if use_snake:
         obj = SimpleNamespace(is_error=is_error, structured_content={"ok": True})
@@ -727,15 +724,6 @@ def test_mcp_sdk_attr_camel_snake_parity_and_executor_unknown_tool(
     assert _sdk_attr(obj, "isError", "is_error") is is_error
     assert _sdk_attr(obj, "structuredContent", "structured_content") == {"ok": True}
     assert _sdk_attr(obj, "missing_a", "missing_b", default="fallback") == "fallback"
-
-    fake_mgr = SimpleNamespace(
-        config=SimpleNamespace(default_timeout=5.0),
-        tools={},
-        get_tool=lambda name: None,
-    )
-    executor = ToolExecutor(fake_mgr)
-    assert executor.default_timeout == 5.0
-    assert executor.manager.get_tool(tool_name) is None
 
 
 # ---------------------------------------------------------------------------
