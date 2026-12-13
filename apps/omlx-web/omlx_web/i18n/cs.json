@@ -2366,5 +2366,16 @@
   "status.scope_label": "Rozsah statistik obsluhy",
   "modal.model_settings.profiles.scope_label": "Rozsah profilu",
   "chat.response_variants_label": "Varianty odpovědi",
-  "chat.settings_tabs_label": "Karty panelu nastavení"
+  "chat.settings_tabs_label": "Karty panelu nastavení",
+  "navbar.update_badge": "Aktualizace",
+  "navbar.theme.custom_active": "Aktivní",
+  "modal.model_settings.profiles.drift_badge": "Změněno",
+  "status.active_models.state_active": "Aktivní",
+  "status.active_models.state_slow": "Pomalé",
+  "status.active_models.state_stalled": "Zaseknuté",
+  "models.recommend.smarts_meter_value": "{value} z {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} z {max}",
+  "chat.image_preview_named": "Přiložený obrázek: {name}",
+  "chat.image_preview_numbered": "Přiložený obrázek {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} tokenů"
 }

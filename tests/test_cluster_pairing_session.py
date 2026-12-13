@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from omlx.cluster.pairing import PairingRequestError
+from omlx.cluster.pairing import PAIR_STATUS_TOKEN_HEADER, PairingRequestError
 from tests.test_cluster_pairing import (  # noqa: F401
     _loopback_pair,
     _manager,
@@ -37,6 +37,8 @@ def test_restart_preserves_code_and_cancel_proof(tmp_path):
     assert restored.ui_session.snapshot() == shown
     assert restored.ui_session.attempt["cancel_token"] == token
     assert "cancel_token" not in restored.ui_session.snapshot()
+    assert "status_token" not in restored.ui_session.snapshot()
+    assert restored._local_status_token == restored.ui_session.attempt["status_token"]
     assert stat.S_IMODE(restored.ui_session.path.stat().st_mode) == 0o600
     assert restored.ui_session.cancel()["state"] == "idle"
     assert not coordinator.pending_requests()
@@ -54,6 +56,7 @@ def test_restart_can_complete_approval_with_original_code(tmp_path):
     saved = json.loads(restored.ui_session.path.read_text())
     assert "code" not in saved["attempt"]
     assert "cancel_token" not in saved["attempt"]
+    assert "status_token" not in saved["attempt"]
     assert saved["withdrawals"] == []
 
 
@@ -101,7 +104,9 @@ def test_cancel_offline_survives_restart_and_allows_other_peer(tmp_path):
         return original_post(url, payload, timeout)
 
     restored._http_post = route
-    restored._http_get = lambda *_: other.join_status(restored.node_id)
+    restored._http_get = lambda url, timeout, headers=None: other.join_status(
+        restored.node_id, status_token=(headers or {}).get(PAIR_STATUS_TOKEN_HEADER)
+    )
     shown = restored.ui_session.begin("other:8000")
     assert sent == ["http://other:8000/api/cluster/pair/request"]
     assert shown["cleanup_pending"] is True

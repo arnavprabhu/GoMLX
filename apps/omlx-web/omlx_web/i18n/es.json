@@ -1403,5 +1403,16 @@
   "status.scope_label": "Alcance de las estadísticas de servicio",
   "modal.model_settings.profiles.scope_label": "Alcance del perfil",
   "chat.response_variants_label": "Variantes de respuesta",
-  "chat.settings_tabs_label": "Pestañas del panel de configuración"
+  "chat.settings_tabs_label": "Pestañas del panel de configuración",
+  "navbar.update_badge": "Actualización",
+  "navbar.theme.custom_active": "Activo",
+  "modal.model_settings.profiles.drift_badge": "Modificado",
+  "status.active_models.state_active": "Activo",
+  "status.active_models.state_slow": "Lento",
+  "status.active_models.state_stalled": "Detenido",
+  "models.recommend.smarts_meter_value": "{value} de {max}",
+  "models.recommend.speed_meter_value": "{label}, {value} de {max}",
+  "chat.image_preview_named": "Imagen adjunta: {name}",
+  "chat.image_preview_numbered": "Imagen adjunta {index}",
+  "usage.hourly_bar_label": "{hour} · {tokens} tókenes"
 }
