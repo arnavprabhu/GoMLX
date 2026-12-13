@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -967,6 +968,7 @@ else:
         PRODUCT_NAME,
         REPO_URL,
     )
+    from .admin.routes import can_setup_keyless_local
 
     _web_ui.set_host(
         _web_ui.WebUIHost(
@@ -977,6 +979,7 @@ else:
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
             accepts_keyless_api=_accepts_requests_without_key,
+            can_setup_keyless_local=can_setup_keyless_local,
             product_name=PRODUCT_NAME,
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
@@ -3310,6 +3313,7 @@ async def _with_json_keepalive(
                 try:
                     disconnected = await http_request.is_disconnected()
                     if disconnected:
+                        get_server_metrics().record_stream_abort("client_disconnect")
                         logger.info(
                             "Client disconnected during non-streaming response, cancelling"
                         )
@@ -3328,21 +3332,31 @@ async def _with_json_keepalive(
         try:
             result = task.result()
         except PrefillMemoryExceededError as e:
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, 400)
             logger.warning(f"JSON keepalive prefill rejected: {e}")
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except RequestAbortedError as e:
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, 409)
             logger.warning("JSON keepalive request aborted: %s", e)
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except HTTPException as e:
             # Headers are already sent; preserve the API error in the body.
+            _record_stream_exception(e)
+            if http_request is not None:
+                _record_http_error(http_request, e.status_code)
             logger.warning(
                 "JSON keepalive request failed (%d): %s", e.status_code, e.detail
             )
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
         except Exception as e:
+            _record_stream_exception(e)
             if (
                 http_request is not None
                 and hasattr(http_request, "url")
@@ -3360,6 +3374,8 @@ async def _with_json_keepalive(
                     response = await handler(http_request, e)
                     yield response.body.decode()
                     return
+            if http_request is not None:
+                _record_http_error(http_request, 500)
             logger.error("JSON keepalive request error: %s", e)
             yield json.dumps(format_json_error_body(resolved_protocol, e))
             return
@@ -3442,6 +3458,7 @@ async def _json_response_or_keepalive(
         try:
             result = task.result()
         except PrefillMemoryExceededError as e:
+            _record_http_error(http_request, 400)
             logger.warning(f"JSON keepalive prefill rejected (fast path): {e}")
             return JSONResponse(
                 status_code=400,
@@ -4871,6 +4888,7 @@ def _resolve_nonstream_tool_calls(
     tools: object,
     *,
     start_in_thinking: bool,
+    route_group: str = "other",
 ) -> tuple[str, list | None, str]:
     if output.tool_calls:
         return (
@@ -4901,6 +4919,7 @@ def _resolve_nonstream_tool_calls(
         withheld_payload=withheld_payload,
         finish_reason=output.finish_reason,
     ):
+        get_server_metrics().record_tool_failure(route_group)
         raise _ToolCallGenerationError(failure["error"])
     return cleaned_text, extraction.tool_calls, extraction.cleaned_thinking
 
@@ -5292,6 +5311,7 @@ def _finalize_nonstream_tool_calls_and_json(
     response_format=None,
     resolved_model: str | None = None,
     restore_before_json: bool = False,
+    route_group: str = "other",
 ) -> tuple[str, list | None, str]:
     cleaned_text, tool_calls, cleaned_thinking = _resolve_nonstream_tool_calls(
         engine,
@@ -5300,6 +5320,7 @@ def _finalize_nonstream_tool_calls_and_json(
         regular_content,
         tools,
         start_in_thinking=start_in_thinking,
+        route_group=route_group,
     )
     if restore_before_json:
         _restore_gemma_tool_calls(tool_calls, resolved_model)
@@ -5338,6 +5359,7 @@ async def _run_nonstream_chat_and_extract(
     tools: object,
     response_format=None,
     restore_before_json: bool = False,
+    route_group: str = "other",
 ) -> _NonstreamChatResult:
     await _raise_if_llm_lease_abort_requested(lease)
     start_time = time.perf_counter()
@@ -5385,6 +5407,7 @@ async def _run_nonstream_chat_and_extract(
             response_format=response_format,
             resolved_model=resolved_model,
             restore_before_json=restore_before_json,
+            route_group=route_group,
         )
     )
     return _NonstreamChatResult(
@@ -6073,6 +6096,7 @@ async def create_chat_completion(
                 resolved_model=resolved_model,
                 tools=tools_for_template,
                 response_format=response_format,
+                route_group="chat",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -8478,6 +8502,7 @@ async def create_anthropic_message(
                 chat_kwargs,
                 resolved_model=resolved_model,
                 tools=internal_tools,
+                route_group="messages",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -8853,7 +8878,7 @@ def _store_response_state(
         input_messages=input_messages,
         output_messages=output_messages,
     )
-    _server_state.responses_store.put(public_response["id"], record)
+    _server_state.responses_store.put(public_response["id"], record, copy_record=False)
 
 
 @app.post("/v1/responses")
@@ -8883,11 +8908,15 @@ async def create_response(
         # can extract them; text engines get a placeholder instead so base64
         # payloads never reach the prompt (#2989).
         preserve_tool_images = _engine_accepts_images(engine)
+        should_store = _should_store_response(request.store)
 
-        current_input_messages = convert_responses_input_to_messages(
+        converted_input_messages = convert_responses_input_to_messages(
             request.input,
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
+        )
+        current_input_messages = (
+            copy.deepcopy(converted_input_messages) if should_store else []
         )
 
         # Build previous context from previous_response_id
@@ -8897,14 +8926,12 @@ async def create_response(
                 request.previous_response_id
             )
 
-        # Convert Responses API input → internal messages
-        messages = convert_responses_input_to_messages(
-            request.input,
-            request.instructions,
-            previous_messages,
-            consolidate_system_messages=False,
-            preserve_images=preserve_tool_images,
-        )
+        messages: list[dict[str, Any]] = []
+        if request.instructions:
+            messages.append({"role": "system", "content": request.instructions})
+        if previous_messages:
+            messages.extend(previous_messages)
+        messages.extend(converted_input_messages)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
@@ -9045,7 +9072,7 @@ async def create_response(
                     messages,
                     request,
                     input_messages=current_input_messages,
-                    store_response=_should_store_response(request.store),
+                    store_response=should_store,
                     model_load_duration=model_load_duration,
                     resolved_model=resolved_model,
                     response_format=response_format,
@@ -9081,6 +9108,7 @@ async def create_response(
                 tools=tools_for_template,
                 response_format=response_format,
                 restore_before_json=True,
+                route_group="responses",
             )
             output = result.output
             cleaned_text = result.cleaned_text
@@ -9151,7 +9179,7 @@ async def create_response(
             )
 
             # Store response
-            if _should_store_response(request.store):
+            if should_store:
                 _store_response_state(
                     response_obj.model_dump(exclude_none=True),
                     input_messages=current_input_messages,
