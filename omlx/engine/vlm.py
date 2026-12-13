@@ -311,7 +311,7 @@ def _apply_hy_v4_reasoning_mode(
     enable_thinking = template_kwargs.pop("enable_thinking", None)
     effort = template_kwargs.get("reasoning_effort")
     off = isinstance(effort, str) and effort.strip().lower() in _HY_V4_THINKING_OFF
-    if off or (effort is None and enable_thinking is False):
+    if off or enable_thinking is False:
         template_kwargs["reasoning_effort"] = "no_think"
 
 
@@ -329,7 +329,7 @@ def _apply_inkling2_reasoning_mode(
         return
     effort = template_kwargs.get("reasoning_effort")
     off = isinstance(effort, str) and effort.strip().lower() in ("off", "no_think")
-    if off or (effort is None and template_kwargs.get("enable_thinking") is False):
+    if off or template_kwargs.get("enable_thinking") is False:
         template_kwargs["reasoning_effort"] = "none"
 
 
@@ -376,6 +376,10 @@ def _apply_qwen4_moe_reasoning_mode(
     template_kwargs: dict[str, Any],
 ) -> None:
     if model_type != "qwen4_moe":
+        return
+    if template_kwargs.get("enable_thinking") is False:
+        template_kwargs.pop("enable_thinking", None)
+        template_kwargs["reasoning_effort"] = "off"
         return
     effort = template_kwargs.get("reasoning_effort")
     if not isinstance(effort, str):
