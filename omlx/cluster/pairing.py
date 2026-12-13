@@ -194,7 +194,10 @@ def unwrap_cluster_key(package: dict[str, Any], code: str) -> bytes:
         tag = base64.b64decode(package["tag"], validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise PairingRequestError("malformed wrapped cluster key") from exc
-    if package.get("kdf") != WRAP_KDF or not 1 <= iterations <= 10_000_000:
+    if (
+        package.get("kdf") != WRAP_KDF
+        or not PBKDF2_ITERATIONS <= iterations <= 10_000_000
+    ):
         raise PairingRequestError("unsupported cluster-key wrap parameters")
     wrap_key = _derive_wrap_key(code, salt, iterations)
     expected = hmac.new(
