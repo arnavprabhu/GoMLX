@@ -2589,22 +2589,17 @@ async def logout(response: Response, http_request: Request):
 async def create_auto_login_handoff_code(http_request: Request):
     """Issue a short-lived, single-use auto-login code for local desktop apps.
 
-    Restricted to loopback requests authenticated with the main admin API key
-    via Authorization: Bearer or X-API-Key.
+    Authenticated with the main admin API key via Authorization: Bearer or
+    X-API-Key.
     """
     global_settings = _get_global_settings() if callable(_get_global_settings) else None
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    peer_host = getattr(getattr(http_request, "client", None), "host", None)
-    if (
-        not isinstance(peer_host, str)
-        or not is_loopback_bind_host(peer_host)
-        or not is_local_origin(http_request)
-    ):
+    if not is_local_origin(http_request):
         raise HTTPException(
             status_code=403,
-            detail="Auto-login code generation is only available over loopback.",
+            detail="Auto-login code generation is only available from this server.",
         )
 
     server_api_key = global_settings.auth.api_key

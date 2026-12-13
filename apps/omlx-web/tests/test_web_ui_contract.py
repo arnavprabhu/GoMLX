@@ -351,13 +351,13 @@ class TestSessionFlows:
         assert resp.headers["location"] == "/admin/dashboard"
         assert "Secure" in resp.headers["set-cookie"]
 
-    def test_auto_login_code_endpoint_requires_loopback_and_main_key(self, web):
+    def test_auto_login_code_endpoint_requires_main_key(self, web):
         non_loopback, _ = web
         remote_resp = non_loopback.post(
             "/admin/api/auto-login-code",
             headers={"Authorization": f"Bearer {MAIN_KEY}"},
         )
-        assert remote_resp.status_code == 403
+        assert remote_resp.status_code == 200
 
         loopback = self._loopback_client()
         for headers in (
