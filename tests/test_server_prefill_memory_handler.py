@@ -7,6 +7,8 @@ guard surfaces in production, so a refactor that changes either the
 error body shape or the HTTP code will be caught here.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -140,6 +142,8 @@ class TestPostCommitPrefillMemorySurface:
         import omlx.server as srv
 
         class _Request:
+            url = SimpleNamespace(path="/v1/chat/completions")
+
             async def is_disconnected(self):
                 return False
 
@@ -195,6 +199,8 @@ class TestJsonResponseOrKeepaliveFastPath:
     """
 
     class _Request:
+        url = SimpleNamespace(path="/v1/chat/completions")
+
         async def is_disconnected(self):
             return False
 
