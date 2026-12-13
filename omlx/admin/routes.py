@@ -163,7 +163,6 @@ from .auth import (
     is_local_origin,
     require_admin,
     validate_api_key,
-    verify_any_api_key,
     verify_api_key,
     verify_session,
     web_ui_enabled,
@@ -3288,39 +3287,10 @@ async def abort_model_request(
     return {"status": "ok", "model_id": model_id, "request_id": request_id}
 
 
-async def _require_admin_or_bearer(request: Request) -> bool:
-    """Allow admin session OR a valid Bearer API key (for CLI use)."""
-    gs = _get_global_settings() if _get_global_settings else None
-
-    if gs is not None and gs.auth.skip_api_key_verification:
-        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
-            return True
-
-    if verify_session(request):
-        return True
-
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and gs is not None:
-        token = auth_header[7:]
-        if check_api_key(
-            request,
-            lambda: verify_any_api_key(
-                token, gs.auth.api_key or "", gs.auth.sub_keys or []
-            ),
-        ):
-            return True
-
-    raise HTTPException(
-        status_code=401,
-        detail="Admin authentication required",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
-
 @router.post("/api/models/{model_id}/load")
 async def load_model(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    is_admin: bool = Depends(require_admin),
 ):
     """Manually load a model into memory."""
     engine_pool = _get_engine_pool()
@@ -3398,7 +3368,7 @@ async def get_moe_offload_fit(
 @router.post("/api/models/{model_id}/import-mtplx")
 async def import_mtplx(
     model_id: str,
-    is_admin: bool = Depends(_require_admin_or_bearer),
+    is_admin: bool = Depends(require_admin),
 ):
     """Import an MTPLX side-car MTP head into the model's checkpoint index."""
     from ..oq import import_mtplx_sidecar
@@ -10142,7 +10112,7 @@ async def estimate_oq(
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
-    from .oq_manager import _format_size, build_hardware_fit
+    from ..quant_preflight import build_hardware_fit, format_size
 
     model_dirs = _get_configured_model_dirs()
     try:
@@ -10191,8 +10161,8 @@ async def estimate_oq(
             return {
                 **est,
                 "output_size_bytes": est["estimated_size_bytes"],
-                "output_size_formatted": _format_size(est["estimated_size_bytes"]),
-                "memory_streaming_formatted": _format_size(est["memory_streaming"]),
+                "output_size_formatted": format_size(est["estimated_size_bytes"]),
+                "memory_streaming_formatted": format_size(est["memory_streaming"]),
                 **fit,
             }
         except Exception as e:
