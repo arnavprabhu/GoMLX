@@ -2699,13 +2699,108 @@ class TestCLIModelCommands:
     @pytest.mark.parametrize(
         ("argv", "expected_attrs"),
         [
-            (["ls", "--json", "--host", "10.0.0.2", "--port", "9000", "--api-key", "k"], {"command": "ls", "json": True, "host": "10.0.0.2", "port": 9000, "api_key": "k"}),
+            (
+                [
+                    "ls",
+                    "--json",
+                    "--host",
+                    "10.0.0.2",
+                    "--port",
+                    "9000",
+                    "--api-key",
+                    "k",
+                ],
+                {
+                    "command": "ls",
+                    "json": True,
+                    "host": "10.0.0.2",
+                    "port": 9000,
+                    "api_key": "k",
+                },
+            ),
             (["ps", "--json"], {"command": "ps", "json": True}),
-            (["pull", "mlx-community/Qwen3-8B-4bit", "--source", "ms", "--token", "tok"], {"command": "pull", "repo_id": "mlx-community/Qwen3-8B-4bit", "source": "ms", "token": "tok"}),
-            (["load", "Qwen3-8B-4bit"], {"command": "load", "model_id": "Qwen3-8B-4bit"}),
-            (["unload", "Qwen3-8B-4bit"], {"command": "unload", "model_id": "Qwen3-8B-4bit"}),
-            (["rm", "Qwen3-8B-4bit", "-y"], {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True}),
-            (["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"], {"command": "run", "model_id": "Qwen3-8B-4bit", "prompt": "Hi", "system": "Be brief"}),
+            (
+                [
+                    "pull",
+                    "mlx-community/Qwen3-8B-4bit",
+                    "--source",
+                    "ms",
+                    "--token",
+                    "tok",
+                ],
+                {
+                    "command": "pull",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "source": "ms",
+                    "token": "tok",
+                },
+            ),
+            (
+                ["load", "Qwen3-8B-4bit"],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "context_length": None,
+                    "ttl": None,
+                    "kv_bits": None,
+                    "pin": None,
+                },
+            ),
+            (
+                [
+                    "load",
+                    "Qwen3-8B-4bit",
+                    "--context-length",
+                    "8192",
+                    "--ttl",
+                    "300",
+                    "--kv-bits",
+                    "4",
+                    "--pin",
+                ],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "context_length": 8192,
+                    "ttl": 300,
+                    "kv_bits": 4.0,
+                    "pin": True,
+                },
+            ),
+            (
+                ["load", "Qwen3-8B-4bit", "--kv-bits", "2.5", "--no-pin"],
+                {
+                    "command": "load",
+                    "model_id": "Qwen3-8B-4bit",
+                    "kv_bits": 2.5,
+                    "pin": False,
+                },
+            ),
+            (
+                ["unload", "Qwen3-8B-4bit"],
+                {
+                    "command": "unload",
+                    "model_id": "Qwen3-8B-4bit",
+                    "unload_all": False,
+                },
+            ),
+            (
+                ["unload", "--all"],
+                {"command": "unload", "model_id": None, "unload_all": True},
+            ),
+            (
+                ["rm", "Qwen3-8B-4bit", "-y"],
+                {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True},
+            ),
+            (
+                ["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"],
+                {
+                    "command": "run",
+                    "model_id": "Qwen3-8B-4bit",
+                    "prompt": "Hi",
+                    "system": "Be brief",
+                },
+            ),
         ],
     )
     def test_model_subcommand_argument_parsing(self, argv, expected_attrs):
@@ -2764,6 +2859,51 @@ class TestCLIModelCommands:
             assert exc.value.code == 0
 
         assert captured["args"].thinking == expected_thinking
+
+    def test_run_subcommand_generation_flags(self):
+        from omlx import cli
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        with (
+            patch.object(sys, "argv", ["omlx", "run", "Qwen3-8B-4bit", "Hi"]),
+            patch("omlx.cli_models.run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].temperature is None
+        assert captured["args"].max_tokens is None
+        assert captured["args"].verbose is False
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "run",
+                    "Qwen3-8B-4bit",
+                    "Hi",
+                    "--temperature",
+                    "0.2",
+                    "--max-tokens",
+                    "128",
+                    "--verbose",
+                ],
+            ),
+            patch("omlx.cli_models.run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].temperature == pytest.approx(0.2)
+        assert captured["args"].max_tokens == 128
+        assert captured["args"].verbose is True
 
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
@@ -2849,14 +2989,62 @@ class TestCLIModelCommandsEndToEnd:
             "requests": [],
             "pull_polls": 0,
             "pull_status_sequence": [
-                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "downloading", "progress": 50.0, "total_size": 1000, "downloaded_size": 500},
-                {"task_id": "t-1", "repo_id": "mlx-community/Qwen3-8B-4bit", "status": "completed", "progress": 100.0, "total_size": 1000, "downloaded_size": 1000},
+                {
+                    "task_id": "t-1",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "status": "downloading",
+                    "progress": 50.0,
+                    "total_size": 1000,
+                    "downloaded_size": 500,
+                },
+                {
+                    "task_id": "t-1",
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "status": "completed",
+                    "progress": 100.0,
+                    "total_size": 1000,
+                    "downloaded_size": 1000,
+                },
             ],
             "unload_queued": False,
+            "unload_all_response": {
+                "status": "ok",
+                "unloaded": ["model-idle"],
+                "queued": ["model-busy"],
+                "skipped": ["model-loading"],
+                "message": "Unloaded 1: model-idle; Queued 1: model-busy; Skipped 1: model-loading",
+            },
+            "activity_models": None,
             "load_error": None,
             "cancelled_tasks": [],
             "deleted_models": [],
             "chat_chunks": ["Hello", " world!"],
+            "chat_events": None,
+            "chat_usage": None,
+            "models": [
+                {
+                    "id": "Qwen3-8B-4bit",
+                    "model_format": "mlx",
+                    "estimated_size": 4_500_000_000,
+                    "estimated_size_formatted": "4.19GB",
+                    "actual_size": 4_600_000_000,
+                    "actual_size_formatted": "4.28GB",
+                    "loaded": True,
+                    "is_loading": False,
+                    "pinned": False,
+                },
+                {
+                    "id": "Llama-3-8B",
+                    "model_format": "gguf",
+                    "estimated_size": 5_000_000_000,
+                    "estimated_size_formatted": "4.66GB",
+                    "actual_size": 0,
+                    "actual_size_formatted": None,
+                    "loaded": False,
+                    "is_loading": False,
+                    "pinned": False,
+                },
+            ],
             "health_loading": False,
         }
 
@@ -2898,51 +3086,34 @@ class TestCLIModelCommandsEndToEnd:
                 if not self._check_auth():
                     return
                 if self.path == "/admin/api/models":
-                    self._send_json(
-                        200,
-                        {
-                            "models": [
-                                {
-                                    "id": "Qwen3-8B-4bit",
-                                    "model_format": "mlx",
-                                    "estimated_size": 4_500_000_000,
-                                    "estimated_size_formatted": "4.19GB",
-                                    "actual_size": 4_600_000_000,
-                                    "actual_size_formatted": "4.28GB",
-                                    "loaded": True,
-                                    "is_loading": False,
-                                    "pinned": False,
-                                },
-                                {
-                                    "id": "Llama-3-8B",
-                                    "model_format": "gguf",
-                                    "estimated_size": 5_000_000_000,
-                                    "estimated_size_formatted": "4.66GB",
-                                    "actual_size": 0,
-                                    "actual_size_formatted": None,
-                                    "loaded": False,
-                                    "is_loading": False,
-                                    "pinned": False,
-                                },
-                            ]
-                        },
-                    )
+                    self._send_json(200, {"models": list(state["models"])})
                     return
                 if self.path == "/admin/api/activity":
+                    models_payload = (
+                        state["activity_models"]
+                        if state["activity_models"] is not None
+                        else [
+                            {
+                                "id": "Qwen3-8B-4bit",
+                                "is_loading": False,
+                                "actual_size_formatted": "4.28GB",
+                                "estimated_size_formatted": "4.19GB",
+                                "active_requests": 2,
+                                "waiting_requests": 1,
+                                "pinned": False,
+                                "ttl_remaining_seconds": 299.4,
+                                "generating": [
+                                    {"request_id": "r1", "tokens_per_second": 42.5}
+                                ],
+                                "prefilling": [],
+                            }
+                        ]
+                    )
                     self._send_json(
                         200,
                         {
                             "active_models": {
-                                "models": [
-                                    {
-                                        "id": "Qwen3-8B-4bit",
-                                        "is_loading": False,
-                                        "actual_size_formatted": "4.28GB",
-                                        "estimated_size_formatted": "4.19GB",
-                                        "active_requests": 2,
-                                        "waiting_requests": 1,
-                                    }
-                                ],
+                                "models": models_payload,
                                 "model_memory_used": 4 * 1024**3,
                                 "model_memory_max": 16 * 1024**3,
                                 "total_active_requests": 2,
@@ -2955,7 +3126,8 @@ class TestCLIModelCommandsEndToEnd:
                     seq = state["pull_status_sequence"]
                     idx = min(state["pull_polls"], len(seq) - 1)
                     state["pull_polls"] += 1
-                    self._send_json(200, {"tasks": [seq[idx]]})
+                    task = seq[idx]
+                    self._send_json(200, {"tasks": [task]})
                     return
                 self._send_json(404, {"detail": "Not found"})
 
@@ -2980,6 +3152,9 @@ class TestCLIModelCommandsEndToEnd:
                         return
                     self._send_json(200, {"status": "ok", "message": "Loaded model"})
                     return
+                if self.path == "/admin/api/models/unload-all":
+                    self._send_json(200, state["unload_all_response"])
+                    return
                 if self.path.startswith("/admin/api/models/") and self.path.endswith("/unload"):
                     if state["unload_queued"]:
                         self._send_json(
@@ -3001,10 +3176,17 @@ class TestCLIModelCommandsEndToEnd:
                     else:
                         events = [
                             {"choices": [{"delta": {"content": chunk}}]}
-                            for chunk in state["chat_chunks"]
+                            for chunk in state.get("chat_chunks") or []
                         ]
                     for event in events:
                         self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    stream_opts = body.get("stream_options") or {}
+                    chat_usage = state.get("chat_usage")
+                    if stream_opts.get("include_usage") and chat_usage is not None:
+                        usage_event = {"choices": [], "usage": chat_usage}
+                        self.wfile.write(
+                            f"data: {json.dumps(usage_event)}\n\n".encode()
+                        )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     return
@@ -3109,6 +3291,236 @@ class TestCLIModelCommandsEndToEnd:
         state["unload_queued"] = True
         assert unload_command(args) == 0
         assert "Aborting active requests" in capsys.readouterr().out
+
+    def test_load_overrides_payload_and_validation(self, mock_server, capsys):
+        from omlx.cli_models import load_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=8192,
+            ttl=300,
+            kv_bits=4.0,
+            pin=True,
+        )
+        assert load_command(args) == 0
+        assert (
+            "POST",
+            "/admin/api/models/Qwen3-8B-4bit/load",
+            {
+                "max_context_window": 8192,
+                "ttl_seconds": 300,
+                "turboquant_kv_bits": 4,
+                "is_pinned": True,
+            },
+        ) in state["requests"]
+
+        # Fractional kv_bits and --no-pin
+        args_frac = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=0,
+            kv_bits=2.5,
+            pin=False,
+        )
+        assert load_command(args_frac) == 0
+        assert (
+            "POST",
+            "/admin/api/models/Qwen3-8B-4bit/load",
+            {
+                "ttl_seconds": 0,
+                "turboquant_kv_bits": 2.5,
+                "is_pinned": False,
+            },
+        ) in state["requests"]
+
+        # Invalid client-side bounds
+        bad_ctx = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=0,
+            ttl=None,
+            kv_bits=None,
+            pin=None,
+        )
+        assert load_command(bad_ctx) == 1
+        assert "positive integer" in capsys.readouterr().err
+
+        bad_ttl = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=-5,
+            kv_bits=None,
+            pin=None,
+        )
+        assert load_command(bad_ttl) == 1
+        assert "non-negative integer" in capsys.readouterr().err
+
+        bad_kv = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            context_length=None,
+            ttl=None,
+            kv_bits=float("nan"),
+            pin=None,
+        )
+        assert load_command(bad_kv) == 1
+        assert "finite" in capsys.readouterr().err
+
+    def test_unload_all_and_usage_errors(self, mock_server, capsys):
+        from omlx.cli_models import unload_command
+
+        port, state = mock_server
+
+        # Both model_id and --all rejected with exit code 2
+        both = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            unload_all=True,
+        )
+        assert unload_command(both) == 2
+        assert "Cannot specify both" in capsys.readouterr().err
+
+        # Neither model_id nor --all rejected with exit code 2
+        neither = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            unload_all=False,
+        )
+        assert unload_command(neither) == 2
+        assert "Specify a model_id or pass --all" in capsys.readouterr().err
+
+        # Bulk unload prints per-model outcomes
+        bulk = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            unload_all=True,
+        )
+        assert unload_command(bulk) == 0
+        out = capsys.readouterr().out
+        assert ("POST", "/admin/api/models/unload-all", {}) in state["requests"]
+        assert "Unloaded (1): model-idle" in out
+        assert "Queued (1): model-busy" in out
+        assert "Skipped (1): model-loading" in out
+
+        # Empty server exits 0 with friendly message
+        state["unload_all_response"] = {
+            "status": "ok",
+            "unloaded": [],
+            "queued": [],
+            "skipped": [],
+            "message": "No models currently loaded.",
+        }
+        assert unload_command(bulk) == 0
+        assert "No models currently loaded." in capsys.readouterr().out
+
+    def test_ps_columns_ttl_pin_and_speed(self, mock_server, capsys):
+        from omlx.cli_models import ps_command
+
+        port, state = mock_server
+        state["activity_models"] = [
+            {
+                "id": "model-gen",
+                "is_loading": False,
+                "actual_size_formatted": "4.28GB",
+                "active_requests": 1,
+                "waiting_requests": 0,
+                "pinned": False,
+                "ttl_remaining_seconds": 299.2,
+                "generating": [{"request_id": "g1", "tokens_per_second": 42.5}],
+                "prefilling": [],
+            },
+            {
+                "id": "model-pin",
+                "is_loading": False,
+                "actual_size_formatted": "8.00GB",
+                "active_requests": 1,
+                "waiting_requests": 0,
+                "pinned": True,
+                "ttl_remaining_seconds": 600.0,
+                "generating": [],
+                "prefilling": [{"request_id": "p1", "speed": 1200.0}],
+            },
+            {
+                "id": "model-idle",
+                "is_loading": False,
+                "actual_size_formatted": "2.00GB",
+                "active_requests": 0,
+                "waiting_requests": 0,
+                "pinned": False,
+                "ttl_remaining_seconds": None,
+                "generating": [],
+                "prefilling": [],
+            },
+        ]
+        args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ps_command(args) == 0
+        out = capsys.readouterr().out
+        for header in (
+            "ID",
+            "STATE",
+            "MEMORY",
+            "ACTIVE",
+            "WAITING",
+            "TTL",
+            "PIN",
+            "SPEED",
+        ):
+            assert header in out
+        assert "4m 59s" in out
+        assert "42.5 tok/s" in out
+        assert "yes" in out
+        assert "1200.0 tok/s" in out
+        lines = {line.split()[0]: line for line in out.splitlines() if line.strip()}
+        assert "4m 59s" in lines["model-gen"]
+        assert "yes" in lines["model-pin"]
+        assert "1200.0 tok/s" in lines["model-pin"]
+        assert "600" not in lines["model-pin"]
+        assert (
+            lines["model-idle"].endswith("-        -      -")
+            or " - " in lines["model-idle"]
+        )
+
+        # --json preserves exact server schema
+        args_json = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ps_command(args_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert [m["id"] for m in parsed["active_models"]["models"]] == [
+            "model-gen",
+            "model-pin",
+            "model-idle",
+        ]
+
+    def test_load_rejects_conflicting_pin_flags(self):
+        from omlx import cli
+
+        with patch.object(sys, "argv", ["omlx", "load", "m", "--pin", "--no-pin"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
 
     def test_pull_hf_and_ms_and_ctrl_c_cancel(self, mock_server, capsys):
         from omlx.cli_models import pull_command
@@ -3516,6 +3928,130 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "assistant", "content": "Final answer"},
             {"role": "user", "content": "turn two"},
         ]
+
+    def test_run_forwards_sampling_and_verbose_usage_stats(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_usage"] = {
+            "prompt_tokens": 25,
+            "completion_tokens": 42,
+            "total_tokens": 67,
+            "completion_tokens_details": {"reasoning_tokens": 12},
+            "total_time": 1.35,
+            "prompt_tokens_per_second": 208.33,
+            "generation_tokens_per_second": 34.15,
+        }
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Hello!",
+            system=None,
+            thinking="off",
+            temperature=0.2,
+            max_tokens=128,
+            verbose=True,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(args) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert "total time:        1.35s" in captured.err
+        assert "prompt tokens:     25 (208.33 tokens/s)" in captured.err
+        assert "completion tokens: 42 (12 reasoning, 34.15 tokens/s)" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["enable_thinking"] is False
+        assert chat_posts[-1]["temperature"] == 0.2
+        assert chat_posts[-1]["max_tokens"] == 128
+        assert chat_posts[-1]["stream_options"] == {"include_usage": True}
+
+        # Non-positive --max-tokens fails validation before hitting the server
+        bad_args = SimpleNamespace(**{**vars(args), "max_tokens": 0})
+        assert run_command(bad_args) == 1
+        assert "--max-tokens" in capsys.readouterr().err
+
+    def test_run_repl_set_commands_help_and_history_omits_reasoning(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "secret chain of thought"}}]},
+            {"choices": [{"delta": {"content": "clean answer"}}]},
+        ]
+        state["chat_usage"] = {
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "total_time": 0.5,
+            "generation_tokens_per_second": 40.0,
+        }
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            verbose=False,
+        )
+        inputs = iter(
+            [
+                "/help",
+                "turn one",
+                "/set verbose",
+                "turn two",
+                "/set verbose",
+                "turn three",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "/set verbose" in captured.out
+        assert "Verbose stats enabled." in captured.out
+        assert "Verbose stats disabled." in captured.out
+        assert "40.00 tokens/s" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 3
+
+        # Turn 1: defaults
+        assert "enable_thinking" not in chat_posts[0]
+        assert "stream_options" not in chat_posts[0]
+
+        # Turn 2: /set verbose, history has only clean delta.content
+        assert chat_posts[1]["stream_options"] == {"include_usage": True}
+        assert chat_posts[1]["messages"] == [
+            {"role": "user", "content": "turn one"},
+            {"role": "assistant", "content": "clean answer"},
+            {"role": "user", "content": "turn two"},
+        ]
+
+        # Turn 3: /set verbose toggled off
+        assert "stream_options" not in chat_posts[2]
+        assert all(
+            "secret chain of thought" not in msg["content"]
+            for msg in chat_posts[2]["messages"]
+        )
 
 
 class TestCLIQuantizeAndHelpOverhaul:

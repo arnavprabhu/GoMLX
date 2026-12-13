@@ -50,7 +50,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
           python -m pip install --upgrade pip
-          python -m pip install build setuptools wheel "cmake>=3.27" "nanobind==3.1.0" "mlx==0.32.5"
+          python -c "import subprocess, sys, tomllib; reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'build', *reqs])"
           export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
           python -m build --wheel --no-isolation
 

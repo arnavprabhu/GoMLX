@@ -627,7 +627,7 @@ class Block:
         want = self._routed(flat, flat, chosen, weights, False)[0]
         self.oqh_kernel = True
         try:
-            error = kernels.relative_error(
+            error = kernels.rel_l2_error(
                 self._routed(flat, flat, chosen, weights, False)[0], want
             )
         except RuntimeError as failure:
@@ -669,7 +669,7 @@ class Block:
         want = want.reshape(chosen.size, -1)
         try:
             got = self._routed(flat, xq, chosen, weights, True)[0]
-            error = kernels.relative_error(got, want)
+            error = kernels.rel_l2_error(got, want)
         except RuntimeError as failure:
             logger.warning("DeepSeek V4.1 expert tile kernels are off: %r", failure)
             return
@@ -690,7 +690,7 @@ class Block:
             return
         try:
             got = self._routed(flat, xq, chosen, weights, "mx")[0]
-            error = kernels.relative_error(got, want)
+            error = kernels.rel_l2_error(got, want)
         except RuntimeError as failure:
             logger.warning("DeepSeek V4.1 MX expert tiles are off: %r", failure)
             return
@@ -713,7 +713,7 @@ class Block:
             x = x.astype(self.attn_norm.dtype)
             want = ops.matmul(_quantize(x), p.unpacked().T)
             try:
-                error = kernels.relative_error(p(x), want)
+                error = kernels.rel_l2_error(p(x), want)
             except RuntimeError as failure:
                 error, reason = float("inf"), repr(failure)
             else:

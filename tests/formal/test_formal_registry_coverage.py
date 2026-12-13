@@ -131,23 +131,23 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["total_runtime_invariants"] == 39
-    assert metadata["total_math_api_invariants"] == 50
-    assert metadata["total_quantization_invariants"] == 32
+    assert metadata["total_math_api_invariants"] == 55
+    assert metadata["total_quantization_invariants"] == 37
     assert metadata["total_api_invariants"] == 18
-    assert metadata["total_invariants"] == 89
-    assert len(invariants) == 89
+    assert metadata["total_invariants"] == 94
+    assert len(invariants) == 94
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     assert len(runtime_ids) == 39
-    assert len(quant_ids) == 32
+    assert len(quant_ids) == 37
     assert len(api_ids) == 18
 
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 89
+    assert len(discovered_proof_nodes) == 94
 
     symbol_cache: dict[Path, set[str]] = {}
     registered_proof_nodes: set[str] = set()
@@ -209,7 +209,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 89
+    assert len(discovered_proof_nodes) == 94
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes

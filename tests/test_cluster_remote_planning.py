@@ -422,3 +422,140 @@ def test_the_cli_refuses_to_plan_from_one_stage_and_says_who_to_ask(
     assert "4 of 8 layers" in capsys.readouterr().err
     _plan_cli(monkeypatch, root, "--help")
     assert "--peer" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Batched remote layouts: one SSH call per host chunk, per-model isolation.
+# ---------------------------------------------------------------------------
+
+
+def test_remote_model_layouts_batch_uses_one_ssh_call_and_isolates_errors(monkeypatch):
+    calls = []
+    good = ModelLayout(
+        source="/models/a",
+        fixed_weight_bytes=2048,
+        layer_weight_bytes=(100, 200, 300),
+        tensor_count=9,
+        supports_pipeline=True,
+    )
+
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        calls.append((ssh_target, snippet, argument, kwargs))
+        return {
+            "/models/a": {"ok": True, "layout": good.to_dict()},
+            "/models/bad": {"ok": False, "error": "4 of 8 layers"},
+            "/models/garbled": {"ok": True, "layout": {"fixed_weight_bytes": "bad"}},
+        }
+
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
+
+    outcomes = planner.remote_model_layouts_batch(
+        "studio",
+        ["/models/a", "/models/bad", "/models/a", "/models/garbled"],
+        python_executable="/opt/omlx/bin/python",
+    )
+
+    assert len(calls) == 1
+    target, snippet, argument, kwargs = calls[0]
+    assert target == "studio"
+    assert "complete_model_layout" in snippet
+    assert json.loads(argument) == ["/models/a", "/models/bad", "/models/garbled"]
+    assert kwargs["python_executable"] == "/opt/omlx/bin/python"
+    assert outcomes["/models/a"] == good
+    assert isinstance(outcomes["/models/bad"], PlanningError)
+    assert "4 of 8 layers" in str(outcomes["/models/bad"])
+    assert isinstance(outcomes["/models/garbled"], PlanningError)
+
+
+def test_remote_model_layouts_batch_snippet_runs_through_shell_with_error_isolation(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    good = _model(tmp_path / "good", present_layers=range(4), declared_layers=4)
+    partial = _model(tmp_path / "partial", present_layers=range(2), declared_layers=4)
+    missing = tmp_path / "missing"
+
+    run = subprocess.run
+
+    def shell_as_peer(argv, **kwargs):
+        return run(["sh", "-c", argv[-1]], capture_output=True, text=True, check=False)
+
+    monkeypatch.setattr(staging.subprocess, "run", shell_as_peer)
+
+    outcomes = planner.remote_model_layouts_batch(
+        "studio",
+        [str(good), str(partial), str(missing)],
+        python_executable=sys.executable,
+    )
+
+    assert isinstance(outcomes[str(good)], ModelLayout)
+    assert outcomes[str(good)].layer_count == 4
+    assert isinstance(outcomes[str(partial)], PlanningError)
+    assert "2 of 4 layers" in str(outcomes[str(partial)])
+    assert isinstance(outcomes[str(missing)], PlanningError)
+
+
+def test_remote_model_layouts_batch_chunks_long_path_lists(monkeypatch):
+    calls = []
+    paths = [f"/models/{'segment_' * 110}{i:03d}" for i in range(50)]
+
+    def fake_run(ssh_target, snippet, argument, **kwargs):
+        calls.append(argument)
+        return {
+            path: {
+                "ok": True,
+                "layout": ModelLayout(
+                    source=path,
+                    fixed_weight_bytes=128,
+                    layer_weight_bytes=(64, 64),
+                ).to_dict(),
+            }
+            for path in json.loads(argument)
+        }
+
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
+
+    outcomes = planner.remote_model_layouts_batch("studio", paths)
+
+    assert len(calls) > 1
+    assert all(
+        len(arg.encode("utf-8")) <= planner._REMOTE_LAYOUT_BATCH_MAX_ARG_BYTES
+        for arg in calls
+    )
+    assert set(outcomes) == set(paths)
+    assert all(isinstance(layout, ModelLayout) for layout in outcomes.values())
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: RuntimeError("ssh connection refused"),
+        lambda: __import__("subprocess").TimeoutExpired("ssh", 600),
+        lambda: OSError("network unreachable"),
+        lambda: ValueError("remote Python executable must be an absolute path"),
+    ],
+)
+def test_remote_model_layouts_batch_maps_ssh_failures_to_planning_error(
+    monkeypatch, exc_factory
+):
+    calls = 0
+    paths = [f"/models/{'segment_' * 110}{i:03d}" for i in range(50)]
+
+    def fake_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise exc_factory()
+
+    monkeypatch.setattr(planner, "run_remote_python", fake_run)
+
+    outcomes = planner.remote_model_layouts_batch("studio", paths)
+
+    assert calls == 1
+    assert set(outcomes) == set(paths)
+    assert all(isinstance(result, PlanningError) for result in outcomes.values())
+
+
+def test_remote_model_layouts_batch_empty_input_makes_no_ssh_call(monkeypatch):
+    monkeypatch.setattr(planner, "run_remote_python", _explode)
+    assert planner.remote_model_layouts_batch("studio", []) == {}

@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 LOCAL_URL = "http://127.0.0.1:8000"
@@ -101,6 +102,8 @@ def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
         await admin_routes.update_global_settings(
             admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
             is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
         )
         await server.get_server_state().hf_downloader._on_complete()
 

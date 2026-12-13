@@ -50,7 +50,6 @@ from omlx.admin.benchmark import (
 )
 from omlx.admin.hf_downloader import DownloadStatus, DownloadTask, _SpeedMeter
 from omlx.admin.routes import _normalize_profile_settings
-from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import (
     detect_model_type,
     detect_thinking_default,
@@ -230,7 +229,7 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     include_chat_template=st.booleans(),
     template_payload=st.one_of(st.none(), st.text(max_size=40)),
 )
-def test_merge_chat_template_request_kwargs_rejects_chat_template_override(
+def test_merge_chat_template_request_kwargs_strips_reserved_chat_template(
     model_flag: bool,
     req_flag: bool,
     force_thinking: bool,
@@ -250,13 +249,10 @@ def test_merge_chat_template_request_kwargs_rejects_chat_template_override(
     req_kwargs: dict[str, object] = {"enable_thinking": req_flag}
     if include_chat_template:
         req_kwargs["chat_template"] = template_payload
-        with pytest.raises(InvalidRequestError) as exc_info:
-            merge_chat_template_request_kwargs(ms, req_kwargs)
-        assert exc_info.value.field == "chat_template_kwargs"
-    else:
-        merged = merge_chat_template_request_kwargs(ms, req_kwargs)
-        expected = model_flag if force_thinking else req_flag
-        assert merged["enable_thinking"] is expected
+    merged = merge_chat_template_request_kwargs(ms, req_kwargs)
+    assert "chat_template" not in merged
+    expected = model_flag if force_thinking else req_flag
+    assert merged["enable_thinking"] is expected
 
 
 # ---------------------------------------------------------------------------
