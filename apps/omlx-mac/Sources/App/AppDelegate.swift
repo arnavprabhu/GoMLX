@@ -234,10 +234,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .publicCommandReady:
             break
         case .needsShellPathPrompt(let reason):
+            let productName = DistributionConfig.productName()
             var message = """
-            oMLX installed the `omlx` command at ~/.omlx/bin/omlx, but that folder is not on your PATH.
+            \(productName) installed the `omlx` command at ~/.omlx/bin/omlx, but that folder is not on your PATH.
 
-            To make `omlx` available in new Terminal sessions, oMLX can add a small PATH block to your shell init file. This only happens if you choose Update Shell File.
+            To make `omlx` available in new Terminal sessions, \(productName) can add a small PATH block to your shell init file. This only happens if you choose Update Shell File.
             """
             if !reason.isEmpty {
                 message += "\n\n\(reason)"
@@ -251,13 +252,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case .legacyPublicLink(let path, let shellPathInstalled):
             let folder = (path as NSString).deletingLastPathComponent
+            let productName = DistributionConfig.productName()
             let next = shellPathInstalled
                 ? "The `omlx` command already works through ~/.omlx/bin, so this link is no longer needed."
-                : "oMLX can remove this link and add ~/.omlx/bin to PATH in your shell init file instead. The `omlx` command keeps working in new Terminal sessions."
+                : "\(productName) can remove this link and add ~/.omlx/bin to PATH in your shell init file instead. The `omlx` command keeps working in new Terminal sessions."
             promptForCLIPathChange(
                 title: "Move the `omlx` command out of \(folder)?",
                 message: """
-                An earlier version of oMLX created \(path). oMLX no longer puts files in shared folders like Homebrew's bin directory.
+                An earlier version of \(productName) created \(path). \(productName) no longer puts files in shared folders like Homebrew's bin directory.
 
                 \(next)
                 """,
@@ -654,7 +656,7 @@ extension AppDelegate: AppControlHandling {
                 status: "unavailable",
                 state: .stopped,
                 server: nil,
-                message: "Managed server is unavailable. Complete the oMLX first-run setup in the app."
+                message: "Managed server is unavailable. Complete the \(DistributionConfig.productName()) first-run setup in the app."
             )
         }
 
@@ -693,7 +695,7 @@ extension AppDelegate: AppControlHandling {
                 status: "stopped",
                 state: server.state,
                 server: server,
-                message: "oMLX stopped"
+                message: "\(DistributionConfig.productName()) stopped"
             )
 
         case .restart:

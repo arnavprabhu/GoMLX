@@ -247,17 +247,20 @@ private struct UpdateConfirmationSheet: View {
                      gradient: SquircleGradient.update)
             VStack(alignment: .leading, spacing: 4) {
                 Text(String(localized: "update.confirm.title",
-                            defaultValue: "oMLX \(update.version) is available",
+                            defaultValue: "\(DistributionConfig.productName()) \(update.version) is available",
                             comment: "Update confirmation sheet title; placeholder is the version"))
                     .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Text(isStaged
-                     ? String(localized: "update.confirm.subtitle_ready",
-                              defaultValue: "The update is downloaded. Review the release notes before relaunching.",
-                              comment: "Subtitle for the update confirmation sheet when the update is already downloaded")
-                     : String(localized: "update.confirm.subtitle",
-                              defaultValue: "Review the release notes before downloading and relaunching.",
-                              comment: "Subtitle for the update confirmation sheet"))
+                Text(String(format: String(localized: isStaged
+                                           ? "update.confirm.subtitle_ready"
+                                           : "update.confirm.subtitle",
+                                           defaultValue: isStaged
+                                           ? "The update is downloaded. Review the release notes before relaunching."
+                                           : "Review the release notes before downloading and relaunching.",
+                                           comment: isStaged
+                                           ? "Subtitle for the update confirmation sheet when the update is already downloaded"
+                                           : "Subtitle for the update confirmation sheet"),
+                            DistributionConfig.productName()))
                     .font(.omlxText(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.textSecondary)
             }
@@ -330,7 +333,7 @@ private struct UpdateConfirmationSheet: View {
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                 Text(String(localized: "update.confirm.restart_notice",
-                            defaultValue: "oMLX will quit, install the update, and relaunch.",
+                            defaultValue: "\(DistributionConfig.productName()) will quit, install the update, and relaunch.",
                             comment: "Notice explaining what happens after confirming an update"))
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textTertiary)

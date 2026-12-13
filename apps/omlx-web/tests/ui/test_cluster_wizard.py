@@ -232,7 +232,9 @@ def test_version_mismatch_banner_is_actionable_and_keeps_the_device():
 
     assert "data-cluster-version-mismatch" in template
     assert "cluster.version_mismatch.title" in template
-    assert "brew upgrade omlx" in template
+    assert "homebrew_upgrade_command" in template
+    assert "brew upgrade arnavprabhu/GoMLX/omlx" in template
+    assert "brew upgrade omlx" not in template
     assert "versionMismatches()" in javascript
     # The banner compares peer vs self versions and names both.
     assert "device.version !== self.version" in javascript
@@ -816,7 +818,7 @@ process.stdout.write(JSON.stringify({
     assert result["state"] == "accelerator"
     assert result["rows"] == [
         ["Control channel", "Reached 192.168.1.230:8851"],
-        ["Helper version", "0.1.0 works with this oMLX version"],
+        ["Helper version", "0.1.0 works with this GoMLX version"],
         ["GPU memory for layers", "94.8 GB free (GPUs: 2)"],
     ]
 
@@ -1493,7 +1495,12 @@ def _run_wizard(body: str) -> dict:
     # the real English catalog so runtime assertions still read the shipped
     # strings. A missing key falls through as the key itself, which makes a
     # forgotten catalog entry visible rather than silently blank.
-    catalog = json.loads((ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8"))
+    catalog = {
+        k: v.replace("{product_name}", "GoMLX") if isinstance(v, str) else v
+        for k, v in json.loads(
+            (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+        ).items()
+    }
     script = f"""
 {_read(JAVASCRIPT)}
 const __catalog = {json.dumps(catalog, ensure_ascii=False)};

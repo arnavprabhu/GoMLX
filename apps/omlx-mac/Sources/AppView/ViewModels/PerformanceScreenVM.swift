@@ -432,11 +432,11 @@ final class PerformanceScreenVM {
         switch canonicalMemoryGuardTier(memoryGuardTier) {
         case "safe":
             return String(localized: "performance.memory.guard_tier.safe.sub",
-                          defaultValue: "Keeps about 20% of RAM (6-16 GB) free so heavier apps can run alongside oMLX.",
+                          defaultValue: "Keeps about 20% of RAM (6-16 GB) free so heavier apps can run alongside \(DistributionConfig.productName()).",
                           comment: "Description for safe memory guard tier")
         case "aggressive":
             return String(localized: "performance.memory.guard_tier.aggressive.sub",
-                          defaultValue: "Leaves only 2% of RAM (1.5-4 GB) for macOS and may compress other apps' memory, so oMLX can use nearly all RAM.",
+                          defaultValue: "Leaves only 2% of RAM (1.5-4 GB) for macOS and may compress other apps' memory, so \(DistributionConfig.productName()) can use nearly all RAM.",
                           comment: "Description for aggressive memory guard tier")
         case "custom":
             return String(localized: "performance.memory.guard_tier.custom.sub",
@@ -444,7 +444,7 @@ final class PerformanceScreenVM {
                           comment: "Description for custom memory guard tier")
         default:
             return String(localized: "performance.memory.guard_tier.balanced.sub",
-                          defaultValue: "Keeps about 8% of RAM (3-8 GB) free for everyday apps while oMLX runs.",
+                          defaultValue: "Keeps about 8% of RAM (3-8 GB) free for everyday apps while \(DistributionConfig.productName()) runs.",
                           comment: "Description for balanced memory guard tier")
         }
     }
@@ -508,7 +508,7 @@ final class PerformanceScreenVM {
         guard kernel > 0, requested > 0, kernel < requested else { return nil }
         let kernelGB = String(format: "%.1f", Double(kernel) / Self.bytesPerGB)
         return String(localized: "performance.memory.wired_limit_warning",
-                      defaultValue: "Metal caps oMLX at \(kernelGB) GB (kernel iogpu.wired_limit_mb). Raise it in Terminal:",
+                      defaultValue: "Metal caps \(DistributionConfig.productName()) at \(kernelGB) GB (kernel iogpu.wired_limit_mb). Raise it in Terminal:",
                       comment: "Warning shown when the kernel Metal wired limit is below the memory ceiling oMLX requested")
     }
 
