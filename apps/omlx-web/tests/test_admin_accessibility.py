@@ -630,12 +630,119 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
 
 
 def test_base_defines_global_live_regions_and_announcer():
+    feedback_js = (ROOT / "omlx_web/static/js/feedback.js").read_text(encoding="utf-8")
     assert ".sr-only{" in TAILWIND
-    assert 'id="omlx-live-polite"' in BASE
+    assert 'id="omlx-sr-polite"' in BASE
     assert 'role="status" aria-live="polite" aria-atomic="true"' in BASE
-    assert 'id="omlx-live-assertive"' in BASE
+    assert 'id="omlx-sr-assertive"' in BASE
     assert 'role="alert" aria-live="assertive" aria-atomic="true"' in BASE
-    assert "window.omlxAnnounce" in BASE
+    assert "window.omlxAnnounce = omlxAnnounce;" in feedback_js
+    assert "omlxAnnounce(text, { politeness: style.live })" in feedback_js
+    assert "wrapper.addEventListener('mouseenter'" in feedback_js
+    assert "wrapper.addEventListener('mouseleave'" in feedback_js
+    assert "wrapper.addEventListener('focusin'" in feedback_js
+    assert "wrapper.addEventListener('focusout'" in feedback_js
+    assert "event.key !== 'Escape'" in feedback_js
+    assert "wrapper.setAttribute('role'" not in feedback_js
+    assert "wrapper.setAttribute('aria-live'" not in feedback_js
+
+
+def test_no_x_show_directly_on_live_regions_and_no_alert_role_on_buttons():
+    class _LiveRegionAuditParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.x_show_live = []
+            self.alert_buttons = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            role = attr_map.get("role")
+            if "x-show" in attr_map and role in {"alert", "status"}:
+                self.x_show_live.append(
+                    f"line {self.getpos()[0]}: <{tag} role={role!r}>"
+                )
+            if tag == "button" and role == "alert":
+                self.alert_buttons.append(
+                    f"line {self.getpos()[0]}: <button role='alert'>"
+                )
+
+    x_show_violations = []
+    button_violations = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _LiveRegionAuditParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        x_show_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"{page.relative_to(ROOT)} {v}" for v in parser.alert_buttons
+        ]
+
+    for template_name in ("dashboard.html", "chat.html", "login.html"):
+        parser = _LiveRegionAuditParser()
+        parser.feed(_render_template(template_name))
+        x_show_violations += [
+            f"rendered:{template_name} {v}" for v in parser.x_show_live
+        ]
+        button_violations += [
+            f"rendered:{template_name} {v}" for v in parser.alert_buttons
+        ]
+
+    assert not x_show_violations, (
+        "x-show must not be placed directly on role=alert/status elements:\n"
+        + "\n".join(x_show_violations)
+    )
+    assert (
+        not button_violations
+    ), "interactive <button> elements must not carry role=alert:\n" + "\n".join(
+        button_violations
+    )
+
+
+def test_shared_progress_bar_macro_and_async_progress_bars():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro progress_bar\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'role="progressbar"' in body
+    assert 'aria-valuemin="0"' in body
+    assert 'aria-valuemax="100"' in body
+    assert ":aria-valuenow=" in body
+    assert "aria-label=" in body
+
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    assert models.count("ui.progress_bar(") >= 3
+    assert settings.count("ui.progress_bar(") >= 2
+
+    class _RenderedProgressParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.bars = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "progressbar":
+                self.bars.append(attr_map)
+
+    parser = _RenderedProgressParser()
+    parser.feed(_render_template("dashboard.html"))
+    assert len(parser.bars) >= 9
+    for attrs in parser.bars:
+        assert attrs.get("aria-valuemin") == "0"
+        assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert attrs.get("aria-label") or attrs.get(":aria-label")
 
 
 def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
@@ -658,6 +765,32 @@ def test_status_banner_macro_wraps_x_show_in_persistent_live_region():
 def test_status_banners_and_inline_errors_use_persistent_live_regions():
     expected_banners = {
         "omlx_web/templates/login.html": ["ui.status_banner('error'"],
+        "omlx_web/templates/dashboard.html": [
+            "ui.status_banner('dashboardStatusBanner.visible'",
+        ],
+        "omlx_web/templates/dashboard/_status.html": [
+            "ui.status_banner('statsStale'",
+            "ui.status_banner(\"restartServer.status === 'error' || restartServer.status === 'unsupported'\"",
+            "ui.status_banner('dashSaveError'",
+        ],
+        "omlx_web/templates/dashboard/_usage.html": [
+            "ui.status_banner('error'",
+            "ui.status_banner('disabled'",
+        ],
+        "omlx_web/templates/dashboard/_logs.html": [
+            "ui.status_banner('logError'",
+        ],
+        "omlx_web/templates/dashboard/_recommendations.html": [
+            "ui.status_banner('hfError'",
+            "ui.status_banner('hfSuccess'",
+            "ui.status_banner('recommendationsError && !recommendations'",
+        ],
+        "omlx_web/templates/dashboard/_cluster.html": [
+            "ui.status_banner('manualError'",
+            "ui.status_banner(\"join.state === 'error'\"",
+            "ui.status_banner(\"join.state === 'awaiting_approval' && join.error\"",
+            "ui.status_banner('pairing.error'",
+        ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
             "ui.status_banner('saveSuccess'",
@@ -666,25 +799,32 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('splashPath.error'",
             "ui.status_banner('splashOptionsError'",
             "ui.status_banner('transformersError'",
+            "ui.status_banner(\"transformersStatus.runtime.state === 'error'\"",
+            "ui.status_banner(\"latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)\"",
+            "ui.status_banner('latestTransformers.failure'",
             "ui.status_banner('webSearchTest.message'",
             "ui.status_banner('customThemeJsonError'",
             "ui.status_banner('customThemeSaved'",
             "ui.status_banner('customThemeError'",
             "ui.status_banner('!customThemeInputsValid'",
+            "ui.status_banner('themeImageError'",
         ],
         "omlx_web/templates/dashboard/_models.html": [
             "ui.status_banner('hfError'",
             "ui.status_banner('hfSuccess'",
             "ui.status_banner('msError'",
             "ui.status_banner('msSuccess'",
+            "ui.status_banner('task.error'",
             "ui.status_banner('oqError'",
             "ui.status_banner('oqSuccess'",
             "ui.status_banner('uploadError'",
             "ui.status_banner('uploadSuccess'",
+            "ui.status_banner(\"task.status === 'failed' && task.error\"",
         ],
         "omlx_web/templates/dashboard/_modal_model_settings.html": [
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
+            "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -692,6 +832,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         ],
         "omlx_web/templates/dashboard/_bench_accuracy.html": [
             "ui.status_banner('accError'"
+        ],
+        "omlx_web/templates/chat.html": [
+            "ui.status_banner('apiKeyError'",
+            "ui.status_banner('isTemporaryChat()'",
+            "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
+            "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
     }
     for rel_path, snippets in expected_banners.items():
@@ -725,9 +871,14 @@ def test_cluster_toasts_use_region_without_duplicate_live_roles():
         "window.omlxAnnounce(message, type === 'error' ? 'assertive' : 'polite')"
         in cluster_js
     )
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
     assert (
-        cluster_js.count(
-            "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')"
+        len(
+            re.findall(
+                r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+                cluster_js,
+            )
         )
         >= 2
     )
@@ -771,9 +922,14 @@ def test_benchmark_progress_bars_and_milestones():
         "acc_bench.progress.starting",
         "acc_bench.progress.completed",
         "acc_bench.progress.cancelled",
-        "cluster.common.copied",
     ):
         assert f"window.omlxAnnounce(window.t('{key}'), 'polite')" in dashboard_js
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        dashboard_js,
+    )
 
 
 def test_chat_streaming_and_warnings_expose_status_semantics():
@@ -799,8 +955,15 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
     )
     assert "window.omlxAnnounce(window.t('chat.status.stopped'), 'polite')" in chat_html
     assert "window.omlxAnnounce(error.message || 'Error', 'assertive')" in chat_html
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+    assert "window.omlxAnnounce(" in common_js
+    assert re.search(
+        r"window\.omlxCommon\.copyText\([^;]*announceKey:\s*'cluster\.common\.copied'",
+        chat_html,
+    )
     assert (
-        "window.omlxAnnounce(window.t('cluster.common.copied'), 'polite')" in chat_html
+        "window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite')"
+        in chat_html
     )
 
 
@@ -950,3 +1113,98 @@ def test_decorative_inline_svgs_are_hidden_from_assistive_tech():
         "decorative inline <svg> elements must set aria-hidden='true' and focusable='false':\n"
         + "\n".join(unhidden)
     )
+
+
+def test_dark_neutral_channels_centralized_in_theme_css():
+    for channel in (
+        "--text-scale-300",
+        "--text-scale-400",
+        "--text-scale-500",
+        "--text-scale-600",
+        "--text-scale-700",
+        "--text-scale-800",
+        "--text-scale-900",
+        "--surface-scale-white",
+        "--surface-scale-50",
+        "--surface-scale-100",
+        "--surface-scale-200",
+        "--border-scale-100",
+        "--border-scale-200",
+        "--border-scale-300",
+    ):
+        assert f"{channel}:" not in DASHBOARD
+        _css_palette_channel(THEME, r'\[data-theme="dark"\]', channel)
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_text_500 = _css_palette_channel(
+        THEME, r'\[data-theme="dark"\]', "--text-scale-500"
+    )
+    assert _contrast_ratio(dark_text_500, dark_bg) >= 4.5
+
+
+def test_control_border_and_switch_tokens_meet_non_text_contrast():
+    surfaces = ("--bg-primary", "--bg-secondary", "--bg-tertiary")
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        border_ctrl = _css_color(THEME, selector, "--border-control")
+        for surface in surfaces:
+            bg = _css_color(THEME, selector, surface)
+            assert _contrast_ratio(border_ctrl, bg) >= 3.0
+
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    light_off_track = _css_color(THEME, r":root", "--switch-off-track")
+    light_knob_off = _css_color(THEME, r":root", "--switch-knob-off")
+    light_knob_on = _css_color(THEME, r":root", "--switch-knob-on")
+    light_switch_on = _css_color(THEME, r":root", "--switch-on")
+    light_accent = _css_color(THEME, r":root", "--timeline-accent")
+    assert _contrast_ratio(light_off_track, light_bg) >= 3.0
+    assert _contrast_ratio(light_knob_off, light_off_track) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_switch_on) >= 3.0
+    assert _contrast_ratio(light_knob_on, light_accent) >= 3.0
+
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    dark_off_track = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-off-track")
+    dark_border_ctrl = _css_color(THEME, r'\[data-theme="dark"\]', "--border-control")
+    dark_knob_off = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-off")
+    dark_knob_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-knob-on")
+    dark_switch_on = _css_color(THEME, r'\[data-theme="dark"\]', "--switch-on")
+    dark_accent = _css_color(THEME, r'\[data-theme="dark"\]', "--timeline-accent")
+    assert _contrast_ratio(dark_border_ctrl, dark_bg) >= 3.0
+    assert _contrast_ratio(dark_border_ctrl, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_off, dark_off_track) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
+    assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
+
+    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border: 1px solid var(--border-control);" in CHAT
+    assert "background: var(--switch-off-track);" in CHAT
+    assert "background: var(--switch-knob-on);" in CHAT
+    assert "switch-off" in UI_MACROS
+
+
+def test_amber_and_red_status_fallbacks_meet_aa_contrast():
+    light_amber = _status_fallback_color(r"\.text-amber-500")
+    amber_50 = _palette_hex("amber-50")
+    assert _contrast_ratio(light_amber, amber_50) >= 4.5
+
+    dark_amber = _status_fallback_color(r'\[data-theme="dark"\] \.text-amber-500')
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    assert _contrast_ratio(dark_amber, dark_bg) >= 4.5
+
+    light_red = _status_fallback_color(r"\.text-red-400")
+    light_bg = _css_color(THEME, r":root", "--bg-primary")
+    assert _contrast_ratio(light_red, light_bg) >= 4.5
+
+    dark_red = _status_fallback_color(r'\[data-theme="dark"\] \.text-red-400')
+    assert _contrast_ratio(dark_red, dark_bg) >= 4.5
+
+
+def test_remediated_templates_do_not_dim_text_with_opacity():
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    cluster = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert "opacity-70" not in bench_acc
+    assert "opacity-60" not in cluster
+    assert "opacity:0.5;" not in CHAT
