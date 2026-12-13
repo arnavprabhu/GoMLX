@@ -472,7 +472,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -528,15 +529,15 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch(
-                "requests.get", side_effect=[health_response, status_response]
-            ) as mock_get,
+            patch("requests.get", return_value=health_response) as mock_get,
+            patch("requests.request", side_effect=[status_response]) as mock_request,
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
             launch_command(args)
 
         called_urls = [call.args[0] for call in mock_get.call_args_list]
+        called_urls += [call.args[1] for call in mock_request.call_args_list]
         assert called_urls == [
             "http://[::1]:8000/health",
             "http://[::1]:8000/v1/models/status",
@@ -579,7 +580,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -638,7 +640,8 @@ class TestLaunchCommandFunction:
         with (
             # Exactly two requests (health + status): the picker's
             # /v1/models call must not happen.
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -690,7 +693,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -742,7 +746,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -793,7 +798,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -851,7 +857,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -911,9 +918,10 @@ class TestLaunchCommandFunction:
         )
 
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_response, models_response],
+                "requests.request",
+                side_effect=[status_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -976,9 +984,10 @@ class TestLaunchCommandFunction:
         )
 
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_map_response, models_response],
+                "requests.request",
+                side_effect=[status_map_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -1032,7 +1041,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_response, status_response]),
+            patch("requests.get", return_value=health_response),
+            patch("requests.request", side_effect=[status_response]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -1063,9 +1073,11 @@ class TestLaunchCommandFunction:
             tools_profile="coding",
         )
         requests_get = MagicMock()
+        requests_request = MagicMock()
 
         with (
             patch("requests.get", requests_get),
+            patch("requests.request", requests_request),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -1074,6 +1086,7 @@ class TestLaunchCommandFunction:
 
         assert exc.value.code == 1
         requests_get.assert_not_called()
+        requests_request.assert_not_called()
         integration.launch.assert_not_called()
         assert "not enabled" in capsys.readouterr().out
 
@@ -1106,9 +1119,11 @@ class TestLaunchCommandFunction:
             tools_profile="coding",
         )
         requests_get = MagicMock()
+        requests_request = MagicMock()
 
         with (
             patch("requests.get", requests_get),
+            patch("requests.request", requests_request),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -1117,6 +1132,7 @@ class TestLaunchCommandFunction:
 
         assert exc.value.code == 1
         requests_get.assert_not_called()
+        requests_request.assert_not_called()
         integration.select_model.assert_not_called()
         integration.launch.assert_not_called()
         output = capsys.readouterr().out
@@ -1169,9 +1185,10 @@ class TestLaunchCommandFunction:
         )
 
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_response, models_response],
+                "requests.request",
+                side_effect=[status_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -1232,7 +1249,8 @@ class TestLaunchCommandFunction:
         models_500.json.return_value = {"detail": "backend exploded"}
 
         with (
-            patch("requests.get", side_effect=[health_ok, status_ok, models_500]),
+            patch("requests.get", return_value=health_ok),
+            patch("requests.request", side_effect=[status_ok, models_500]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -1247,10 +1265,10 @@ class TestLaunchCommandFunction:
         assert "No models available" not in captured.err
 
         with (
+            patch("requests.get", return_value=health_ok),
             patch(
-                "requests.get",
+                "requests.request",
                 side_effect=[
-                    health_ok,
                     status_ok,
                     requests.Timeout("timed out"),
                 ],
@@ -1307,7 +1325,8 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_ok, status_ok, models_empty]),
+            patch("requests.get", return_value=health_ok),
+            patch("requests.request", side_effect=[status_ok, models_empty]),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             pytest.raises(SystemExit) as exc,
@@ -1382,13 +1401,15 @@ class TestLaunchCommandFunction:
         )
 
         with (
-            patch("requests.get", side_effect=[health_ok, status_ok]) as mock_get,
+            patch("requests.get", return_value=health_ok) as mock_get,
+            patch("requests.request", side_effect=[status_ok]) as mock_request,
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
             launch_command(args)
 
         called_urls = [call.args[0] for call in mock_get.call_args_list]
+        called_urls += [call.args[1] for call in mock_request.call_args_list]
         assert called_urls == [
             f"{expected_base_url}/health",
             f"{expected_base_url}/v1/models/status",
@@ -1450,7 +1471,8 @@ class TestLaunchCommandFunction:
                 cross_session=False,
             )
             with (
-                patch("requests.get", side_effect=[health_ok, status_ok]),
+                patch("requests.get", return_value=health_ok),
+                patch("requests.request", side_effect=[status_ok]),
                 patch("omlx.settings.GlobalSettings.load", return_value=settings),
                 patch.object(real_integration, "is_installed", return_value=True),
                 patch.object(real_integration, "launch") as mock_launch,
@@ -2317,9 +2339,10 @@ class TestLaunchClaudeTierPrecedence:
             haiku_model=cli_tiers.get("haiku_model"),
         )
         with (
+            patch("requests.get", return_value=health_response),
             patch(
-                "requests.get",
-                side_effect=[health_response, status_response, models_response],
+                "requests.request",
+                side_effect=[status_response, models_response],
             ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
@@ -2412,7 +2435,8 @@ class TestLaunchClaudeTierPrecedence:
             tool="claude", host=None, port=None, api_key=None, model=None
         )
         with (
-            patch("requests.get", side_effect=responses),
+            patch("requests.get", return_value=responses[0]),
+            patch("requests.request", side_effect=responses[1:]),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch.object(integration, "is_installed", return_value=True),

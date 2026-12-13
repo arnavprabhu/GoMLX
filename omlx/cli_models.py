@@ -200,20 +200,13 @@ class CLIModelClient:
         """Send an authenticated JSON request and return (status_code, payload)."""
         url = f"{self.base_url}{path}"
         try:
-            if method.upper() == "GET" and json_body is None:
-                resp = requests.get(
-                    url,
-                    headers=self._headers(),
-                    timeout=timeout,
-                )
-            else:
-                resp = requests.request(
-                    method,
-                    url,
-                    headers=self._headers(),
-                    json=json_body,
-                    timeout=timeout,
-                )
+            resp = requests.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                timeout=timeout,
+            )
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
