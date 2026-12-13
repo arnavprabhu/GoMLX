@@ -828,6 +828,29 @@ def is_thinking_off_effort(value: object) -> bool:
     return isinstance(value, str) and value.strip().lower() in _THINKING_OFF_EFFORTS
 
 
+def merge_reasoning_effort_chat_template_kwargs(
+    chat_template_kwargs: dict[str, object] | None,
+    reasoning_effort: object | None,
+) -> dict[str, object] | None:
+    """Forward an API reasoning effort without overriding explicit template kwargs.
+
+    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
+    the template's off switch (``enable_thinking=False``). The effort is still
+    forwarded for templates that read it directly and ignore ``enable_thinking``.
+    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
+    kwargs still wins.
+    """
+    merged = dict(chat_template_kwargs or {})
+    if reasoning_effort is not None:
+        if (
+            is_thinking_off_effort(reasoning_effort)
+            and "reasoning_effort" not in merged
+        ):
+            merged.setdefault("enable_thinking", False)
+        merged.setdefault("reasoning_effort", reasoning_effort)
+    return merged or None
+
+
 @dataclass(frozen=True)
 class ThinkingResolution:
     """Resolved chat-template kwargs and thinking budget for a request."""
@@ -857,8 +880,6 @@ def resolve_thinking_intent_and_budget(
     settings: ModelSettings | None,
     *,
     effort: object | None = None,
-    budget_override: int | None = None,
-    has_budget_override: bool = False,
 ) -> ThinkingResolution:
     """Resolve effective chat-template kwargs and thinking budget for any protocol.
 
@@ -884,13 +905,10 @@ def resolve_thinking_intent_and_budget(
     if thinking_type == "disabled":
         effective_effort = None
 
-    if effective_effort is not None:
-        if (
-            is_thinking_off_effort(effective_effort)
-            and "reasoning_effort" not in req_ct_kwargs
-        ):
-            req_ct_kwargs.setdefault("enable_thinking", False)
-        req_ct_kwargs.setdefault("reasoning_effort", effective_effort)
+    req_ct_kwargs = (
+        merge_reasoning_effort_chat_template_kwargs(req_ct_kwargs, effective_effort)
+        or {}
+    )
 
     merged_ct_kwargs = merge_chat_template_request_kwargs(
         settings, req_ct_kwargs or None
@@ -907,9 +925,7 @@ def resolve_thinking_intent_and_budget(
         "enable_thinking"
     ) is False or is_thinking_off_effort(merged_ct_kwargs.get("reasoning_effort"))
 
-    if has_budget_override:
-        thinking_budget = budget_override
-    elif thinking_type == "disabled":
+    if thinking_type == "disabled":
         thinking_budget = None
     else:
         req_budget = getattr(request, "thinking_budget", None)

@@ -8121,13 +8121,7 @@ async def _prepare_anthropic_prompt(
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    resolved_thinking = resolve_thinking_intent_and_budget(
-        request,
-        ms,
-        budget_override=thinking_budget,
-        has_budget_override=True,
-    )
+    resolved_thinking = resolve_thinking_intent_and_budget(request, ms)
     merged_ct_kwargs = resolved_thinking.chat_template_kwargs
     thinking_budget = resolved_thinking.thinking_budget
     if (
