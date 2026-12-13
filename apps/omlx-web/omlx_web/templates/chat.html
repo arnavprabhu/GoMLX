@@ -66,15 +66,16 @@
         min-width: 260px;
     }
 
+    .sidebar-transition {
+        transition: all 0.25s ease;
+    }
+
     .sidebar-hidden {
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
         visibility: hidden;
-    }
-
-    .sidebar-transition {
-        transition: all 0.25s ease;
+        transition: all 0.25s ease, visibility 0s 260ms;
     }
 
     /* Messages */
@@ -1298,16 +1299,17 @@
         min-width: 320px;
     }
 
+    .right-sidebar-transition {
+        transition: all 0.25s ease;
+    }
+
     .right-sidebar-hidden {
         width: 0 !important;
         min-width: 0 !important;
         overflow: hidden;
         visibility: hidden;
         border-left: none !important;
-    }
-
-    .right-sidebar-transition {
-        transition: all 0.25s ease;
+        transition: all 0.25s ease, visibility 0s 260ms;
     }
 
     /* Mobile/tablet responsive for right sidebar */
