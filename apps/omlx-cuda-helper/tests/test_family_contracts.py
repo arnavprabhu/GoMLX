@@ -157,11 +157,31 @@ def test_cached_kernel_recompiles_when_source_changes(
         "mx",
         SimpleNamespace(fast=SimpleNamespace(cuda_kernel=fake_cuda_kernel)),
     )
-    cache: dict = {}
-    kwargs = {"name": "k", "input_names": ["x"], "output_names": ["y"]}
-    first = _kernel_base.cached_kernel(cache, "key", source="source-a", **kwargs)
-    again = _kernel_base.cached_kernel(cache, "key", source="source-a", **kwargs)
-    changed = _kernel_base.cached_kernel(cache, "key", source="source-b", **kwargs)
+    cache: dict[object, object] = {}
+    first = _kernel_base.cached_kernel(
+        cache,
+        "key",
+        name="k",
+        input_names=["x"],
+        output_names=["y"],
+        source="source-a",
+    )
+    again = _kernel_base.cached_kernel(
+        cache,
+        "key",
+        name="k",
+        input_names=["x"],
+        output_names=["y"],
+        source="source-a",
+    )
+    changed = _kernel_base.cached_kernel(
+        cache,
+        "key",
+        name="k",
+        input_names=["x"],
+        output_names=["y"],
+        source="source-b",
+    )
 
     assert first is again
     assert changed is not first
