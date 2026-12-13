@@ -2513,7 +2513,6 @@
                                                 style="color: var(--text-secondary);" x-text="f.label"></span>
                                             <input x-show="samplingMode() === 'custom'" type="number"
                                                 :aria-labelledby="'chat-model-sampling-' + f.key"
-                                                :aria-label="f.label"
                                                 x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                                 :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                                 class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
@@ -2908,14 +2907,12 @@
                                     style="color: var(--text-secondary);" x-text="f.label"></span>
                                 <input x-show="samplingMode() === 'custom'" type="number"
                                     :aria-labelledby="'chat-sidebar-sampling-' + f.key"
-                                    :aria-label="f.label"
                                     x-model.number="modelSettings[f.key]" @input="onModelSettingsChange()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"
                                     style="color: var(--text-primary);">
                                 <input x-show="samplingMode() === 'profile'" type="number"
                                     :aria-labelledby="'chat-sidebar-sampling-' + f.key"
-                                    :aria-label="f.label"
                                     x-model.number="profileParamsDraft[f.key]" @input="updateProfileDirty()"
                                     :step="f.step" :min="f.min" :max="f.max" :placeholder="samplingPlaceholder(f.key)"
                                     class="w-full px-3 py-2 text-xs border border-line rounded-lg focus:border-line-strong bg-surface-muted"

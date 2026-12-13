@@ -636,9 +636,17 @@ def test_rendered_controls_have_programmatic_names_and_unique_ids(template_name:
         has_valid_labelledby = bool(labelledby_refs) and all(
             ref in valid_ids for ref in labelledby_refs
         )
+        has_dynamic_labelledby = bool(
+            attrs.get(":aria-labelledby", "").strip()
+            or attrs.get("x-bind:aria-labelledby", "").strip()
+        )
         has_label_for = bool(attrs.get("id", "").strip() in label_targets)
         if not (
-            has_aria_label or has_valid_labelledby or has_label_for or wrapped_in_label
+            has_aria_label
+            or has_valid_labelledby
+            or has_dynamic_labelledby
+            or has_label_for
+            or wrapped_in_label
         ):
             hint = (
                 attrs.get("x-model")
@@ -1620,11 +1628,6 @@ def test_no_orphaned_labels_in_remediated_templates():
             not parser.orphaned
         ), f"{rel_path} has orphaned <label> at lines {parser.orphaned}"
 
-    chat_lines = CHAT.splitlines()
-    for start, end in ((2445, 2470), (2820, 2995)):
-        snippet = "\n".join(chat_lines[start - 1 : end])
-        parser = _OrphanedLabelParser()
-        parser.feed(snippet)
-        assert (
-            not parser.orphaned
-        ), f"chat.html lines {start}-{end} contain orphaned <label> at relative lines {parser.orphaned}"
+    parser = _OrphanedLabelParser()
+    parser.feed(CHAT)
+    assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"

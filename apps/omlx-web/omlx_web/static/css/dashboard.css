@@ -554,6 +554,7 @@
         font: inherit;
         text-align: left;
         cursor: pointer;
+        user-select: text;
     }
     .log-row__trigger:focus-visible,
     .log-action:focus-visible {
