@@ -3650,6 +3650,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         chat_template_kwargs: dict[str, Any] | None = None,
         tools: list[dict] | None = None,
         is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
     ) -> Tuple[
@@ -3824,7 +3825,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         template_kwargs = {
             "tokenize": False,
-            "add_generation_prompt": not is_partial,
+            "add_generation_prompt": (
+                not is_partial
+                if add_generation_prompt is None
+                else add_generation_prompt
+            ),
         }
         if is_partial:
             template_kwargs["continue_final_message"] = True
@@ -5089,6 +5094,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
+        add_generation_prompt = kwargs.pop("add_generation_prompt", None)
         # The ids below come from mlx-vlm's own render; the prepared prompt only
         # covers the checks made before generation.
         kwargs.pop("_prepared_prompt", None)
@@ -5137,6 +5143,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 chat_template_kwargs=ct_kwargs,
                 tools=template_tools,
                 is_partial=partial,
+                add_generation_prompt=add_generation_prompt,
                 **video_kwargs,
             )
         finally:
@@ -5597,10 +5604,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "chat prompt is encoded without extra special tokens.",
                 field="add_special_tokens",
             )
-        ct_kwargs = dict(chat_template_kwargs or {})
-        if add_generation_prompt is not None:
-            ct_kwargs["add_generation_prompt"] = add_generation_prompt
-        kwargs = {"chat_template_kwargs": ct_kwargs or None, "is_partial": is_partial}
+        kwargs = {
+            "chat_template_kwargs": dict(chat_template_kwargs or {}) or None,
+            "is_partial": is_partial,
+            "add_generation_prompt": add_generation_prompt,
+        }
         loop = asyncio.get_running_loop()
         token_ids, *_ = await loop.run_in_executor(
             self._engine._mlx_executor,
