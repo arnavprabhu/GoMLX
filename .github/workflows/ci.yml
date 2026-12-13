@@ -29,9 +29,15 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+          cache: pip
 
-      - name: Install static analysis tools
-        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.1.0" "mypy>=1.0.0"
+      - name: Install governance test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -c "import subprocess, sys, tomllib; groups = tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']; reqs = [r for g in ('dev', 'test') for r in groups[g] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'pytest', 'ruff', 'mypy'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+
+      - name: Test governance guardrails
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_governance_guardrails.py
 
       - name: Run governance guardrails
         env:
@@ -49,6 +55,7 @@ jobs:
           python .github/scripts/check_guardrails.py \
             --base "$BASE_REF" \
             --head HEAD \
+            --skip-tools \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
   lint:
@@ -87,6 +94,9 @@ jobs:
             BASE_SHA="HEAD~1"
           fi
           python scripts/check_static.py --check all --base "$BASE_SHA" --head HEAD
+
+      - name: Check Homebrew formula syntax
+        run: ruby -c Formula/omlx.rb
 
   test:
     runs-on: macos-15
@@ -173,6 +183,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Cache SwiftPM packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/omlx-mac/build/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('apps/omlx-mac/oMLX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
       - name: Build and test the macOS app
         # The percentage-label assertions expect US formatting.
         run: >-
@@ -181,6 +199,8 @@ jobs:
           -scheme oMLX
           -configuration Debug
           -destination 'platform=macOS,arch=arm64'
+          -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages
+          -onlyUsePackageVersionsFromResolvedFile
           -testLanguage en
           -testRegion US
           CODE_SIGNING_ALLOWED=NO
