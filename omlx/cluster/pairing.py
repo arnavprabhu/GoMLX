@@ -581,6 +581,7 @@ class _PendingRequest:
             "caps": self.caps,
             "addrs": list(self.addrs),
             "http_port": self.http_port,
+            "source_ip": self.source_ip,
             "state": "awaiting_approval",
             "created_at": self.created_at,
             "expires_at": self.expires_at,
@@ -1629,20 +1630,32 @@ class PairingManager:
         self._record_audit("join_request_cancelled", node_id=node_id)
         return {"ok": True}
 
-    def deny(self, node_id: str) -> bool:
-        """Refuse a pending request; the joiner sees ``denied`` on its next poll."""
+    def deny(self, node_id: str, *, source_ip: str | None = None) -> bool:
+        """Refuse pending requests; each joiner sees ``denied`` on its next poll."""
 
         with self._lock:
             now = self._clock()
             self._prune_pending(now)
             entries = self._pending_for_node(node_id)
+            if source_ip is not None:
+                normalized = _normalize_source_ip(source_ip)
+                entries = [
+                    (key, entry)
+                    for key, entry in entries
+                    if entry.source_ip == normalized
+                ]
+            elif len({entry.source_ip for _, entry in entries}) > 1:
+                raise PairingStateError(
+                    "multiple pending join requests; specify source_ip"
+                )
             if not entries:
                 return False
             if any(entry.approving for _, entry in entries):
                 raise PairingStateError("approval is already in progress")
             for key, _ in entries:
                 self._pending.pop(key, None)
-            self._denied[node_id] = now
+            if not self._pending_for_node(node_id):
+                self._denied[node_id] = now
         self._record_audit("join_request_denied", node_id=node_id)
         return True
 

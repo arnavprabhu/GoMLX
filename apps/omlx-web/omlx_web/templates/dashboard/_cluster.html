@@ -311,7 +311,7 @@
                 <div class="text-caption text-red-700 mt-1" x-show="manualError" x-text="manualError"></div>
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                <template x-for="device in allDevices()" :key="device.node_id">
+                <template x-for="device in allDevices()" :key="deviceRowKey(device)">
                     <div class="rounded-2xl border bg-white p-4 transition-all hover:-translate-y-0.5 hover:shadow-md"
                          :class="device.paired || device.is_self ? 'border-neutral-200' : 'border-neutral-900 ring-1 ring-neutral-900'"
                          data-cluster-device-card>
@@ -489,7 +489,7 @@
                 <template x-if="pendingApprovals().length && !pairing.target">
                     <div>
                         <div class="text-xs font-bold uppercase tracking-wider text-neutral-400">{{ t('cluster.pairing.wants_join') }}</div>
-                        <template x-for="device in pendingApprovals()" :key="device.node_id">
+                        <template x-for="device in pendingApprovals()" :key="deviceRowKey(device)">
                             <div class="mt-3 rounded-xl border border-neutral-900 ring-1 ring-neutral-900 p-4">
                                 <div class="flex items-center justify-between gap-3">
                                     <div class="min-w-0">
@@ -1393,7 +1393,7 @@
                             <div class="text-caption text-red-700 mt-1" x-show="manualError" x-text="manualError"></div>
                         </div>
 
-                        <template x-for="device in pendingApprovals()" :key="'membership-pending-' + device.node_id">
+                        <template x-for="device in pendingApprovals()" :key="'membership-pending-' + deviceRowKey(device)">
                             <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-3"
                                  data-cluster-membership-pending>
                                 <div class="flex items-center justify-between gap-3">
@@ -1511,7 +1511,7 @@
 
                 <!-- Device list + health -->
                 <div class="mt-4 divide-y divide-neutral-100 border border-neutral-200 rounded-xl overflow-hidden">
-                    <template x-for="device in allDevices()" :key="device.node_id">
+                    <template x-for="device in allDevices()" :key="deviceRowKey(device)">
                         <div class="px-4 py-3 bg-white flex items-center gap-3" data-cluster-active-device>
                             <i :data-lucide="deviceHelperOnly(device) ? 'server' : 'laptop'" class="w-4 h-4 text-neutral-400 flex-shrink-0"></i>
                             <div class="min-w-0 flex-1">
