@@ -8,6 +8,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from .supervisor import Supervisor
 
 logger = logging.getLogger("omlx_cuda_helper")
 
+DEFAULT_PAIR_WINDOW_SECONDS = 300
+
 
 def _indices(value: str | None) -> list[int] | None:
     return [int(part) for part in value.split(",")] if value else None
@@ -29,6 +32,13 @@ def _indices(value: str | None) -> list[int] | None:
 def _host_port(value: str, default: int) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
     return (host, int(port)) if host else (value, default)
+
+
+def _positive_seconds(value: str) -> int:
+    seconds = int(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return seconds
 
 
 def serve(args: argparse.Namespace) -> int:
@@ -66,8 +76,15 @@ def serve(args: argparse.Namespace) -> int:
         port=args.control_port,
     )
     joiner: Joiner
+    pair_window: int | None = getattr(args, "allow_pair", None)
+    pair_deadline = time.monotonic() + pair_window if pair_window is not None else None
+
+    def invites_allowed() -> bool:
+        return pair_deadline is not None and time.monotonic() < pair_deadline
 
     def on_invite(node_id: str, address: str, port: int | None) -> None:
+        if not invites_allowed():
+            return
         if port is None:
             logger.info(
                 "PAIRING invited by %s at %s without a port; update that oMLX "
@@ -87,7 +104,8 @@ def serve(args: argparse.Namespace) -> int:
         caps=caps,
         addresses=gpus.local_ipv4,
         control_port=lambda: control.port,
-        on_invite=on_invite,
+        on_invite=on_invite if pair_deadline is not None else None,
+        allow_invites=invites_allowed,
         cluster_name=args.cluster_name,
         bind=args.bind,
         http_port=args.http_port,
@@ -96,6 +114,19 @@ def serve(args: argparse.Namespace) -> int:
     control.start()
     discovery.start(mdns=not args.no_mdns)
     hosts = state.hosts()
+    if hosts:
+        pair_status = f"paired with {', '.join(h['name'] for h in hosts.values())}"
+    elif pair_window is not None:
+        pair_status = (
+            f"not paired: pairing window open for {pair_window}s "
+            "(press Pair on it in the oMLX Cluster tab)"
+        )
+    elif args.pair:
+        pair_status = f"not paired: pairing with {args.pair}"
+    else:
+        pair_status = (
+            "not paired: restart with --allow-pair or --pair HOST:PORT to pair"
+        )
     logger.info(
         "omlx-cuda-helper %s: %s as '%s' (%s), http %s, control %s, %s",
         __version__,
@@ -104,11 +135,7 @@ def serve(args: argparse.Namespace) -> int:
         state.node_id[:8],
         discovery.http_port,
         control.port,
-        (
-            f"paired with {', '.join(h['name'] for h in hosts.values())}"
-            if hosts
-            else "not paired: press Pair on it in the oMLX Cluster tab"
-        ),
+        pair_status,
     )
     if not families.FAMILIES:
         logger.warning("this build serves no model family yet")
@@ -159,6 +186,18 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--data-port", type=int, default=8852)
     run.add_argument("--gpus", help="GPU indices to use, e.g. 0,1 (default: all)")
     run.add_argument("--no-mdns", action="store_true")
+    run.add_argument(
+        "--allow-pair",
+        nargs="?",
+        const=DEFAULT_PAIR_WINDOW_SECONDS,
+        default=None,
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help=(
+            "accept pairing invites from the oMLX Cluster tab for SECONDS "
+            f"(default: {DEFAULT_PAIR_WINDOW_SECONDS})"
+        ),
+    )
     run.add_argument("--pair", metavar="HOST[:PORT]", help="join this oMLX at start")
     run.set_defaults(run=serve)
 
