@@ -49,7 +49,9 @@ Every change in GoMLX should advance four core engineering priorities:
 - `make web` rebuilds the web UI CSS, normalizes the translation files, and populates the verified Tailwind CLI cache used by `omlx-web-css`. Run it after you edit a template, JavaScript or `apps/omlx-web/omlx_web/i18n/en.json`.
 - `make test-web` runs the web UI JavaScript tests (`node --test` in `apps/omlx-web/tests`).
 - `make check-guardrails` runs the PR governance guardrail checks locally (same checker used by CI).
-- `make app` builds the macOS app. Run it when you change `apps/omlx-mac/`.
+- `make app` builds the macOS app using the tracked SwiftPM lockfile (`apps/omlx-mac/oMLX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`). Run it when you change `apps/omlx-mac/`.
+- To run the locked macOS app tests locally matching CI: `xcodebuild -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -configuration Debug -destination 'platform=macOS,arch=arm64' -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages -onlyUsePackageVersionsFromResolvedFile -testLanguage en -testRegion US CODE_SIGNING_ALLOWED=NO test`.
+- To intentionally refresh `Package.resolved` within the version ranges in `apps/omlx-mac/oMLX.xcodeproj/project.pbxproj`, run `apps/omlx-mac/Scripts/build.sh --refresh-spm` (or remove `Package.resolved` and run `xcodebuild -resolvePackageDependencies -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages`), review the diff in `Package.resolved`, and commit the updated lockfile.
 
 ## Layout
 
