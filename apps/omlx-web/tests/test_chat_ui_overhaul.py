@@ -198,6 +198,11 @@ def test_empty_thinking_content_is_not_rendered_or_replayed():
         "    extractThinking(text) {",
         "    // Efficiently update streaming DOM",
     )
+    active_think_tail = _section(
+        html,
+        "    _renderActiveThinkTail(tailRoot, thinkingContent, renderState, thinkStart) {",
+        "    _renderIncrementalMarkdownToContainer(",
+    )
     stream = _section(
         html,
         "async streamResponse(streamContext = null, depth = 0)",
@@ -210,7 +215,7 @@ def test_empty_thinking_content_is_not_rendered_or_replayed():
     assert "this.hasVisibleThinking(msg._thinking)" in message_builder
     assert "if (content)" in renderer
     assert "if (!this.hasVisibleThinking(content)) return '';" in renderer
-    assert "if (this.hasVisibleThinking(thinkingContent))" in renderer
+    assert "if (!this.hasVisibleThinking(thinkingContent))" in active_think_tail
     assert "&& this.hasVisibleThinking(stream.streamingThinking)" in stream
     assert "reasoning_content: this.hasVisibleThinking(stream.streamingThinking)" in stream
     assert 'x-if="hasVisibleThinking(msg._thinking)"' in html

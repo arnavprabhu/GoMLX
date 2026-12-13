@@ -4704,7 +4704,7 @@
                 stream.thinkingState = this.createThinkingState();
                 stream.streamingThinking = '';
                 stream.streamingThinkingOpen = false;
-                this.resetStreamRenderState(stream);
+                this.resetStreamRenderState?.(stream);
                 stream.engineStatus = null;
                 if (!preserveStatusLog) {
                     stream.statusLog = [];
