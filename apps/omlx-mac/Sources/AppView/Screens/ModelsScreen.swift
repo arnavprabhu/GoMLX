@@ -20,24 +20,30 @@ struct ModelsScreen: View {
         @Bindable var vm = vm
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: vm.lastError,
+                message: vm.pollError,
                 onRetry: { Task { await vm.start(client: services.client) } },
-                onDismiss: { vm.lastError = nil }
+                onDismiss: { vm.pollError = nil }
             )
 
             ActiveModelsSection(
                 models: vm.activeModels,
-                onUnload: { id in vm.unload(id: id, client: services.client) }
+                actionError: { id in vm.actionError(for: id) },
+                onUnload: { id in vm.unload(id: id, client: services.client) },
+                onRetry: { id in vm.retryAction(for: id, client: services.client) },
+                onDismissError: { id in vm.dismissActionError(for: id) }
             )
 
             LibrarySection(
                 models: vm.libraryModels,
                 isModelLoaded: { id in vm.activeModels.contains(where: { $0.id == id }) },
+                actionError: { id in vm.actionError(for: id) },
                 deletingID: vm.deletingID,
                 updates: vm,
                 onCheckUpdates: { Task { await vm.checkForUpdates(client: services.client) } },
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
+                onRetry: { id in vm.retryAction(for: id, client: services.client) },
+                onDismissError: { id in vm.dismissActionError(for: id) },
                 onOpenSettings: { id in services.modelDetailID = id },
                 onRequestRemove: { id in vm.pendingRemoveID = id },
                 onToggleFavorite: { id, fav in vm.setFavorite(id: id, favorite: fav, client: services.client) }
@@ -97,7 +103,10 @@ struct ModelsScreen: View {
 
 private struct ActiveModelsSection: View {
     let models: [ModelDTO]
+    let actionError: (String) -> ModelActionError?
     let onUnload: (String) -> Void
+    let onRetry: (String) -> Void
+    let onDismissError: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
 
@@ -127,36 +136,48 @@ private struct ActiveModelsSection: View {
             } else {
                 ForEach(Array(models.enumerated()), id: \.element.id) { idx, m in
                     FreeRow(isLast: idx == models.count - 1) {
-                        HStack(spacing: 10) {
-                            if m.pinned == true {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 11))
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                if m.pinned == true {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(theme.textSecondary)
+                                }
+                                Text(m.displayTitle)
+                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                    .foregroundStyle(theme.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if let symBlock = m.symBlock {
+                                    SymBlockBadgeView(symBlock: symBlock)
+                                }
+                                if let alias = m.displayAlias {
+                                    ModelAliasText(alias: alias)
+                                }
+                                Spacer(minLength: 8)
+                                ActiveBadge(model: m)
+                                Text(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))
+                                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
+                                    .frame(minWidth: 60, alignment: .trailing)
+                                Button {
+                                    onUnload(m.id)
+                                } label: {
+                                    Image(systemName: "eject")
+                                        .font(.system(size: 12))
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                                .help(String(localized: "models.active.unload.help",
+                                             defaultValue: "Unload model",
+                                             comment: "Tooltip on the eject button that unloads an active model"))
                             }
-                            Text(m.displayTitle)
-                                .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
-                                .foregroundStyle(theme.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if let alias = m.displayAlias {
-                                ModelAliasText(alias: alias)
+                            if let error = actionError(m.id) {
+                                InlineModelErrorBar(
+                                    error: error,
+                                    onRetry: { onRetry(m.id) },
+                                    onDismiss: { onDismissError(m.id) }
+                                )
                             }
-                            Spacer(minLength: 8)
-                            ActiveBadge(model: m)
-                            Text(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))
-                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                                .foregroundStyle(theme.textSecondary)
-                                .frame(minWidth: 60, alignment: .trailing)
-                            Button {
-                                onUnload(m.id)
-                            } label: {
-                                Image(systemName: "eject")
-                                    .font(.system(size: 12))
-                            }
-                            .buttonStyle(.omlx(.plain, size: .small))
-                            .help(String(localized: "models.active.unload.help",
-                                         defaultValue: "Unload model",
-                                         comment: "Tooltip on the eject button that unloads an active model"))
                         }
                     }
                 }
@@ -193,11 +214,14 @@ private struct ActiveBadge: View {
 private struct LibrarySection: View {
     let models: [ModelDTO]
     let isModelLoaded: (String) -> Bool
+    let actionError: (String) -> ModelActionError?
     let deletingID: String?
     let updates: ModelsScreenVM
     let onCheckUpdates: () -> Void
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
+    let onRetry: (String) -> Void
+    let onDismissError: (String) -> Void
     let onOpenSettings: (String) -> Void
     let onRequestRemove: (String) -> Void
     let onToggleFavorite: (String, Bool) -> Void
@@ -263,10 +287,13 @@ private struct LibrarySection: View {
                         model: m,
                         isLast: idx == models.count - 1,
                         isLoaded: isModelLoaded(m.id),
+                        actionError: actionError(m.id),
                         deletingID: deletingID,
                         updates: updates,
                         onLoad: onLoad,
                         onUnload: onUnload,
+                        onRetry: onRetry,
+                        onDismissError: onDismissError,
                         onOpenSettings: onOpenSettings,
                         onRequestRemove: onRequestRemove,
                         onToggleFavorite: onToggleFavorite
@@ -282,10 +309,13 @@ private struct LibraryRow: View {
     let model: ModelDTO
     let isLast: Bool
     let isLoaded: Bool
+    let actionError: ModelActionError?
     let deletingID: String?
     let updates: ModelsScreenVM
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
+    let onRetry: (String) -> Void
+    let onDismissError: (String) -> Void
     let onOpenSettings: (String) -> Void
     let onRequestRemove: (String) -> Void
     let onToggleFavorite: (String, Bool) -> Void
@@ -298,11 +328,20 @@ private struct LibraryRow: View {
 
     var body: some View {
         FreeRow(isLast: isLast, verticalPadding: 8) {
-            content
+            VStack(alignment: .leading, spacing: 8) {
+                content
+                    .contentShape(Rectangle())
+                    .onTapGesture { onOpenSettings(model.id) }
+                if let actionError {
+                    InlineModelErrorBar(
+                        error: actionError,
+                        onRetry: { onRetry(model.id) },
+                        onDismiss: { onDismissError(model.id) }
+                    )
+                }
+            }
         }
-        .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .onTapGesture { onOpenSettings(model.id) }
         .accessibilityAction(named: Text(Self.settingsLabel)) { onOpenSettings(model.id) }
         .contextMenu {
             Button(Self.copyIDLabel) { copy(model.id) }
@@ -327,6 +366,9 @@ private struct LibraryRow: View {
                         .foregroundStyle(theme.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if let symBlock = model.symBlock {
+                        SymBlockBadgeView(symBlock: symBlock)
+                    }
                     updateBadge
                 }
                 details
@@ -542,6 +584,88 @@ private struct LoadToggle: View {
 }
 
 // MARK: - Helpers
+
+/// Tinted GoMLX SymBlock preset pill plus optional FWHT Hadamard pill with shared tooltip.
+struct SymBlockBadgeView: View {
+    let symBlock: SymBlockMetadataDTO
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(symBlock.badgeLabel)
+                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(theme.accentSoft))
+                .overlay(Capsule().strokeBorder(theme.accent.opacity(0.25), lineWidth: 0.5))
+                .fixedSize()
+                .help(symBlock.tooltip)
+
+            if let hadamard = symBlock.hadamardLabel {
+                Text(hadamard)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(theme.codeBg))
+                    .overlay(Capsule().strokeBorder(theme.groupBorder, lineWidth: 0.5))
+                    .fixedSize()
+                    .help(symBlock.tooltip)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(symBlock.tooltip))
+    }
+}
+
+/// Per-model inline error strip shown directly under an affected Active or Library row.
+private struct InlineModelErrorBar: View {
+    let error: ModelActionError
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(theme.redDot)
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.top, 1)
+                Text(error.message)
+                    .font(.omlxText(DesignTokens.FontSize.callout))
+                    .foregroundStyle(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Button(
+                    String(localized: "models.error.retry",
+                           defaultValue: "Retry",
+                           comment: "Button label to retry a failed model load or unload"),
+                    action: onRetry
+                )
+                .buttonStyle(.omlx(.normal, size: .small))
+
+                Button(
+                    String(localized: "models.error.dismiss",
+                           defaultValue: "Dismiss",
+                           comment: "Button label to dismiss an inline model load or unload error"),
+                    action: onDismiss
+                )
+                .buttonStyle(.omlx(.plain, size: .small))
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(shape.fill(theme.redDot.opacity(theme.isDark ? 0.16 : 0.10)))
+        .overlay(shape.strokeBorder(theme.redDot.opacity(0.30), lineWidth: 0.75))
+    }
+}
 
 private struct ModelAliasText: View {
     let alias: String

@@ -33,7 +33,6 @@ class _FakeEntry:
         self.is_loading = False
         self.load_failed = False
         self.load_failure_message = None
-        self.load_failure_at = None
         self.model_path = "/fake"
 
 
@@ -78,7 +77,6 @@ class _FakePool:
     def _clear_load_failure(entry):
         entry.load_failed = False
         entry.load_failure_message = None
-        entry.load_failure_at = None
 
 
 class _FakeServerState:

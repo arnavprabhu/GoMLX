@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -16,16 +20,23 @@ import urllib.error
 import urllib.request
 from contextlib import suppress
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from omlx_cuda_helper import families, gpus
+from omlx_cuda_helper import cli, families, gpus, wire
 from omlx_cuda_helper.control import ControlServer
 from omlx_cuda_helper.discovery import Discovery, _InviteRateLimiter
 from omlx_cuda_helper.files import ModelStore
-from omlx_cuda_helper.pairing import Joiner, PairingError
+from omlx_cuda_helper.pairing import (
+    PBKDF2_ITERATIONS,
+    Joiner,
+    PairingError,
+    _http,
+    unwrap_cluster_key,
+)
 from omlx_cuda_helper.state import State
 from omlx_cuda_helper.supervisor import RESERVE_BYTES, Supervisor
 from omlx_cuda_helper.worker import Upstream
@@ -77,33 +88,44 @@ def host(tmp_path):
 
     client = TestClient(app)
 
-    def http(url, body=None, timeout=5.0):
+    def http(url, body=None, timeout=5.0, headers=None):
         path = url.split("/", 3)[3]
         response = (
-            client.get(f"/{path}")
+            client.get(f"/{path}", headers=headers)
             if body is None
-            else client.post(f"/{path}", json=body)
+            else client.post(f"/{path}", json=body, headers=headers)
         )
         if response.status_code >= 400:
             raise OSError(f"HTTP {response.status_code}: {response.text}")
         return response.json()
 
-    yield manager, http, calls
+    yield manager, http, calls, client
     pairing_routes.set_pairing_manager_getter(None)
 
 
 def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
-    manager, http, ssh_calls = host
+    manager, http, ssh_calls, client = host
     state = State(tmp_path / "helper", name="nvidia1")
     joiner = Joiner(state, lambda: CAPS, 8765, http=http, poll_seconds=0.01)
 
     with caplog.at_level(logging.INFO, logger="omlx_cuda_helper.pairing"):
         joiner.join("192.0.2.1", 8000, node_id="host-node")
+    status_token = joiner._attempt["status_token"]
     code = caplog.messages[-1].split("PAIRING CODE ")[1][:6]
     pending = manager.pending_requests()[0]
     assert (pending["friendly_name"], pending["caps"]["control"]) == (
         "nvidia1",
         "agent",
+    )
+
+    # Unauthenticated and wrong-token status polls return 403.
+    assert client.get(f"/api/cluster/pair/status/{state.node_id}").status_code == 403
+    assert (
+        client.get(
+            f"/api/cluster/pair/status/{state.node_id}",
+            headers={"X-Pair-Status-Token": "0" * 64},
+        ).status_code
+        == 403
     )
 
     with pytest.raises(Exception, match="code does not match"):
@@ -117,9 +139,18 @@ def test_helper_pairs_with_the_code_from_its_log(tmp_path, host, caplog):
     assert ssh_calls == []
     assert (state.root / "pairing-keys.json").stat().st_mode & 0o777 == 0o600
 
+    # The package stays available to the helper's token until the TTL.
+    repoll = client.get(
+        f"/api/cluster/pair/status/{state.node_id}",
+        headers={"X-Pair-Status-Token": status_token},
+    )
+    assert repoll.status_code == 200
+    assert repoll.json()["state"] == "approved"
+    assert "cluster_key_package" in repoll.json()
+
 
 def test_helper_refuses_another_host_than_the_one_that_invited(tmp_path, host):
-    _, http, _ = host
+    _, http, _, _ = host
     joiner = Joiner(State(tmp_path / "helper"), lambda: CAPS, 8765, http=http)
     with pytest.raises(PairingError, match="not the oMLX that sent the invite"):
         joiner.join("192.0.2.1", 8000, node_id="someone-else")
@@ -370,7 +401,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
     cancelled: list[str] = []
     pair_requests: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if ":18001/" in url:
                 return {"node_id": "legit-host"}
@@ -399,6 +430,7 @@ def test_invite_endpoint_rate_limits_validates_and_protects_active_session(tmp_p
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -469,6 +501,7 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         addresses=lambda: ["127.0.0.1"],
         control_port=lambda: 8851,
         on_invite=on_invite,
+        allow_invites=True,
         bind="127.0.0.1",
         http_port=0,
     )
@@ -495,6 +528,111 @@ def test_invite_endpoint_serializes_concurrent_invites(tmp_path):
         discovery.stop()
 
 
+def test_invite_endpoint_rejects_unauthenticated_invites_by_default(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    invoked: list[tuple[str, str, int | None]] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, addr, port: invoked.append((node_id, addr, port)),
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status, _ = _post_json(
+            invite_url, {"node_id": "unauth-peer-marker", "http_port": 18002}
+        )
+        assert status == 403
+        assert invoked == []
+    finally:
+        discovery.stop()
+
+
+def test_invite_endpoint_closes_when_pairing_window_expires(tmp_path):
+    state = State(tmp_path / "helper", name="nvidia1")
+    window_open = True
+    invoked: list[str] = []
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=lambda node_id, _addr, _port: invoked.append(node_id),
+        allow_invites=lambda: window_open,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status_open, _ = _post_json(
+            invite_url, {"node_id": "host-1", "http_port": 8000}
+        )
+        assert status_open == 202
+        _wait(lambda: invoked == ["host-1"] and not discovery._invite_lock.locked())
+
+        window_open = False
+        status_closed, _ = _post_json(
+            invite_url, {"node_id": "host-2", "http_port": 8001}
+        )
+        assert status_closed == 403
+        assert invoked == ["host-1"]
+    finally:
+        discovery.stop()
+
+
+def test_unwrap_cluster_key_enforces_pbkdf2_iteration_floor():
+    key = bytes(range(32))
+    code = "123456"
+    salt = b"0123456789abcdef"
+
+    def make_package(iterations: int) -> dict[str, object]:
+        wrap_key = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), salt, iterations, dklen=32
+        )
+        ciphertext = bytes(a ^ b for a, b in zip(key, wrap_key))
+        tag = hmac.new(
+            wrap_key, b"omlx-cluster-key-v1" + ciphertext, hashlib.sha256
+        ).digest()
+        return {
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "iterations": iterations,
+            "salt": base64.b64encode(salt).decode(),
+            "ciphertext": base64.b64encode(ciphertext).decode(),
+            "tag": base64.b64encode(tag).decode(),
+        }
+
+    assert unwrap_cluster_key(make_package(PBKDF2_ITERATIONS), code) == key
+    for low_iterations in (1, 1000, PBKDF2_ITERATIONS - 1):
+        with pytest.raises(PairingError, match="unsupported cluster-key wrap"):
+            unwrap_cluster_key(make_package(low_iterations), code)
+
+
+def test_cli_allow_pair_flag_defaults_closed_and_validates_window(monkeypatch):
+    seen: list[int | None] = []
+
+    def fake_serve(args):
+        seen.append(args.allow_pair)
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve"]) == 0
+    assert cli.main(["serve", "--allow-pair"]) == 0
+    assert cli.main(["serve", "--allow-pair", "120"]) == 0
+    assert seen == [None, cli.DEFAULT_PAIR_WINDOW_SECONDS, 120]
+
+    for bad in ("0", "-10"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["serve", "--allow-pair", bad])
+        assert exc.value.code == 2
+
+
 def test_invite_rate_limiter_bounds_ip_table():
     limiter = _InviteRateLimiter(rate_per_second=0.5, burst=4, max_keys=8)
     for i in range(50):
@@ -507,7 +645,7 @@ def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
     cancelled: list[str] = []
     requests_sent: list[str] = []
 
-    def fake_http(url: str, body=None, timeout: float = 5.0):
+    def fake_http(url: str, body=None, timeout: float = 5.0, headers=None):
         if url.endswith("/node_id"):
             if "192.0.2.1:8000" in url:
                 return {"node_id": "host-a"}
@@ -560,3 +698,320 @@ def test_joiner_protects_active_attempt_and_allows_refresh_or_expiry(tmp_path):
         ]
     finally:
         joiner.cancel()
+
+
+def test_pairing_invite_does_not_follow_redirects_to_internal_targets(tmp_path):
+    target_hit = threading.Event()
+    target_paths: list[str] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            target_paths.append(self.path)
+            target_hit.set()
+            body = json.dumps({"node_id": "marker-123"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    target_server = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target_server.server_address[1]
+    peer_hit = threading.Event()
+
+    class RedirectPeerHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            peer_hit.set()
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/marker-123")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    peer_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectPeerHandler)
+    peer_port = peer_server.server_address[1]
+
+    state = State(tmp_path / "helper", name="nvidia1")
+    joiner = Joiner(state, lambda: CAPS, 8765, poll_seconds=0.05)
+    invite_errors: list[PairingError] = []
+
+    def on_invite(node_id: str, address: str, port: int | None) -> None:
+        if port is None:
+            return
+        try:
+            joiner.join(address, port, node_id)
+        except PairingError as error:
+            invite_errors.append(error)
+
+    discovery = Discovery(
+        state,
+        caps=lambda: CAPS,
+        addresses=lambda: ["127.0.0.1"],
+        control_port=lambda: 8851,
+        on_invite=on_invite,
+        allow_invites=True,
+        bind="127.0.0.1",
+        http_port=0,
+    )
+
+    for server in (target_server, peer_server):
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    discovery.start(mdns=False)
+    try:
+        invite_url = f"http://127.0.0.1:{discovery.http_port}/api/cluster/pair/invited"
+        status, _ = _post_json(
+            invite_url, {"node_id": "marker-123", "http_port": peer_port}
+        )
+        assert status == 202
+        assert peer_hit.wait(timeout=5.0)
+        _wait(lambda: len(invite_errors) == 1 and not discovery._invite_lock.locked())
+        assert not target_hit.is_set()
+        assert target_paths == []
+
+        with pytest.raises(PairingError, match="no oMLX answers"):
+            joiner.join("127.0.0.1", peer_port, node_id="marker-123")
+        assert not target_hit.is_set()
+        assert target_paths == []
+    finally:
+        joiner.cancel()
+        discovery.stop()
+        peer_server.shutdown()
+        peer_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("body", [None, {"node_id": "helper"}])
+def test_pairing_http_blocks_all_redirect_statuses(status_code, body):
+    target_hits: list[str] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            target_hits.append(f"GET {self.path}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_POST(self) -> None:
+            target_hits.append(f"POST {self.path}")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    target_server = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target_server.server_address[1]
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def _redirect(self) -> None:
+            self.send_response(status_code)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/secret")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self._redirect()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self._redirect()
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_port = redirect_server.server_address[1]
+
+    for server in (target_server, redirect_server):
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _http(
+                f"http://127.0.0.1:{redirect_port}/api/cluster/node_id",
+                body=body,
+                timeout=5.0,
+            )
+        assert exc_info.value.code == status_code
+        assert target_hits == []
+    finally:
+        redirect_server.shutdown()
+        redirect_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://127.0.0.1:8000/api/cluster/node_id",
+        "file:///etc/passwd",
+        "ftp://127.0.0.1/api/cluster/node_id",
+        "gopher://127.0.0.1:8000/_test",
+        "http:///api/cluster/node_id",
+        "/api/cluster/node_id",
+        "",
+    ],
+)
+def test_pairing_http_rejects_non_http_schemes(bad_url):
+    with pytest.raises(ValueError, match="unsupported pairing URL"):
+        _http(bad_url)
+
+
+def test_pairing_http_allows_direct_http_200_json():
+    class OkHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = json.dumps({"node_id": "studio"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = _http(
+            f"http://127.0.0.1:{server.server_address[1]}/api/cluster/node_id"
+        )
+        assert result == {"node_id": "studio"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _send_framed_header(sock: socket.socket, payload: dict) -> None:
+    header = json.dumps(payload).encode()
+    sock.sendall(struct.pack("<I", len(header)) + header)
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [-1]}],
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [True]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [False]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.0]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1.5]}],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": 4}],
+        {"not": "a list"},
+    ],
+)
+def test_wire_recv_rejects_malformed_shapes(arrays):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+        )
+        with pytest.raises(wire.ProtocolError, match="malformed frame header"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        [1 << 32, 1 << 32],
+        [],
+    ],
+)
+def test_wire_recv_enforces_max_bytes_for_overflow_and_scalar_shapes(shape):
+    client, server = socket.socketpair()
+    try:
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "control", "v": 1},
+                "arrays": [{"name": "a", "dtype": "u8", "np": "u1", "shape": shape}],
+            },
+        )
+        with pytest.raises(wire.ProtocolError, match="frame payload too large"):
+            wire.recv(server, max_bytes=0)
+    finally:
+        client.close()
+        server.close()
+
+
+def test_wire_recv_accepts_valid_empty_zero_scalar_and_positive_shapes():
+    client, server = socket.socketpair()
+    try:
+        wire.send(client, {"op": "empty"}, {})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "empty"} and arrays == {}
+
+        zero = np.empty((0,), dtype=np.uint8)
+        wire.send(client, {"op": "zero"}, {"z": (zero, "uint8")})
+        meta, arrays = wire.recv(server, max_bytes=0)
+        assert meta == {"op": "zero"} and arrays["z"][0].shape == (0,)
+
+        _send_framed_header(
+            client,
+            {
+                "meta": {"op": "scalar"},
+                "arrays": [{"name": "s", "dtype": "uint8", "np": "|u1", "shape": []}],
+            },
+        )
+        client.sendall(b"\x07")
+        meta, arrays = wire.recv(server, max_bytes=1)
+        assert meta == {"op": "scalar"}
+        assert arrays["s"][0].shape == () and int(arrays["s"][0]) == 7
+
+        positive = np.arange(6, dtype=np.int32).reshape(2, 3)
+        wire.send(client, {"op": "pos"}, {"p": (positive, "int32")})
+        meta, arrays = wire.recv(server, max_bytes=positive.nbytes)
+        assert meta == {"op": "pos"}
+        np.testing.assert_array_equal(arrays["p"][0], positive)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "arrays",
+    [
+        [
+            {"name": "a", "dtype": "u8", "np": "u1", "shape": [65536]},
+            {"name": "b", "dtype": "u8", "np": "u1", "shape": [-65536]},
+        ],
+        [{"name": "a", "dtype": "u8", "np": "u1", "shape": [1 << 32, 1 << 32]}],
+    ],
+)
+def test_control_server_rejects_unauthenticated_invalid_shapes_immediately(
+    tmp_path, arrays
+):
+    state = State(tmp_path / "state", name="nvidia1")
+    supervisor = Supervisor(None, tmp_path / "run")
+    control = ControlServer(
+        state, ModelStore(tmp_path / "models"), supervisor, {}, bind="127.0.0.1"
+    )
+    control.start()
+    try:
+        with socket.create_connection(("127.0.0.1", control.port), timeout=5.0) as sock:
+            _send_framed_header(
+                sock, {"meta": {"op": "control", "v": 1}, "arrays": arrays}
+            )
+            sock.settimeout(0.8)
+            assert sock.recv(1) == b""
+    finally:
+        control.stop()

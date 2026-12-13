@@ -7,6 +7,7 @@ import SwiftUI
 
 struct Row<Trailing: View>: View {
     let label: String?
+    let badge: String?
     let sublabel: String?
     let warning: String?
     let isLast: Bool
@@ -16,12 +17,14 @@ struct Row<Trailing: View>: View {
 
     init(
         label: String? = nil,
+        badge: String? = nil,
         sublabel: String? = nil,
         warning: String? = nil,
         isLast: Bool = false,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.label = label
+        self.badge = badge
         self.sublabel = sublabel
         self.warning = warning
         self.isLast = isLast
@@ -32,9 +35,19 @@ struct Row<Trailing: View>: View {
         HStack(alignment: .center, spacing: 12) {
             if let label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(label)
-                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
-                        .foregroundStyle(theme.text)
+                    HStack(spacing: 6) {
+                        Text(label)
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        if let badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(theme.controlBg))
+                        }
+                    }
                     if let sublabel, !sublabel.isEmpty {
                         Text(sublabel)
                             .font(.omlxText(11.5))
@@ -90,6 +103,7 @@ extension Row where Trailing == EmptyView {
     /// Label-only row (no trailing slot).
     init(label: String, sublabel: String? = nil, isLast: Bool = false) {
         self.label = label
+        self.badge = nil
         self.sublabel = sublabel
         self.warning = nil
         self.isLast = isLast

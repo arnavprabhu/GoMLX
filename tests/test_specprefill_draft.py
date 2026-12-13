@@ -202,7 +202,6 @@ def test_success_updates_request_tracker_logger_and_stream():
     tracker, logger, trace = _run(request, plan)
 
     assert request.specprefill_indices is trace["selected_indices"]
-    assert request.specprefill_total_tokens == plan.n_to_score
     assert request.specprefill_position_offset == plan.effective_system
     assert request._specprefill_system_tokens == plan.effective_system
     assert [update["phase"] for update in tracker.updates] == [

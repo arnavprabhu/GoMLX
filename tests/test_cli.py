@@ -2718,6 +2718,36 @@ class TestCLIModelCommands:
         for key, val in expected_attrs.items():
             assert getattr(parsed, key) == val
 
+    @pytest.mark.parametrize(
+        ("extra_argv", "expected_thinking"),
+        [
+            ([], "auto"),
+            (["--thinking", "auto"], "auto"),
+            (["--thinking", "show"], "show"),
+            (["--thinking", "hide"], "hide"),
+            (["--thinking", "off"], "off"),
+        ],
+    )
+    def test_run_thinking_argument_parsing(self, extra_argv, expected_thinking):
+        from omlx import cli
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        argv = ["omlx", "run", "Qwen3-8B-4bit", "Hi", *extra_argv]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("omlx.cli_models.run_command", _capture),
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+
+        assert captured["args"].thinking == expected_thinking
+
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
 
@@ -2947,8 +2977,16 @@ class TestCLIModelCommandsEndToEnd:
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
                     self.wfile.write(b": keep-alive\n\n")
-                    for chunk in state["chat_chunks"]:
-                        event = {"choices": [{"delta": {"content": chunk}}]}
+                    if state.get("chat_turns"):
+                        events = state["chat_turns"].pop(0)
+                    elif state.get("chat_events") is not None:
+                        events = state["chat_events"]
+                    else:
+                        events = [
+                            {"choices": [{"delta": {"content": chunk}}]}
+                            for chunk in state["chat_chunks"]
+                        ]
+                    for event in events:
                         self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
@@ -3174,6 +3212,294 @@ class TestCLIModelCommandsEndToEnd:
             {"role": "user", "content": "summarize this piped input"}
         ]
 
+    def test_run_one_shot_sse_error_exits_nonzero_with_details(
+        self, mock_server, capsys, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "Thinking..."}}]},
+            {"choices": [{"delta": {"content": "Partial"}}]},
+            {
+                "type": "error",
+                "error": {
+                    "message": "Prefill exceeds memory limit",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "prefill_memory_exceeded",
+                    "omlx_code": "prefill_memory_exceeded",
+                    "estimated_bytes": 12 * 1024**3,
+                    "limit_bytes": 8 * 1024**3,
+                },
+            },
+        ]
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Large prompt",
+            system=None,
+            thinking="auto",
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 1
+
+        captured = capsys.readouterr()
+        assert captured.out == "Partial\n"
+        assert "Prefill exceeds memory limit" in captured.err
+        assert "prefill_memory_exceeded" in captured.err
+        assert "12.00GB" in captured.err
+        assert "8.00GB" in captured.err
+        assert "\x1b[0m\nError:" in captured.err
+
+        # SSE error arriving mid-reasoning (before any content) resets dim and adds newline
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "Still thinking"}}]},
+            {
+                "error": {
+                    "message": "Generation failed",
+                    "type": "server_error",
+                    "code": "runtime_failure",
+                }
+            },
+        ]
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith(
+            "\x1b[2mStill thinking\x1b[0m\nError: Generation failed (runtime_failure)\n"
+        )
+
+    def test_run_repl_sse_error_rolls_back_failed_turn(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_turns"] = [
+            [
+                {
+                    "error": {
+                        "message": "Prefill exceeds memory ceiling",
+                        "omlx_code": "prefill_memory_exceeded",
+                    }
+                }
+            ],
+            [{"choices": [{"delta": {"content": "Recovered!"}}]}],
+        ]
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+        )
+        inputs = iter(["failing prompt", "second prompt", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "Prefill exceeds memory ceiling" in captured.err
+        assert "prefill_memory_exceeded" in captured.err
+        assert "Recovered!\n" in captured.out
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 2
+        assert chat_posts[1]["messages"] == [
+            {"role": "user", "content": "second prompt"}
+        ]
+
+    def test_run_mid_stream_disconnect_converts_to_cli_error(
+        self, mock_server, capsys, monkeypatch
+    ):
+        import requests as req_mod
+
+        from omlx.cli_models import run_command
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        port, _ = mock_server
+
+        class _BrokenStreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def iter_lines(self, decode_unicode=True):
+                yield f"data: {json.dumps({'choices': [{'delta': {'reasoning_content': 'step'}}]})}"
+                yield f"data: {json.dumps({'choices': [{'delta': {'content': 'Halfway'}}]})}"
+                raise req_mod.ConnectionError("peer reset connection")
+
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Hi",
+            system=None,
+            thinking="auto",
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+            patch(
+                "omlx.cli_models.requests.post", return_value=_BrokenStreamResponse()
+            ),
+        ):
+            assert run_command(args) == 1
+
+        captured = capsys.readouterr()
+        assert captured.out == "Halfway\n"
+        assert "Stream interrupted" in captured.err
+        assert "peer reset connection" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_run_reasoning_modes_and_repl_history(
+        self, mock_server, capsys, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "Let me "}}]},
+            {"choices": [{"delta": {"reasoning_content": "think."}}]},
+            {"choices": [{"delta": {"content": "Final "}}]},
+            {"choices": [{"delta": {"content": "answer"}}]},
+        ]
+
+        def _make_args(thinking: str, prompt: str | None = "Hi"):
+            return SimpleNamespace(
+                host="127.0.0.1",
+                port=port,
+                api_key="test-secret-key",
+                model_id="Qwen3-8B-4bit",
+                prompt=prompt,
+                system=None,
+                thinking=thinking,
+            )
+
+        # auto + TTY: dimmed reasoning on stderr, clean answer on stdout
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("auto")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "\x1b[2mLet me think.\x1b[0m\n"
+
+        # auto + TTY + NO_COLOR: plain reasoning on stderr without ANSI escapes
+        monkeypatch.setenv("NO_COLOR", "1")
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("auto")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Let me think.\n"
+        assert "\x1b[" not in captured.err
+        monkeypatch.delenv("NO_COLOR", raising=False)
+
+        # auto + non-TTY: suppresses reasoning on stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(_make_args("auto")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
+
+        # show + TTY: dimmed reasoning on stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("show")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "\x1b[2mLet me think.\x1b[0m\n"
+
+        # show + non-TTY: plain reasoning on stderr without ANSI escapes
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(_make_args("show")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Let me think.\n"
+        assert "\x1b[" not in captured.err
+
+        # hide + TTY: shows and clears single-line Thinking... without ANSI codes
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("hide")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == "Thinking...\r           \r"
+        assert "\x1b[" not in captured.err
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert "enable_thinking" not in chat_posts[-1]
+
+        # hide + non-TTY: silent stderr
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(_make_args("hide")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
+
+        # off: sends enable_thinking=False and suppresses reasoning tokens
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(_make_args("off")) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Final answer\n"
+        assert captured.err == ""
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["enable_thinking"] is False
+
+        # REPL history stores only delta.content, never delta.reasoning_content
+        inputs = iter(["turn one", "turn two", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(_make_args("auto", prompt=None)) == 0
+        capsys.readouterr()
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["messages"] == [
+            {"role": "user", "content": "turn one"},
+            {"role": "assistant", "content": "Final answer"},
+            {"role": "user", "content": "turn two"},
+        ]
+
 
 class TestCLIQuantizeAndHelpOverhaul:
     """Tests for top-level epilog examples, quantize help, validation, and progress."""
@@ -3392,3 +3718,280 @@ class TestCLIQuantizeAndHelpOverhaul:
         err = capsys.readouterr().err
         assert "Traceback" not in err
         assert str(exc) in err
+
+    def test_quantize_help_has_allow_low_memory(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        assert "--allow-low-memory" in result.stdout
+
+    def test_quantize_preset_choices_populate_dynamically_from_presets(
+        self, monkeypatch
+    ):
+        from omlx import cli, sym_block_int
+
+        custom_presets = dict(sym_block_int.PRESETS)
+        custom_presets["custom_test_preset"] = (6, 4)
+        custom_meta = dict(sym_block_int.PRESET_METADATA)
+        custom_meta["custom_test_preset"] = {
+            "description": "Custom dynamic test preset",
+            "requires_calibration": False,
+        }
+        monkeypatch.setattr(sym_block_int, "PRESETS", custom_presets)
+        monkeypatch.setattr(sym_block_int, "PRESET_METADATA", custom_meta)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["omlx", "quantize", "src", "dst", "--preset", "custom_test_preset"],
+        )
+
+        with patch.object(cli, "quantize_command", return_value=0) as mock_quant:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 0
+            mock_quant.assert_called_once()
+            assert mock_quant.call_args[0][0].preset == "custom_test_preset"
+
+    @pytest.mark.parametrize("argv", [["--help"], ["ls", "--help"], ["ps", "--help"]])
+    def test_non_quantize_commands_do_not_import_sym_block_int_or_mlx(self, argv):
+        code = (
+            "import sys; "
+            f"sys.argv = ['omlx', *{argv!r}]; "
+            "from omlx import cli\n"
+            "try:\n"
+            "    cli.main()\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "assert 'omlx.sym_block_int' not in sys.modules, 'imported sym_block_int'\n"
+            "assert 'mlx.core' not in sys.modules, 'imported mlx.core'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_quantize_command_blocks_low_disk_before_quantize_checkpoint(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": "w6s",
+                "effective_bpw": 6.1,
+                "estimated_size_bytes": 2_000_000_000,
+                "source_size_bytes": 4_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 4_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=5_000_000_000, used=3_500_000_000, free=1_500_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=64_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=True,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Insufficient free disk space" in err
+        assert "2.0 GB" in err
+        assert "1.4 GB" in err
+
+    @pytest.mark.parametrize(
+        ("preset", "hessian_refine", "expect_streaming_hint"),
+        [
+            ("w6s", False, True),
+            ("w6s", True, False),
+            ("v4_4bpw", False, False),
+        ],
+    )
+    def test_quantize_command_ram_guardrail_and_override(
+        self,
+        tmp_path,
+        capsys,
+        monkeypatch,
+        preset,
+        hessian_refine,
+        expect_streaming_hint,
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: {
+                "preset": preset,
+                "effective_bpw": 4.2,
+                "estimated_size_bytes": 1_000_000_000,
+                "source_size_bytes": 8_000_000_000,
+                "converted_tensors": 10,
+                "total_tensors": 12,
+                "memory_streaming": 8_000_000_000,
+                "memory_mode": "full_model",
+            },
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=100_000_000_000, used=20_000_000_000, free=80_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=2_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset=preset,
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=hessian_refine,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "--allow-low-memory" in err
+        if expect_streaming_hint:
+            assert "--streaming" in err
+        else:
+            assert "--streaming" not in err
+
+        args.allow_low_memory = True
+        with patch.object(
+            sym_block_int,
+            "quantize_checkpoint",
+            return_value={
+                "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+                "switch_layers": {},
+                "hadamard": True,
+                "mse_clip": True,
+            },
+        ) as mock_quant:
+            rc_override = quantize_command(args)
+        assert rc_override == 0
+        mock_quant.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("exc", "expected_rc", "expected_err"),
+        [
+            (
+                RuntimeError(
+                    "native Metal kernels (quant_matmul / sym_int) are required"
+                ),
+                1,
+                "native Metal kernels",
+            ),
+            (MemoryError(), 1, "Out of memory"),
+            (KeyboardInterrupt(), 130, "cancelled"),
+        ],
+    )
+    def test_quantize_command_handles_runtime_memory_and_interrupt_with_tty_flush(
+        self, tmp_path, capsys, exc, expected_rc, expected_err
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "out-model"
+
+        def _failing_quantize(_src, _dst, **kwargs):
+            kwargs["progress_cb"]("quantizing", 42.0, "Layer 4/10")
+            raise exc
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+        )
+        with (
+            patch.object(
+                sym_block_int, "quantize_checkpoint", side_effect=_failing_quantize
+            ),
+            patch.object(sys.stdout, "isatty", return_value=True),
+        ):
+            rc = quantize_command(args)
+
+        assert rc == expected_rc
+        captured = capsys.readouterr()
+        assert captured.out.endswith("\n")
+        assert "Traceback" not in captured.err
+        assert expected_err in captured.err
+        if isinstance(exc, KeyboardInterrupt):
+            assert str(out_dir) in captured.err

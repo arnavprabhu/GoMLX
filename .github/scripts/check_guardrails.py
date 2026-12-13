@@ -6,22 +6,43 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tokenize
+import tomllib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _ZERO_SHA = "0" * 40
 _ENV_FLAG_PREFIX = "OMLX" + "_"
 _ENV_FLAG_RE = re.compile(r"\b" + _ENV_FLAG_PREFIX + r"[A-Z0-9_]+\b")
 _SUPPRESSION_RE = re.compile(
-    r"#\s*(?:" + "no" + "qa" + r"|" + "type:" + r"\s*" + "ignore" + r")\b",
+    r"#\s*(?:"
+    + r"(?:"
+    + "ru"
+    + r"ff:\s*)?"
+    + "no"
+    + "qa"
+    + r"|"
+    + "type:"
+    + r"\s*"
+    + "ignore"
+    + r"|"
+    + "pyr"
+    + "ight:"
+    + r"\s*"
+    + "ignore"
+    + r"|"
+    + "fm"
+    + r"t:\s*(?:off|skip)"
+    + r")\b",
     re.IGNORECASE,
 )
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -38,6 +59,7 @@ class Policy:
     deleted_files_denylist: frozenset[str]
     legacy_flags: frozenset[str]
     protected_capabilities: dict[str, tuple[str, ...]]
+    duplicate_window_lines: int = 16
 
 
 @dataclass
@@ -55,9 +77,11 @@ class CheckResult:
     denylist_violations: list[str] = field(default_factory=list)
     suppression_violations: list[str] = field(default_factory=list)
     flag_violations: list[str] = field(default_factory=list)
+    duplicate_violations: list[str] = field(default_factory=list)
     ruff_violations: list[str] = field(default_factory=list)
     mypy_violations: list[str] = field(default_factory=list)
     protected_impacts: list[tuple[str, str, str]] = field(default_factory=list)
+    tools_skipped: bool = False
 
     @property
     def failed(self) -> bool:
@@ -65,6 +89,7 @@ class CheckResult:
             self.denylist_violations
             or self.suppression_violations
             or self.flag_violations
+            or self.duplicate_violations
             or self.ruff_violations
             or self.mypy_violations
         )
@@ -82,6 +107,7 @@ def load_policy(policy_path: Path) -> Policy:
         deleted_files_denylist=frozenset(raw["deleted_files_denylist"]),
         legacy_flags=frozenset(raw["legacy_omlx_flags"]),
         protected_capabilities=protected,
+        duplicate_window_lines=int(raw.get("duplicate_window_lines", 16)),
     )
 
 
@@ -391,12 +417,42 @@ def _tool_argv(name: str) -> list[str] | None:
     return None
 
 
-def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = sorted(
+def _load_exclude_patterns(repo_root: Path) -> list[str]:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return ["omlx/patches/*/vendor"]
+    with pyproject.open("rb") as fh:
+        data = tomllib.load(fh)
+    ruff_cfg = data.get("tool", {}).get("ruff", {})
+    raw = ruff_cfg.get("extend-exclude", ["omlx/patches/*/vendor"])
+    return [str(pattern) for pattern in raw]
+
+
+def _is_excluded(rel_path: str, exclude_patterns: list[str]) -> bool:
+    normalized = PurePosixPath(rel_path).as_posix()
+    for pattern in exclude_patterns:
+        trimmed = pattern.rstrip("/")
+        if fnmatch.fnmatch(normalized, trimmed) or fnmatch.fnmatch(
+            normalized, f"{trimmed}/*"
+        ):
+            return True
+    return False
+
+
+def _changed_python_files(repo_root: Path, diff_data: DiffData) -> list[str]:
+    exclude_patterns = _load_exclude_patterns(repo_root)
+    return sorted(
         rel
         for rel, status in diff_data.changed_files.items()
-        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
+        if status != "deleted"
+        and rel.endswith(".py")
+        and not _is_excluded(rel, exclude_patterns)
+        and (repo_root / rel).is_file()
     )
+
+
+def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
+    py_files = _changed_python_files(repo_root, diff_data)
     if not py_files:
         return []
     tool = _tool_argv("ruff")
@@ -433,9 +489,17 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
         except ValueError:
             rel = Path(filename).as_posix()
         location = diag.get("location") or {}
+        end_location = diag.get("end_location")
         row = int(location.get("row", 0))
         col = int(location.get("column", 0))
-        if row in diff_data.added_lines.get(rel, {}):
+        raw_end_row = (
+            end_location.get("row") if isinstance(end_location, dict) else None
+        )
+        end_row = raw_end_row if isinstance(raw_end_row, int) else row
+        if end_row < row:
+            end_row = row
+        added_in_file = diff_data.added_lines.get(rel, {})
+        if any(row <= lineno <= end_row for lineno in added_in_file):
             code = diag.get("code", "RUFF")
             message = diag.get("message", "")
             violations.append(f"{rel}:{row}:{col}: {code} {message}")
@@ -443,11 +507,7 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
 
 
 def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = sorted(
-        rel
-        for rel, status in diff_data.changed_files.items()
-        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
-    )
+    py_files = _changed_python_files(repo_root, diff_data)
     if not py_files:
         return []
     tool = _tool_argv("mypy")
@@ -457,6 +517,7 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     proc = subprocess.run(
         [
             *tool,
+            "--explicit-package-bases",
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",
@@ -488,7 +549,10 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
             violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
 
     if not violations and proc.returncode not in (0, 1):
-        return [f"mypy failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+        detail = "\n".join(
+            part for part in (proc.stderr.strip(), proc.stdout.strip()) if part
+        )
+        return [f"mypy failed (exit {proc.returncode}): {detail}"]
     return sorted(violations)
 
 
@@ -506,6 +570,159 @@ def _check_protected_capabilities(
     return impacts
 
 
+def _iter_production_python_files(repo_root: Path, policy: Policy) -> list[str]:
+    """Return sorted repo-relative POSIX paths of production Python files."""
+    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    collected: list[str] = []
+    for root_name in policy.production_roots:
+        root_dir = repo_root / root_name
+        if not root_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                collected.append(f"{rel_dir}/{fname}")
+    return sorted(set(collected))
+
+
+def _normalize_python_lines(file_path: Path) -> list[tuple[int, str]]:
+    """Return (1-based line number, normalized line) pairs for non-empty, non-comment lines."""
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    normalized: list[tuple[int, str]] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        normalized.append((lineno, " ".join(stripped.split())))
+    return normalized
+
+
+def _window_digest(window: list[tuple[int, str]]) -> str:
+    payload = "\n".join(text for _, text in window).encode("utf-8")
+    return hashlib.blake2b(payload, digest_size=16).hexdigest()
+
+
+def _check_duplicate_code(
+    repo_root: Path,
+    policy: Policy,
+    diff_data: DiffData,
+) -> list[str]:
+    """Flag duplicate normalized sliding windows overlapping added production Python lines."""
+    window_size = policy.duplicate_window_lines
+    if window_size <= 0:
+        return []
+
+    changed_added: dict[str, set[int]] = {}
+    for rel, line_map in diff_data.added_lines.items():
+        if not line_map:
+            continue
+        if _is_production_python(rel, policy.production_roots):
+            changed_added[rel] = set(line_map.keys())
+    if not changed_added:
+        return []
+
+    file_norm_lines: dict[str, list[tuple[int, str]]] = {}
+    target_windows: list[tuple[str, int, str]] = []
+    target_digests: set[str] = set()
+    target_first_lines: set[str] = set()
+
+    for src_rel in sorted(changed_added):
+        src_norm = _normalize_python_lines(repo_root / src_rel)
+        if len(src_norm) < window_size:
+            continue
+        file_norm_lines[src_rel] = src_norm
+        added_set = changed_added[src_rel]
+        for src_idx in range(len(src_norm) - window_size + 1):
+            window = src_norm[src_idx : src_idx + window_size]
+            if not any(lineno in added_set for lineno, _ in window):
+                continue
+            digest = _window_digest(window)
+            target_windows.append((src_rel, src_idx, digest))
+            target_digests.add(digest)
+            target_first_lines.add(window[0][1])
+
+    if not target_windows:
+        return []
+
+    all_prod_files = _iter_production_python_files(repo_root, policy)
+    window_index: dict[str, list[tuple[str, int]]] = {}
+
+    for rel in all_prod_files:
+        norm = file_norm_lines.get(rel)
+        if norm is None:
+            norm = _normalize_python_lines(repo_root / rel)
+            if len(norm) < window_size:
+                continue
+            file_norm_lines[rel] = norm
+        for idx in range(len(norm) - window_size + 1):
+            if norm[idx][1] not in target_first_lines:
+                continue
+            digest = _window_digest(norm[idx : idx + window_size])
+            if digest in target_digests:
+                window_index.setdefault(digest, []).append((rel, idx))
+
+    # Collect matching (src_idx, other_idx) pairs per (src_rel, other_rel)
+    pair_matches: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for src_rel, src_idx, digest in target_windows:
+        occurrences = window_index.get(digest, ())
+        for other_rel, other_idx in occurrences:
+            if other_rel == src_rel and abs(other_idx - src_idx) < window_size:
+                continue
+            pair_matches.setdefault((src_rel, other_rel), []).append(
+                (src_idx, other_idx)
+            )
+
+    violations: list[str] = []
+    seen_canonical: set[tuple[tuple[str, int, int], tuple[str, int, int]]] = set()
+
+    for (src_rel, other_rel), raw_pairs in sorted(pair_matches.items()):
+        sorted_pairs = sorted(set(raw_pairs))
+        src_norm = file_norm_lines[src_rel]
+        other_norm = file_norm_lines[other_rel]
+
+        # Merge contiguous sliding windows belonging to the same duplicated block
+        runs: list[tuple[int, int, int]] = (
+            []
+        )  # (src_start_idx, other_start_idx, length)
+        for src_idx, other_idx in sorted_pairs:
+            merged = False
+            for i in range(len(runs) - 1, -1, -1):
+                r_src, r_other, r_len = runs[i]
+                delta = r_len - window_size + 1
+                if src_idx == r_src + delta and other_idx == r_other + delta:
+                    runs[i] = (r_src, r_other, r_len + 1)
+                    merged = True
+                    break
+            if not merged:
+                runs.append((src_idx, other_idx, window_size))
+
+        for src_start_idx, other_start_idx, norm_len in runs:
+            src_start_line = src_norm[src_start_idx][0]
+            src_end_line = src_norm[src_start_idx + norm_len - 1][0]
+            other_start_line = other_norm[other_start_idx][0]
+            other_end_line = other_norm[other_start_idx + norm_len - 1][0]
+
+            side_a = (src_rel, src_start_line, src_end_line)
+            side_b = (other_rel, other_start_line, other_end_line)
+            canonical = (side_a, side_b) if side_a <= side_b else (side_b, side_a)
+            if canonical in seen_canonical:
+                continue
+            seen_canonical.add(canonical)
+            violations.append(
+                f"{src_rel}:{src_start_line}-{src_end_line}: duplicate code block "
+                f"({norm_len} normalized lines) matches "
+                f"{other_rel}:{other_start_line}-{other_end_line}"
+            )
+
+    return sorted(violations)
+
+
 def run_checks(
     repo_root: Path,
     policy: Policy,
@@ -516,11 +733,12 @@ def run_checks(
 ) -> CheckResult:
     """Run all governance checks and return structured findings."""
     diff_data = collect_diff(repo_root, base, head)
-    result = CheckResult()
+    result = CheckResult(tools_skipped=skip_tools)
     result.denylist_violations = _check_denylist(repo_root, policy, diff_data)
     result.suppression_violations, result.flag_violations = _check_ratchets(
         repo_root, policy, diff_data
     )
+    result.duplicate_violations = _check_duplicate_code(repo_root, policy, diff_data)
     if not skip_tools:
         result.ruff_violations = _check_ruff(repo_root, diff_data)
         result.mypy_violations = _check_mypy(repo_root, diff_data)
@@ -532,17 +750,31 @@ def format_markdown_summary(result: CheckResult) -> str:
     """Render a Markdown governance summary suitable for GITHUB_STEP_SUMMARY."""
     lines = ["## GoMLX Governance Guardrails", ""]
     status_rows = [
-        ("Deleted-file denylist (`cf7d927d`)", len(result.denylist_violations)),
-        ("Inline suppression ratchet", len(result.suppression_violations)),
-        (f"New `{_ENV_FLAG_PREFIX}*` flag ratchet", len(result.flag_violations)),
-        ("Diff-scoped `ruff`", len(result.ruff_violations)),
-        ("Diff-scoped `mypy`", len(result.mypy_violations)),
+        ("Deleted-file denylist (`cf7d927d`)", len(result.denylist_violations), False),
+        ("Inline suppression ratchet", len(result.suppression_violations), False),
+        (
+            f"New `{_ENV_FLAG_PREFIX}*` flag ratchet",
+            len(result.flag_violations),
+            False,
+        ),
+        (
+            "Diff-scoped duplicate-code ratchet",
+            len(result.duplicate_violations),
+            False,
+        ),
+        ("Diff-scoped `ruff`", len(result.ruff_violations), result.tools_skipped),
+        ("Diff-scoped `mypy`", len(result.mypy_violations), result.tools_skipped),
     ]
     lines.append("| Check | Status | Findings |")
     lines.append("| --- | --- | ---: |")
-    for label, count in status_rows:
-        state = "PASS" if count == 0 else "FAIL"
-        lines.append(f"| {label} | {state} | {count} |")
+    for label, count, skipped in status_rows:
+        if skipped:
+            state = "SKIPPED"
+            findings = "-"
+        else:
+            state = "PASS" if count == 0 else "FAIL"
+            findings = str(count)
+        lines.append(f"| {label} | {state} | {findings} |")
 
     if result.protected_impacts:
         lines.extend(
@@ -563,6 +795,7 @@ def format_markdown_summary(result: CheckResult) -> str:
         result.denylist_violations
         + result.suppression_violations
         + result.flag_violations
+        + result.duplicate_violations
         + result.ruff_violations
         + result.mypy_violations
     )
@@ -585,6 +818,7 @@ def _print_console_report(result: CheckResult) -> None:
         ("Deleted-file denylist violations", result.denylist_violations),
         ("Inline suppression ratchet violations", result.suppression_violations),
         (f"New {_ENV_FLAG_PREFIX}* flag violations", result.flag_violations),
+        ("Diff-scoped duplicate-code violations", result.duplicate_violations),
         ("Diff-scoped ruff violations", result.ruff_violations),
         ("Diff-scoped mypy violations", result.mypy_violations),
     ]
