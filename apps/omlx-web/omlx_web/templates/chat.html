@@ -1941,7 +1941,9 @@
 
                         <!-- Intermediate tool-round turn: keeps per-round reasoning/content in the transcript -->
                         <div x-show="msg.role === 'assistant' && msg._toolRound" class="assistant-message">
-                            {{ thinking_bubble() }}
+                            <template x-if="hasVisibleThinking(msg._thinking)">
+                                {{ thinking_bubble() }}
+                            </template>
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>

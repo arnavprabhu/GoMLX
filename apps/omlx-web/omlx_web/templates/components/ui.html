@@ -201,7 +201,7 @@
 {% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='') -%}
 <div class="flex items-center justify-between {{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <div class="flex items-center gap-3">
-        <i data-lucide="{{ icon }}" class="{{ icon_cls }}"></i>
+        {% if icon %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}"></i>{% endif %}
         <span class="text-xs font-bold uppercase tracking-wider text-neutral-600"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
         {% if copy_id %}{{ section_copy(copy_id) }}{% endif %}
     </div>
