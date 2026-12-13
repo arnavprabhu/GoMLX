@@ -14,14 +14,33 @@ import shutil
 import subprocess
 import sys
 import tokenize
+import tomllib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _ZERO_SHA = "0" * 40
 _ENV_FLAG_PREFIX = "OMLX" + "_"
 _ENV_FLAG_RE = re.compile(r"\b" + _ENV_FLAG_PREFIX + r"[A-Z0-9_]+\b")
 _SUPPRESSION_RE = re.compile(
-    r"#\s*(?:" + "no" + "qa" + r"|" + "type:" + r"\s*" + "ignore" + r")\b",
+    r"#\s*(?:"
+    + r"(?:"
+    + "ru"
+    + r"ff:\s*)?"
+    + "no"
+    + "qa"
+    + r"|"
+    + "type:"
+    + r"\s*"
+    + "ignore"
+    + r"|"
+    + "pyr"
+    + "ight:"
+    + r"\s*"
+    + "ignore"
+    + r"|"
+    + "fm"
+    + r"t:\s*(?:off|skip)"
+    + r")\b",
     re.IGNORECASE,
 )
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -58,6 +77,7 @@ class CheckResult:
     ruff_violations: list[str] = field(default_factory=list)
     mypy_violations: list[str] = field(default_factory=list)
     protected_impacts: list[tuple[str, str, str]] = field(default_factory=list)
+    tools_skipped: bool = False
 
     @property
     def failed(self) -> bool:
@@ -391,12 +411,42 @@ def _tool_argv(name: str) -> list[str] | None:
     return None
 
 
-def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = sorted(
+def _load_exclude_patterns(repo_root: Path) -> list[str]:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return ["omlx/patches/*/vendor"]
+    with pyproject.open("rb") as fh:
+        data = tomllib.load(fh)
+    ruff_cfg = data.get("tool", {}).get("ruff", {})
+    raw = ruff_cfg.get("extend-exclude", ["omlx/patches/*/vendor"])
+    return [str(pattern) for pattern in raw]
+
+
+def _is_excluded(rel_path: str, exclude_patterns: list[str]) -> bool:
+    normalized = PurePosixPath(rel_path).as_posix()
+    for pattern in exclude_patterns:
+        trimmed = pattern.rstrip("/")
+        if fnmatch.fnmatch(normalized, trimmed) or fnmatch.fnmatch(
+            normalized, f"{trimmed}/*"
+        ):
+            return True
+    return False
+
+
+def _changed_python_files(repo_root: Path, diff_data: DiffData) -> list[str]:
+    exclude_patterns = _load_exclude_patterns(repo_root)
+    return sorted(
         rel
         for rel, status in diff_data.changed_files.items()
-        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
+        if status != "deleted"
+        and rel.endswith(".py")
+        and not _is_excluded(rel, exclude_patterns)
+        and (repo_root / rel).is_file()
     )
+
+
+def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
+    py_files = _changed_python_files(repo_root, diff_data)
     if not py_files:
         return []
     tool = _tool_argv("ruff")
@@ -433,9 +483,17 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
         except ValueError:
             rel = Path(filename).as_posix()
         location = diag.get("location") or {}
+        end_location = diag.get("end_location")
         row = int(location.get("row", 0))
         col = int(location.get("column", 0))
-        if row in diff_data.added_lines.get(rel, {}):
+        raw_end_row = (
+            end_location.get("row") if isinstance(end_location, dict) else None
+        )
+        end_row = raw_end_row if isinstance(raw_end_row, int) else row
+        if end_row < row:
+            end_row = row
+        added_in_file = diff_data.added_lines.get(rel, {})
+        if any(row <= lineno <= end_row for lineno in added_in_file):
             code = diag.get("code", "RUFF")
             message = diag.get("message", "")
             violations.append(f"{rel}:{row}:{col}: {code} {message}")
@@ -443,11 +501,7 @@ def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
 
 
 def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = sorted(
-        rel
-        for rel, status in diff_data.changed_files.items()
-        if status != "deleted" and rel.endswith(".py") and (repo_root / rel).is_file()
-    )
+    py_files = _changed_python_files(repo_root, diff_data)
     if not py_files:
         return []
     tool = _tool_argv("mypy")
@@ -457,6 +511,7 @@ def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
     proc = subprocess.run(
         [
             *tool,
+            "--explicit-package-bases",
             "--follow-imports=silent",
             "--show-error-codes",
             "--no-error-summary",
@@ -516,7 +571,7 @@ def run_checks(
 ) -> CheckResult:
     """Run all governance checks and return structured findings."""
     diff_data = collect_diff(repo_root, base, head)
-    result = CheckResult()
+    result = CheckResult(tools_skipped=skip_tools)
     result.denylist_violations = _check_denylist(repo_root, policy, diff_data)
     result.suppression_violations, result.flag_violations = _check_ratchets(
         repo_root, policy, diff_data
@@ -532,17 +587,26 @@ def format_markdown_summary(result: CheckResult) -> str:
     """Render a Markdown governance summary suitable for GITHUB_STEP_SUMMARY."""
     lines = ["## GoMLX Governance Guardrails", ""]
     status_rows = [
-        ("Deleted-file denylist (`cf7d927d`)", len(result.denylist_violations)),
-        ("Inline suppression ratchet", len(result.suppression_violations)),
-        (f"New `{_ENV_FLAG_PREFIX}*` flag ratchet", len(result.flag_violations)),
-        ("Diff-scoped `ruff`", len(result.ruff_violations)),
-        ("Diff-scoped `mypy`", len(result.mypy_violations)),
+        ("Deleted-file denylist (`cf7d927d`)", len(result.denylist_violations), False),
+        ("Inline suppression ratchet", len(result.suppression_violations), False),
+        (
+            f"New `{_ENV_FLAG_PREFIX}*` flag ratchet",
+            len(result.flag_violations),
+            False,
+        ),
+        ("Diff-scoped `ruff`", len(result.ruff_violations), result.tools_skipped),
+        ("Diff-scoped `mypy`", len(result.mypy_violations), result.tools_skipped),
     ]
     lines.append("| Check | Status | Findings |")
     lines.append("| --- | --- | ---: |")
-    for label, count in status_rows:
-        state = "PASS" if count == 0 else "FAIL"
-        lines.append(f"| {label} | {state} | {count} |")
+    for label, count, skipped in status_rows:
+        if skipped:
+            state = "SKIPPED"
+            findings = "-"
+        else:
+            state = "PASS" if count == 0 else "FAIL"
+            findings = str(count)
+        lines.append(f"| {label} | {state} | {findings} |")
 
     if result.protected_impacts:
         lines.extend(
