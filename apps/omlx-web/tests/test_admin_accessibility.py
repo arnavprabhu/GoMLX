@@ -429,8 +429,12 @@ def test_shared_sort_macros_render_native_buttons():
     assert "{{ ui.sort_button('name'" in models
     assert "{{ ui.sort_button('type'" in models
     assert "{{ ui.sort_button('size'" in models
+    assert "{{ ui.sort_button('status'" in models
+    assert "{{ ui.sort_button('pinned'" in models
+    assert "{{ ui.sort_button('is_hidden'" in models
+    assert "{{ ui.sort_button('is_default'" in models
     assert not re.search(r"<div\b[^>]*toggleManagerSort", models)
-    assert "{{ ui.sort_button(sort_col," in settings
+    assert "activeTab === 'models'" not in settings
     assert not re.search(r"<div\b[^>]*toggleSort\(", settings)
 
 
@@ -1772,17 +1776,20 @@ def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_
     assert "settings.theme.light" in color_input.group(0)
     assert "settings.theme.dark" in color_input.group(0)
 
-    default_btn = re.search(
-        r"<button[^>]*updateModelSetting\(model\.id, \'is_default\', true\)[^>]*>",
-        settings,
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    default_btns = re.findall(
+        r"<button[^>]*updateModelSetting\(model\.name, 'is_default', true\)[^>]*>",
+        models,
         re.DOTALL,
     )
-    assert default_btn is not None
-    assert 'role="radio"' not in default_btn.group(0)
-    assert ":aria-pressed=\"model.is_default ? 'true' : 'false'\"" in default_btn.group(
-        0
-    )
-    assert "model.id" in default_btn.group(0)
+    assert len(default_btns) == 2
+    for default_btn in default_btns:
+        assert 'role="radio"' not in default_btn
+        assert 'role="switch"' in default_btn
+        assert ":aria-checked=\"model.is_default ? 'true' : 'false'\"" in default_btn
+        assert "model.name" in default_btn
 
 
 class _OrphanedLabelParser(HTMLParser):
