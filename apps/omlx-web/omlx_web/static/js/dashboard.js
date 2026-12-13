@@ -273,7 +273,6 @@
             // Models
             models: [],
             modelActionErrors: {},
-            loadingModels: false,
             reloading: false,
             // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
@@ -1852,13 +1851,8 @@
             },
 
             async loadModels() {
-                this.loadingModels = true;
-                try {
-                    const res = await this._apiJson('/admin/api/models');
-                    if (res.ok) this.models = res.data.models || [];
-                } finally {
-                    this.loadingModels = false;
-                }
+                const res = await this._apiJson('/admin/api/models');
+                if (res.ok) this.models = res.data.models || [];
             },
 
             async reloadModels() {
