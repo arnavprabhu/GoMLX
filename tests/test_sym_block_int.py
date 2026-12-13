@@ -1935,6 +1935,51 @@ def test_foldable_rmsnorm_scaling_ignores_non_consuming_attention_params():
     assert rel_err < 0.015
 
 
+def test_foldable_rmsnorm_scaling_rejects_k_dim_wide_conv_and_norm():
+    """A k_dim-wide Conv1d or RMSNorm under the attention prefix may read the norm output."""
+    mx.random.seed(19)
+    k_dim = 128
+    x = mx.random.normal((2, 8, k_dim)).astype(mx.bfloat16)
+
+    class _ConvConsumerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, k_dim, bias=False)
+            self.self_attn.conv = nn.Conv1d(k_dim, k_dim, kernel_size=3, padding=1)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            return self.self_attn.q_proj(h) + self.self_attn.conv(h)
+
+    class _NormConsumerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(k_dim)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(k_dim, k_dim, bias=False)
+            self.self_attn.extra_norm = nn.RMSNorm(k_dim)
+
+        def __call__(self, h_in):
+            h = self.input_layernorm(h_in)
+            return self.self_attn.q_proj(h) + self.self_attn.extra_norm(h)
+
+    for blk in (_ConvConsumerBlock(), _NormConsumerBlock()):
+        bits_map = {"self_attn.q_proj": 4}
+        norm_before = mx.array(blk.input_layernorm.weight)
+        y_before = blk(x)
+        mx.eval(norm_before, y_before)
+        folded = sbi._apply_foldable_rmsnorm_scaling(
+            blk, [x], (), {}, bits_map, hadamard=False, max_bits=4
+        )
+        y_after = blk(x)
+        mx.eval(blk.input_layernorm.weight, y_after)
+        assert folded == 0
+        assert bool(mx.array_equal(blk.input_layernorm.weight, norm_before).item())
+        assert bool(mx.array_equal(y_after, y_before).item())
+
+
 @requires_sym_kernels
 def test_yaqa_fisher_knapsack_and_quantize_model_gptaq_end_to_end():
     """YAQA Fisher knapsack + 4-stage quantize_model_gptaq convert a mini decoder cleanly."""

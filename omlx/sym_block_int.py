@@ -3532,7 +3532,14 @@ def _apply_foldable_rmsnorm_scaling(
             if not tree_flatten(direct_params):
                 continue
             if isinstance(mod, (nn.RMSNorm, nn.Conv1d)):
-                # q/k norm, gated norm and GDN conv read projected tensors, not the norm output.
+                # q/k norm, gated norm and GDN conv read projected tensors, not the
+                # norm output; a k_dim-wide input would mean they read it directly.
+                in_width = int(mod.weight.shape[-1])
+                if isinstance(mod, nn.Conv1d):
+                    in_width *= int(mod.groups)
+                if in_width == k_dim:
+                    group_ok = False
+                    break
                 continue
             if not isinstance(mod, nn.Linear):
                 group_ok = False
