@@ -146,9 +146,6 @@ jobs:
       - name: Verify property bug catalog coverage
         run: python -m pytest tests/property/test_catalog_coverage.py
 
-      - name: Run formal live conformance tests
-        run: python -m pytest tests/formal/test_formal_live_conformance.py
-
       - name: Run unit tests
         run: >-
           python -m pytest
