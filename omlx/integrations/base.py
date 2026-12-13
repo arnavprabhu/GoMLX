@@ -50,10 +50,15 @@ class IntegrationContext:
     # read it instead of fetching the status again themselves; empty for
     # direct constructions.
     models_status_map: dict[str, dict] = field(default_factory=dict)
+    base_url: str = ""
 
-    @property
-    def base_url(self) -> str:
-        return f"http://{bracket_host(self.host)}:{self.port}"
+    def __post_init__(self) -> None:
+        resolved = (
+            self.base_url.rstrip("/")
+            if self.base_url
+            else f"http://{bracket_host(self.host)}:{self.port}"
+        )
+        object.__setattr__(self, "base_url", resolved)
 
     @property
     def openai_base_url(self) -> str:
@@ -229,16 +234,27 @@ class Integration:
         while True:
             try:
                 choice = input("Select model number: ").strip()
+            except EOFError:
+                print(
+                    "\nNo input available for interactive model selection. "
+                    "Re-run with --model <model_id>."
+                )
+                sys.exit(1)
+            except KeyboardInterrupt:
+                print("\nNo model selected.")
+                sys.exit(130)
+            try:
                 idx = int(choice) - 1
-                if 0 <= idx < len(models_info):
-                    reason = models_info[idx].get("disabled_reason")
-                    if reason:
-                        print(f"Cannot select {models_info[idx]['id']}: {reason}")
-                        continue
-                    return models_info[idx]["id"]
+            except ValueError:
                 print(f"Please enter 1-{len(models_info)}")
-            except (ValueError, EOFError):
-                print(f"Please enter 1-{len(models_info)}")
+                continue
+            if 0 <= idx < len(models_info):
+                reason = models_info[idx].get("disabled_reason")
+                if reason:
+                    print(f"Cannot select {models_info[idx]['id']}: {reason}")
+                    continue
+                return str(models_info[idx]["id"])
+            print(f"Please enter 1-{len(models_info)}")
 
     def _write_json_config(
         self,

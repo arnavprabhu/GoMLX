@@ -3896,7 +3896,7 @@ function clusterWizard() {
         },
 
         cudaGuideSteps() {
-            const image = 'ghcr.io/arnavprabhu/omlx-cuda-helper';
+            const image = 'jundot/omlx-cuda-helper';
             const run = 'sudo docker run -d --name omlx-helper --restart unless-stopped --gpus all '
                 + `--network host -v omlx-helper:/data ${image}\nsudo docker logs -f omlx-helper`;
             if (this.cudaGuideOs === 'windows') {

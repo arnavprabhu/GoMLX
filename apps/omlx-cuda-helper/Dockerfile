@@ -19,7 +19,10 @@ RUN python3 -m venv /opt/helper \
         pip==26.3.1 setuptools==84.2.1 wheel==0.48.0
 ENV PATH=/opt/helper/bin:$PATH
 COPY mlx-build /src/mlx-build
-RUN git clone --quiet --filter=blob:none https://github.com/ml-explore/mlx /src/mlx \
+RUN git init --quiet /src/mlx \
+    && git -C /src/mlx remote add origin https://github.com/ml-explore/mlx \
+    && git -C /src/mlx fetch --quiet --depth 1 --filter=blob:none origin \
+        "$(tr -d '[:space:]' < /src/mlx-build/MLX_COMMIT)" \
     && /src/mlx-build/apply_patches.sh /src/mlx
 RUN archs="$MLX_CUDA_ARCHITECTURES"; \
     if [ -z "$archs" ]; then \

@@ -13,7 +13,7 @@ from typing import Any
 import mlx.core as mx
 
 from ... import oqh
-from .._kernel_base import cached_kernel, rel_l2_error
+from .._kernel_base import cached_kernel, cuda_available, rel_l2_error
 from ..qwen4_exp import kernels as expert_kernels
 from . import sources
 
@@ -38,7 +38,7 @@ _SCORE_LOOP = 8
 
 
 def active() -> bool:
-    return mx.cuda.is_available()
+    return cuda_available()
 
 
 def _on(name: str) -> bool:

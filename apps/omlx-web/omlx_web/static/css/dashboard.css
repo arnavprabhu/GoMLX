@@ -346,7 +346,6 @@
         line-height: 1.2;
         white-space: nowrap;
         opacity: 0;
-        pointer-events: none;
         transition: opacity 0.1s ease-out;
         z-index: 60;
     }
@@ -531,16 +530,45 @@
         top: 0;
         left: 0;
         right: 0;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
         height: 30px;
         padding: 0 1.25rem;
         overflow: hidden;
         border-bottom: 1px solid var(--border-faint);
         font-size: 0.875rem;
         color: var(--text-primary);
-        cursor: pointer;
     }
     .log-row:hover { background-color: var(--bg-secondary); }
     .log-row--selected { background-color: var(--bg-tertiary); }
+    .log-row__trigger {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+        user-select: text;
+    }
+    .log-row__trigger:focus-visible,
+    .log-action:focus-visible {
+        outline-offset: -2px;
+    }
+    .checkbox-chip:has(input:focus-visible) {
+        outline: 2px solid var(--focus-ring-color);
+        outline-offset: 2px;
+    }
+    @supports not selector(:has(*)) {
+        .checkbox-chip:focus-within {
+            outline: 2px solid var(--focus-ring-color);
+            outline-offset: 2px;
+        }
+    }
     .log-time,
     .log-module {
         overflow: hidden;
@@ -619,6 +647,11 @@
     .log-chip__label { color: var(--text-tertiary); }
     .log-chip__value { font-weight: 600; color: var(--text-primary); }
     .log-action {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 24px;
+        min-height: 24px;
         padding: 0 0.25rem;
         font-size: 0.75rem;
         line-height: 1.25rem;
