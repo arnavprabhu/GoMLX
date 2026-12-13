@@ -157,7 +157,9 @@ class TestDiagnosticBundle:
     ):
         monkeypatch.setenv("OMLX_API_KEY", "env-secret-omlx-key-555")
         settings = _make_settings(tmp_path)
-        settings.network.proxy = f"mirror-{settings.auth.api_key}-suffix"
+        settings.huggingface.endpoint = (
+            f"https://mirror.example/{settings.auth.api_key}/v1"
+        )
         home = Path.home()
         log_dir = settings.logging.get_log_dir(settings.base_path)
         log_dir.mkdir(parents=True, exist_ok=True)
