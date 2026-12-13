@@ -15,9 +15,7 @@ from pathlib import Path
 
 from omlx._distribution import (
     DEFAULT_REPO_SLUG,
-    HOMEBREW_HEAD_INSTALL_COMMAND,
     HOMEBREW_INSTALL_COMMAND,
-    HOMEBREW_KERNEL_INSTALL_COMMAND,
     HOMEBREW_KERNEL_REINSTALL_COMMAND,
     PRODUCT_NAME,
     RELEASE_REPO_ENV_VAR,
@@ -139,15 +137,7 @@ class TestDistributionMetadata:
         assert PRODUCT_NAME == "GoMLX"
         assert DEFAULT_REPO_SLUG == "arnavprabhu/GoMLX"
         assert REPO_URL == "https://github.com/arnavprabhu/GoMLX"
-        assert HOMEBREW_INSTALL_COMMAND == "brew install arnavprabhu/GoMLX/omlx"
-        assert (
-            HOMEBREW_HEAD_INSTALL_COMMAND
-            == "brew install --HEAD arnavprabhu/GoMLX/omlx"
-        )
-        assert (
-            HOMEBREW_KERNEL_INSTALL_COMMAND
-            == "brew install --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
-        )
+        assert HOMEBREW_INSTALL_COMMAND == "brew install --HEAD arnavprabhu/GoMLX/omlx"
         assert (
             HOMEBREW_KERNEL_REINSTALL_COMMAND
             == "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
