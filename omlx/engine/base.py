@@ -1208,6 +1208,7 @@ class _BatchedEngineBase(BaseEngine):
             "logits_observer": kwargs.get("logits_observer"),
             "logprobs": bool(kwargs.get("logprobs", False)),
             "top_logprobs": kwargs.get("top_logprobs"),
+            "logit_bias": kwargs.get("logit_bias"),
         }
         if stop_token_ids is not None:
             sp_kwargs["stop_token_ids"] = stop_token_ids
