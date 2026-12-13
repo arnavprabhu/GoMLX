@@ -1333,7 +1333,10 @@ class _BatchedEngineBase(BaseEngine):
         add_generation_prompt: bool | None = None,
     ) -> str:
         from ..api.utils import detect_and_strip_partial
-        from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
+        from ..model_settings import sanitize_chat_template_kwargs
+        from ..reasoning_effort import (
+            apply_chat_template_with_reasoning_effort_fallback,
+        )
 
         if not hasattr(self._tokenizer, "apply_chat_template"):
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
@@ -1356,8 +1359,9 @@ class _BatchedEngineBase(BaseEngine):
             template_kwargs["tools"] = tools
         if self._enable_thinking is not None:
             template_kwargs["enable_thinking"] = self._enable_thinking
-        if chat_template_kwargs:
-            template_kwargs.update(chat_template_kwargs)
+        safe_ct_kwargs = sanitize_chat_template_kwargs(chat_template_kwargs)
+        if safe_ct_kwargs:
+            template_kwargs.update(safe_ct_kwargs)
 
         self._prepare_template_kwargs_hook(template_kwargs, messages, tools, is_partial)
 
@@ -1369,8 +1373,8 @@ class _BatchedEngineBase(BaseEngine):
                 is_harmony=self.model_type == "gpt_oss",
             )
         except TypeError:
-            if chat_template_kwargs:
-                for key in chat_template_kwargs:
+            if safe_ct_kwargs:
+                for key in safe_ct_kwargs:
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)

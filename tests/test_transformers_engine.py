@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
 from PIL import Image
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -188,12 +188,22 @@ async def test_engine_switch_turns_on_only_with_a_pytorch_runtime(
     switch = admin_routes.GlobalSettingsRequest(transformers_engine_enabled=True)
 
     with pytest.raises(HTTPException, match="Download the PyTorch runtime"):
-        await admin_routes.update_global_settings(request=switch, is_admin=True)
+        await admin_routes.update_global_settings(
+            request=switch,
+            is_admin=True,
+            response=Response(),
+            http_request=Request({"type": "http", "headers": []}),
+        )
 
     runtime = torch_runtime(global_settings.base_path)
     runtime.path.mkdir(parents=True)
     (runtime.path / "installed.json").write_text('{"size_bytes": 1}')
-    await admin_routes.update_global_settings(request=switch, is_admin=True)
+    await admin_routes.update_global_settings(
+        request=switch,
+        is_admin=True,
+        response=Response(),
+        http_request=Request({"type": "http", "headers": []}),
+    )
     status = admin_routes._transformers_status(global_settings)
     assert (status["runtime"]["state"], status["restart_required"]) == (
         "installed",

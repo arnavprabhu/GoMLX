@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import logging
-import sys
 import types
 from typing import Any
+
+from .._shared_layers import register_module_alias
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +53,8 @@ def apply_mlx_vlm_muse_spark_compat_patch() -> bool:
     pkg_mod.processing_muse_spark = proc_mod
     pkg_mod.MuseSparkProcessor = MuseSparkProcessor
     pkg_mod.__all__ = ["MuseSparkProcessor"]
-    sys.modules["mlx_vlm.models.muse_spark.processing_muse_spark"] = proc_mod
-    sys.modules["mlx_vlm.models.muse_spark"] = pkg_mod
+    register_module_alias("mlx_vlm.models.muse_spark", pkg_mod)
+    register_module_alias("mlx_vlm.models.muse_spark.processing_muse_spark", proc_mod)
 
     _register_prompt_format(prompt_utils)
 

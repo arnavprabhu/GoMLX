@@ -103,12 +103,56 @@ def test_tier_reserve_bytes_and_ceilings_monotonic_bounds(
     assert abort_b >= final_c
 
 
-def test_preview_tier_ceilings_ordering() -> None:
-    ceilings = preview_tier_ceilings()
+@given(
+    total_ram_gb=st.integers(min_value=16, max_value=512),
+    free_frac=st.floats(
+        min_value=0.1, max_value=0.6, allow_nan=False, allow_infinity=False
+    ),
+    inactive_frac=st.floats(
+        min_value=0.05, max_value=0.3, allow_nan=False, allow_infinity=False
+    ),
+    metal_cap_frac=st.floats(
+        min_value=0.5, max_value=0.9, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_preview_tier_ceilings_ordering(
+    total_ram_gb: int,
+    free_frac: float,
+    inactive_frac: float,
+    metal_cap_frac: float,
+) -> None:
+    total_ram = total_ram_gb * 1024**3
+    free_bytes = int(total_ram * free_frac)
+    inactive_bytes = int(total_ram * inactive_frac)
+    active_bytes = max(0, total_ram - free_bytes - inactive_bytes) // 2
+    vm_stats = {
+        "free": free_bytes,
+        "inactive": inactive_bytes,
+        "active": active_bytes,
+        "external": active_bytes // 2,
+    }
+    metal_cap_sim = int(total_ram * metal_cap_frac)
+    with (
+        patch.object(omlx_settings, "get_system_memory", return_value=total_ram),
+        patch.object(pme, "get_macos_vm_stats", return_value=vm_stats),
+        patch.object(pme, "get_phys_footprint", return_value=1024**3),
+        patch.object(pme, "get_graphics_footprint", return_value=512 * 1024**2),
+        patch.object(pme, "get_graphics_footprint_compressed", return_value=0),
+        patch.object(pme, "get_effective_metal_cap_bytes", return_value=metal_cap_sim),
+    ):
+        ceilings = preview_tier_ceilings()
+
     assert set(ceilings.keys()) >= {"safe", "balanced", "aggressive", "custom"}
     assert ceilings["safe"]["reserve_bytes"] >= ceilings["balanced"]["reserve_bytes"]
     assert ceilings["balanced"]["reserve_bytes"] >= ceilings["aggressive"]["reserve_bytes"]
-    assert ceilings["safe"]["ceiling_bytes"] <= ceilings["balanced"]["ceiling_bytes"] <= ceilings["aggressive"]["ceiling_bytes"]
+    assert (
+        ceilings["safe"]["ceiling_bytes"]
+        <= ceilings["balanced"]["ceiling_bytes"]
+        <= ceilings["aggressive"]["ceiling_bytes"]
+    )
+    for tier in ("safe", "balanced", "aggressive", "custom"):
+        assert ceilings[tier]["ceiling_bytes"] > 0
+        assert ceilings[tier]["binding"] in {"static", "dynamic", "metal_cap"}
 
 
 class MemoryEnforcerPressureStateMachine(RuleBasedStateMachine):

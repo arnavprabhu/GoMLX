@@ -80,6 +80,12 @@ jobs:
       - name: Test static check runner
         run: python -m pytest -o addopts="" --noconftest -v tests/test_check_static.py
 
+      - name: Check packaging pin parity
+        run: python scripts/check_packaging_parity.py
+
+      - name: Test packaging parity checker
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_packaging_parity.py
+
       - name: Run diff-scoped Ruff, Black, and Mypy
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -122,7 +128,9 @@ jobs:
 
   test:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: >-
+      ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && matrix.python-version == '3.11' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -157,6 +165,11 @@ jobs:
         run: python -m pytest tests/property/test_catalog_coverage.py
 
       - name: Run unit tests
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && matrix.python-version == '3.11'
+            && 'deep' || 'ci' }}
         run: >-
           python -m pytest
           -m "not slow and not integration"
