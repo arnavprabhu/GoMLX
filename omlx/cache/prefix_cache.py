@@ -1046,9 +1046,11 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
     ) -> tuple[list[tuple[Path, int]], PrefixLookupResult | None]:
         """Return SSD block files to warm alongside the reusable prefix lookup."""
+        # Hot-cache-only managers have no SSD files to warm; skip the hash
+        # walk that prefetch_candidates would discard anyway.
         if (
             self.paged_ssd_cache is None
-            or getattr(self.paged_ssd_cache, "is_hot_cache_only", False) is True
+            or self.paged_ssd_cache.is_hot_cache_only is True
             or not tokens
         ):
             return [], None
@@ -1070,26 +1072,6 @@ class BlockAwarePrefixCache(CacheManager):
         else:
             return [], lookup
         return self.paged_ssd_cache.prefetch_candidates(hashes), lookup
-
-    def ssd_prefetch_candidates(
-        self,
-        tokens: list[int],
-        extra_keys: tuple[Any, ...] | None = None,
-        extra_key_token_start: int | None = None,
-        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
-    ) -> list[tuple[Path, int]]:
-        """Return the SSD block files that fetch_cache() would read for ``tokens``.
-
-        Uses the same two lookups as fetch_cache(), but acquires no block and
-        creates no block table.
-        """
-        files, _lookup = self.ssd_prefetch_candidates_with_lookup(
-            tokens,
-            extra_keys=extra_keys,
-            extra_key_token_start=extra_key_token_start,
-            extra_key_ranges=extra_key_ranges,
-        )
-        return files
 
     def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
         """Record one lookup using the tokens the caller can actually reuse."""

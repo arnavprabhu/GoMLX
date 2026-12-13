@@ -11860,7 +11860,7 @@ class Scheduler:
         if (
             self.block_aware_cache is None
             or self.paged_ssd_cache_manager is None
-            or getattr(self.paged_ssd_cache_manager, "is_hot_cache_only", False) is True
+            or self.paged_ssd_cache_manager.is_hot_cache_only is True
         ):
             return False
         rid = request.request_id
