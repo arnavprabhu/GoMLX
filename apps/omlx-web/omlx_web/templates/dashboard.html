@@ -25,12 +25,7 @@
 
         <div class="mx-auto px-4 sm:px-6 py-6 sm:py-10 relative z-10" :class="mainTab === 'status' ? dashboardWidthClass : 'max-w-7xl'">
             <!-- Non-blocking model settings / reload status banner -->
-            <div x-show="dashboardStatusBanner.visible" x-cloak
-                 role="status" aria-live="polite"
-                 :class="dashboardStatusBanner.tone === 'error'
-                     ? 'bg-red-50 border-red-200 text-red-900'
-                     : 'bg-emerald-50 border-emerald-200 text-emerald-900'"
-                 class="mb-6 border rounded-2xl px-5 py-3.5 flex items-center justify-between gap-4">
+            {% call ui.status_banner('dashboardStatusBanner.visible', kind='status', cls='mb-6 border rounded-2xl px-5 py-3.5 flex items-center justify-between gap-4', attrs=":class=\"dashboardStatusBanner.tone === 'error' ? 'bg-red-50 border-red-200 text-red-900' : 'bg-emerald-50 border-emerald-200 text-emerald-900'\"") %}
                 <div class="flex items-center gap-2.5 min-w-0">
                     <span :class="dashboardStatusBanner.tone === 'error' ? 'bg-red-500' : 'bg-emerald-500'"
                           class="w-2 h-2 rounded-full flex-shrink-0"></span>
@@ -41,7 +36,7 @@
                         class="flex-shrink-0 p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 hover:bg-black/5 transition-colors">
                     <i data-lucide="x" class="w-4 h-4"></i>
                 </button>
-            </div>
+            {% endcall %}
 
             <!-- This Mac runs another Mac's Prefill Accelerator helper. -->
             <div x-show="prefillLending" x-cloak
