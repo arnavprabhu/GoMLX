@@ -25,7 +25,7 @@
 .border-amber-200 { border-color: var(--warning-bd-200, var(--warning-line)); }
 .border-amber-300 { border-color: var(--warning-bd-300, rgb(var(--palette-amber-300))); }
 .text-amber-400 { color: var(--warning-fg-400, rgb(var(--palette-amber-400))); }
-.text-amber-500 { color: var(--warning-fg-500, rgb(var(--palette-amber-500))); }
+.text-amber-500 { color: var(--warning-fg-500, rgb(var(--palette-amber-700))); }
 .text-amber-700 { color: var(--warning-fg-700, rgb(var(--palette-amber-700))); }
 .text-amber-800 { color: var(--warning-fg-800, rgb(var(--palette-amber-800))); }
 .text-amber-900 { color: var(--warning-fg-900, rgb(var(--palette-amber-900))); }
@@ -40,7 +40,7 @@
 .border-red-100 { border-color: var(--danger-bd-100, rgb(var(--palette-red-100))); }
 .border-red-200 { border-color: var(--danger-bd-200, var(--danger-line)); }
 .border-red-300 { border-color: var(--danger-bd-300, rgb(var(--palette-red-300))); }
-.text-red-400 { color: var(--danger-fg-400, rgb(var(--palette-red-400))); }
+.text-red-400 { color: var(--danger-fg-400, rgb(var(--palette-red-700))); }
 .text-red-500 { color: var(--danger-fg-500, rgb(var(--palette-red-700))); }
 .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-600))); }
 .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-700))); }
@@ -66,9 +66,11 @@
 /* Stock dark steps that differ from the light palette. */
 [data-theme="dark"] .text-green-600 { color: var(--success-fg-600, rgb(var(--palette-green-400))); }
 [data-theme="dark"] .text-green-700 { color: var(--success-fg-700, rgb(var(--palette-green-400))); }
+[data-theme="dark"] .text-amber-500 { color: var(--warning-fg-500, rgb(var(--palette-amber-400))); }
 [data-theme="dark"] .text-amber-700 { color: var(--warning-fg-700, rgb(var(--palette-amber-400))); }
 [data-theme="dark"] .text-amber-800 { color: var(--warning-fg-800, rgb(var(--palette-amber-300))); }
 [data-theme="dark"] .text-amber-900 { color: var(--warning-fg-900, rgb(var(--palette-amber-300))); }
+[data-theme="dark"] .text-red-400 { color: var(--danger-fg-400, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-500 { color: var(--danger-fg-500, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-300))); }
