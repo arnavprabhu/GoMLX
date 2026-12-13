@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 
 from omlx import _torch_stub
@@ -59,6 +59,8 @@ from omlx.utils.sampling import (
 )
 from omlx.utils.video import DEFAULT_MAX_VIDEO_BYTES, _decode_video_data_uri
 
+from .conftest import profile_settings
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -67,7 +69,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     dim=st.sampled_from([32, 64, 128]),
     base=st.floats(min_value=1000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
@@ -91,7 +92,7 @@ def test_lfm3_rope_periods_strictly_positive_finite_and_sorted(
         assert bool(mx.all(mx.isinf(inactive)).item())
 
 
-@settings(max_examples=25)
+@profile_settings(ci_max_examples=25)
 @given(
     n_group=st.sampled_from([1, 2, 4]),
     experts_per_group=st.sampled_from([4, 8]),
@@ -197,7 +198,6 @@ class _FakeExpertCache:
         return True
 
 
-@settings(max_examples=25)
 @given(
     full_cap=st.integers(min_value=4, max_value=32),
     floor=st.integers(min_value=1, max_value=4),
@@ -232,7 +232,6 @@ def test_moe_offload_release_restore_and_admission_fallback(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     native=st.integers(min_value=4096, max_value=65536),
     window=st.integers(min_value=1024, max_value=262144),
@@ -272,7 +271,6 @@ def test_qwen35_yarn_factor_and_config_injection_invariants(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=25)
 @given(
     global_mask=st.lists(st.booleans(), min_size=2, max_size=16).filter(
         lambda mask: any(mask) and not all(mask)
@@ -414,7 +412,6 @@ class _DummyBatchKVCache(_CapacityMethods):
         self._width = None
 
 
-@settings(max_examples=25)
 @given(
     needed=st.integers(min_value=1, max_value=512),
     step=st.sampled_from([8, 16, 32, 64]),
@@ -446,7 +443,6 @@ def test_vlm_batch_kv_capacity_ladder_and_grow_preserves_prefix(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     z_mult=st.integers(min_value=1, max_value=16),
     qkv_mult=st.integers(min_value=1, max_value=32),
@@ -488,7 +484,7 @@ def test_ane_gdn_fraction_rounds_up_and_bank_spans_cover_all_weights(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=15)
+@profile_settings(ci_max_examples=15)
 @given(
     attr_name=st.sampled_from(["fill_", "item", "tolist", "cuda"]),
     dunder_name=st.sampled_from(["__deepcopy__", "__setstate__", "__array__"]),
@@ -513,7 +509,7 @@ def test_torch_stub_tensor_isolation_and_teardown(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=15)
+@profile_settings(ci_max_examples=15)
 @given(
     perm=st.permutations(
         [
@@ -577,7 +573,6 @@ def test_harness_import_order_and_global_state_isolation(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     logits_list=st.lists(
         st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False),
@@ -623,10 +618,12 @@ def test_sampling_filters_keep_finite_token_and_video_b64_decode(
         _decode_video_data_uri(f"data:video/mp4;base64,{oversized}")
 
 
-@settings(max_examples=5)
+@profile_settings(ci_max_examples=5)
 @given(
     logits_list=st.lists(
-        st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=2,
         max_size=8,
     )
@@ -642,7 +639,6 @@ def test_apply_min_p_zero_boundary_does_not_crash(logits_list: list[float]) -> N
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     host=st.sampled_from(["127.0.0.1", "::1", "2001:db8::1", "[::1]", "localhost", "my.host.local"]),
     initial=st.text(min_size=1, max_size=64),
@@ -677,7 +673,6 @@ def test_integration_bracket_host_and_backup_then_write_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     choice=st.sampled_from(["A", "B", "C", "D"]),
     cjk_prefix=st.sampled_from(["答案是", "正解は", "정답은 "]),
@@ -707,7 +702,6 @@ def test_eval_extract_answer_cjk_adjacency_and_sandbox_cmd_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
 @given(
     use_snake=st.booleans(),
     is_error=st.booleans(),
@@ -739,7 +733,7 @@ _PLACEHOLDER_RE = re.compile(r"\{[a-zA-Z0-9_]+\}")
 _MACOS_LOG_STAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$")
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     locale_name=st.sampled_from(sorted(_LOCALE_RAW.keys())),
     sample_keys=st.lists(
@@ -767,7 +761,7 @@ def test_web_i18n_locale_key_parity_and_placeholders(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25)
+@profile_settings(ci_max_examples=25)
 @given(
     raw_channel=st.one_of(
         st.none(),
@@ -801,7 +795,6 @@ def test_macos_update_channel_normalization_and_updater_sources(
         assert normalized == "stable"
 
 
-@settings(max_examples=25)
 @given(
     year=st.integers(min_value=2000, max_value=2099),
     month=st.integers(min_value=1, max_value=12),
@@ -847,7 +840,7 @@ def _load_packaging_build_module():
     return build_mod
 
 
-@settings(max_examples=25)
+@profile_settings(ci_max_examples=25)
 @given(
     pkg_parts=st.lists(
         st.text(
@@ -893,7 +886,7 @@ def test_packaging_wheel_metadata_and_git_requirement_parsing(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@settings(max_examples=20)
+@profile_settings(ci_max_examples=20)
 @given(
     current_major=st.integers(min_value=13, max_value=26),
     current_minor=st.integers(min_value=0, max_value=6),
@@ -976,13 +969,15 @@ def test_sync_bundle_min_macos_version_monotonic_ceiling_invariants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, deadline=None)
+@profile_settings(ci_max_examples=25)
 @given(
     backend=st.sampled_from(["symblock", "dense", "quantized"]),
     batch=st.integers(min_value=1, max_value=6),
     steps=st.integers(min_value=2, max_value=6),
     row_exact=st.booleans(),
-    keep_seeds=st.lists(st.integers(min_value=0, max_value=100), min_size=6, max_size=6),
+    keep_seeds=st.lists(
+        st.integers(min_value=0, max_value=100), min_size=6, max_size=6
+    ),
 )
 def test_prop_qwen4_batched_verify_plan_and_deferred_rollback(
     backend: str,
@@ -1098,12 +1093,14 @@ def test_prop_qwen4_batched_verify_plan_and_deferred_rollback(
         assert resolved_arg == [keeps]
 
 
-@settings(max_examples=25, deadline=None)
+@profile_settings(ci_max_examples=25)
 @given(
     quantized=st.booleans(),
     chunks=st.lists(st.integers(min_value=1, max_value=12), min_size=1, max_size=4),
     ratio=st.sampled_from([2, 4]),
-    target_frac=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    target_frac=st.floats(
+        min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
 )
 def test_prop_qsa_cache_prefix_compaction_exact_nbytes(
     quantized: bool,
@@ -1173,7 +1170,6 @@ def test_prop_qsa_cache_prefix_compaction_exact_nbytes(
     assert mx.array_equal(snap.index_keys, raw[:, :target]).item()
 
 
-@settings(max_examples=25)
 @given(
     cfgs=st.lists(
         st.one_of(
