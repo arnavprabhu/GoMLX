@@ -213,7 +213,7 @@ def keyboard_page():
         page.route("**/*", _route_static_and_html(rendered))
         page.goto("http://omlx.test/admin/dashboard")
         playwright.expect(page.locator("#tab-models")).to_have_attribute(
-            "aria-selected", "true"
+            "aria-current", "page"
         )
         yield page, playwright.expect
         browser.close()
@@ -223,52 +223,223 @@ def keyboard_page():
 @pytest.mark.integration
 def test_dashboard_tab_keyboard_navigation(keyboard_page):
     page, expect = keyboard_page
-    tabs = page.get_by_role("tablist")
-    assert tabs.evaluate("""el => {
-        const interactive = Array.from(el.querySelectorAll('a, button'));
-        return interactive.length > 0 && interactive.every(node => node.getAttribute('role') === 'tab');
-    }""")
-    assert tabs.locator('a[href="/admin/chat"]').count() == 0
-    assert tabs.locator("#models-dropdown-menu, #settings-dropdown-menu, #bench-dropdown-menu").count() == 0
+    nav_pill = page.locator("[data-nav-pill]")
+    # Zero mixed role="tab" + aria-haspopup conflicts in navbar
+    assert page.locator('nav [role="tab"][aria-haspopup]').count() == 0
+    assert nav_pill.locator('[role="tablist"]').count() == 0
+    assert nav_pill.locator('[role="tab"]').count() == 0
+
+    expect(page.locator("#tab-models")).to_have_attribute("aria-current", "page")
+    expect(page.locator("#tab-models")).to_have_attribute(
+        "aria-controls", "models-dropdown-menu"
+    )
+    expect(page.locator("#tab-settings")).to_have_attribute(
+        "aria-controls", "settings-dropdown-menu"
+    )
+    expect(page.locator("#tab-bench")).to_have_attribute(
+        "aria-controls", "bench-dropdown-menu"
+    )
+
+    # Verify Enter, Space, and ArrowDown open each dropdown, focus first menuitem,
+    # ArrowDown/ArrowUp/Home/End navigate, and Escape closes + restores focus.
+    for trigger_id, menu_id in (
+        ("tab-models", "models-dropdown-menu"),
+        ("tab-settings", "settings-dropdown-menu"),
+        ("tab-bench", "bench-dropdown-menu"),
+    ):
+        trigger = page.locator(f"#{trigger_id}")
+        menu = page.locator(f"#{menu_id}")
+        items = menu.locator('[role="menuitem"]')
+        expect(menu).to_have_attribute("role", "menu")
+        for key in ("Enter", "Space", "ArrowDown"):
+            trigger.focus()
+            expect(trigger).to_have_attribute("aria-expanded", "false")
+            page.keyboard.press(key)
+            expect(menu).to_be_visible()
+            expect(trigger).to_have_attribute("aria-expanded", "true")
+            expect(items.first).to_be_focused()
+            page.keyboard.press("ArrowDown")
+            expect(items.nth(1)).to_be_focused()
+            page.keyboard.press("End")
+            expect(items.last).to_be_focused()
+            page.keyboard.press("Home")
+            expect(items.first).to_be_focused()
+            page.keyboard.press("ArrowUp")
+            expect(items.last).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(menu).not_to_be_visible()
+            expect(trigger).to_have_attribute("aria-expanded", "false")
+            expect(trigger).to_be_focused()
+
+    # Hover-opened menu dismisses on Escape without moving focus.
     page.locator("#tab-status").focus()
-    page.keyboard.press("ArrowRight")
-    expect(page.locator("#tab-models")).to_be_focused()
-    expect(page.locator("#tab-models")).to_have_attribute("aria-selected", "true")
-    expect(page.locator("#tab-models")).to_have_attribute("aria-expanded", "false")
-    expect(page.locator("#models-dropdown-menu")).not_to_be_visible()
-    assert page.evaluate(
-        "Alpine.$data(document.querySelector('[x-data=\"dashboard()\"]')).modelsDropdown"
-    ) is False
-    expect(tabs.locator('[tabindex="0"]')).to_have_count(1)
-    page.keyboard.press("ArrowDown")
+    page.locator("#tab-models").hover()
     expect(page.locator("#models-dropdown-menu")).to_be_visible()
-    expect(page.locator("#tab-models")).to_have_attribute("aria-expanded", "true")
-    expect(page.locator("#models-dropdown-menu button").first).to_be_focused()
     page.keyboard.press("Escape")
     expect(page.locator("#models-dropdown-menu")).not_to_be_visible()
-    expect(page.locator("#tab-models")).to_be_focused()
-    page.keyboard.press("End")
-    expect(page.locator("#tab-bench")).to_be_focused()
-    expect(page.locator("#bench-dropdown-menu")).not_to_be_visible()
-    page.keyboard.press("ArrowRight")
     expect(page.locator("#tab-status")).to_be_focused()
-    page.keyboard.press("ArrowLeft")
-    expect(page.locator("#tab-bench")).to_be_focused()
-    page.keyboard.press("Home")
-    page.keyboard.press("ArrowRight")
-    page.keyboard.press("Tab")
-    assert page.evaluate("document.activeElement.getAttribute('role')") != "tab"
-    page.keyboard.press("Shift+Tab")
-    expect(page.locator("#tab-models")).to_be_focused()
+
+    # Theme menu: focus/Tab does not open automatically; click toggles;
+    # Enter/Space/ArrowDown open and focus first menuitem; Escape restores focus.
+    theme_trigger = page.locator("#dashboard-theme-trigger")
+    theme_menu = page.locator("#dashboard-theme-menu")
+    theme_trigger.focus()
+    expect(theme_menu).not_to_be_visible()
+    expect(theme_trigger).to_have_attribute("aria-expanded", "false")
+
+    theme_trigger.click()
+    expect(theme_menu).to_be_visible()
+    expect(theme_trigger).to_have_attribute("aria-expanded", "true")
+    theme_trigger.click()
+    expect(theme_menu).not_to_be_visible()
+
+    for key in ("Enter", "Space", "ArrowDown"):
+        theme_trigger.focus()
+        page.keyboard.press(key)
+        expect(theme_menu).to_be_visible()
+        expect(theme_menu.locator('[role="menuitem"]').first).to_be_focused()
+        readability = theme_menu.locator('[role="menuitemcheckbox"]')
+        expect(readability).to_have_attribute("aria-checked", "false")
+        page.keyboard.press("Escape")
+        expect(theme_menu).not_to_be_visible()
+        expect(theme_trigger).to_be_focused()
+
+    # Cluster button becomes visible and navigable when distributed inference is active.
     page.evaluate("""() => {
         Alpine.$data(document.querySelector('[x-data="dashboard()"]'))
             .globalSettings.server.distributed_inference_active = true;
     }""")
     expect(page.locator("#tab-cluster")).to_be_visible()
-    page.keyboard.press("Home")
-    page.keyboard.press("ArrowRight")
-    expect(page.locator("#tab-cluster")).to_be_focused()
+    page.locator("#tab-cluster").click()
     expect(page.locator("#panel-cluster")).to_be_visible()
+    expect(page.locator("#tab-cluster")).to_have_attribute("aria-current", "page")
+
+
+@pytest.mark.integration
+def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
+    page, expect = keyboard_page
+
+    # Navbar version link tooltip opens on focus, is hoverable, and closes on Escape without moving focus.
+    version_link = page.locator('nav a[aria-describedby="navbar-version-tooltip"]')
+    version_tip = page.locator("#navbar-version-tooltip")
+    expect(version_tip).to_have_attribute("role", "tooltip")
+    version_link.focus()
+    expect(version_tip).to_be_visible()
+    version_tip.hover()
+    expect(version_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(version_tip).not_to_be_visible()
+    expect(version_link).to_be_focused()
+
+    # Logs level info button tooltip opens on focus and closes on Escape.
+    page.locator("#tab-logs").click()
+    logs_btn = page.locator('button[aria-describedby="logs-level-tooltip"]')
+    logs_tip = page.locator("#logs-level-tooltip")
+    expect(logs_tip).to_have_attribute("role", "tooltip")
+    logs_btn.focus()
+    expect(logs_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(logs_tip).not_to_be_visible()
+    expect(logs_btn).to_be_focused()
+
+    # Floating tooltip in model settings modal: focus opens, pointer hover keeps open,
+    # and Escape dismisses tooltip WITHOUT closing the open modal dialog.
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    model_dialog.locator('button[\\@click="togglePresetsDrawer()"]').click()
+    drawer = model_dialog.locator("#ms-presets-drawer")
+    drawer.locator("button[\\@click=\"setScope('preset')\"]").click()
+    refresh_btn = drawer.locator('button[\\@click="refreshPresets()"]:visible')
+    refresh_btn.focus()
+    floating_tip = page.locator("#dashboard-floating-tooltip")
+    expect(floating_tip).to_have_attribute("role", "tooltip")
+    expect(floating_tip).to_be_visible()
+    expect(refresh_btn).to_have_attribute(
+        "aria-describedby", "dashboard-floating-tooltip"
+    )
+    floating_tip.hover()
+    expect(floating_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(floating_tip).not_to_be_visible()
+    expect(drawer).to_be_visible()
+    expect(model_dialog).to_be_visible()
+    expect(refresh_btn).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(model_dialog).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(model_dialog).not_to_be_visible()
+
+    # Settings badges (sym_block_badge, GGUF, helper, hidden, API profile) are keyboard focusable.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [{
+            id: 'sample-gguf',
+            display_name: 'sample-gguf',
+            model_format: 'gguf',
+            is_helper: true,
+            is_hidden: true,
+            sym_block: { bits: 6, group_size: 128, fwht: 128 },
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.setSettingsTab('models');
+    }""")
+    gguf_badge = page.locator("#panel-settings span.badge", has_text="GGUF").first
+    expect(gguf_badge).to_have_attribute("tabindex", "0")
+    gguf_badge.focus()
+    expect(floating_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(floating_tip).not_to_be_visible()
+    expect(gguf_badge).to_be_focused()
+
+
+@pytest.mark.integration
+def test_chat_tooltips_focus_hover_and_escape(chat_page):
+    page, expect = chat_page
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data]'));
+        app.apiKeySet = true;
+        app.sidebarOpen = true;
+    }""")
+
+    # Chat version link tooltip
+    version_link = page.locator('a[aria-describedby="chat-version-tooltip"]')
+    version_tip = page.locator("#chat-version-tooltip")
+    expect(version_tip).to_have_attribute("role", "tooltip")
+    version_link.focus()
+    expect(version_tip).to_be_visible()
+    version_tip.hover()
+    expect(version_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(version_tip).not_to_be_visible()
+    expect(version_link).to_be_focused()
+
+    # Chat context capsule tooltip
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data]'));
+        app.currentModel = 'sample-model';
+        app.messages = [
+            { id: 'm1', role: 'user', content: 'Hello world', usage: { prompt_tokens: 120, completion_tokens: 80 } }
+        ];
+        app.contextTokensUsed = () => 200;
+        app.contextWindowForCurrentModel = () => 4096;
+        app.contextUsagePercent = () => 5;
+    }""")
+    ctx_trigger = page.locator('[aria-describedby="chat-context-tooltip"]')
+    ctx_tip = page.locator("#chat-context-tooltip")
+    expect(ctx_trigger).to_be_visible()
+    expect(ctx_trigger).to_have_attribute("tabindex", "0")
+    expect(ctx_tip).to_have_attribute("role", "tooltip")
+    ctx_trigger.focus()
+    expect(ctx_tip).to_be_visible()
+    ctx_tip.hover()
+    expect(ctx_tip).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(ctx_tip).not_to_be_visible()
+    expect(ctx_trigger).to_be_focused()
 
 
 @pytest.mark.integration
@@ -390,6 +561,34 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     drawer_toggle.click()
     drawer = model.locator("#ms-presets-drawer")
     expect(drawer).to_be_visible()
+    drawer_close = drawer.locator('button[\\@click="closePresetsDrawer()"]')
+    expect(drawer_close).to_be_focused()
+    body = model.locator('[x-ref="modelSettingsBody"]')
+    if viewport[0] <= 900:
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer).to_have_attribute("role", "dialog")
+        expect(drawer).to_have_attribute("aria-modal", "true")
+        expect(drawer).to_have_attribute("tabindex", "-1")
+        drawer_controls = drawer.locator("button:visible:enabled")
+        drawer_first = drawer_controls.first
+        drawer_last = drawer_controls.last
+        drawer_last.focus()
+        page.keyboard.press("Tab")
+        expect(drawer_first).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(drawer_last).to_be_focused()
+    else:
+        expect(body).to_have_js_property("inert", False)
+        assert drawer.get_attribute("role") is None
+        assert drawer.get_attribute("aria-modal") is None
+        body_input = body.locator("input:visible:enabled").first
+        body_input.focus()
+        expect(body_input).to_be_focused()
+        page.set_viewport_size({"width": 800, "height": 900})
+        expect(body).to_have_js_property("inert", True)
+        expect(drawer_close).to_be_focused()
+        page.set_viewport_size(dict(zip(("width", "height"), viewport)))
+        expect(body).to_have_js_property("inert", False)
     drawer.locator("button[\\@click=\"setScope('preset')\"]").click()
     drawer.locator('button[\\@click="refreshPresets()"]:visible').hover()
     tooltip = page.locator('[x-ref="floatingTooltip"]')
@@ -415,8 +614,14 @@ def test_dashboard_modal_keyboard_navigation(keyboard_page, viewport):
     expect(flow.locator("textarea:not([readonly])")).to_be_visible()
     page.keyboard.press("Escape")
     expect(flow).not_to_be_visible()
+    expect(drawer).to_be_visible()
     expect(model).to_be_visible()
     expect(recipe).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(model).to_be_visible()
+    expect(drawer_toggle).to_be_focused()
+    assert body.get_attribute("inert") is None
     page.keyboard.press("Escape")
     expect(model).not_to_be_visible()
     expect(opener).to_be_focused()
@@ -718,7 +923,602 @@ def test_chat_rendered_svgs_and_icon_buttons_accessibility(chat_page):
     for selector in (
         'button[\\@click="sendMessage()"]',
         'button[\\@click="stopStreaming()"]',
-        'button[\\@click="sidebarOpen = true"]',
+        'button[\\@click="openLeftDrawer()"]',
     ):
         btn = page.locator(selector).first
         expect(btn).to_have_attribute("aria-label", re.compile(r".+"))
+
+
+@pytest.mark.integration
+def test_auth_credential_inputs_validation_and_focus_recovery():
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+
+        # 1. Setup screen validation and focus recovery
+        setup_html = _render_template("login.html", api_key_configured=False)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_setup(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/setup-api-key":
+                route.fulfill(
+                    status=400,
+                    json={"detail": "Server rejected key"},
+                )
+            else:
+                _route_static_and_html(setup_html)(route)
+
+        page.route("**/*", route_setup)
+        page.goto("http://omlx.test/admin/login")
+
+        setup_key = page.locator("#setup_api_key")
+        setup_confirm = page.locator("#setup_api_key_confirm")
+        setup_error = page.locator("#setup_error")
+        submit_btn = page.locator('button[type="submit"]')
+
+        playwright.expect(setup_key).to_have_attribute("autocomplete", "off")
+        playwright.expect(setup_confirm).to_have_attribute("autocomplete", "off")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+        playwright.expect(setup_error).not_to_be_visible()
+
+        # Length error -> focuses #setup_api_key
+        setup_key.fill("abc")
+        setup_confirm.fill("abc")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_key).to_be_focused()
+
+        # Input clears error state
+        setup_key.type("d")
+        playwright.expect(setup_error).not_to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint"
+        )
+
+        # Whitespace error -> focuses #setup_api_key
+        setup_key.fill("bad key")
+        setup_confirm.fill("bad key")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_key).to_be_focused()
+
+        # Confirmation mismatch -> focuses #setup_api_key_confirm
+        setup_key.fill("valid-key-1234")
+        setup_confirm.fill("different-key-5678")
+        submit_btn.click()
+        playwright.expect(setup_error).to_be_visible()
+        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+        playwright.expect(setup_confirm).to_have_attribute(
+            "aria-describedby", "setup_api_key_hint setup_error"
+        )
+        playwright.expect(setup_confirm).to_be_focused()
+
+        # Server error -> focuses #setup_api_key
+        setup_confirm.fill("valid-key-1234")
+        submit_btn.click()
+        playwright.expect(setup_error).to_have_text("Server rejected key")
+        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(setup_key).to_be_focused()
+        page.close()
+        assert not errors
+
+        # 2. Login screen error binding and focus recovery
+        login_html = _render_template("login.html", api_key_configured=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_login(route):
+            path = urlparse(route.request.url).path
+            if path == "/admin/api/login":
+                route.fulfill(status=401, json={"detail": "Invalid API key"})
+            else:
+                _route_static_and_html(login_html)(route)
+
+        page.route("**/*", route_login)
+        page.goto("http://omlx.test/admin/login")
+
+        api_key = page.locator("#api_key")
+        login_error = page.locator("#login_error")
+        playwright.expect(api_key).to_have_attribute("autocomplete", "current-password")
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+
+        api_key.fill("wrong-key")
+        page.locator('button[type="submit"]').click()
+        playwright.expect(login_error).to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(api_key).to_have_attribute("aria-describedby", "login_error")
+        playwright.expect(api_key).to_be_focused()
+
+        api_key.type("x")
+        playwright.expect(login_error).not_to_be_visible()
+        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+        assert api_key.get_attribute("aria-describedby") is None
+        page.close()
+        assert not errors
+
+        # 3. Chat API key modal HTTP 401 reopening and focus recovery
+        chat_html = _render_template("chat.html", api_key="")
+        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def route_chat_401(route):
+            path = urlparse(route.request.url).path
+            if path == "/v1/models":
+                route.fulfill(status=401, json={"detail": "Unauthorized"})
+            else:
+                _route_static_and_html(chat_html)(route)
+
+        page.route("**/*", route_chat_401)
+        page.goto("http://omlx.test/admin/chat")
+
+        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+        chat_key = page.locator("#chat_api_key")
+        chat_error = page.locator("#chat_api_key_error")
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_key).to_have_attribute(
+            "autocomplete", "current-password"
+        )
+
+        # Dismiss modal, then trigger loadModels() 401 -> must reopen and focus #chat_api_key
+        page.keyboard.press("Escape")
+        playwright.expect(dialog).not_to_be_visible()
+        page.evaluate(
+            "() => Alpine.$data(document.querySelector('[x-data=\"chatApp()\"]')).loadModels()"
+        )
+        playwright.expect(dialog).to_be_visible()
+        playwright.expect(chat_error).to_be_visible()
+        assert chat_error.evaluate(
+            "el => el.parentElement.getAttribute('role') === 'alert' "
+            "&& el.parentElement.getAttribute('aria-live') === 'assertive'"
+        )
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "true")
+        playwright.expect(chat_key).to_have_attribute(
+            "aria-describedby", "chat_api_key_error"
+        )
+        playwright.expect(chat_key).to_be_focused()
+
+        chat_key.type("k")
+        playwright.expect(chat_error).not_to_be_visible()
+        playwright.expect(chat_key).to_have_attribute("aria-invalid", "false")
+        assert chat_key.get_attribute("aria-describedby") is None
+
+        page.close()
+        browser.close()
+        assert not errors
+
+
+
+def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+
+    # Collapsed sidebars use inert + visibility: hidden fallback
+    assert ':inert="!sidebarOpen"' in chat_html
+    assert ':inert="!rightSidebarOpen"' in chat_html
+    assert re.search(r"\.sidebar-hidden\s*\{[^}]*visibility:\s*hidden;", chat_html)
+    assert re.search(
+        r"\.right-sidebar-hidden\s*\{[^}]*visibility:\s*hidden;", chat_html
+    )
+
+    # Mobile left sidebar overlay uses dialog semantics and shared trapDialogFocus
+    assert 'x-ref="leftDrawer"' in chat_html
+    assert ":role=\"leftDrawerOverlay ? 'dialog' : null\"" in chat_html
+    assert ":aria-modal=\"leftDrawerOverlay ? 'true' : null\"" in chat_html
+    assert '@keydown.tab="leftDrawerOverlay && trapDialogFocus($event)"' in chat_html
+    assert '@click="openLeftDrawer()"' in chat_html
+
+    # Hover-only action rows also reveal on :focus-within
+    assert ".code-block-wrapper:focus-within .code-btn-row" in chat_html
+    assert ".user-message:focus-within .user-message-actions" in chat_html
+
+    # Composer wrapper border and slider thumb ring stay the focus indicators
+    assert re.search(
+        r"\.input-container:focus-within\s*\{[^}]*border-color:", chat_html
+    )
+    textarea_focus = re.search(
+        r"\.input-container\s+textarea:focus\s*\{([^}]*)\}", chat_html
+    )
+    assert textarea_focus is not None
+    assert "outline: none !important;" in textarea_focus.group(1)
+    assert re.search(
+        r'\.reasoning-slider\s+input\[type="range"\]:focus\s*\{[^}]*outline:\s*none\s*!important;',
+        chat_html,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("viewport", [(1440, 1000), (390, 844)])
+def test_chat_collapsed_sidebars_skipped_in_tab_order(chat_page, viewport):
+    page, expect = chat_page
+    page.set_viewport_size(dict(zip(("width", "height"), viewport)))
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.sidebarOpen = false;
+        app.rightSidebarOpen = false;
+    }""")
+    left = page.locator('[x-ref="leftDrawer"]')
+    right = page.locator('[x-ref="rightDrawer"]')
+    expect(left).to_have_js_property("inert", True)
+    expect(right).to_have_js_property("inert", True)
+    page.wait_for_function("""() => {
+            const l = document.querySelector('[x-ref="leftDrawer"]');
+            const r = document.querySelector('[x-ref="rightDrawer"]');
+            return getComputedStyle(l).visibility === 'hidden'
+                && getComputedStyle(r).visibility === 'hidden';
+        }""")
+
+    page.locator("#main-content").focus()
+    for _ in range(15):
+        page.keyboard.press("Tab")
+        in_hidden_sidebar = page.evaluate("""() => {
+            const active = document.activeElement;
+            const l = document.querySelector('[x-ref="leftDrawer"]');
+            const r = document.querySelector('[x-ref="rightDrawer"]');
+            return Boolean(active && (l.contains(active) || r.contains(active)));
+        }""")
+        assert not in_hidden_sidebar, "Tab focus entered a collapsed sidebar"
+
+
+@pytest.mark.integration
+def test_chat_mobile_left_drawer_dialog_focus_lifecycle(chat_page):
+    page, expect = chat_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.leftDrawerOverlay = true;
+        app.sidebarOpen = false;
+        app.showLeftToggle = true;
+        app.chatHistory = [{ id: 'c1', title: 'Focus Test Chat', updatedAt: new Date().toISOString() }];
+    }""")
+
+    opener = page.locator('button[\\@click="openLeftDrawer()"]')
+    drawer = page.locator('[x-ref="leftDrawer"]')
+    expect(opener).to_be_visible()
+    expect(drawer).to_have_js_property("inert", True)
+
+    opener.focus()
+    expect(opener).to_be_focused()
+    page.keyboard.press("Enter")
+
+    expect(drawer).to_have_attribute("role", "dialog")
+    expect(drawer).to_have_attribute("aria-modal", "true")
+    expect(drawer).to_have_js_property("inert", False)
+    page.wait_for_function(
+        "() => document.querySelector('[x-ref=\"leftDrawer\"]').contains(document.activeElement)"
+    )
+
+    # Tab wraps from last focusable control to first and Shift+Tab wraps back.
+    controls = drawer.locator(
+        "a[href]:visible, button:visible:enabled, input:visible:enabled"
+    )
+    first_ctrl = controls.first
+    last_ctrl = controls.last
+    last_ctrl.focus()
+    page.keyboard.press("Tab")
+    expect(first_ctrl).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(last_ctrl).to_be_focused()
+
+    # Escape closes mobile left drawer and restores focus to the open-sidebar trigger.
+    page.keyboard.press("Escape")
+    expect(drawer).to_have_js_property("inert", True)
+    expect(opener).to_be_visible()
+    expect(opener).to_be_focused()
+
+    # Desktop split-pane preserves non-modal <nav> without role=dialog or Tab trapping.
+    page.set_viewport_size({"width": 1440, "height": 1000})
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.leftDrawerOverlay = false;
+        app.sidebarOpen = true;
+    }""")
+    expect(drawer).not_to_have_attribute("role", "dialog")
+    expect(drawer).not_to_have_attribute("aria-modal", "true")
+    last_ctrl = drawer.locator(
+        "a[href]:visible, button:visible:enabled, input:visible:enabled"
+    ).last
+    last_ctrl.focus()
+    page.keyboard.press("Tab")
+    assert page.evaluate(
+        "() => !document.querySelector('[x-ref=\"leftDrawer\"]').contains(document.activeElement)"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_chat_focus_within_actions_and_composer_focus_visible(chat_page, theme):
+    page, expect = chat_page
+    page.evaluate(
+        """(theme) => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.setTheme(theme);
+            app.apiKeySet = true;
+            app.currentModel = 'sample-model';
+            app.currentChatId = 'chat-focus';
+            app.messages = [
+                { id: 'u1', role: 'user', content: 'Show me a code block', _web: {} },
+                { id: 'a1', role: 'assistant', content: '```python\\nprint("hello")\\n```', _web: {} },
+            ];
+            app._adminModelsList = [{ id: 'sample-model', reasoning_levels: ['off', 'low', 'medium', 'high'] }];
+            app.$nextTick(() => app.addCodeCopyButtons());
+        }""",
+        theme,
+    )
+    expect(page.locator("html")).to_have_attribute("data-theme", theme)
+
+    # Focusing a user-message action button reveals .user-message-actions at opacity 1.
+    user_action_btn = page.locator(
+        ".user-message .user-message-actions .user-message-action-btn"
+    ).first
+    user_action_btn.focus()
+    expect(user_action_btn).to_be_focused()
+    expect(page.locator(".user-message .user-message-actions").first).to_have_css(
+        "opacity", "1"
+    )
+
+    # Focusing a code block action button reveals .code-btn-row at opacity 1.
+    code_wrapper = page.locator(".code-block-wrapper:visible").first
+    code_btn = code_wrapper.locator(".code-btn-row button").first
+    expect(code_btn).to_be_attached()
+    code_btn.focus()
+    expect(code_btn).to_be_focused()
+    expect(code_wrapper.locator(".code-btn-row")).to_have_css("opacity", "1")
+
+    # Mouse click on a button hides outline via :focus:not(:focus-visible).
+    toolbar_btn = page.locator(".composer-toolbar button:enabled").first
+    toolbar_btn.click()
+    expect(toolbar_btn).to_be_focused()
+    assert (
+        page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle")
+        == "none"
+    )
+
+def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+
+    with pytest.raises(UndefinedError, match="missing_label_on_status_indicator"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.status_indicator(icon='check') }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_visual_cue_on_status_indicator"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.status_indicator(label='Active', show_text=False) }}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_rating_meter"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.rating_meter('item.smarts_level', 'recDots(item.smarts_level)') }}"
+        ).render()
+
+    indicator_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.status_indicator(label='Update', icon='arrow-up-circle', show_expr='updateAvailable') }}"
+    ).render()
+    assert 'data-lucide="arrow-up-circle"' in indicator_html
+    assert 'aria-hidden="true"' in indicator_html
+    assert "<span>Update</span>" in indicator_html
+
+    meter_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.rating_meter('item.smarts_level', 'recDots(item.smarts_level)', aria_label='Smarts') }}"
+    ).render()
+    assert 'role="meter"' in meter_html
+    assert 'aria-valuemin="0"' in meter_html
+    assert 'aria-valuemax="5"' in meter_html
+    assert ':aria-valuenow="item.smarts_level"' in meter_html
+    assert 'aria-label="Smarts"' in meter_html
+    assert ":aria-valuetext=" in meter_html
+    assert 'aria-hidden="true"' in meter_html
+
+
+def test_rendered_dashboard_and_chat_images_all_have_alt():
+    from html.parser import HTMLParser
+
+    class _ImgParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.imgs = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "img":
+                self.imgs.append(dict(attrs))
+
+    for template_name, kwargs in (
+        ("dashboard.html", {}),
+        ("chat.html", {"api_key": ""}),
+    ):
+        rendered = _render_template(template_name, **kwargs)
+        parser = _ImgParser()
+        parser.feed(rendered)
+        assert parser.imgs, f"Expected <img> tags in {template_name}"
+        missing = [
+            attrs for attrs in parser.imgs if "alt" not in attrs and ":alt" not in attrs
+        ]
+        assert (
+            not missing
+        ), f"{template_name} has <img> tags without alt/:alt: {missing}"
+
+    chat_rendered = _render_template("chat.html", api_key="")
+    assert ':alt="imagePreviewAlt(img, idx)"' in chat_rendered
+    assert (
+        "const name = typeof file.name === 'string' ? file.name.trim() : '';"
+        in chat_rendered
+    )
+
+
+def test_dashboard_meters_usage_bars_and_status_indicators_markup():
+    from html.parser import HTMLParser
+
+    rendered = _render_template("dashboard.html")
+
+    class _A11yMarkupParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.meters = []
+            self.heat_strips = []
+            self.heat_bars = []
+            self.color_only_dots = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            cls = attr_map.get("class", "")
+            if attr_map.get("role") == "meter":
+                self.meters.append(attr_map)
+            if "heat-strip" in cls.split():
+                self.heat_strips.append(attr_map)
+            if "heat-strip__bar" in cls.split():
+                self.heat_bars.append(attr_map)
+            x_show = attr_map.get("x-show", "")
+            if (
+                tag == "span"
+                and "rounded-full" in cls
+                and (
+                    x_show in {"updateAvailable", "customThemeActive"}
+                    or "profilesDrift" in x_show
+                )
+                and ("w-1.5" in cls or "w-2 h-2" in cls)
+            ):
+                self.color_only_dots.append(attr_map)
+
+    parser = _A11yMarkupParser()
+    parser.feed(rendered)
+
+    assert (
+        not parser.color_only_dots
+    ), f"Color-only dots remain: {parser.color_only_dots}"
+
+    # Smarts and Speed meters in _recommendations.html
+    valuenow_exprs = {m.get(":aria-valuenow", "") for m in parser.meters}
+    assert any("smarts_level" in expr for expr in valuenow_exprs), valuenow_exprs
+    assert any("speed_level" in expr for expr in valuenow_exprs), valuenow_exprs
+    for meter in parser.meters:
+        assert meter.get("aria-valuemin") == "0"
+        assert meter.get("aria-valuemax") == "5"
+        assert meter.get("aria-label") or meter.get(":aria-label")
+        assert meter.get(":aria-valuetext")
+
+    # Hourly usage trend strip and bars in _usage.html
+    assert parser.heat_strips, "Missing .heat-strip container"
+    for strip in parser.heat_strips:
+        assert strip.get("role") == "group"
+        assert strip.get("aria-label")
+    assert parser.heat_bars, "Missing .heat-strip__bar elements"
+    for bar in parser.heat_bars:
+        assert bar.get("role") == "img"
+        assert "usage.hourly_bar_label" in bar.get(":aria-label", "")
+
+    # Active models staleness, navbar update, custom theme active, and profile drift use non-color cues
+    assert "activityStateLabel(activity.last_activity_age_seconds)" in rendered
+    assert "activityState(activity.last_activity_age_seconds)" in rendered
+    assert 'data-lucide="arrow-up-circle"' in rendered
+    assert 'data-lucide="pencil"' in rendered
+    assert 'x-show="customThemeActive"' in rendered
+    assert "activityDotClass(activity.last_activity_age_seconds)" not in rendered
+
+
+def test_new_indicator_and_meter_i18n_keys_exist_in_all_12_locales():
+    required = (
+        "navbar.update_badge",
+        "navbar.theme.custom_active",
+        "modal.model_settings.profiles.drift_badge",
+        "status.active_models.state_active",
+        "status.active_models.state_slow",
+        "status.active_models.state_stalled",
+        "models.recommend.smarts_meter_value",
+        "models.recommend.speed_meter_value",
+        "chat.image_preview_named",
+        "chat.image_preview_numbered",
+        "usage.hourly_bar_label",
+    )
+    locale_files = sorted(I18N.glob("*.json"))
+    assert len(locale_files) == 12
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required:
+            assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+
+def test_activity_state_and_image_preview_alt_js_helpers():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+    en = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+
+    # Extract activityState / activityStateLabel / activityStateClass block from dashboard.js
+    m_act = re.search(
+        r"(activityState\(seconds\)\s*\{.*?activityStateClass\(seconds\)\s*\{.*?\n\s*\},)",
+        dashboard_js,
+        re.S,
+    )
+    assert m_act is not None, "activityState helpers not found in dashboard.js"
+
+    # Extract imagePreviewAlt method from chat.html
+    m_img = re.search(
+        r"(imagePreviewAlt\(img,\s*idx\)\s*\{.*?\n\s*\},)", chat_html, re.S
+    )
+    assert m_img is not None, "imagePreviewAlt helper not found in chat.html"
+
+    script = f"""
+    const dict = {json.dumps(en)};
+    global.window = {{ t: (k) => dict[k] ?? k }};
+    const dash = {{
+        {m_act.group(1)}
+    }};
+    const chat = {{
+        {m_img.group(1)}
+    }};
+    const assert = require('assert');
+    assert.strictEqual(dash.activityState(null), 'active');
+    assert.strictEqual(dash.activityState(5), 'active');
+    assert.strictEqual(dash.activityState(20), 'slow');
+    assert.strictEqual(dash.activityState(45), 'stalled');
+    assert.strictEqual(dash.activityStateLabel(5), 'Active');
+    assert.strictEqual(dash.activityStateLabel(20), 'Slow');
+    assert.strictEqual(dash.activityStateLabel(45), 'Stalled');
+    assert.notStrictEqual(dash.activityStateClass(5), dash.activityStateClass(20));
+    assert.notStrictEqual(dash.activityStateClass(20), dash.activityStateClass(45));
+    assert.strictEqual(chat.imagePreviewAlt({{ name: 'chart.png' }}, 0), 'Attached image: chart.png');
+    assert.strictEqual(chat.imagePreviewAlt({{ name: '  ' }}, 0), 'Attached image 1');
+    assert.strictEqual(chat.imagePreviewAlt({{}}, 2), 'Attached image 3');
+    """
+    res = subprocess.run([node], input=script, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr

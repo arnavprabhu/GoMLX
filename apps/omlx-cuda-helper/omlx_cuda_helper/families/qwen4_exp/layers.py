@@ -19,6 +19,7 @@ import mlx.nn as nn
 from ... import checkpoint, oqh
 from ...tensors import from_host, unpack
 from ...wire import HostArray
+from .._kernel_base import rel_l2_error
 from .._stage_base import BaseGatedDeltaNet
 from . import kernels
 from .attention import Attention, QSACache
@@ -491,8 +492,7 @@ class MoE:
             # The reference rebuilds the experts dense and sums in another
             # order, and the rotations spread each rounding over a block: only
             # the error counts, bounded as for the other families' experts.
-            a, b = got.astype(mx.float32), want.astype(mx.float32)
-            error = (mx.linalg.norm(a - b) / mx.linalg.norm(b)).item()
+            error = rel_l2_error(got, want)
             if error <= _OQH_EXPERT_ERROR:
                 return True
             kernels.logger.warning(

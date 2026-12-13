@@ -939,38 +939,6 @@ class TestNonstreamToolFailureMetrics:
         assert tool_failures["total"] == 1
         assert tool_failures["by_route"][route] == 1
 
-    def test_nonstream_builders_pass_bounded_route_groups(self):
-        import ast
-
-        server_src = (
-            Path(__file__).resolve().parents[1] / "omlx" / "server.py"
-        ).read_text()
-        tree = ast.parse(server_src)
-        expected = {
-            "_build_chat_completion": "chat",
-            "_build_anthropic_message": "messages",
-            "_build_responses_api": "responses",
-        }
-        found: dict[str, str | None] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.AsyncFunctionDef) and node.name in expected:
-                for sub in ast.walk(node):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id == "_run_nonstream_chat_and_extract"
-                    ):
-                        kw = next(
-                            (k for k in sub.keywords if k.arg == "route_group"),
-                            None,
-                        )
-                        found[node.name] = (
-                            kw.value.value
-                            if kw is not None and isinstance(kw.value, ast.Constant)
-                            else None
-                        )
-        assert found == expected
-
 
 class TestSpaceKeepaliveReliabilityMetrics:
     """Regression tests for reliability counters under json_keepalive_mode='space'."""

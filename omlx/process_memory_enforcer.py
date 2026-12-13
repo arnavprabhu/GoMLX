@@ -1646,7 +1646,7 @@ class ProcessMemoryEnforcer:
         for mid, entry in self._engine_pool._entries.items():
             if (
                 getattr(entry, "engine", None) is None
-                or getattr(entry, "is_pinned", False)
+                or getattr(entry, "effective_is_pinned", False)
                 or getattr(entry, "is_loading", False)
             ):
                 continue
@@ -1909,7 +1909,7 @@ class ProcessMemoryEnforcer:
                     loaded_non_pinned = [
                         mid
                         for mid, e in self._engine_pool._entries.items()
-                        if e.engine is not None and not e.is_pinned
+                        if e.engine is not None and not e.effective_is_pinned
                     ]
                     if new_level == "hard" or len(loaded_non_pinned) > 1:
                         # Evict idle LRU victims cleanly. At hard pressure even
