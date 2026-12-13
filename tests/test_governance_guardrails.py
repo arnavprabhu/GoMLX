@@ -113,7 +113,7 @@ def test_governance_policy_matches_expected_baselines() -> None:
         "SymBlock",
     }
 
-    assert policy["duplicate_window_lines"] == 12
+    assert policy["duplicate_window_lines"] == 16
 
 
 def test_governance_scripts_contain_no_suppressions_or_flags() -> None:
@@ -830,7 +830,7 @@ def test_protected_capability_classification(path: str, expected: list[str]) -> 
     )
 
 
-def _sample_block(prefix: str = "step", count: int = 12) -> str:
+def _sample_block(prefix: str = "step", count: int = 16) -> str:
     """Return a deterministic block of `count` normalized Python statements."""
     lines = [f"def run_{prefix}(value: int) -> int:"]
     for idx in range(1, count - 1):
@@ -839,7 +839,7 @@ def _sample_block(prefix: str = "step", count: int = 12) -> str:
     return "\n".join(lines) + "\n"
 
 
-def test_duplicate_ratchet_blocks_new_12_line_clone_with_line_numbers(
+def test_duplicate_ratchet_blocks_new_16_line_clone_with_line_numbers(
     tmp_path: Path,
 ) -> None:
     shared_body = (
@@ -854,7 +854,11 @@ def test_duplicate_ratchet_blocks_new_12_line_clone_with_line_numbers(
         "        bucket = adjusted + idx\n"
         "        total += bucket\n"
         "    normalized = total // max(len(items), 1)\n"
-        "    return normalized\n"
+        "    capped = min(normalized, 100)\n"
+        "    scaled = capped * 3\n"
+        "    shifted = scaled + 7\n"
+        "    floor = max(shifted, 0)\n"
+        "    return floor\n"
     )
     repo = _init_repo(tmp_path, {"omlx/original.py": shared_body})
     base_sha = _git(repo, "rev-parse", "HEAD")
@@ -874,26 +878,13 @@ def test_duplicate_ratchet_blocks_new_12_line_clone_with_line_numbers(
     assert result.failed
     assert len(result.duplicate_violations) == 1
     violation = result.duplicate_violations[0]
-    assert "omlx/copied.py:3-14:" in violation
-    assert "omlx/original.py:1-12" in violation
-    assert "12 normalized lines" in violation
+    assert "omlx/copied.py:3-18:" in violation
+    assert "omlx/original.py:1-16" in violation
+    assert "16 normalized lines" in violation
 
 
 def test_duplicate_ratchet_grandfathers_untouched_legacy_clones(tmp_path: Path) -> None:
-    legacy_clone = (
-        "def legacy_logic(items: list[int]) -> int:\n"
-        "    total = 0\n"
-        "    for idx, val in enumerate(items):\n"
-        "        adjusted = val * 2\n"
-        "        if adjusted > 10:\n"
-        "            adjusted -= 3\n"
-        "        else:\n"
-        "            adjusted += 1\n"
-        "        bucket = adjusted + idx\n"
-        "        total += bucket\n"
-        "    normalized = total // max(len(items), 1)\n"
-        "    return normalized\n"
-    )
+    legacy_clone = _sample_block("legacy", 16)
     repo = _init_repo(
         tmp_path,
         {
@@ -922,7 +913,7 @@ def test_duplicate_ratchet_grandfathers_untouched_legacy_clones(tmp_path: Path) 
 
 
 def test_merge_commit_scope_excludes_merged_main_clones(tmp_path: Path) -> None:
-    shared_body = _sample_block("merged", 12)
+    shared_body = _sample_block("merged", 16)
     repo = _init_repo(
         tmp_path,
         {

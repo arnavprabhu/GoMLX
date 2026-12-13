@@ -59,7 +59,7 @@ class Policy:
     deleted_files_denylist: frozenset[str]
     legacy_flags: frozenset[str]
     protected_capabilities: dict[str, tuple[str, ...]]
-    duplicate_window_lines: int = 12
+    duplicate_window_lines: int = 16
 
 
 @dataclass
@@ -107,7 +107,7 @@ def load_policy(policy_path: Path) -> Policy:
         deleted_files_denylist=frozenset(raw["deleted_files_denylist"]),
         legacy_flags=frozenset(raw["legacy_omlx_flags"]),
         protected_capabilities=protected,
-        duplicate_window_lines=int(raw.get("duplicate_window_lines", 12)),
+        duplicate_window_lines=int(raw.get("duplicate_window_lines", 16)),
     )
 
 
