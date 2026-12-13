@@ -26,7 +26,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -5858,7 +5858,12 @@ async def update_global_settings(
         raise HTTPException(status_code=503, detail="Server not initialized")
 
     from ..server import _server_state
-    from ..utils.network import is_loopback_bind, is_valid_alias, is_valid_bind_host, network_auth_error
+    from ..utils.network import (
+        is_loopback_bind,
+        is_valid_alias,
+        is_valid_bind_host,
+        network_auth_error,
+    )
 
     # Infinity would persist and break JSON encoding of the settings response.
     for name in ("gpu_keep_warm_interval", "gpu_keep_warm_idle_window"):
@@ -6757,73 +6762,23 @@ async def test_web_search(
 # =============================================================================
 
 
-def _tail_file(file_path: Path, num_lines: int) -> tuple[str, int]:
-    """
-    Read the last N lines of a file efficiently.
-
-    Uses a deque to efficiently keep only the last N lines in memory.
-
-    Args:
-        file_path: Path to the log file.
-        num_lines: Number of lines to return.
-
-    Returns:
-        Tuple of (content_string, total_line_count)
-    """
-    if not file_path.exists():
-        return "", 0
-
-    # Use deque for efficient tail operation
-    lines = deque(maxlen=num_lines)
-    total_lines = 0
-
-    with open(file_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            lines.append(line)
-            total_lines += 1
-
-    return "".join(lines), total_lines
-
-
-def _get_available_log_files(log_dir: Path) -> list[str]:
-    """
-    Get list of available log files sorted by modification time.
-
-    Args:
-        log_dir: Directory containing log files.
-
-    Returns:
-        List of log file names, newest first.
-    """
-    if not log_dir.exists():
-        return []
-
-    files = []
-    for f in log_dir.iterdir():
-        # Match server.log and server.log.YYYY-MM-DD patterns
-        if f.name.startswith("server") and (f.suffix == ".log" or ".log." in f.name):
-            files.append(f.name)
-
-    # Sort by modification time (newest first)
-    files.sort(key=lambda x: (log_dir / x).stat().st_mtime, reverse=True)
-    return files
-
-
 @router.get("/api/logs")
 async def get_logs(
     lines: int = 100,
     file: str | None = None,
+    q: str | None = None,
     is_admin: bool = Depends(require_admin),
 ):
     """
     Get server logs.
 
     Returns the last N lines of the specified log file (or current log).
-    Supports viewing historical rotated log files.
+    Supports viewing historical rotated log files and optional substring filtering.
 
     Args:
         lines: Number of lines to return (default: 100, max: 10000).
         file: Optional specific log file name. If not specified, uses current log.
+        q: Optional case-insensitive substring filter applied to returned lines.
 
     Returns:
         JSON response with log content and metadata:
@@ -6836,6 +6791,13 @@ async def get_logs(
         HTTPException: 401 if not authenticated, 503 if server not initialized,
                       400 if invalid file name, 404 if log file not found.
     """
+    from ..diagnostics import (
+        filter_log_lines,
+        list_log_files,
+        tail_log_file,
+        validate_log_filename,
+    )
+
     global_settings = _get_global_settings()
 
     if global_settings is None:
@@ -6847,14 +6809,15 @@ async def get_logs(
     log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
 
     # Get available log files
-    available_files = await asyncio.to_thread(_get_available_log_files, log_dir)
+    available_files = await asyncio.to_thread(list_log_files, log_dir)
 
     # Determine which file to read
     if file:
-        # Validate file name (prevent path traversal)
-        if "/" in file or "\\" in file or ".." in file:
-            raise HTTPException(status_code=400, detail="Invalid file name")
-        log_file = log_dir / file
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+        log_file = log_dir / safe_name
         if not log_file.exists():
             raise HTTPException(status_code=404, detail=f"Log file not found: {file}")
     else:
@@ -6863,10 +6826,13 @@ async def get_logs(
 
     # Read log content
     if log_file.exists():
-        content, total_lines = await asyncio.to_thread(_tail_file, log_file, lines)
+        content, total_lines = await asyncio.to_thread(tail_log_file, log_file, lines)
     else:
         content = ""
         total_lines = 0
+
+    if q:
+        content = filter_log_lines(content, q)
 
     return {
         "logs": content,
@@ -6874,6 +6840,93 @@ async def get_logs(
         "log_file": log_file.name,
         "available_files": available_files,
     }
+
+
+@router.get("/api/logs/download")
+async def download_log(
+    file: str | None = None,
+    redact: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Download a server log file as an attachment, optionally redacted."""
+    from ..diagnostics import (
+        collect_known_secrets,
+        redact_text,
+        validate_log_filename,
+    )
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    log_dir = global_settings.logging.get_log_dir(global_settings.base_path)
+
+    if file:
+        try:
+            safe_name = validate_log_filename(file, log_dir)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid file name") from None
+    else:
+        safe_name = "server.log"
+
+    log_file = log_dir / safe_name
+    if not log_file.exists():
+        raise HTTPException(status_code=404, detail=f"Log file not found: {safe_name}")
+
+    def _read_log() -> bytes:
+        text: str = log_file.read_text(encoding="utf-8", errors="replace")
+        if redact:
+            text = redact_text(text, collect_known_secrets(global_settings))
+        return text.encode("utf-8")
+
+    payload = await asyncio.to_thread(_read_log)
+    return Response(
+        content=payload,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/api/diagnostics/bundle")
+async def export_diagnostic_bundle(
+    lines: int = 2000,
+    include_logs: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Stream a redacted diagnostic .zip archive with system, kernel, settings, and logs."""
+    import io
+
+    from fastapi.responses import StreamingResponse
+
+    from ..diagnostics import build_diagnostic_bundle, default_bundle_filename
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    zip_bytes, _ = await asyncio.to_thread(
+        build_diagnostic_bundle,
+        settings=global_settings,
+        lines=lines,
+        include_logs=include_logs,
+    )
+    assert zip_bytes is not None
+    filename = default_bundle_filename()
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # =============================================================================
@@ -8681,6 +8734,7 @@ async def get_hf_model_info(
             status_code=400, detail="Query parameter 'repo_id' is required"
         )
     from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+
     from .hf_downloader import HFDownloader
 
     repo_id = repo_id.strip()
@@ -9506,6 +9560,7 @@ async def cancel_accuracy_queue(
 
 def _sse_benchmark_stream(get_run, bench_id: str, not_found_label: str):
     import json
+
     from fastapi.responses import StreamingResponse
 
     run = get_run(bench_id)
@@ -10098,11 +10153,11 @@ async def check_update(
 def _build_sym_preset_manifest() -> list[dict[str, object]]:
     """Build the GoMLX SymBlock preset manifest directly from sym_block_int constants."""
     from ..sym_block_int import (
-        PRESET_METADATA,
-        PRESETS,
         _AUTO_BUDGET_BPW,
         _DENSE_ONLY_PRESETS,
         _MOE_EXPERT_PRESETS,
+        PRESET_METADATA,
+        PRESETS,
     )
 
     ordered_ids = (
