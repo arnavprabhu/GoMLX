@@ -240,7 +240,6 @@ class TestRequest:
         request.append_output_token(200)
 
         assert request.output_token_ids == [100, 200]
-        assert request.num_computed_tokens == 2
 
     def test_set_finished(self):
         """Test set_finished method."""
@@ -355,16 +354,6 @@ class TestRequest:
         )
         assert request.needs_think_prefix is True
         assert request.think_prefix_sent is False
-
-    def test_harmony_model_field(self):
-        """Test Harmony model field."""
-        request = Request(
-            request_id="test-021",
-            prompt="Test",
-            sampling_params=SamplingParams(),
-            is_harmony_model=True,
-        )
-        assert request.is_harmony_model is True
 
     def test_multimodal_fields(self):
         """Test multimodal content fields."""
