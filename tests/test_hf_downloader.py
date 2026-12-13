@@ -5889,9 +5889,7 @@ class TestDiskPreflightAndReservations:
                 "omlx.admin.hf_downloader.snapshot_download",
                 side_effect=fake_snapshot,
             ),
-            patch(
-                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
-            ),
+            patch("omlx.quant_preflight.shutil.disk_usage", return_value=disk_usage),
         ):
             mock_api = MagicMock()
             mock_api.model_info.return_value = SimpleNamespace(
@@ -5904,6 +5902,7 @@ class TestDiskPreflightAndReservations:
 
         assert task.status == DownloadStatus.FAILED
         assert download_calls == []
+        assert downloader.reserved_bytes() == 0
         # 10.0 GB + 5% = 10.5 GB required, 10.0 GB available, short by 512.0 MB
         assert "10.5 GB" in task.error
         assert "10.0 GB" in task.error
@@ -5936,9 +5935,7 @@ class TestDiskPreflightAndReservations:
                 "omlx.admin.hf_downloader.snapshot_download",
                 side_effect=fake_snapshot,
             ),
-            patch(
-                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
-            ),
+            patch("omlx.quant_preflight.shutil.disk_usage", return_value=disk_usage),
         ):
             mock_api = MagicMock()
             mock_api.model_info.return_value = SimpleNamespace(
@@ -5996,9 +5993,7 @@ class TestDiskPreflightAndReservations:
                 "omlx.admin.hf_downloader.snapshot_download",
                 side_effect=fake_snapshot,
             ),
-            patch(
-                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
-            ),
+            patch("omlx.quant_preflight.shutil.disk_usage", return_value=disk_usage),
         ):
             mock_api = MagicMock()
             mock_api.model_info.return_value = SimpleNamespace(
@@ -6011,8 +6006,32 @@ class TestDiskPreflightAndReservations:
 
         assert task.status == DownloadStatus.FAILED
         assert download_calls == []
+        assert downloader.reserved_bytes() == 27 * 1024**3
         assert "after queued downloads" in task.error
         assert "11.0 GB" in task.error
+
+    def test_terminal_tasks_release_their_reservation(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        task = DownloadTask(
+            task_id="t-1",
+            repo_id="org/model",
+            status=DownloadStatus.PENDING,
+            total_size=10 * 1024**3,
+        )
+        downloader._tasks["t-1"] = task
+        assert downloader.reserved_bytes() == 10 * 1024**3
+
+        task.status = DownloadStatus.DOWNLOADING
+        task.downloaded_size = 4 * 1024**3
+        assert downloader.reserved_bytes() == 6 * 1024**3
+
+        for terminal in (
+            DownloadStatus.COMPLETED,
+            DownloadStatus.FAILED,
+            DownloadStatus.CANCELLED,
+        ):
+            task.status = terminal
+            assert downloader.reserved_bytes() == 0
 
     @pytest.mark.asyncio
     async def test_disk_usage_oserror_falls_back_with_warning(self, tmp_path, caplog):
@@ -6026,14 +6045,14 @@ class TestDiskPreflightAndReservations:
             return str(tmp_path)
 
         with (
-            caplog.at_level("WARNING", logger="omlx.admin._disk_preflight"),
+            caplog.at_level("WARNING", logger="omlx.quant_preflight"),
             patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls,
             patch(
                 "omlx.admin.hf_downloader.snapshot_download",
                 side_effect=fake_snapshot,
             ),
             patch(
-                "omlx.admin._disk_preflight.shutil.disk_usage",
+                "omlx.quant_preflight.shutil.disk_usage",
                 side_effect=OSError("unsupported volume"),
             ),
         ):
@@ -6186,6 +6205,45 @@ class TestPartialDiskUsageAndShardCleanup:
 
         with patch.object(admin_routes, "_get_engine_pool", lambda: pool):
             assert admin_routes._completed_model_paths() == {model_dir.resolve()}
+
+    def test_delete_route_refuses_a_model_reported_by_the_engine_pool(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin.auth import require_admin
+
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        model_dir = tmp_path / "org" / "loaded"
+        model_dir.mkdir(parents=True)
+        (model_dir / "weights.safetensors").write_bytes(b"w" * 1024)
+        downloader._tasks["t-loaded"] = DownloadTask(
+            task_id="t-loaded",
+            repo_id="org/loaded",
+            status=DownloadStatus.FAILED,
+        )
+        pool = SimpleNamespace(
+            get_status=lambda: {
+                "models": [{"id": "loaded", "model_path": str(model_dir)}]
+            }
+        )
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        with (
+            patch.object(admin_routes, "_hf_downloader", downloader),
+            patch.object(admin_routes, "_get_engine_pool", lambda: pool),
+        ):
+            resp = client.delete(
+                "/admin/api/hf/task/t-loaded", params={"delete_files": "true"}
+            )
+
+        assert resp.status_code == 409
+        assert "completed model" in resp.json()["detail"]
+        assert (model_dir / "weights.safetensors").exists()
+        assert "t-loaded" in downloader._tasks
 
     def test_delete_route_query_param_and_tasks_disk_totals(self, tmp_path):
         from fastapi import FastAPI

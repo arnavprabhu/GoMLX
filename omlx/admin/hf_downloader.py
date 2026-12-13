@@ -467,8 +467,9 @@ class DownloadTask:
     retry_count: int = 0
     # Repo paths to fetch; None fetches the whole repo.
     files: list[str] | None = None
-    # Partial bytes currently on disk for failed/cancelled tasks. Never persisted.
-    partial_bytes_on_disk: int = 0
+    # Partial bytes on disk for failed/cancelled tasks, scanned once (None = not
+    # scanned yet) so polling the task list never re-walks the directory.
+    partial_bytes_on_disk: int | None = None
 
     def eta_seconds(self) -> int | None:
         """Seconds left at the _ETA_WINDOW rate, or None when unknown."""
@@ -498,7 +499,7 @@ class DownloadTask:
             "gguf_files": list(models),
             "gguf_model_id": next(iter(models.values()), None),
             "partial_bytes_on_disk": (
-                self.partial_bytes_on_disk
+                int(self.partial_bytes_on_disk or 0)
                 if self.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED)
                 else 0
             ),
@@ -1606,7 +1607,8 @@ class _BaseDownloader:
         result = []
         for task in sorted(self._tasks.values(), key=lambda t: t.created_at):
             if task.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
-                task.partial_bytes_on_disk = self._compute_partial_bytes(task)
+                if task.partial_bytes_on_disk is None:
+                    task.partial_bytes_on_disk = self._compute_partial_bytes(task)
             else:
                 task.partial_bytes_on_disk = 0
             result.append(task.to_dict())

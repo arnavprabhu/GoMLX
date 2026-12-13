@@ -1217,9 +1217,7 @@ class TestMSDiskPreflightAndCancelCleanup:
             patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
             patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
             patch("omlx.admin.ms_downloader.ms_snapshot_download") as mock_dl,
-            patch(
-                "omlx.admin._disk_preflight.shutil.disk_usage", return_value=disk_usage
-            ),
+            patch("omlx.quant_preflight.shutil.disk_usage", return_value=disk_usage),
         ):
             task = await downloader.start_download("qwen/Qwen2.5-32B-MLX")
             await _wait_for(lambda: task.status == DownloadStatus.FAILED)

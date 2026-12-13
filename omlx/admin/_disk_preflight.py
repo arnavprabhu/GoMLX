@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared disk space preflight helpers for downloaders and quantizers."""
+"""Disk space preflight helpers shared by the model downloaders."""
 
 from __future__ import annotations
 
 import logging
-import math
 import os
-import shutil
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
+from ..quant_preflight import (
+    compute_disk_required_bytes,
+    format_size,
+    get_host_disk_free_bytes,
+)
 
-DISK_SAFETY_MARGIN = 0.05
+logger = logging.getLogger(__name__)
 
 
 class InsufficientDiskSpaceError(ValueError):
@@ -35,40 +37,11 @@ class InsufficientDiskSpaceError(ValueError):
         self.target_dir = str(target_dir)
 
 
-def format_disk_bytes(size_bytes: int) -> str:
-    """Format byte count as a human-readable string."""
-    size = max(0, int(size_bytes))
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024**2:
-        return f"{size / 1024:.1f} KB"
-    if size < 1024**3:
-        return f"{size / 1024**2:.1f} MB"
-    return f"{size / 1024**3:.1f} GB"
-
-
-def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
-    """Return required free disk bytes including the 5% safety buffer."""
-    return int(
-        math.ceil(max(0, int(estimated_output_bytes)) * (1.0 + DISK_SAFETY_MARGIN))
-    )
-
-
 def _nearest_existing_path(target_dir: Path | str) -> Path:
     check_path = Path(target_dir).expanduser().resolve()
     while not check_path.exists() and check_path.parent != check_path:
         check_path = check_path.parent
     return check_path
-
-
-def get_host_disk_free_bytes(target_dir: Path | str) -> int | None:
-    """Return live free disk bytes on the volume backing target_dir."""
-    try:
-        check_path = _nearest_existing_path(target_dir)
-        return int(shutil.disk_usage(check_path).free)
-    except OSError as exc:
-        logger.warning("Failed to query free disk space for %s: %s", target_dir, exc)
-        return None
 
 
 def same_volume(path_a: Path | str, path_b: Path | str) -> bool:
@@ -113,14 +86,14 @@ def check_disk_space(
 
     shortfall_bytes = required_bytes - available_bytes
     avail_detail = (
-        f"only {format_disk_bytes(available_bytes)} available after queued downloads"
+        f"only {format_size(available_bytes)} available after queued downloads"
         if reserved > 0
-        else f"only {format_disk_bytes(available_bytes)} available"
+        else f"only {format_size(available_bytes)} available"
     )
     raise InsufficientDiskSpaceError(
         f"Insufficient free disk space on {target_dir}: "
-        f"need {format_disk_bytes(required_bytes)} (includes 5% buffer), "
-        f"{avail_detail} (short by {format_disk_bytes(shortfall_bytes)}).",
+        f"need {format_size(required_bytes)} (includes 5% buffer), "
+        f"{avail_detail} (short by {format_size(shortfall_bytes)}).",
         required_bytes=required_bytes,
         available_bytes=available_bytes,
         shortfall_bytes=shortfall_bytes,
