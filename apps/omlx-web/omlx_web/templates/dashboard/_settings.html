@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'settings'" x-cloak role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+            <div x-show="mainTab === 'settings'" x-cloak id="panel-settings">
             <div class="page-tabs mb-6 animate-fade-in-up" :class="activeTab === 'global' ? 'page-tabs--settings-rail' : ''">
                 {{ ui.segmented([('global', t('settings.tab.global')), ('integrations', t('settings.tab.integrations')), ('theme', t('settings.tab.theme'))],
                                 'activeTab', "setSettingsTab('{value}')", aria_label=t('navbar.tab.settings')) }}
@@ -461,7 +461,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
-                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
+                                            <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
                                                    aria-labelledby="settings-hot-cache-limit-label"
                                                    type="number"
                                                    :value="hotCacheSizeGB"
@@ -506,7 +506,7 @@
                                                       [&::-webkit-slider-thumb]:shadow-sm">
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
-                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="bg-transparent border-0 p-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
+                                            <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
                                                    aria-labelledby="settings-cold-cache-limit-label"
                                                    type="number"
                                                    :value="cacheSizeGB"
@@ -555,24 +555,10 @@
                                 {% endcall %}
                                 <!-- Prefill Priority -->
                                 {% call(input_id, label_id) ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
-                                    {% call ui.segmented_group(aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0') %}
-                                        <button type="button"
-                                                @click="globalSettings.scheduler.prefill_priority = 'context'"
-                                                :class="globalSettings.scheduler.prefill_priority !== 'speed' ? 'segmented__item--active' : ''"
-                                                :aria-pressed="globalSettings.scheduler.prefill_priority !== 'speed' ? 'true' : 'false'"
-                                                class="segmented__item inline-flex items-center gap-1.5">
-                                            <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
-                                            {{ t('settings.resource.prefill_priority.max_context') }}
-                                        </button>
-                                        <button type="button"
-                                                @click="globalSettings.scheduler.prefill_priority = 'speed'"
-                                                :class="globalSettings.scheduler.prefill_priority === 'speed' ? 'segmented__item--active' : ''"
-                                                :aria-pressed="globalSettings.scheduler.prefill_priority === 'speed' ? 'true' : 'false'"
-                                                class="segmented__item inline-flex items-center gap-1.5">
-                                            <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
-                                            {{ t('settings.resource.prefill_priority.speed') }}
-                                        </button>
-                                    {% endcall %}
+                                    {{ ui.segmented([
+                                        ('context', t('settings.resource.prefill_priority.max_context'), '<i data-lucide="maximize-2" class="w-3.5 h-3.5 order-first"></i>'),
+                                        ('speed', t('settings.resource.prefill_priority.speed'), '<i data-lucide="gauge" class="w-3.5 h-3.5 order-first"></i>'),
+                                    ], "(globalSettings.scheduler.prefill_priority || 'context')", "globalSettings.scheduler.prefill_priority = '{value}'", aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0', item_cls='inline-flex items-center gap-1.5') }}
                                 {% endcall %}
                                 <!-- Idle Timeout -->
                                 {% call(input_id, label_id) ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
@@ -945,16 +931,12 @@
                     <div class="space-y-4">
                         <!-- External engines: serve a model from another engine's process -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="cpu" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.external_engines.section_label') }}</span>
-                                </div>
+                            {% call ui.section_head('cpu', 'settings.integrations.external_engines.section_label') %}
                                 <div class="flex items-center gap-2">
                                     <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300">Splash</span>
                                     <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300">Transformers</span>
                                 </div>
-                            </div>
+                            {% endcall %}
                             <div class="px-4 sm:px-6 py-3 border-b border-neutral-100">
                                 <p class="text-xs text-neutral-500">{{ t('settings.integrations.external_engines.description') }}</p>
                             </div>
@@ -1225,13 +1207,9 @@
                             </div>
                         </div>
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-3">
-                                    <i data-lucide="audio-lines" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.macos_say.section_label') }}</span>
-                                </div>
+                            {% call ui.section_head('audio-lines', 'settings.integrations.macos_say.section_label') %}
                                 <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300 font-mono">macos-say</span>
-                            </div>
+                            {% endcall %}
                             <div class="divide-y divide-neutral-100">
                                 {{ ui.setting_switch('settings.integrations.macos_say.enabled', 'globalSettings.integrations.macos_say_enabled', 'settings.integrations.macos_say.enabled_hint', click_expr='globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()', gap='gap-3', input_id='settings-macos-say-enabled') }}
                             </div>

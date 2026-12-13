@@ -5308,6 +5308,30 @@
         }
       }
     },
+    "about.project.diagnostics.label" : {
+      "comment" : "About screen action row label to export a redacted diagnostic .zip bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Diagnostics"
+          }
+        }
+      }
+    },
+    "about.project.diagnostics.sub" : {
+      "comment" : "Sublabel under the Export Diagnostics action on the About screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save a redacted .zip archive with logs and system info to attach to issues"
+          }
+        }
+      }
+    },
     "about.section.built_on" : {
       "comment" : "Section header above the credits list on the About screen",
       "extractionState" : "manual",
@@ -18121,6 +18145,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "表格"
+          }
+        }
+      }
+    },
+    "logs.empty.search" : {
+      "comment" : "Empty-state text shown when the keyword search hides every log line",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No log entries match your search."
+          }
+        }
+      }
+    },
+    "logs.export_diagnostics" : {
+      "comment" : "Button label to export a redacted diagnostic .zip bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Diagnostics"
+          }
+        }
+      }
+    },
+    "logs.exporting" : {
+      "comment" : "Button label while downloading a diagnostic bundle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exporting…"
+          }
+        }
+      }
+    },
+    "logs.row.search.label" : {
+      "comment" : "Row label for the keyword search field on the Logs screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search"
+          }
+        }
+      }
+    },
+    "logs.search.clear" : {
+      "comment" : "Tooltip for the button that clears the log search field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear search"
+          }
+        }
+      }
+    },
+    "logs.search.placeholder" : {
+      "comment" : "Placeholder text inside the keyword search box on the Logs screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Filter logs by keyword…"
           }
         }
       }
