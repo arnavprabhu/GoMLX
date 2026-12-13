@@ -724,30 +724,28 @@ final class MenubarControllerPortTests: XCTestCase {
         let session = URLSession(configuration: sessionConfiguration)
         MenubarStatsURLProtocol.setRequiredPublicStatusAPIKey("secret-main-key")
 
-        let url = try XCTUnwrap(
-            await MenubarController.webAdminURL(
-                host: "127.0.0.1",
-                port: 8000,
-                apiKey: "secret-main-key",
-                redirect: "/admin/dashboard",
-                session: session
-            )
+        let minted = await MenubarController.webAdminURL(
+            host: "127.0.0.1",
+            port: 8000,
+            apiKey: "secret-main-key",
+            redirect: "/admin/dashboard",
+            session: session
         )
+        let url = try XCTUnwrap(minted)
         let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         XCTAssertEqual(comps.path, "/admin/auto-login")
         XCTAssertEqual(comps.queryItems?.first { $0.name == "code" }?.value, "one-time-handoff-code")
         XCTAssertNil(comps.queryItems?.first { $0.name == "key" })
         XCTAssertFalse(url.absoluteString.contains("secret-main-key"))
 
-        let rejected = try XCTUnwrap(
-            await MenubarController.webAdminURL(
-                host: "127.0.0.1",
-                port: 8000,
-                apiKey: "wrong-key",
-                redirect: "/admin/dashboard",
-                session: session
-            )
+        let rejectedURL = await MenubarController.webAdminURL(
+            host: "127.0.0.1",
+            port: 8000,
+            apiKey: "wrong-key",
+            redirect: "/admin/dashboard",
+            session: session
         )
+        let rejected = try XCTUnwrap(rejectedURL)
         let rejectedComps = try XCTUnwrap(
             URLComponents(url: rejected, resolvingAgainstBaseURL: false)
         )

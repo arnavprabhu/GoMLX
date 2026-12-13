@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-            <div x-show="mainTab === 'settings'" x-cloak role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+            <div x-show="mainTab === 'settings'" x-cloak id="panel-settings">
             <div class="page-tabs mb-6 animate-fade-in-up" :class="activeTab === 'global' ? 'page-tabs--settings-rail' : ''">
                 {{ ui.segmented([('global', t('settings.tab.global')), ('models', t('settings.tab.models')), ('integrations', t('settings.tab.integrations')), ('theme', t('settings.tab.theme'))],
                                 'activeTab', "setSettingsTab('{value}')", aria_label=t('navbar.tab.settings')) }}
@@ -485,15 +485,17 @@
                                         </p>
                                     </div>
                                     <div class="flex flex-wrap sm:flex-nowrap sm:flex-shrink-0 items-center gap-2 sm:gap-3">
-                                        <div class="segmented segmented--sm flex-shrink-0">
+                                        {% call ui.segmented_group(aria_labelledby='settings-cold-cache-limit-label', size='sm', extra_cls='flex-shrink-0') %}
                                             <button type="button" @click="globalSettings.cache.ssd_cache_max_size = 'auto'"
                                                     :class="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_auto') }}</button>
                                             <button type="button"
                                                     @click="if (globalSettings.cache.ssd_cache_max_size === 'auto') updateCacheFromInput(Math.max(1, cacheSizeGB))"
                                                     :class="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_fixed') }}</button>
-                                        </div>
+                                        {% endcall %}
                                         <input id="settings-cold-cache-slider" type="range" min="1" max="100" step="1"
                                                x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'"
                                                x-model.number="cachePercent"
@@ -552,11 +554,12 @@
                                     </select>
                                 {% endcall %}
                                 <!-- Prefill Priority -->
-                                {% call ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
-                                    <div class="segmented segmented--sm flex-shrink-0">
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
+                                    {% call ui.segmented_group(aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0') %}
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'context'"
                                                 :class="globalSettings.scheduler.prefill_priority !== 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority !== 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.max_context') }}
@@ -564,11 +567,12 @@
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'speed'"
                                                 :class="globalSettings.scheduler.prefill_priority === 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority === 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.speed') }}
                                         </button>
-                                    </div>
+                                    {% endcall %}
                                 {% endcall %}
                                 <!-- Idle Timeout -->
                                 {% call(input_id, label_id) ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
@@ -1095,10 +1099,8 @@
                                         <div class="min-w-0">
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.runtime') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5" x-text="torchRuntimeText()"></p>
-                                            <div x-show="transformersStatus.runtime.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
-                                                <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) + '%'"></div>
-                                            </div>
-                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
+                                            {{ ui.progress_bar('transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : 0', aria_label=t('settings.integrations.transformers.runtime'), valuenow_expr='transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="transformersStatus.runtime.state === 'installing'") }}
+                                            {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
                                             <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1130,11 +1132,9 @@
                                             </div>
                                             <p class="text-xs text-neutral-400 mt-0.5" x-text="latestTransformersText()"></p>
                                             <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
-                                            <div x-show="latestTransformers.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
-                                                <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) + '%'"></div>
-                                            </div>
-                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
-                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.failure"></p>
+                                            {{ ui.progress_bar('latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : 0', aria_label=t('settings.integrations.transformers.latest'), valuenow_expr='latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="latestTransformers.state === 'installing'") }}
+                                            {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
+                                            {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
                                             <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1251,22 +1251,20 @@
                                     </select>
                                 {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_provider === 'ddgs_custom'"
-                                     class="flex flex-col gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.ddgs_backends') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.ddgs_backends_hint') }}</p>
-                                    </div>
-                                    <div class="flex flex-wrap gap-2">
-                                        <template x-for="backend in ddgsBackendList" :key="backend">
-                                            <label class="flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors"
-                                                   :class="ddgsBackendChecked(backend) ? 'border-neutral-900 bg-neutral-100 text-neutral-900' : 'border-neutral-200 text-neutral-500 hover:bg-neutral-50'">
-                                                <input type="checkbox" class="sr-only"
-                                                       :checked="ddgsBackendChecked(backend)"
-                                                       @change="toggleDdgsBackend(backend)">
-                                                <span x-text="backend"></span>
-                                            </label>
-                                        </template>
-                                    </div>
+                                     class="px-4 sm:px-6 py-4">
+                                    {% call ui.fieldset_group(
+                                        'settings.integrations.websearch.ddgs_backends',
+                                        'settings.integrations.websearch.ddgs_backends_hint',
+                                        legend_cls='text-sm text-neutral-700',
+                                        hint_cls='text-xs text-neutral-400 mt-0.5 mb-3',
+                                        hint_position='above'
+                                    ) %}
+                                        <div class="flex flex-wrap gap-2">
+                                            <template x-for="backend in ddgsBackendList" :key="backend">
+                                                {{ ui.checkbox_chip('ddgsBackendChecked(backend)', 'toggleDdgsBackend(backend)', text_expr='backend') }}
+                                            </template>
+                                        </div>
+                                    {% endcall %}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_provider === 'brave'"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1460,24 +1458,36 @@
                                                   x-text="model.settings?.model_alias"></span>
                                             {{ ui.sym_block_badge('model.sym_block') }}
                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
-                                                <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
+                                                <span tabindex="0"
+                                                      class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
                                                       @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
                                                       @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label))"
+                                                      @blur="hideTip(true)"
                                                       x-text="engine.label"></span>
                                             </template>
                                             <span x-show="model.model_format === 'gguf'" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
-                                                  @mouseleave="hideTip()">GGUF</span>
+                                                  @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
+                                                  @blur="hideTip(true)">GGUF</span>
                                             <span x-show="model.is_helper" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-amber-50 text-amber-700 border-amber-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.helper_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.helper_badge')"></span>
                                             <span x-show="model.is_hidden" x-cloak
+                                                  tabindex="0"
                                                   class="badge bg-neutral-100 text-neutral-500 border-neutral-200"
                                                   @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
                                                   @mouseleave="hideTip()"
+                                                  @focus="showTip($event.currentTarget, window.t('settings.models.table.hidden_tooltip'))"
+                                                  @blur="hideTip(true)"
                                                   x-text="window.t('settings.models.table.hidden_badge')"></span>
                                             <button type="button" x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(apiModelName(model.id)); copied = true; setTimeout(() => copied = false, 2000)"
@@ -1604,12 +1614,13 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     type="button"
+                                                    :aria-pressed="model.is_default ? 'true' : 'false'"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
-                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
+                                                    :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.id + ')'"
                                                     :class="model.is_default
                                                         ? 'bg-black border-black'
                                                         : 'bg-white border-neutral-300 hover:border-neutral-400'"
@@ -1642,9 +1653,12 @@
                                         <div class="ml-11 flex flex-wrap gap-2">
                                             <!-- 1. API-exposed profile pills -->
                                             <template x-for="profile in (model.exposed_profiles || [])" :key="profile.name">
-                                                <span class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
+                                                <span tabindex="0"
+                                                      class="badge gap-1 bg-emerald-50 text-emerald-700 border-emerald-200"
                                                       @mouseenter="showTip($event.currentTarget, profileTooltip(profile))"
-                                                      @mouseleave="hideTip()">
+                                                      @mouseleave="hideTip()"
+                                                      @focus="showTip($event.currentTarget, profileTooltip(profile))"
+                                                      @blur="hideTip(true)">
                                                     <span class="badge bg-white/70"
                                                           :class="profile.has_engine_fields ? 'text-amber-700' : 'text-emerald-700'">API</span>
                                                     <span x-text="profile.api_name || profile.name"></span>
@@ -1732,9 +1746,7 @@
                                         <i data-lucide="image-down" class="w-3.5 h-3.5"></i>{{ t('settings.theme.save_image') }}
                                     </button>
                                 </div>
-                                <template x-if="themeImageError">
-                                    <p class="px-4 pt-3 text-xs text-red-600" x-text="themeImageError"></p>
-                                </template>
+                                {% call ui.status_banner('themeImageError', kind='alert', cls='px-4 pt-3 text-xs text-red-600', attrs='x-text="themeImageError"') %}{% endcall %}
                                 <div class="p-4 space-y-3">
                                     <div class="theme-previews">
                                         <template x-for="mode in ['light', 'dark']" :key="mode">
@@ -1870,14 +1882,14 @@
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
-                                                                :aria-label="window.t('settings.theme.reset_token')">
+                                                                :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                             <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
                                                             <input type="color" :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
-                                                                   :aria-label="window.t('settings.theme.pick_color')">
+                                                                   :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>
                                                         <input type="text" :id="'theme-token-' + mode + '-' + token"
                                                                x-model="customThemeDraft[mode][token]"

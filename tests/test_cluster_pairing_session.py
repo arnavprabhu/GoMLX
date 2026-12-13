@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from omlx.cluster.pairing import PairingRequestError
+from omlx.cluster.pairing import PAIR_STATUS_TOKEN_HEADER, PairingRequestError
 from tests.test_cluster_pairing import (  # noqa: F401
     _loopback_pair,
     _manager,
@@ -37,6 +37,8 @@ def test_restart_preserves_code_and_cancel_proof(tmp_path):
     assert restored.ui_session.snapshot() == shown
     assert restored.ui_session.attempt["cancel_token"] == token
     assert "cancel_token" not in restored.ui_session.snapshot()
+    assert "status_token" not in restored.ui_session.snapshot()
+    assert restored._local_status_token == restored.ui_session.attempt["status_token"]
     assert stat.S_IMODE(restored.ui_session.path.stat().st_mode) == 0o600
     assert restored.ui_session.cancel()["state"] == "idle"
     assert not coordinator.pending_requests()
@@ -54,6 +56,7 @@ def test_restart_can_complete_approval_with_original_code(tmp_path):
     saved = json.loads(restored.ui_session.path.read_text())
     assert "code" not in saved["attempt"]
     assert "cancel_token" not in saved["attempt"]
+    assert "status_token" not in saved["attempt"]
     assert saved["withdrawals"] == []
 
 
@@ -101,7 +104,9 @@ def test_cancel_offline_survives_restart_and_allows_other_peer(tmp_path):
         return original_post(url, payload, timeout)
 
     restored._http_post = route
-    restored._http_get = lambda *_: other.join_status(restored.node_id)
+    restored._http_get = lambda url, timeout, headers=None: other.join_status(
+        restored.node_id, status_token=(headers or {}).get(PAIR_STATUS_TOKEN_HEADER)
+    )
     shown = restored.ui_session.begin("other:8000")
     assert sent == ["http://other:8000/api/cluster/pair/request"]
     assert shown["cleanup_pending"] is True
@@ -142,12 +147,12 @@ def test_rejected_rejoin_does_not_claim_ownership_of_old_request(tmp_path):
     coordinator, joiner, *_ = _loopback_pair(tmp_path)
     joiner.start_join()  # An older process did not persist its UI session.
     coordinator.handle_join_request(joiner.build_join_request())
-    old_request = coordinator._pending[joiner.node_id]
+    old_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     with pytest.raises(PairingRequestError, match="deny it on that Mac"):
         joiner.ui_session.begin("coordinator:8000")
     assert "cancel_token" not in joiner.ui_session.attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
-    assert coordinator._pending[joiner.node_id] is old_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is old_request
     assert coordinator.deny(joiner.node_id)
     assert joiner.ui_session.begin("coordinator:8000")["state"] == "awaiting_approval"
 
@@ -242,12 +247,12 @@ def test_superseded_proof_cannot_remove_new_peer_request(tmp_path):
     old_attempt = dict(joiner.ui_session.attempt)
     joiner.ui_session.cancel()
     joiner.ui_session.begin("coordinator:8000")
-    new_request = coordinator._pending[joiner.node_id]
+    new_request = coordinator._pending[(joiner.node_id, "127.0.0.1")]
     # Simulate an old saved proof meeting a peer that has a newer request.
     joiner.ui_session.attempt = old_attempt
     assert joiner.ui_session.cancel()["state"] == "idle"
     assert not joiner.ui_session.withdrawals
-    assert coordinator._pending[joiner.node_id] is new_request
+    assert coordinator._pending[(joiner.node_id, "127.0.0.1")] is new_request
 
 
 @pytest.mark.parametrize(

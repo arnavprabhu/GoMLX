@@ -166,6 +166,11 @@
             // Model settings modal navigation, drawer, validation, and banners
             modelSettingsTab: 'essentials',
             presetsDrawerOpen: false,
+            presetsDrawerOverlay: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                ? window.matchMedia('(max-width: 900px)').matches
+                : false,
+            _presetsDrawerOpener: null,
+            _presetsDrawerMediaBound: false,
             modelSettingsValidation: { tab: null, field: null, message: '', elementId: null },
             modelSettingsSaveError: '',
             modelSettingsStatusBanner: { visible: false, tone: 'info', message: '' },
@@ -528,7 +533,6 @@
             updateAvailable: false,
             latestVersion: null,
             releaseUrl: null,
-            versionHover: false,
             _updateCheckTimer: null,
 
             // HF Downloader state
@@ -1088,7 +1092,33 @@
                 return window.t(keys[this.mainTab] || 'navbar.tab.status');
             },
 
-            openTabDropdown(name, triggerEl, focusFirst = false) {
+            ensureOverlayDismissible() {
+                if (this._overlayEscapeRegistered || !window.omlxMenuTooltip) return;
+                this._overlayEscapeRegistered = true;
+                window.omlxMenuTooltip.registerDismissible(() => {
+                    let dismissed = false;
+                    if (this.tip.visible) {
+                        this.hideTip(true);
+                        dismissed = true;
+                    }
+                    if (this.benchTip) {
+                        this.benchTip = null;
+                        dismissed = true;
+                    }
+                    if (this.modelsDropdown || this.settingsDropdown || this.benchDropdown) {
+                        this.closeTabDropdowns(false);
+                        dismissed = true;
+                    }
+                    if (this.themeDropdown) {
+                        this.closeThemeDropdown(false);
+                        dismissed = true;
+                    }
+                    return dismissed;
+                });
+            },
+
+            openTabDropdown(name, triggerEl, focusPos = false) {
+                this.ensureOverlayDismissible();
                 this.cancelCloseTabDropdown();
                 const pill = triggerEl?.closest('[data-nav-pill]');
                 if (pill && triggerEl) {
@@ -1099,12 +1129,10 @@
                 this.modelsDropdown = name === 'models';
                 this.settingsDropdown = name === 'settings';
                 this.benchDropdown = name === 'bench';
-                if (focusFirst) {
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
                     this.$nextTick(() => {
-                        requestAnimationFrame(() => {
-                            const firstItem = document.querySelector(`#${name}-dropdown-menu button`);
-                            if (firstItem) firstItem.focus();
-                        });
+                        window.omlxMenuTooltip?.focusMenuItem(`${name}-dropdown-menu`, position);
                     });
                 }
             },
@@ -1113,7 +1141,7 @@
                 this.cancelCloseTabDropdown();
                 this._tabDropdownCloseTimer = setTimeout(() => {
                     this[`${name}Dropdown`] = false;
-                }, 120);
+                }, 150);
             },
 
             cancelCloseTabDropdown() {
@@ -1135,34 +1163,74 @@
                 }
             },
 
-            handleMainTabKeydown(event) {
-                if (!event.target.matches('[role="tab"]')
-                    || event.altKey || event.ctrlKey || event.metaKey) return;
-                if (event.key === 'ArrowDown') {
-                    const dropdownTabs = {
-                        'tab-models': 'models',
-                        'tab-settings': 'settings',
-                        'tab-bench': 'bench',
-                    };
-                    const dropdownName = dropdownTabs[event.target.id];
-                    if (!dropdownName) return;
-                    event.preventDefault();
-                    this.openTabDropdown(dropdownName, event.target, true);
-                    return;
+            handleNavMenuTriggerKeydown(event, name) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this[`${name}Dropdown`]),
+                    open: (focusPos) => this.openTabDropdown(name, event.currentTarget, focusPos),
+                    close: (restoreFocus) => this.closeTabDropdowns(restoreFocus),
+                });
+            },
+
+            openThemeDropdown(focusPos = false) {
+                this.ensureOverlayDismissible();
+                this.cancelCloseThemeDropdown();
+                this.themeDropdown = true;
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
+                    this.$nextTick(() => {
+                        window.omlxMenuTooltip?.focusMenuItem('dashboard-theme-menu', position);
+                    });
                 }
+            },
+
+            toggleThemeDropdown() {
+                if (this.themeDropdown) {
+                    this.closeThemeDropdown(false);
+                } else {
+                    this.openThemeDropdown(false);
+                }
+            },
+
+            cancelCloseThemeDropdown() {
+                if (this._themeDropdownCloseTimer) {
+                    clearTimeout(this._themeDropdownCloseTimer);
+                    this._themeDropdownCloseTimer = null;
+                }
+            },
+
+            closeThemeDropdown(restoreFocus = false) {
+                this.cancelCloseThemeDropdown();
+                const wasOpen = this.themeDropdown;
+                this.themeDropdown = false;
+                if (restoreFocus && wasOpen) {
+                    const trigger = document.getElementById('dashboard-theme-trigger');
+                    if (trigger) trigger.focus();
+                }
+            },
+
+            handleThemeMenuTriggerKeydown(event) {
+                window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this.themeDropdown),
+                    open: (focusPos) => this.openThemeDropdown(focusPos),
+                    close: (restoreFocus) => this.closeThemeDropdown(restoreFocus),
+                });
+            },
+
+            handleMainTabKeydown(event) {
+                if (!event.target.matches('button')
+                    || event.altKey || event.ctrlKey || event.metaKey) return;
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'))
-                    .filter(tab => !tab.disabled && tab.getClientRects().length);
-                const index = tabs.indexOf(event.target);
+                const buttons = Array.from(event.currentTarget.querySelectorAll('button'))
+                    .filter(btn => !btn.disabled && btn.getClientRects().length);
+                const index = buttons.indexOf(event.target);
                 if (index < 0) return;
                 event.preventDefault();
                 let next;
                 if (event.key === 'Home') next = 0;
-                else if (event.key === 'End') next = tabs.length - 1;
-                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+                else if (event.key === 'End') next = buttons.length - 1;
+                else next = (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
                 this.closeTabDropdowns(false);
-                tabs[next].focus();
-                tabs[next].click();
+                buttons[next].focus();
             },
 
             setSettingsTab(tab) {
@@ -1263,24 +1331,87 @@
                 tabs[next].click();
             },
 
+            initPresetsDrawerOverlay() {
+                if (this._presetsDrawerMediaBound || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+                this._presetsDrawerMediaBound = true;
+                const mql = window.matchMedia('(max-width: 900px)');
+                const sync = () => {
+                    this.presetsDrawerOverlay = mql.matches;
+                    if (mql.matches && this.presetsDrawerOpen) {
+                        const body = this.$refs?.modelSettingsBody;
+                        const active = typeof document !== 'undefined' ? document.activeElement : null;
+                        if (body && active && typeof body.contains === 'function' && body.contains(active)) {
+                            this._focusPresetsDrawer();
+                        }
+                    }
+                };
+                mql.addEventListener('change', sync);
+                sync();
+            },
+
+            _focusPresetsDrawer() {
+                if (typeof this.$nextTick !== 'function') return;
+                this.$nextTick(() => {
+                    const drawer = typeof document !== 'undefined' ? document.getElementById('ms-presets-drawer') : null;
+                    if (!drawer) return;
+                    let target = null;
+                    if (typeof drawer.querySelectorAll === 'function') {
+                        const controls = Array.from(drawer.querySelectorAll(
+                            'button, a[href], input, select, textarea, [tabindex]'
+                        )).filter(el => !el.disabled
+                            && el.tabIndex !== -1
+                            && (typeof el.matches !== 'function' || !el.matches(':disabled'))
+                            && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0)
+                            && (typeof getComputedStyle !== 'function' || getComputedStyle(el).visibility !== 'hidden'));
+                        target = controls[0] || null;
+                    }
+                    if (!target && typeof drawer.focus === 'function') {
+                        target = drawer;
+                    }
+                    if (target && typeof target.focus === 'function') {
+                        target.focus();
+                    }
+                });
+            },
+
             togglePresetsDrawer() {
                 if (this.presetsDrawerOpen) {
                     this.closePresetsDrawer();
-                } else {
-                    this.presetsDrawerOpen = true;
+                    return;
                 }
+                const active = typeof document !== 'undefined' ? document.activeElement : null;
+                const validActive = active && active !== document.body && typeof active.focus === 'function'
+                    ? active
+                    : null;
+                this._presetsDrawerOpener = validActive || this.$refs?.presetsDrawerToggle || null;
+                this.presetsDrawerOpen = true;
+                this._focusPresetsDrawer();
             },
 
             closePresetsDrawer() {
                 if (this.settingsApply.open && this.settingsApply.phase === 'loading') return;
                 this.settingsApply.open = false;
+                this._settingsApplyOpener = null;
                 this.presetsDrawerOpen = false;
+                const opener = this._presetsDrawerOpener || this.$refs?.presetsDrawerToggle || null;
+                this._presetsDrawerOpener = null;
+                if (this.showModelSettingsModal && opener && typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        if (this.showModelSettingsModal && opener.isConnected !== false && typeof opener.focus === 'function') {
+                            opener.focus();
+                        }
+                    });
+                }
             },
 
             handleModelSettingsEscape() {
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
+                    return;
+                }
+                if (this.presetsDrawerOpen) {
+                    this.closePresetsDrawer();
                     return;
                 }
                 this.closeModelSettings();
@@ -2249,9 +2380,18 @@
             // Floating tooltip shared by preset/profile pills (position:fixed escapes
             // the scroll container's overflow clipping, unlike absolute+group-hover).
             tip: { visible: false, text: '', x: 0, y: 0 },
+            _tipHideTimer: null,
+            _tipTriggerEl: null,
 
             showTip(el, text) {
                 if (!text) return;
+                this.ensureOverlayDismissible();
+                this.cancelHideTip();
+                if (this._tipTriggerEl && this._tipTriggerEl !== el) {
+                    window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                }
+                this._tipTriggerEl = el;
+                window.omlxMenuTooltip?.linkDescribedBy(el, 'dashboard-floating-tooltip');
                 // A tooltip must share the dialog's top layer to remain visible.
                 const tooltip = this.$refs.floatingTooltip;
                 const container = el.closest('dialog') || this.$root;
@@ -2266,8 +2406,30 @@
                     y: rect.bottom + 6,
                 };
             },
-            hideTip() {
-                this.tip.visible = false;
+            cancelHideTip() {
+                if (this._tipHideTimer) {
+                    clearTimeout(this._tipHideTimer);
+                    this._tipHideTimer = null;
+                }
+            },
+            hideTip(immediate = false) {
+                this.cancelHideTip();
+                const close = () => {
+                    this.tip.visible = false;
+                    if (this._tipTriggerEl) {
+                        window.omlxMenuTooltip?.unlinkDescribedBy(this._tipTriggerEl, 'dashboard-floating-tooltip');
+                        this._tipTriggerEl = null;
+                    }
+                };
+                if (immediate) {
+                    close();
+                    return;
+                }
+                const delay = window.omlxMenuTooltip?.DEFAULT_CLOSE_DELAY_MS ?? 150;
+                this._tipHideTimer = setTimeout(() => {
+                    this._tipHideTimer = null;
+                    close();
+                }, delay);
             },
 
             isDiffusionModel(model) {
@@ -3474,6 +3636,7 @@
             closeModelSettings() {
                 this.showModelSettingsModal = false;
                 this.presetsDrawerOpen = false;
+                this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
@@ -4074,6 +4237,7 @@
                         const data = await response.json();
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
+                        this._presetsDrawerOpener = null;
                         this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
                         this.notifyModelReloadStatus(data, { inModal: false });
@@ -5515,11 +5679,23 @@
                 return parts.join(' · ');
             },
 
-            activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+            activityState(seconds) {
+                if (seconds == null || !Number.isFinite(seconds)) return 'active';
+                if (seconds < 15) return 'active';
+                if (seconds < 30) return 'slow';
+                return 'stalled';
+            },
+
+            activityStateLabel(seconds) {
+                const state = this.activityState(seconds);
+                return window.t('status.active_models.state_' + state);
+            },
+
+            activityStateClass(seconds) {
+                const state = this.activityState(seconds);
+                if (state === 'stalled') return 'bg-red-50 text-red-700 border-red-200';
+                if (state === 'slow') return 'bg-amber-50 text-amber-700 border-amber-200';
+                return 'bg-green-50 text-green-700 border-green-200';
             },
 
             get runtimeHotCachePercent() {
