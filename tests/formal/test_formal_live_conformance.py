@@ -2564,10 +2564,12 @@ def test_live_inv_q34_oqh_reinvest_budget_and_partner_coupling():
     tight_shapes = {"model.layers.0.mlp.down_proj": (32, 64)}
     tight_planned = {"model.layers.0.mlp.down_proj": {"bits": 3, "group_size": 64}}
     tight_init = sum(
-        oqh_targets.price(tight_shapes[p], tight_planned[p]["bits"]) for p in tight_planned
+        oqh_targets.price(tight_shapes[p], tight_planned[p]["bits"])
+        for p in tight_planned
     )
     tight_budget = sum(
-        oqh_targets._affine_bytes(tight_shapes[p], tight_planned[p]) for p in tight_planned
+        oqh_targets._affine_bytes(tight_shapes[p], tight_planned[p])
+        for p in tight_planned
     )
     assert tight_budget < tight_init
     tight_out = oqh_targets.reinvest(tight_shapes, tight_planned, scores)
@@ -2669,6 +2671,7 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
                 "p.oqh_biases": mx.zeros((out_dims, 3), dtype=mx.bfloat16),
             },
         )
+
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
     """Live conformance for INV-Q29: _StreamingShardReader routes root keys & load_other emits all."""
