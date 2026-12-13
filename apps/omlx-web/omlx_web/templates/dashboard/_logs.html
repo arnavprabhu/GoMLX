@@ -143,38 +143,39 @@
                                    x-text="logTotalLines > 0 ? window.t('logs.empty_filtered') : window.t('logs.empty_file')"></p>
                                 <div class="log-spacer" :style="'height: ' + (logRows.length * logRowHeight) + 'px'">
                                     <template x-for="(row, i) in visibleLogRows" :key="row.key">
-                                        <div class="log-row log-grid" role="button" tabindex="0"
+                                        <div class="log-row"
                                              :class="logSelectedKey === row.key && 'log-row--selected'"
-                                             :style="'transform: translateY(' + ((logWindow.start + i) * logRowHeight) + 'px)'"
-                                             :aria-expanded="logSelectedKey === row.key ? 'true' : 'false'"
-                                             @click="selectLogRow(row)"
-                                             @keydown.enter.prevent="selectLogRow(row)">
-                                            <span class="log-time" x-text="row.time || '-'"
-                                                  :title="row.continuation ? window.t('logs.fragment') : row.time"></span>
-                                            <span><span class="badge log-level" :class="logLevelTone(row.level)" x-text="row.level || '-'"></span></span>
-                                            <span class="log-module log-grid__module" x-text="row.module" :title="row.module"></span>
-                                            <span class="log-message">
-                                                <span class="log-message__text" x-text="row.message"></span>
-                                                <span class="log-count" x-show="row.count > 1" x-cloak
-                                                      :title="window.t('logs.repeat_tooltip').replace('{count}', row.count)"
-                                                      x-text="'×' + row.count"></span>
-                                                <span class="log-count log-count--muted" x-show="row.lines > 1" x-cloak
-                                                      :title="window.t('logs.multiline').replace('{count}', row.lines)"
-                                                      x-text="'≡' + row.lines"></span>
-                                                <span class="log-chips" x-show="logMemoryChips(row).length" x-cloak>
-                                                    <template x-for="chip in logMemoryChips(row)" :key="chip.key">
-                                                        <span class="log-chip">
-                                                            <span class="log-chip__label" x-text="chip.label"></span>
-                                                            <span class="log-chip__value" x-text="chip.value"></span>
-                                                        </span>
-                                                    </template>
-                                                    <template x-for="action in logMemoryActions" :key="action.section">
-                                                        <button type="button" class="log-action"
-                                                                @click.stop="openLogAction(action.section)"
-                                                                x-text="action.label"></button>
-                                                    </template>
+                                             :style="'transform: translateY(' + ((logWindow.start + i) * logRowHeight) + 'px)'">
+                                            <button type="button" class="log-row__trigger log-grid"
+                                                    :aria-expanded="logSelectedKey === row.key ? 'true' : 'false'"
+                                                    @click="selectLogRow(row)">
+                                                <span class="log-time" x-text="row.time || '-'"
+                                                      :title="row.continuation ? window.t('logs.fragment') : row.time"></span>
+                                                <span><span class="badge log-level" :class="logLevelTone(row.level)" x-text="row.level || '-'"></span></span>
+                                                <span class="log-module log-grid__module" x-text="row.module" :title="row.module"></span>
+                                                <span class="log-message">
+                                                    <span class="log-message__text" x-text="row.message"></span>
+                                                    <span class="log-count" x-show="row.count > 1" x-cloak
+                                                          :title="window.t('logs.repeat_tooltip').replace('{count}', row.count)"
+                                                          x-text="'×' + row.count"></span>
+                                                    <span class="log-count log-count--muted" x-show="row.lines > 1" x-cloak
+                                                          :title="window.t('logs.multiline').replace('{count}', row.lines)"
+                                                          x-text="'≡' + row.lines"></span>
                                                 </span>
-                                            </span>
+                                            </button>
+                                            <div class="log-chips" x-show="logMemoryChips(row).length" x-cloak>
+                                                <template x-for="chip in logMemoryChips(row)" :key="chip.key">
+                                                    <span class="log-chip">
+                                                        <span class="log-chip__label" x-text="chip.label"></span>
+                                                        <span class="log-chip__value" x-text="chip.value"></span>
+                                                    </span>
+                                                </template>
+                                                <template x-for="action in logMemoryActions" :key="action.section">
+                                                    <button type="button" class="log-action"
+                                                            @click="openLogAction(action.section)"
+                                                            x-text="action.label"></button>
+                                                </template>
+                                            </div>
                                         </div>
                                     </template>
                                 </div>
