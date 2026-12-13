@@ -8366,7 +8366,7 @@ def _completed_model_paths() -> set[Path]:
         return paths
     status = engine_pool.get_status()
     for entry in status.get("models", []):
-        raw_path = entry.get("path") if isinstance(entry, dict) else None
+        raw_path = entry.get("model_path") if isinstance(entry, dict) else None
         if not raw_path:
             continue
         try:

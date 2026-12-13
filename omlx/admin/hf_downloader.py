@@ -45,6 +45,7 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
+from ..model_discovery import discover_models
 from ._disk_preflight import (
     InsufficientDiskSpaceError,
     check_disk_space,
@@ -1404,6 +1405,10 @@ class _BaseDownloader:
             )
         if not resolved.exists():
             return 0
+        if task.files is None and discover_models(resolved):
+            raise ValueError(
+                f"Cannot delete files for '{task.repo_id}' because a completed model exists at that path"
+            )
         deleted_bytes = self._get_dir_size(resolved, task.files)
         if task.files is not None:
             for name in task.files:

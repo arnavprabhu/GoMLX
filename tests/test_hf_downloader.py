@@ -6156,6 +6156,37 @@ class TestPartialDiskUsageAndShardCleanup:
             )
         assert active_dir.exists()
 
+    def test_delete_files_refuses_a_completed_model_without_a_task_row(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        model_dir = tmp_path / "org" / "completed"
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_text('{"model_type": "llama"}')
+        (model_dir / "weights.safetensors").write_bytes(b"w" * 4096)
+        downloader._tasks["t-stale"] = DownloadTask(
+            task_id="t-stale",
+            repo_id="org/completed",
+            status=DownloadStatus.FAILED,
+        )
+
+        with pytest.raises(ValueError, match="completed model"):
+            downloader.remove_task("t-stale", delete_files=True)
+        assert (model_dir / "weights.safetensors").exists()
+        assert "t-stale" in downloader._tasks
+
+    def test_completed_model_paths_reads_the_engine_pool_model_path(self, tmp_path):
+        model_dir = tmp_path / "models" / "org" / "loaded"
+        model_dir.mkdir(parents=True)
+        pool = SimpleNamespace(
+            get_status=lambda: {
+                "models": [
+                    {"id": "loaded", "model_path": str(model_dir), "loaded": True}
+                ]
+            }
+        )
+
+        with patch.object(admin_routes, "_get_engine_pool", lambda: pool):
+            assert admin_routes._completed_model_paths() == {model_dir.resolve()}
+
     def test_delete_route_query_param_and_tasks_disk_totals(self, tmp_path):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
