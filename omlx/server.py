@@ -57,7 +57,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Any, Optional, Union
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
@@ -440,55 +440,12 @@ def _accepts_requests_without_key() -> bool:
     )
 
 
-async def verify_api_key(
+async def _verify_key(
     request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: HTTPAuthorizationCredentials | None,
+    verify: Callable[[str, str], bool],
+    rejected_label: str,
 ) -> bool:
-    """Verify API key unless an explicitly loopback-only server allows no auth.
-
-    Checks the provided Bearer token against the main API key and all sub keys.
-    Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
-    """
-    if _accepts_requests_without_key() and is_local_origin(request):
-        return True
-    if _server_state.api_key is None:
-        raise HTTPException(status_code=401, detail="API key required")
-
-    global_settings = _server_state.global_settings
-    if credentials is not None:
-        api_key_value = credentials.credentials
-    else:
-        api_key_value = request.headers.get("x-api-key")
-        if api_key_value is None:
-            raise HTTPException(status_code=401, detail="API key required")
-
-    sub_keys = (
-        global_settings.auth.sub_keys
-        if global_settings is not None
-        else []
-    )
-    if not check_api_key(
-        request,
-        lambda: verify_any_api_key(api_key_value, _server_state.api_key, sub_keys),
-    ):
-        logger.warning("Rejected API key (fp=%s)", fingerprint_key(api_key_value))
-        raise HTTPException(status_code=401, detail="Invalid API key")
-
-    return True
-
-
-_SECURITY_CREDENTIALS = Depends(security)
-
-
-async def verify_admin_api_key(
-    request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials | None = _SECURITY_CREDENTIALS,
-) -> bool:
-    """Verify the main admin API key unless loopback no-auth mode is active.
-
-    Accepts the main API key via Bearer token or x-api-key header and rejects
-    inference-only sub-keys.
-    """
     if _accepts_requests_without_key() and is_local_origin(request):
         return True
     main_key = _server_state.api_key
@@ -502,16 +459,54 @@ async def verify_admin_api_key(
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
-    from .admin.auth import verify_api_key as _verify_main_api_key
-
-    if not check_api_key(
-        request,
-        lambda: _verify_main_api_key(api_key_value, main_key),
-    ):
-        logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(api_key_value))
+    if not check_api_key(request, lambda: verify(api_key_value, main_key)):
+        logger.warning(
+            "Rejected %s (fp=%s)", rejected_label, fingerprint_key(api_key_value)
+        )
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     return True
+
+
+async def verify_api_key(
+    request: FastAPIRequest,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(security)
+    ] = None,
+) -> bool:
+    """Verify API key unless an explicitly loopback-only server allows no auth.
+
+    Checks the provided Bearer token against the main API key and all sub keys.
+    Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
+    """
+    global_settings = _server_state.global_settings
+    sub_keys = (
+        global_settings.auth.sub_keys
+        if global_settings is not None
+        else []
+    )
+    return await _verify_key(
+        request,
+        credentials,
+        lambda value, main_key: verify_any_api_key(value, main_key, sub_keys),
+        "API key",
+    )
+
+
+async def verify_admin_api_key(
+    request: FastAPIRequest,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(security)
+    ] = None,
+) -> bool:
+    """Verify the main admin API key unless loopback no-auth mode is active.
+
+    Accepts the main API key via Bearer token or x-api-key header and rejects
+    inference-only sub-keys.
+    """
+    from .admin.auth import verify_api_key as verify_main_api_key
+
+    return await _verify_key(request, credentials, verify_main_api_key, "admin API key")
 
 
 def allows_unauthenticated_inference() -> bool:
