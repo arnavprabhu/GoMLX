@@ -37,7 +37,7 @@ struct PortConflictResolver: Sendable {
 
 @MainActor
 private enum NSApp {
-    static func activate(ignoringOtherApps: Bool) {}
+    static func activate() {}
 }
 
 @MainActor
