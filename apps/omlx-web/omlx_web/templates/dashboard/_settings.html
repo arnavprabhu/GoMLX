@@ -485,15 +485,17 @@
                                         </p>
                                     </div>
                                     <div class="flex flex-wrap sm:flex-nowrap sm:flex-shrink-0 items-center gap-2 sm:gap-3">
-                                        <div class="segmented segmented--sm flex-shrink-0">
+                                        {% call ui.segmented_group(aria_labelledby='settings-cold-cache-limit-label', size='sm', extra_cls='flex-shrink-0') %}
                                             <button type="button" @click="globalSettings.cache.ssd_cache_max_size = 'auto'"
                                                     :class="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_auto') }}</button>
                                             <button type="button"
                                                     @click="if (globalSettings.cache.ssd_cache_max_size === 'auto') updateCacheFromInput(Math.max(1, cacheSizeGB))"
                                                     :class="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'segmented__item--active' : ''"
+                                                    :aria-pressed="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_fixed') }}</button>
-                                        </div>
+                                        {% endcall %}
                                         <input id="settings-cold-cache-slider" type="range" min="1" max="100" step="1"
                                                x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'"
                                                x-model.number="cachePercent"
@@ -552,11 +554,12 @@
                                     </select>
                                 {% endcall %}
                                 <!-- Prefill Priority -->
-                                {% call ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
-                                    <div class="segmented segmented--sm flex-shrink-0">
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.prefill_priority.label', 'settings.resource.prefill_priority.description', gap='gap-2', link_label=False) %}
+                                    {% call ui.segmented_group(aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0') %}
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'context'"
                                                 :class="globalSettings.scheduler.prefill_priority !== 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority !== 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="maximize-2" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.max_context') }}
@@ -564,11 +567,12 @@
                                         <button type="button"
                                                 @click="globalSettings.scheduler.prefill_priority = 'speed'"
                                                 :class="globalSettings.scheduler.prefill_priority === 'speed' ? 'segmented__item--active' : ''"
+                                                :aria-pressed="globalSettings.scheduler.prefill_priority === 'speed' ? 'true' : 'false'"
                                                 class="segmented__item inline-flex items-center gap-1.5">
                                             <i data-lucide="gauge" class="w-3.5 h-3.5"></i>
                                             {{ t('settings.resource.prefill_priority.speed') }}
                                         </button>
-                                    </div>
+                                    {% endcall %}
                                 {% endcall %}
                                 <!-- Idle Timeout -->
                                 {% call(input_id, label_id) ui.setting_row('settings.model.idle_timeout', 'settings.model.idle_timeout_desc', gap='gap-2') %}
@@ -1247,22 +1251,20 @@
                                     </select>
                                 {% endcall %}
                                 <div x-show="globalSettings.integrations.web_search_provider === 'ddgs_custom'"
-                                     class="flex flex-col gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.ddgs_backends') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.ddgs_backends_hint') }}</p>
-                                    </div>
-                                    <div class="flex flex-wrap gap-2">
-                                        <template x-for="backend in ddgsBackendList" :key="backend">
-                                            <label class="flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg cursor-pointer transition-colors"
-                                                   :class="ddgsBackendChecked(backend) ? 'border-neutral-900 bg-neutral-100 text-neutral-900' : 'border-neutral-200 text-neutral-500 hover:bg-neutral-50'">
-                                                <input type="checkbox" class="sr-only"
-                                                       :checked="ddgsBackendChecked(backend)"
-                                                       @change="toggleDdgsBackend(backend)">
-                                                <span x-text="backend"></span>
-                                            </label>
-                                        </template>
-                                    </div>
+                                     class="px-4 sm:px-6 py-4">
+                                    {% call ui.fieldset_group(
+                                        'settings.integrations.websearch.ddgs_backends',
+                                        'settings.integrations.websearch.ddgs_backends_hint',
+                                        legend_cls='text-sm text-neutral-700',
+                                        hint_cls='text-xs text-neutral-400 mt-0.5 mb-3',
+                                        hint_position='above'
+                                    ) %}
+                                        <div class="flex flex-wrap gap-2">
+                                            <template x-for="backend in ddgsBackendList" :key="backend">
+                                                {{ ui.checkbox_chip('ddgsBackendChecked(backend)', 'toggleDdgsBackend(backend)', text_expr='backend') }}
+                                            </template>
+                                        </div>
+                                    {% endcall %}
                                 </div>
                                 <div x-show="globalSettings.integrations.web_search_provider === 'brave'"
                                      class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
@@ -1600,12 +1602,13 @@
                                             <template x-if="!model.virtual && (model.model_type === 'llm' || model.model_type === 'vlm' || !model.model_type)">
                                                 <button
                                                     type="button"
+                                                    :aria-pressed="model.is_default ? 'true' : 'false'"
                                                     @click="updateModelSetting(model.id, 'is_default', true)"
                                                     @mouseenter="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @mouseleave="hideTip()"
                                                     @focus="showTip($event.currentTarget, model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip'))"
                                                     @blur="hideTip()"
-                                                    :aria-label="model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')"
+                                                    :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.id + ')'"
                                                     :class="model.is_default
                                                         ? 'bg-black border-black'
                                                         : 'bg-white border-neutral-300 hover:border-neutral-400'"
@@ -1864,14 +1867,14 @@
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
-                                                                :aria-label="window.t('settings.theme.reset_token')">
+                                                                :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                             <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
                                                             <input type="color" :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
-                                                                   :aria-label="window.t('settings.theme.pick_color')">
+                                                                   :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>
                                                         <input type="text" :id="'theme-token-' + mode + '-' + token"
                                                                x-model="customThemeDraft[mode][token]"
