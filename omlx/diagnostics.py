@@ -259,10 +259,11 @@ def redact_settings_dict(settings_dict: dict[str, Any]) -> dict[str, Any]:
     return _redact_mapping(copy.deepcopy(settings_dict))
 
 
-def probe_metal_toolchain() -> dict[str, Any]:
+def probe_metal_toolchain() -> dict[str, object]:
+    """Probe whether the Metal compiler is runnable via `xcrun metal --version`."""
     try:
         proc = subprocess.run(
-            ["xcrun", "-f", "metal"],
+            ["xcrun", "metal", "--version"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -272,30 +273,54 @@ def probe_metal_toolchain() -> dict[str, Any]:
         return {
             "available": False,
             "path": None,
+            "version": None,
             "error": "xcrun not found (Xcode / macOS Metal toolchain unavailable)",
         }
     except subprocess.TimeoutExpired:
         return {
             "available": False,
             "path": None,
-            "error": "xcrun -f metal timed out",
+            "version": None,
+            "error": "xcrun metal --version timed out",
         }
     except OSError as exc:
         return {
             "available": False,
             "path": None,
+            "version": None,
             "error": str(exc),
         }
 
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
-    if proc.returncode == 0 and stdout:
-        return {"available": True, "path": stdout, "error": None}
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    lines = [line.strip() for line in combined.splitlines() if line.strip()]
+    version = lines[0] if lines else None
+    installed_dir = None
+    for line in lines:
+        if line.startswith("InstalledDir:"):
+            installed_dir = line.split(":", 1)[1].strip() or None
+            break
+
+    if proc.returncode == 0 and version:
+        return {
+            "available": True,
+            "path": installed_dir,
+            "version": version,
+            "error": None,
+        }
     return {
         "available": False,
         "path": None,
-        "error": stderr or f"xcrun -f metal exited with code {proc.returncode}",
+        "version": None,
+        "error": (
+            stderr
+            or stdout
+            or f"xcrun metal --version exited with code {proc.returncode}"
+        ),
     }
+
+
 
 
 def _collect_memory_bytes() -> int | None:

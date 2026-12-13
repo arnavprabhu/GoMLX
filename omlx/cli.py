@@ -1078,9 +1078,12 @@ def diagnose_kernels(as_json: bool = False) -> int:
     )
     print(f"Install method:  {health['install_method']}")
     if metal["available"]:
-        print(f"Metal toolchain: OK ({metal['path']})")
+        detail = metal.get("version") or metal.get("path") or "available"
+        print(f"Metal toolchain: OK ({detail})")
     else:
         print(f"Metal toolchain: MISSING ({metal['error']})")
+        print("  Install Metal toolchain: xcodebuild -downloadComponent MetalToolchain")
+        print('  Clear stale xcrun cache: rm -f "${TMPDIR:-/tmp}/xcrun_db"')
     print()
     print("Kernel packages:")
     packages = health.get("packages") or {}
