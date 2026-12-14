@@ -547,6 +547,38 @@
         color: var(--text-primary);
     }
 
+    .markdown-content pre code .hljs-built_in,
+    .markdown-content pre code .hljs-symbol {
+        color: var(--syntax-built-in);
+    }
+
+    .markdown-content pre code .hljs-doctag,
+    .markdown-content pre code .hljs-keyword,
+    .markdown-content pre code .hljs-meta .hljs-keyword,
+    .markdown-content pre code .hljs-template-tag,
+    .markdown-content pre code .hljs-template-variable,
+    .markdown-content pre code .hljs-type,
+    .markdown-content pre code .hljs-variable.language_ {
+        color: var(--syntax-keyword);
+    }
+
+    .markdown-content pre code .hljs-name,
+    .markdown-content pre code .hljs-quote,
+    .markdown-content pre code .hljs-selector-pseudo,
+    .markdown-content pre code .hljs-selector-tag {
+        color: var(--syntax-name);
+    }
+
+    .markdown-content pre code .hljs-code,
+    .markdown-content pre code .hljs-comment,
+    .markdown-content pre code .hljs-formula {
+        color: var(--syntax-comment);
+    }
+
+    .markdown-content pre code .hljs-section {
+        color: var(--syntax-section);
+    }
+
     .markdown-content table {
         border-collapse: collapse;
         margin: 1em 0;

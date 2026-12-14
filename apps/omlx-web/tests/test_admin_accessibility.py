@@ -265,6 +265,24 @@ def test_default_theme_text_and_accent_tokens_meet_aa_contrast():
                 ), f"{selector} {token} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
 
+def _blend_hex(fg: str, alpha: float, bg: str) -> str:
+    fg_rgb = [int(fg[i : i + 2], 16) for i in (1, 3, 5)]
+    bg_rgb = [int(bg[i : i + 2], 16) for i in (1, 3, 5)]
+    blended = [round(fg_rgb[i] * alpha + bg_rgb[i] * (1 - alpha)) for i in range(3)]
+    return "#" + "".join(f"{c:02x}" for c in blended)
+
+
+def _css_hex_token(stylesheet: str, selector: str, property_name: str) -> str:
+    rule = re.search(rf"{selector}\s*\{{([^}}]*)\}}", stylesheet, re.DOTALL)
+    assert rule is not None
+    color = re.search(
+        rf"{re.escape(property_name)}:\s*(#[0-9a-fA-F]{{6}})\s*;",
+        rule.group(1),
+    )
+    assert color is not None
+    return color.group(1).lower()
+
+
 def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
     light_surfaces = {
         s: _css_color(THEME, r":root", s)
@@ -286,6 +304,7 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
     for selector in (
         r"\.text-green-600",
         r"\.text-red-500",
+        r"\.text-red-900",
         r"\.hover\\:text-red-500:hover",
     ):
         fg = _status_fallback_color(selector)
@@ -295,16 +314,133 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
                 ratio >= 4.5
             ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
-    for selector in (
-        r'\[data-theme="dark"\] \.text-green-600',
-        r'\[data-theme="dark"\] \.text-red-500',
-    ):
+    dark_bg_primary = dark_surfaces["--bg-primary"]
+    dark_status_checks = (
+        (r'\[data-theme="dark"\] \.text-green-600', "green-500"),
+        (r'\[data-theme="dark"\] \.text-green-700', "green-500"),
+        (r'\[data-theme="dark"\] \.text-green-800', "green-500"),
+        (r'\[data-theme="dark"\] \.text-green-900', "green-500"),
+        (r'\[data-theme="dark"\] \.text-amber-500', "amber-500"),
+        (r'\[data-theme="dark"\] \.text-amber-700', "amber-500"),
+        (r'\[data-theme="dark"\] \.text-amber-800', "amber-500"),
+        (r'\[data-theme="dark"\] \.text-amber-900', "amber-500"),
+        (r'\[data-theme="dark"\] \.text-red-400', "red-500"),
+        (r'\[data-theme="dark"\] \.text-red-500', "red-500"),
+        (r'\[data-theme="dark"\] \.text-red-600', "red-500"),
+        (r'\[data-theme="dark"\] \.text-red-700', "red-500"),
+        (r'\[data-theme="dark"\] \.text-red-800', "red-500"),
+        (r'\[data-theme="dark"\] \.text-red-900', "red-500"),
+        (r'\[data-theme="dark"\] \.text-blue-700', "blue-500"),
+        (r'\[data-theme="dark"\] \.text-blue-800', "blue-500"),
+        (r'\[data-theme="dark"\] \.text-blue-900', "blue-500"),
+    )
+    for selector, soft_palette in dark_status_checks:
         fg = _status_fallback_color(selector)
-        for surface_name, bg in dark_surfaces.items():
+        soft_bg = _blend_hex(_palette_hex(soft_palette), 0.15, dark_bg_primary)
+        for surface_name, bg in (
+            *dark_surfaces.items(),
+            (f"{soft_palette}-soft", soft_bg),
+        ):
             ratio = _contrast_ratio(fg, bg)
             assert (
                 ratio >= 4.5
             ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+
+
+def test_dark_decorative_tag_overrides_meet_aa_contrast():
+    dark_bg = _css_color(THEME, r'\[data-theme="dark"\]', "--bg-primary")
+    tag_checks = (
+        (r'\[data-theme="dark"\] \.text-emerald-900', "emerald-500"),
+        (r'\[data-theme="dark"\] \.text-purple-600', "purple-500"),
+    )
+    for selector, soft_palette in tag_checks:
+        fg = _css_color(DASHBOARD, selector, "color")
+        soft_bg = _blend_hex(_palette_hex(soft_palette), 0.15, dark_bg)
+        for surface_name, bg in (
+            ("--bg-primary", dark_bg),
+            (f"{soft_palette}-soft", soft_bg),
+        ):
+            ratio = _contrast_ratio(fg, bg)
+            assert (
+                ratio >= 4.5
+            ), f"dashboard.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
+
+
+def test_solid_control_tokens_and_templates_meet_aa_contrast():
+    pairs = (
+        ("--solid-warning-fg", "--solid-warning-bg"),
+        ("--solid-warning-fg", "--solid-warning-hover"),
+        ("--solid-success-fg", "--solid-success-bg"),
+        ("--solid-success-fg", "--solid-success-hover"),
+        ("--solid-danger-fg", "--solid-danger-bg"),
+        ("--solid-danger-fg", "--solid-danger-hover"),
+        ("--solid-neutral-fg", "--solid-neutral-bg"),
+    )
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        for fg_token, bg_token in pairs:
+            fg = _css_color(THEME, selector, fg_token)
+            bg = _css_color(THEME, selector, bg_token)
+            ratio = _contrast_ratio(fg, bg)
+            assert (
+                ratio >= 4.5
+            ), f"{selector} {fg_token} ({fg}) on {bg_token} ({bg}) = {ratio:.2f}:1"
+
+    for cls in ("solid-warning", "solid-success", "solid-danger", "solid-neutral"):
+        rule = re.search(rf"\.{cls}\s*\{{([^}}]*)\}}", DASHBOARD, re.DOTALL)
+        assert rule is not None, f"dashboard.css missing .{cls}"
+        assert "background-color:" in rule.group(1)
+        assert "color:" in rule.group(1)
+
+    audited_templates = (
+        "omlx_web/templates/dashboard.html",
+        "omlx_web/templates/dashboard/_bench.html",
+        "omlx_web/templates/dashboard/_modal_model_settings.html",
+        "omlx_web/templates/dashboard/_models.html",
+        "omlx_web/templates/dashboard/blocks/_cache_observability.html",
+        "omlx_web/templates/dashboard/blocks/_serving_stats.html",
+        "omlx_web/templates/dashboard/_cluster.html",
+    )
+    for rel_path in audited_templates:
+        content = (ROOT / rel_path).read_text(encoding="utf-8")
+        assert "bg-amber-600 text-white" not in content, rel_path
+        assert "bg-emerald-500 text-white" not in content, rel_path
+        assert "bg-red-500 text-white" not in content, rel_path
+        assert "text-white bg-red-500" not in content, rel_path
+        assert "bg-neutral-400 text-white" not in content, rel_path
+
+
+def test_syntax_highlight_tokens_meet_aa_contrast_on_code_bg():
+    tokens = (
+        "--syntax-built-in",
+        "--syntax-keyword",
+        "--syntax-name",
+        "--syntax-comment",
+        "--syntax-section",
+    )
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        code_bg = _css_color(THEME, selector, "--code-bg")
+        for token in tokens:
+            fg = _css_hex_token(THEME, selector, token)
+            ratio = _contrast_ratio(fg, code_bg)
+            assert (
+                ratio >= 4.5
+            ), f"{selector} {token} ({fg}) on --code-bg ({code_bg}) = {ratio:.2f}:1"
+
+    for expected in (
+        ".markdown-content pre code .hljs-built_in",
+        ".markdown-content pre code .hljs-symbol",
+        "color: var(--syntax-built-in);",
+        ".markdown-content pre code .hljs-keyword",
+        "color: var(--syntax-keyword);",
+        ".markdown-content pre code .hljs-name",
+        ".markdown-content pre code .hljs-quote",
+        "color: var(--syntax-name);",
+        ".markdown-content pre code .hljs-comment",
+        "color: var(--syntax-comment);",
+        ".markdown-content pre code .hljs-section",
+        "color: var(--syntax-section);",
+    ):
+        assert expected in CHAT, f"chat.html missing syntax override: {expected}"
 
 
 def test_login_dark_text_overrides_use_semantic_tokens():

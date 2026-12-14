@@ -390,7 +390,7 @@
                                                                 <span class="text-xs text-red-600"
                                                                       x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
                                                                 <button type="button" @click="deleteHFModel(model.name)"
-                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-lg transition-all">
+                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium solid-danger rounded-lg transition-all">
                                                                     {{ t('models.manager.delete_yes') }}
                                                                 </button>
                                                                 <button type="button" @click="hfDeleteConfirm = null"
