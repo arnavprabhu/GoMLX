@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import mlx.core as mx
@@ -867,6 +866,8 @@ def pack_vq_weights(
     cur_s = scales_f
 
     if hessian is not None and is_full_gram:
+        from .sym_block_int import _validate_cd_sweep_step
+
         H = hessian.astype(mx.float32)
         if H.ndim == 2:
             H = H[None]
@@ -932,16 +933,26 @@ def pack_vq_weights(
                 q2_cand = mx.concatenate(q_blks, axis=-1)
                 idx_cand = mx.concatenate(i_blks, axis=-1)
                 sgn_cand = mx.concatenate(s_blks, axis=-1)
-                err_now = s_full * q2_cand - w2
-                obj = float(mx.sum(err_now * (r - rhs if rhs is not None else r)))
-                if not math.isfinite(obj) or obj > last:
+                accepted, should_stop, last = _validate_cd_sweep_step(
+                    q2_cand,
+                    s_full,
+                    w2,
+                    r,
+                    last,
+                    base_scale,
+                    rhs=rhs,
+                    vq_idx_cand=idx_cand,
+                    vq_sgn_cand=sgn_cand,
+                    max_vq_idx=n_code - 1,
+                    max_vq_sgn=(1 << vdim) - 1,
+                )
+                if not accepted:
                     break
                 q2 = q2_cand
                 idx_f = idx_cand
                 sgn_f = sgn_cand
-                if last - obj <= 1e-4 * base_scale:
+                if should_stop:
                     break
-                last = obj
             mx.eval(q2, idx_f, sgn_f)
             if mse_clip and refit_fn is not None:
                 cur_s = refit_fn(w2, q2, cur_s, H0, scale_dtype, rhs=rhs)

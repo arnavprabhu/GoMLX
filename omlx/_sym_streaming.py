@@ -12,7 +12,6 @@ from __future__ import annotations
 import gc
 import json
 import logging
-import math
 import re
 import time
 from collections.abc import Sequence
@@ -882,18 +881,26 @@ def _pack_batched_experts_v4(
                     q3_cand = mx.concatenate(q_blks, axis=-1)
                     idx_f_cand = mx.concatenate(i_blks, axis=-1)
                     sgn_f_cand = mx.concatenate(s_blks, axis=-1)
-                    err_now = s_full * q3_cand - w3
-                    obj = float(
-                        mx.sum(err_now * (r - rhs_b if rhs_b is not None else r))
+                    accepted, should_stop, last = sbi._validate_cd_sweep_step(
+                        q3_cand,
+                        s_full,
+                        w3,
+                        r,
+                        last,
+                        base_scale,
+                        rhs=rhs_b,
+                        vq_idx_cand=idx_f_cand,
+                        vq_sgn_cand=sgn_f_cand,
+                        max_vq_idx=n_code - 1,
+                        max_vq_sgn=(1 << vdim) - 1,
                     )
-                    if not math.isfinite(obj) or obj > last:
+                    if not accepted:
                         break
                     q3 = q3_cand
                     idx_f = idx_f_cand
                     sgn_f = sgn_f_cand
-                    if last - obj <= 1e-4 * base_scale:
+                    if should_stop:
                         break
-                    last = obj
                 mx.eval(q3, idx_f, sgn_f)
                 if mse_clip:
                     cur_s = sbi._refit_block_scales_full_h(
@@ -1091,19 +1098,23 @@ def _pack_batched_experts_v4(
                     if g % 8 == 7:
                         mx.eval(r, blocks)
                 u_b_cand = mx.concatenate(blocks, axis=-1)
-                q_cand = (
-                    lut[u_b_cand.astype(mx.int32)]
-                    if (is_nu and lut is not None)
-                    else (u_b_cand + qmin)
+                accepted, should_stop, last = sbi._validate_cd_sweep_step(
+                    u_b_cand,
+                    s_full,
+                    w3,
+                    r,
+                    last,
+                    base_scale,
+                    rhs=rhs_b,
+                    lut=lut if is_nu else None,
+                    qmin=0.0 if is_nu else qmin,
+                    max_code=None if is_nu else qmax_u,
                 )
-                err_now = s_full * q_cand - w3
-                obj = float(mx.sum(err_now * (r - rhs_b if rhs_b is not None else r)))
-                if not math.isfinite(obj) or obj > last:
+                if not accepted:
                     break
                 u_b = u_b_cand
-                if last - obj <= 1e-4 * base_scale:
+                if should_stop:
                     break
-                last = obj
             mx.eval(u_b)
 
             if mse_clip:
