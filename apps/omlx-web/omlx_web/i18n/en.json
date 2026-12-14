@@ -2813,5 +2813,17 @@
   "status.layout.announce_added": "{block} added to dashboard",
   "status.layout.announce_moved": "{block} moved {direction}",
   "status.layout.announce_resized": "{block} width set to {width} of {columns} columns",
-  "status.layout.announce_tile_moved": "{tile} moved to position {position} of {total}"
+  "status.layout.announce_tile_moved": "{tile} moved to position {position} of {total}",
+  "chat.thinking_region_label": "Thinking process",
+  "chat.error_card.details_region_label": "Error details",
+  "chat.code_block_region_label": "Code block",
+  "chat.table_region_label": "Data table",
+  "usage.heatmap_legend_label": "Token usage intensity scale",
+  "usage.heatmap_tier_0": "None",
+  "usage.heatmap_tier_1": "Low",
+  "usage.heatmap_tier_2": "Medium",
+  "usage.heatmap_tier_3": "High",
+  "usage.heatmap_tier_4": "Peak",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokens · {tier}",
+  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details."
 }

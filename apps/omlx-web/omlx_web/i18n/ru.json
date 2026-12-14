@@ -1591,5 +1591,17 @@
   "status.layout.announce_added": "Блок «{block}» добавлен на панель",
   "status.layout.announce_moved": "Блок «{block}» перемещён {direction}",
   "status.layout.announce_resized": "Ширина блока «{block}» изменена на {width} из {columns} столбцов",
-  "status.layout.announce_tile_moved": "Карточка «{tile}» перемещена на позицию {position} из {total}"
+  "status.layout.announce_tile_moved": "Карточка «{tile}» перемещена на позицию {position} из {total}",
+  "chat.thinking_region_label": "Процесс размышления",
+  "chat.error_card.details_region_label": "Подробности ошибки",
+  "chat.code_block_region_label": "Блок кода",
+  "chat.table_region_label": "Таблица данных",
+  "usage.heatmap_legend_label": "Шкала интенсивности использования токенов",
+  "usage.heatmap_tier_0": "Нет",
+  "usage.heatmap_tier_1": "Низкий",
+  "usage.heatmap_tier_2": "Средний",
+  "usage.heatmap_tier_3": "Высокий",
+  "usage.heatmap_tier_4": "Пик",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} токенов · {tier}",
+  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности."
 }

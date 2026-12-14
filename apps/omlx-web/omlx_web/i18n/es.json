@@ -1416,5 +1416,16 @@
   "status.layout.announce_added": "{block} añadido al panel",
   "status.layout.announce_moved": "{block} movido {direction}",
   "status.layout.announce_resized": "Ancho de {block} establecido en {width} de {columns} columnas",
-  "status.layout.announce_tile_moved": "{tile} movido a la posición {position} de {total}"
+  "status.layout.announce_tile_moved": "{tile} movido a la posición {position} de {total}",
+  "chat.thinking_region_label": "Proceso de razonamiento",
+  "chat.error_card.details_region_label": "Detalles del error",
+  "chat.code_block_region_label": "Bloque de código",
+  "chat.table_region_label": "Tabla de datos",
+  "usage.heatmap_legend_label": "Escala de intensidad de uso de tokens",
+  "usage.heatmap_tier_0": "Ninguno",
+  "usage.heatmap_tier_1": "Bajo",
+  "usage.heatmap_tier_2": "Medio",
+  "usage.heatmap_tier_3": "Alto",
+  "usage.heatmap_tier_4": "Máximo",
+  "usage.heatmap_hint": "Usa las flechas para inspeccionar horas y días; pulsa Escape para ocultar los detalles."
 }

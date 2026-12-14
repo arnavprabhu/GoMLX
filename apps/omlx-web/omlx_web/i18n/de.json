@@ -2421,5 +2421,17 @@
   "status.layout.announce_added": "{block} zum Dashboard hinzugefügt",
   "status.layout.announce_moved": "{block} {direction} verschoben",
   "status.layout.announce_resized": "Breite von {block} auf {width} von {columns} Spalten gesetzt",
-  "status.layout.announce_tile_moved": "{tile} auf Position {position} von {total} verschoben"
+  "status.layout.announce_tile_moved": "{tile} auf Position {position} von {total} verschoben",
+  "chat.thinking_region_label": "Denkprozess",
+  "chat.error_card.details_region_label": "Fehlerdetails",
+  "chat.code_block_region_label": "Codeblock",
+  "chat.table_region_label": "Datentabelle",
+  "usage.heatmap_legend_label": "Skala der Token-Nutzungsintensität",
+  "usage.heatmap_tier_0": "Keine",
+  "usage.heatmap_tier_1": "Niedrig",
+  "usage.heatmap_tier_2": "Mittel",
+  "usage.heatmap_tier_3": "Hoch",
+  "usage.heatmap_tier_4": "Spitze",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} Token · {tier}",
+  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus."
 }

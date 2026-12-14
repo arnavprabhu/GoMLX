@@ -1830,3 +1830,124 @@ def test_no_orphaned_labels_in_remediated_templates():
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+
+
+def test_scrollable_region_macro_enforces_accessible_name_and_supports_role_override():
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_scrollable_region"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.scrollable_region() %}<p>Body</p>{% endcall %}"
+        ).render()
+
+    rendered_region = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.scrollable_region(aria_label='Heatmap', cls='overflow-auto', style='max-height: 300px') %}"
+        "<span>Inner</span>{% endcall %}"
+    ).render()
+    assert 'tabindex="0"' in rendered_region
+    assert 'role="region"' in rendered_region
+    assert 'aria-label="Heatmap"' in rendered_region
+    assert 'class="overflow-auto"' in rendered_region
+    assert 'style="max-height: 300px"' in rendered_region
+    assert "<span>Inner</span>" in rendered_region
+
+    rendered_log = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.scrollable_region(aria_labelledby='log-title', role='log', id_attr='chat-log') %}"
+        "{% endcall %}"
+    ).render()
+    assert 'id="chat-log"' in rendered_log
+    assert 'tabindex="0"' in rendered_log
+    assert 'role="log"' in rendered_log
+    assert 'aria-labelledby="log-title"' in rendered_log
+
+
+def test_chat_and_usage_scrollable_regions_and_heatmap_a11y_contracts():
+    usage_html = (ROOT / "omlx_web/templates/dashboard/_usage.html").read_text(
+        encoding="utf-8"
+    )
+    usage_js = (ROOT / "omlx_web/static/js/usage.js").read_text(encoding="utf-8")
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+
+    # Shared JS helper exported on window.omlxCommon
+    assert "function makeScrollableRegion(" in common_js
+    assert "makeScrollableRegion," in common_js
+
+    # Chat: all 5 scrollable containers expose tabindex="0", semantic role, and localized labels
+    assert re.search(
+        r'id="messagesContainer"[^>]*tabindex="0"[^>]*role="log"[^>]*aria-label="\{\{\s*t\(\'chat\.messages_log_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert re.search(
+        r'class="thinking-content markdown-content thinking-markdown"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="\{\{\s*t\(\'chat\.thinking_region_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert (
+        'id="thinking-content-${id}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t(\'chat.thinking_region_label\'))}"'
+        in CHAT
+    )
+    assert (
+        'id="thinking-content-${streamThinkId}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t(\'chat.thinking_region_label\'))}"'
+        in CHAT
+    )
+    assert re.search(
+        r'class="chat-error-card-details"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="\{\{\s*t\(\'chat\.error_card\.details_region_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert "window.omlxCommon?.makeScrollableRegion(pre," in CHAT
+    assert "this.wrapMarkdownTables(chunkEl);" in CHAT
+    assert "this.wrapMarkdownTables(container);" in CHAT
+
+    # Native Markdown table semantics preserved (no display: block on table)
+    table_rule = re.search(r"\.markdown-content table\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert table_rule is not None
+    assert "display: block" not in table_rule.group(1)
+    assert "overflow-x: auto" not in table_rule.group(1)
+    wrapper_rule = re.search(r"\.markdown-table-scroll\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert wrapper_rule is not None
+    assert "overflow-x: auto;" in wrapper_rule.group(1)
+
+    # Usage heatmap: shared scrollable_region macro, scale legend, non-color tiers, roving tabindex, Escape dismissal
+    assert "ui.scrollable_region(aria_label=t('usage.heatmap')" in usage_html
+    assert 'class="heat-legend"' in usage_html
+    assert 'id="usage-heatmap-readout"' in usage_html
+    assert 'role="grid"' in usage_html
+    assert 'role="gridcell"' in usage_html
+    assert ":tabindex=\"(rowIdx === activeRow && hour === activeCol) ? 0 : -1\"" in usage_html
+    assert ":tabindex=\"activeTrendHour === hour ? 0 : -1\"" in usage_html
+    assert "@keydown=\"handleGridKeydown($event, rowIdx, hour)\"" in usage_html
+    assert "@keydown=\"handleTrendKeydown($event, hour)\"" in usage_html
+    assert "intensityTier(tokens)" in usage_js
+    assert "event.key === 'Escape'" in usage_js
+
+    for tier in range(5):
+        assert f".heat-cell--tier-{tier}" in DASHBOARD
+    assert '[data-theme="dark"] .heat-swatch' in DASHBOARD
+
+    rendered_dashboard = _render_template("dashboard.html")
+    assert 'role="region" aria-label="Token Usage by Day and Hour"' in rendered_dashboard
+    assert 'aria-label="Token usage intensity scale"' in rendered_dashboard
+
+    en_data = json.loads((ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8"))
+    for key in (
+        "chat.thinking_region_label",
+        "chat.error_card.details_region_label",
+        "chat.code_block_region_label",
+        "chat.table_region_label",
+        "usage.heatmap_legend_label",
+        "usage.heatmap_tier_0",
+        "usage.heatmap_tier_1",
+        "usage.heatmap_tier_2",
+        "usage.heatmap_tier_3",
+        "usage.heatmap_tier_4",
+        "usage.heatmap_cell_label",
+        "usage.heatmap_hint",
+    ):
+        assert en_data.get(key), f"Missing i18n key {key} in en.json"

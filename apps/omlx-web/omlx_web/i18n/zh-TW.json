@@ -1595,5 +1595,17 @@
   "status.layout.announce_added": "已將{block}加入儀表板",
   "status.layout.announce_moved": "已將{block}{direction}移動",
   "status.layout.announce_resized": "已將{block}寬度設為 {width}/{columns} 欄",
-  "status.layout.announce_tile_moved": "已將{tile}移至第 {position}/{total} 位"
+  "status.layout.announce_tile_moved": "已將{tile}移至第 {position}/{total} 位",
+  "chat.thinking_region_label": "思考過程",
+  "chat.error_card.details_region_label": "錯誤詳情",
+  "chat.code_block_region_label": "程式碼區塊",
+  "chat.table_region_label": "資料表",
+  "usage.heatmap_legend_label": "Token 使用強度圖例",
+  "usage.heatmap_tier_0": "無",
+  "usage.heatmap_tier_1": "低",
+  "usage.heatmap_tier_2": "中",
+  "usage.heatmap_tier_3": "高",
+  "usage.heatmap_tier_4": "峰值",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} 個 Token · {tier}",
+  "usage.heatmap_hint": "使用方向鍵檢視各小時與日期；按 Escape 隱藏詳情。"
 }

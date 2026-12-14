@@ -2377,5 +2377,17 @@
   "status.layout.announce_added": "Blok {block} byl přidán na přehled",
   "status.layout.announce_moved": "Blok {block} byl posunut {direction}",
   "status.layout.announce_resized": "Šířka bloku {block} nastavena na {width} z {columns} sloupců",
-  "status.layout.announce_tile_moved": "Dlaždice {tile} posunuta na pozici {position} z {total}"
+  "status.layout.announce_tile_moved": "Dlaždice {tile} posunuta na pozici {position} z {total}",
+  "chat.thinking_region_label": "Proces uvažování",
+  "chat.error_card.details_region_label": "Podrobnosti chyby",
+  "chat.code_block_region_label": "Blok kódu",
+  "chat.table_region_label": "Datová tabulka",
+  "usage.heatmap_legend_label": "Škála intenzity využití tokenů",
+  "usage.heatmap_tier_0": "Žádné",
+  "usage.heatmap_tier_1": "Nízké",
+  "usage.heatmap_tier_2": "Střední",
+  "usage.heatmap_tier_3": "Vysoké",
+  "usage.heatmap_tier_4": "Špička",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokenů · {tier}",
+  "usage.heatmap_hint": "Šipkami procházejte hodiny a dny; klávesou Escape skryjete podrobnosti."
 }

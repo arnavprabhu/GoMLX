@@ -1395,5 +1395,17 @@
   "status.layout.announce_added": "{block} をダッシュボードに追加しました",
   "status.layout.announce_moved": "{block} を{direction}へ移動しました",
   "status.layout.announce_resized": "{block} の幅を {columns} 列中 {width} 列に設定しました",
-  "status.layout.announce_tile_moved": "{tile} を {total} 件中 {position} 番目へ移動しました"
+  "status.layout.announce_tile_moved": "{tile} を {total} 件中 {position} 番目へ移動しました",
+  "chat.thinking_region_label": "思考プロセス",
+  "chat.error_card.details_region_label": "エラー詳細",
+  "chat.code_block_region_label": "コードブロック",
+  "chat.table_region_label": "データ表",
+  "usage.heatmap_legend_label": "トークン使用量の強度スケール",
+  "usage.heatmap_tier_0": "なし",
+  "usage.heatmap_tier_1": "低",
+  "usage.heatmap_tier_2": "中",
+  "usage.heatmap_tier_3": "高",
+  "usage.heatmap_tier_4": "最大",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} トークン · {tier}",
+  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。"
 }
