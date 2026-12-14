@@ -1856,7 +1856,7 @@ class TestChatCompletionEndpoint:
         )
 
         assert response.status_code == 200
-        assert recorded_chat_kwargs[0]["thinking_budget"] == 0
+        assert recorded_chat_kwargs[0].get("thinking_budget") is None
         assert (
             recorded_chat_kwargs[0]
             .get("chat_template_kwargs", {})
