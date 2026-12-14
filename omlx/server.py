@@ -885,7 +885,10 @@ async def lifespan(app: FastAPI):
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
-    await _server_state.responses_store.aclose()
+    responses_store = getattr(_server_state, "responses_store", None)
+    aclose = getattr(responses_store, "aclose", None)
+    if inspect.iscoroutinefunction(aclose):
+        await aclose()
 
 
 app = FastAPI(

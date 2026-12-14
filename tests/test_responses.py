@@ -2418,6 +2418,26 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         )
 
     @pytest.mark.asyncio
+    async def test_lifespan_shutdown_handles_mocked_responses_store(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from omlx import server
+
+        mock_state = MagicMock()
+        mock_state.engine_pool = None
+        mock_state.global_settings = None
+        mock_state.distributed_inference_enabled = False
+        mock_state.gpu_power_limiter = None
+        mock_state.process_memory_enforcer = None
+        mock_state.hf_downloader = None
+        mock_state.ms_downloader = None
+        mock_state.mcp_manager = None
+        monkeypatch.setattr(server, "_server_state", mock_state)
+
+        async with server.lifespan(server.app):
+            pass
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("store_flag", [True, False])
     async def test_chained_create_response_prep_converts_input_once(
         self, monkeypatch, store_flag
