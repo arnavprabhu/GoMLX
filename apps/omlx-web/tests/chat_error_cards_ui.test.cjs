@@ -657,3 +657,191 @@ test('background loadModels failure preserves active model and sets modelsRefres
     assert.equal(app.modelsLoadError, 'Network disconnected');
     assert.equal(app.modelsRefreshError, '');
 });
+
+test('saveApiKey verifies before dismissing modal, blocks concurrent submits, and runs post-auth loads on success', async () => {
+    let resolveModels;
+    let modelsCalls = 0;
+    const { app, storage } = createChatHarness(async (url) => {
+        if (url === '/v1/models') {
+            modelsCalls += 1;
+            return await new Promise((resolve) => {
+                resolveModels = () => resolve({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ data: [{ id: 'Qwen3-32B-4bit', owned_by: 'local' }] }),
+                    text: async () => '{}',
+                });
+            });
+        }
+        if (url === '/v1/models/status') {
+            return { ok: true, status: 200, json: async () => ({ models: [{ id: 'Qwen3-32B-4bit', model_type: 'llm' }] }) };
+        }
+        if (url === '/admin/api/models') {
+            return { ok: true, status: 200, json: async () => ({ models: [{ id: 'Qwen3-32B-4bit', model_type: 'llm', mtp_compatible: false }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ models: [], deployments: [], integrations: {} }) };
+    });
+
+    app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+    app.apiKeySet = false;
+    app.apiKeyDismissed = false;
+    app.apiKeyInput = '  valid-secret-key  ';
+
+    let historyCalls = 0;
+    let mcpCalls = 0;
+    app.loadChatHistory = () => { historyCalls += 1; };
+    app.fetchMcpTools = () => { mcpCalls += 1; };
+
+    const firstSubmit = app.saveApiKey();
+    // Modal must remain open, verifying must be true, input preserved while in-flight
+    assert.equal(app.apiKeyVerifying, true);
+    assert.equal(app.apiKeySet, false);
+    assert.equal(app.apiKeyInput, '  valid-secret-key  ');
+    assert.equal(storage.get('omlx_chat_api_key'), 'valid-secret-key');
+
+    // Second concurrent submit (e.g. double Enter) must be ignored
+    await app.saveApiKey();
+    assert.equal(modelsCalls, 1);
+
+    resolveModels();
+    await firstSubmit;
+
+    assert.equal(app.apiKeyVerifying, false);
+    assert.equal(app.apiKeySet, true);
+    assert.equal(app.apiKeyDismissed, false);
+    assert.equal(app.apiKeyInput, '');
+    assert.equal(app.apiKeyError, '');
+    assert.equal(storage.get('omlx_chat_api_key'), 'valid-secret-key');
+    assert.equal(historyCalls, 1);
+    assert.equal(mcpCalls, 1);
+});
+
+test('saveApiKey on 401 keeps modal open with preserved input, skips duplicate toast, and skips post-auth fetches', async () => {
+    const { app, context, storage } = createChatHarness(async (url) => {
+        if (url === '/v1/models') {
+            return makeErrorResponse(401, { error: { message: 'Invalid API key' } });
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+    });
+
+    const toasts = [];
+    context.window.omlxToast = (level, msg) => toasts.push({ level, msg });
+    app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+    app.apiKeySet = false;
+    app.apiKeyDismissed = false;
+    app.apiKeyInput = 'wrong-key-123';
+
+    let historyCalls = 0;
+    let mcpCalls = 0;
+    app.loadChatHistory = () => { historyCalls += 1; };
+    app.fetchMcpTools = () => { mcpCalls += 1; };
+
+    await app.saveApiKey();
+
+    assert.equal(app.apiKeyVerifying, false);
+    assert.equal(app.apiKeySet, false);
+    assert.equal(app.apiKeyDismissed, false);
+    assert.equal(app.apiKeyInput, 'wrong-key-123');
+    assert.equal(app.apiKeyError, EN_STRINGS['chat.error.incorrect_api_key']);
+    assert.equal(storage.has('omlx_chat_api_key'), false);
+    assert.equal(toasts.length, 0);
+    assert.equal(historyCalls, 0);
+    assert.equal(mcpCalls, 0);
+
+    // Background 401 from chat streaming must still fire window.omlxToast
+    app.handleUnauthorized('Session expired');
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].level, 'error');
+    assert.equal(toasts[0].msg, 'Session expired');
+});
+
+test('saveApiKey on non-401 error removes key, keeps modal open with modelsLoadError, preserves input, and skips post-auth fetches', async () => {
+    const { app, storage } = createChatHarness(async (url) => {
+        if (url === '/v1/models') {
+            return makeErrorResponse(503, { error: { message: 'Backend unavailable' } });
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+    });
+
+    app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+    app.apiKeySet = false;
+    app.apiKeyDismissed = false;
+    app.apiKeyInput = 'valid-but-server-down';
+
+    let historyCalls = 0;
+    let mcpCalls = 0;
+    app.loadChatHistory = () => { historyCalls += 1; };
+    app.fetchMcpTools = () => { mcpCalls += 1; };
+
+    await app.saveApiKey();
+
+    assert.equal(app.apiKeyVerifying, false);
+    assert.equal(app.apiKeySet, false);
+    assert.equal(app.apiKeyDismissed, false);
+    assert.equal(app.apiKeyInput, 'valid-but-server-down');
+    assert.equal(storage.has('omlx_chat_api_key'), false);
+    assert.equal(app.apiKeyError, EN_STRINGS['chat.models_error_status'].replace('{status}', '503'));
+    assert.equal(historyCalls, 0);
+    assert.equal(mcpCalls, 0);
+});
+
+test('selectModel guards failed /admin/api/models loads without saving stale settings and clears error on retry or subsequent switch', async () => {
+    let failAdminModels = true;
+    const { app } = createChatHarness(async (url) => {
+        if (url === '/admin/api/models') {
+            if (failAdminModels) {
+                return makeErrorResponse(500, { detail: 'Internal error' });
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    models: [
+                        { id: 'Model-A', model_type: 'vlm', mtp_compatible: true, settings: { temperature: 0.9 } },
+                        { id: 'Model-B', model_type: 'llm', mtp_compatible: false, settings: { temperature: 0.3, top_p: 0.8 } },
+                    ],
+                }),
+            };
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+    });
+
+    app.availableModels = [
+        { id: 'Model-A', name: 'Model-A' },
+        { id: 'Model-B', name: 'Model-B' },
+    ];
+    app.currentModel = 'Model-A';
+    const session = app.getChatSession('chat-1', true);
+    session.model = 'Model-A';
+    app.isVlm = true;
+    app.isMtpCompatible = true;
+    app.modelSettings = { ...app.defaultModelSettings(), temperature: 0.9, max_tokens: 4096 };
+    app.speculativeEngine = 'mtp';
+    app.speculativeDraftModel = 'draft-a';
+
+    // Switch to Model-B while /admin/api/models is failing
+    await app.selectModel('Model-B');
+
+    assert.equal(app.currentModel, 'Model-B');
+    assert.equal(app.isVlm, false);
+    assert.equal(app.isMtpCompatible, false);
+    assert.deepEqual(toHost(app.modelSettings), toHost(app.defaultModelSettings()));
+    assert.equal(app.speculativeEngine, 'none');
+    assert.equal(app.speculativeDraftModel, '');
+    // Model-A's settings were saved, but stale settings must NOT be saved under Model-B
+    assert.equal(session.modelSettingsByModel['Model-A'].modelSettings.temperature, 0.9);
+    assert.equal(session.modelSettingsByModel['Model-B'], undefined);
+    assert.equal(
+        app.modelSwitchError,
+        EN_STRINGS['chat.recovery.model_settings_failed_description'].replace('{model}', 'Model-B'),
+    );
+
+    // Retry once /admin/api/models recovers -> loads real Model-B defaults and clears modelSwitchError
+    failAdminModels = false;
+    await app.selectModel('Model-B');
+
+    assert.equal(app.modelSwitchError, '');
+    assert.equal(app.modelSettings.temperature, 0.3);
+    assert.equal(app.modelSettings.top_p, 0.8);
+    assert.equal(session.modelSettingsByModel['Model-B'].modelSettings.temperature, 0.3);
+});

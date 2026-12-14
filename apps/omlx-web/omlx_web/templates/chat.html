@@ -1400,19 +1400,23 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
+    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'if (!apiKeyVerifying) apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
+                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 flex items-start gap-2 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true"></i>
+                    <span x-text="apiKeyError"></span>
+                {% endcall %}
                 {{ ui.credential_input(
                     id='chat_api_key',
                     model_expr='apiKeyInput',
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
+                    disabled_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1420,9 +1424,15 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="!apiKeyInput.trim()">
-                    {{ t('chat.api_key_continue') }}
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    :aria-busy="apiKeyVerifying ? 'true' : 'false'">
+                    <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                        <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"></path>
+                    </svg>
+                    <span x-show="!apiKeyVerifying">{{ t('chat.api_key_continue') }}</span>
+                    <span x-show="apiKeyVerifying" x-cloak>{{ t('chat.api_key_verifying') }}</span>
                 </button>
             </div>
         </div>
@@ -2375,6 +2385,26 @@
                         </button>
                     </div>
                 {% endcall %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.model_settings_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="modelSwitchError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="_adminModelsList = null; selectModel(currentModel)"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                        <button type="button" @click="modelSwitchError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                {% endcall %}
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -3249,6 +3279,7 @@
             // API Key
             apiKeySet: Boolean({{ keyless_allowed | default(false) | tojson }} || {{ api_key | default('') | tojson }} || localStorage.getItem(API_KEY_STORAGE_KEY)),
             apiKeyDismissed: false,
+            apiKeyVerifying: false,
             apiKeyInput: '',
             apiKeyError: '',
 
@@ -3256,6 +3287,7 @@
             modelsLoadState: 'idle',
             modelsLoadError: '',
             modelsRefreshError: '',
+            modelSwitchError: '',
             hasOnlyNonChatModels: false,
 
             // UI State
@@ -5901,33 +5933,53 @@
         });
     },
 
-    handleUnauthorized(message) {
+    handleUnauthorized(message, { silentToast = false } = {}) {
         const errorMessage = message || window.t('chat.error.incorrect_api_key');
-        window.omlxToast?.('error', errorMessage);
+        if (!silentToast) {
+            window.omlxToast?.('error', errorMessage);
+        }
         localStorage.removeItem(API_KEY_STORAGE_KEY);
         this.apiKeySet = false;
         this.apiKeyDismissed = false;
         this.apiKeyError = errorMessage;
         this.modelsRefreshError = '';
+        this.modelSwitchError = '';
     },
 
     async saveApiKey() {
-        if (!this.apiKeyInput.trim()) return;
+        if (this.apiKeyVerifying) return;
+        const trimmedKey = this.apiKeyInput.trim();
+        if (!trimmedKey) return;
+        this.apiKeyVerifying = true;
         this.apiKeyError = '';
-        localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKeyInput.trim());
-        this.apiKeySet = true;
-        this.apiKeyInput = '';
+        localStorage.setItem(API_KEY_STORAGE_KEY, trimmedKey);
         try {
-            await this.loadModels();
+            const status = await this.loadModels({ silentUnauthorizedToast: true });
+            if (status !== 'ok') {
+                if (status !== 'unauthorized') {
+                    localStorage.removeItem(API_KEY_STORAGE_KEY);
+                    this.apiKeySet = false;
+                    this.apiKeyDismissed = false;
+                    this.apiKeyError = this.modelsLoadError || window.t('chat.models_error_description');
+                }
+                return;
+            }
+            this.apiKeySet = true;
+            this.apiKeyDismissed = false;
+            this.apiKeyInput = '';
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
-        } catch (e) {
-            console.error('Failed to load models after saving API key:', e);
-        }
-        if (this.apiKeySet) {
             this.loadChatHistory();
             this.fetchMcpTools();
+        } catch (e) {
+            console.error('Failed to load models after saving API key:', e);
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
+            this.apiKeySet = false;
+            this.apiKeyDismissed = false;
+            this.apiKeyError = e?.message || window.t('chat.models_error_description');
+        } finally {
+            this.apiKeyVerifying = false;
         }
     },
 
@@ -5983,7 +6035,7 @@
         return { signal: controller.signal, dispose };
     },
 
-            async loadModels({ background = false } = {}) {
+            async loadModels({ background = false, silentUnauthorizedToast = false } = {}) {
         if (!background) {
             this.modelsLoadState = 'loading';
             this.modelsLoadError = '';
@@ -6014,12 +6066,12 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    this.handleUnauthorized();
+                    this.handleUnauthorized(null, { silentToast: silentUnauthorizedToast });
                     if (!background) {
                         this.modelsLoadState = 'idle';
                         this.modelsLoadError = '';
                     }
-                    return;
+                    return 'unauthorized';
                 }
                 throw new Error(
                     window.t('chat.models_error_status').replace('{status}', String(modelsResponse.status))
@@ -6116,18 +6168,20 @@
             this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
             this.modelsLoadError = '';
             this.modelsRefreshError = '';
+            return 'ok';
         } catch (error) {
             console.error('Error loading models:', error);
             const errorMessage = error?.message || window.t('chat.models_error_description');
             if (background && this.availableModels.length > 0 && this.currentModel) {
                 this.modelsRefreshError = errorMessage;
-                return;
+                return 'error';
             }
             this.availableModels = [];
             this.reconcileCurrentModelAfterLoad(null);
             this.modelsLoadState = 'error';
             this.modelsLoadError = errorMessage;
             this.modelsRefreshError = '';
+            return 'error';
         }
     },
 
@@ -6153,25 +6207,27 @@
     },
 
     async loadModelCapabilities(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
+            return true;
         } catch (e) {
             console.error('Failed to load model capabilities:', e);
+            return false;
         }
     },
 
     /** One-time defaults from admin when a chat session has no saved settings yet. */
     async loadAdminModelDefaults(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
 
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
@@ -6195,29 +6251,39 @@
             this.speculativeEngine = 'none';
             this.speculativeDraftModel = '';
             this.modelSettingsDirty = false;
+            return true;
         } catch (e) {
             console.error('Failed to load admin model defaults:', e);
+            return false;
         }
     },
 
     async ensureSessionModelSettings(session, modelId) {
-        if (!session || !modelId) return;
+        if (!session || !modelId) return false;
         const gatewayId = this.resolveGatewayModelId(modelId);
         if (this.loadModelSettingsForModel(session, gatewayId)) {
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         const legacyFlat = session.model === gatewayId && session.modelSettings;
         if (legacyFlat) {
             this.applySessionModelSettings(session);
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         session.modelSettings = null;
         session.speculativeEngine = null;
         session.speculativeDraftModel = null;
-        await this.loadAdminModelDefaults(gatewayId);
+        const loaded = await this.loadAdminModelDefaults(gatewayId);
+        if (!loaded) {
+            this.modelSettings = this.defaultModelSettings();
+            this.speculativeEngine = 'none';
+            this.speculativeDraftModel = '';
+            this.modelSettingsDirty = false;
+            this.isVlm = false;
+            this.isMtpCompatible = false;
+            return false;
+        }
         this.syncSessionModelSettingsFromUi(session);
+        return true;
     },
 
     onModelSettingsChange() {
@@ -6546,6 +6612,8 @@
     async selectModel(modelId) {
         const session = this.getChatSession(this.currentChatId, true);
         const gatewayId = this.resolveGatewayModelId(modelId);
+        const displayModel = this.availableModels.find(m => m.id === gatewayId)?.name || gatewayId;
+        this.modelSwitchError = '';
         try {
             if (session?.model && session.model !== gatewayId) {
                 this.syncSessionModelSettingsFromUi(session);
@@ -6560,23 +6628,41 @@
                 this.uploadAudio = null;
                 this.stopMicTranscription({ discard: true });
             }
+            let metadataLoaded = true;
             if (session) {
                 session.model = gatewayId;
                 if (!this.loadModelSettingsForModel(session, gatewayId)) {
                     session.modelSettings = null;
                     session.speculativeEngine = null;
                     session.speculativeDraftModel = null;
-                    await this.ensureSessionModelSettings(session, gatewayId);
-                    this.saveModelSettingsForModel(session, gatewayId);
+                    metadataLoaded = await this.ensureSessionModelSettings(session, gatewayId);
+                    if (metadataLoaded) {
+                        this.saveModelSettingsForModel(session, gatewayId);
+                        this.persistChatSettingsToHistory(this.currentChatId);
+                    }
                 } else {
-                    await this.loadModelCapabilities(gatewayId);
+                    metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                    if (!metadataLoaded) {
+                        this.isVlm = false;
+                        this.isMtpCompatible = false;
+                    }
+                    this.persistChatSettingsToHistory(this.currentChatId);
                 }
-                this.persistChatSettingsToHistory(this.currentChatId);
             } else {
-                await this.loadModelCapabilities(gatewayId);
+                metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                if (!metadataLoaded) {
+                    this.isVlm = false;
+                    this.isMtpCompatible = false;
+                }
+            }
+            if (!metadataLoaded) {
+                this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                    .replace('{model}', displayModel);
             }
         } catch (e) {
             console.error('Failed to switch model:', e);
+            this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                .replace('{model}', displayModel);
         }
     },
 
