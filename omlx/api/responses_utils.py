@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Conversion utilities for the OpenAI Responses API."""
 
+import asyncio
 import copy
 import json
 import logging
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -605,9 +607,32 @@ class ResponseStore:
         self._store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._max_size = max_size
         self._state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
+        self._io_executor: ThreadPoolExecutor | None = None
         if self._state_dir:
             self._state_dir.mkdir(parents=True, exist_ok=True)
             self._load_persisted_records()
+
+    def _ensure_io_executor(self) -> ThreadPoolExecutor:
+        if self._io_executor is None:
+            self._io_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="omlx-response-store",
+            )
+        return self._io_executor
+
+    def close(self) -> None:
+        """Drain pending disk I/O and shut down the worker thread."""
+        executor = self._io_executor
+        self._io_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    async def aclose(self) -> None:
+        """Drain pending disk I/O and shut down the worker thread asynchronously."""
+        executor = self._io_executor
+        self._io_executor = None
+        if executor is not None:
+            await asyncio.to_thread(executor.shutdown, wait=True)
 
     @property
     def state_dir(self) -> Optional[Path]:
@@ -672,9 +697,24 @@ class ResponseStore:
             return
         path.unlink()
 
-    def _evict_oldest(self) -> None:
+    def _pop_evicted_ids(self) -> list[str]:
+        evicted: list[str] = []
         while len(self._store) > self._max_size:
             response_id, _record = self._store.popitem(last=False)
+            evicted.append(response_id)
+        return evicted
+
+    def _evict_oldest(self) -> None:
+        for response_id in self._pop_evicted_ids():
+            self._remove_persisted_record(response_id)
+
+    def _persist_and_evict(
+        self,
+        record: dict[str, Any],
+        evicted_ids: list[str],
+    ) -> None:
+        self._persist_record(record)
+        for response_id in evicted_ids:
             self._remove_persisted_record(response_id)
 
     def _load_persisted_records(self) -> None:
@@ -715,6 +755,29 @@ class ResponseStore:
         self._store[response_id] = record
         self._persist_record(record)
         self._evict_oldest()
+
+    async def aput(
+        self,
+        response_id: str,
+        response_data: dict[str, Any],
+        copy_record: bool = True,
+    ) -> None:
+        """Store response state asynchronously, offloading disk I/O to a worker thread."""
+        record = self._normalize_record(
+            response_id, response_data, copy_data=copy_record
+        )
+        if response_id in self._store:
+            self._store.move_to_end(response_id)
+        self._store[response_id] = record
+        evicted_ids = self._pop_evicted_ids()
+        if self._state_dir is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                self._ensure_io_executor(),
+                self._persist_and_evict,
+                record,
+                evicted_ids,
+            )
 
     def get_record(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve a stored response-state record."""
@@ -768,6 +831,20 @@ class ResponseStore:
             return False
         del self._store[response_id]
         self._remove_persisted_record(response_id)
+        return True
+
+    async def adelete(self, response_id: str) -> bool:
+        """Delete a stored response asynchronously. Returns True if found."""
+        if response_id not in self._store:
+            return False
+        del self._store[response_id]
+        if self._state_dir is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                self._ensure_io_executor(),
+                self._remove_persisted_record,
+                response_id,
+            )
         return True
 
     def __len__(self) -> int:

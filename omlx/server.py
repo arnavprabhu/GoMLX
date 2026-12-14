@@ -885,6 +885,7 @@ async def lifespan(app: FastAPI):
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
+    await _server_state.responses_store.aclose()
 
 
 app = FastAPI(
@@ -8883,20 +8884,36 @@ def _resolve_previous_response_messages(previous_response_id: str) -> list[dict]
         ) from exc
 
 
-def _store_response_state(
-    public_response: dict,
-    input_messages: list[dict],
-) -> None:
-    """Persist the response object and the normalized conversation state."""
+def _prepare_response_store_record(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> dict[str, Any]:
     output_messages = normalize_response_output_to_messages(
         public_response.get("output", [])
     )
-    record = build_response_store_record(
+    return build_response_store_record(
         public_response,
         input_messages=input_messages,
         output_messages=output_messages,
     )
+
+
+def _store_response_state(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> None:
+    record = _prepare_response_store_record(public_response, input_messages)
     _server_state.responses_store.put(public_response["id"], record, copy_record=False)
+
+
+async def _store_response_state_async(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> None:
+    record = _prepare_response_store_record(public_response, input_messages)
+    await _server_state.responses_store.aput(
+        public_response["id"], record, copy_record=False
+    )
 
 
 @app.post("/v1/responses")
@@ -9198,7 +9215,7 @@ async def create_response(
 
             # Store response
             if should_store:
-                _store_response_state(
+                await _store_response_state_async(
                     response_obj.model_dump(exclude_none=True),
                     input_messages=current_input_messages,
                 )
@@ -9775,7 +9792,9 @@ async def stream_responses_api(
 
         # Store for future previous_response_id usage
         if store_response:
-            _store_response_state(final_response, input_messages=input_messages or [])
+            await _store_response_state_async(
+                final_response, input_messages=input_messages or []
+            )
     except Exception as e:
         _record_stream_exception(e)
         stream_state.prefilling = False
@@ -9814,7 +9833,7 @@ async def delete_response(
     _: bool = Depends(verify_inference_api_key),
 ):
     """Delete a stored response."""
-    if not _server_state.responses_store.delete(response_id):
+    if not await _server_state.responses_store.adelete(response_id):
         raise HTTPException(status_code=404, detail="Response not found")
     return {"id": response_id, "object": "response.deleted", "deleted": True}
 
