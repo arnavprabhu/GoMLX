@@ -15295,8 +15295,16 @@ class Scheduler:
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
                 detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
-                    detokenizer.add_token(response.token)
-                    new_text = detokenizer.last_segment
+                    try:
+                        detokenizer.add_token(response.token)
+                        new_text = detokenizer.last_segment
+                    except IndexError:
+                        logger.warning(
+                            "Detokenizer skipped out-of-range token id %s for request %s",
+                            response.token,
+                            request_id,
+                        )
+                        new_text = ""
                 else:
                     # Fallback to single-token decode
                     new_text = self.tokenizer.decode([response.token])
