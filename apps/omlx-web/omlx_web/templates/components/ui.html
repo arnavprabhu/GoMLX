@@ -430,6 +430,32 @@
 </div>
 {%- endmacro %}
 
+{#- Accessible horizontal meter bar with ARIA range attributes.
+    Requires a non-empty `aria_label` or `aria_label_expr`.
+    Pass `width_expr` or `fill_style_expr` for a single fill bar, and optional caller() slot markup
+    for threshold markers or custom multi-segment fills. -#}
+{% macro meter_bar(valuenow_expr, aria_label='', aria_label_expr='', width_expr='', valuetext_expr='', min_value=0, max_value=100, track_cls='h-1.5 rounded-full bg-neutral-100 overflow-hidden', fill_cls='h-full', fill_class_expr='', fill_style_expr='', track_attrs='', show_expr='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_meter_bar() }}
+{%- endif -%}
+<div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %}
+     class="{{ track_cls }}"
+     role="meter"
+     aria-valuemin="{{ min_value }}"
+     aria-valuemax="{{ max_value }}"
+     :aria-valuenow="{{ valuenow_expr }}"{% if valuetext_expr %}
+     :aria-valuetext="{{ valuetext_expr }}"{% endif %}{% if aria_label_expr %}
+     :aria-label="{{ aria_label_expr }}"{% elif aria_label %}
+     aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
+    {%- if fill_style_expr %}
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="{{ fill_style_expr }}"></div>
+    {%- elif width_expr %}
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+    {%- endif %}
+    {%- if caller is defined %}{{ caller() }}{% endif %}
+</div>
+{%- endmacro %}
+
 {#- Semantic form group using native <fieldset> and <legend> with optional hint text. -#}
 {% macro fieldset_group(legend_key, hint_key='', cls='', legend_cls='block text-sm font-medium text-neutral-700 mb-2', hint_cls='text-xs text-neutral-400 mt-1.5', hint_position='below', attrs='') -%}
 <fieldset{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>

@@ -2377,5 +2377,14 @@
   "status.layout.announce_added": "Blok {block} byl přidán na přehled",
   "status.layout.announce_moved": "Blok {block} byl posunut {direction}",
   "status.layout.announce_resized": "Šířka bloku {block} nastavena na {width} z {columns} sloupců",
-  "status.layout.announce_tile_moved": "Dlaždice {tile} posunuta na pozici {position} z {total}"
+  "status.layout.announce_tile_moved": "Dlaždice {tile} posunuta na pozici {position} z {total}",
+  "cluster.staging.progress_aria_label": "Průběh přípravy modelu pro {name}",
+  "modal.model_settings.prefill_helper_copy_progress_aria": "Průběh kopírování pomocníka pro předvyplnění",
+  "modal.model_settings.qwen_ane_tune_progress_aria": "Průběh ladění ANE",
+  "status.active_models.prefill_progress_aria": "Průběh předvyplnění",
+  "status.active_models.memory_pressure_aria": "Využití paměti aktivních modelů",
+  "models.recommend.memory_meter_aria": "Využití paměti modelu",
+  "models.recommend.mac_memory_meter_aria": "Dostupná paměť Macu",
+  "chat.status.prompt_profile_saved": "Profil promptu {name} byl uložen",
+  "chat.status.prompt_profile_deleted": "Profil promptu {name} byl smazán"
 }

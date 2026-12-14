@@ -2421,5 +2421,14 @@
   "status.layout.announce_added": "{block} zum Dashboard hinzugefügt",
   "status.layout.announce_moved": "{block} {direction} verschoben",
   "status.layout.announce_resized": "Breite von {block} auf {width} von {columns} Spalten gesetzt",
-  "status.layout.announce_tile_moved": "{tile} auf Position {position} von {total} verschoben"
+  "status.layout.announce_tile_moved": "{tile} auf Position {position} von {total} verschoben",
+  "cluster.staging.progress_aria_label": "Bereitstellungsfortschritt für {name}",
+  "modal.model_settings.prefill_helper_copy_progress_aria": "Kopierfortschritt des Prefill-Helfers",
+  "modal.model_settings.qwen_ane_tune_progress_aria": "ANE-Tuning-Fortschritt",
+  "status.active_models.prefill_progress_aria": "Prefill-Fortschritt",
+  "status.active_models.memory_pressure_aria": "Speicherdruck aktiver Modelle",
+  "models.recommend.memory_meter_aria": "Speichernutzung des Modells",
+  "models.recommend.mac_memory_meter_aria": "Nutzbarer Mac-Speicher",
+  "chat.status.prompt_profile_saved": "Prompt-Profil {name} gespeichert",
+  "chat.status.prompt_profile_deleted": "Prompt-Profil {name} gelöscht"
 }

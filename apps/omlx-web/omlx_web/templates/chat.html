@@ -1495,11 +1495,10 @@
 
         <!-- Chat History -->
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
-            <div x-show="chatSearchQuery && filteredChatHistory().length === 0"
-                class="px-3 py-4 text-center text-xs" style="color: var(--text-tertiary);">
+            {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
-            </div>
+            {% endcall %}
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
                 <div class="group flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
@@ -6473,6 +6472,12 @@
                 session.systemPrompt = this.systemPrompt;
                 session.activeProfile = this.activePromptProfile;
             }
+            if (window.omlxAnnounce) {
+                window.omlxAnnounce(
+                    window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
+                    'polite'
+                );
+            }
         }
     },
 
@@ -6484,6 +6489,12 @@
         }
         this._persistPromptProfiles();
         this.profileDeleteConfirm = null;
+        if (window.omlxAnnounce) {
+            window.omlxAnnounce(
+                window.t('chat.status.prompt_profile_deleted').replace('{name}', name),
+                'polite'
+            );
+        }
     },
 
     startRenamingPromptProfile() {
