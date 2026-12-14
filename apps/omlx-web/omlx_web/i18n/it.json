@@ -236,6 +236,7 @@
   "models.status.loading": "Caricamento",
   "models.status.unloaded": "Non caricato",
   "models.manager.no_match": "Nessun modello corrisponde alla ricerca.",
+  "models.manager.chat_tooltip": "Chatta con il modello",
   "models.manager.settings_tooltip": "Impostazioni modello",
   "models.manager.table.model": "Modello",
   "models.manager.table.type": "Tipo",

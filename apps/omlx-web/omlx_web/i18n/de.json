@@ -234,6 +234,7 @@
   "models.status.loading": "Wird geladen",
   "models.status.unloaded": "Nicht geladen",
   "models.manager.no_match": "Keine Modelle entsprechen Ihrer Suche.",
+  "models.manager.chat_tooltip": "Mit Modell chatten",
   "models.manager.settings_tooltip": "Modelleinstellungen",
   "models.manager.table.model": "Modell",
   "models.manager.table.type": "Typ",

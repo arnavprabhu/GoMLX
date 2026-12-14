@@ -233,6 +233,7 @@
   "models.status.loading": "Načítání",
   "models.status.unloaded": "Nenačteno",
   "models.manager.no_match": "Hledání neodpovídá žádný model.",
+  "models.manager.chat_tooltip": "Chatovat s modelem",
   "models.manager.settings_tooltip": "Nastavení modelu",
   "models.manager.table.model": "Model",
   "models.manager.table.type": "Typ",
