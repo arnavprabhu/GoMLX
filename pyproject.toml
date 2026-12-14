@@ -290,9 +290,6 @@ extend-exclude = ["omlx/patches/*/vendor"]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "FAST"]
 ignore = ["E501", "B905"]
 
-[tool.ruff.lint.per-file-ignores]
-"omlx/admin/routes.py" = ["FAST002"]
-
 [tool.mypy]
 python_version = "3.11"
 explicit_package_bases = true
