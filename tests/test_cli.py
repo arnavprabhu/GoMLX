@@ -2903,6 +2903,9 @@ class TestCLIModelCommands:
         assert captured["args"].temperature is None
         assert captured["args"].max_tokens is None
         assert captured["args"].verbose is False
+        assert captured["args"].source == "hf"
+        assert captured["args"].token == ""
+        assert captured["args"].no_pull is False
 
         with (
             patch.object(
@@ -2918,6 +2921,11 @@ class TestCLIModelCommands:
                     "--max-tokens",
                     "128",
                     "--verbose",
+                    "--source",
+                    "ms",
+                    "--token",
+                    "ms-secret",
+                    "--no-pull",
                 ],
             ),
             patch("omlx.cli_models.run_command", _capture),
@@ -2928,6 +2936,9 @@ class TestCLIModelCommands:
         assert captured["args"].temperature == pytest.approx(0.2)
         assert captured["args"].max_tokens == 128
         assert captured["args"].verbose is True
+        assert captured["args"].source == "ms"
+        assert captured["args"].token == "ms-secret"
+        assert captured["args"].no_pull is True
 
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
@@ -3151,6 +3162,22 @@ class TestCLIModelCommandsEndToEnd:
                     idx = min(state["pull_polls"], len(seq) - 1)
                     state["pull_polls"] += 1
                     task = seq[idx]
+                    if (
+                        task.get("status") == "completed"
+                        and state.get("add_pulled_to_models")
+                        and state.get("last_pull_repo_id")
+                    ):
+                        leaf = state["last_pull_repo_id"].rsplit("/", 1)[-1]
+                        if not any(m.get("id") == leaf for m in state["models"]):
+                            state["models"].append(
+                                {
+                                    "id": leaf,
+                                    "model_format": "mlx",
+                                    "loaded": False,
+                                    "is_loading": False,
+                                    "pinned": False,
+                                }
+                            )
                     self._send_json(200, {"tasks": [task]})
                     return
                 self._send_json(404, {"detail": "Not found"})
@@ -3161,6 +3188,9 @@ class TestCLIModelCommandsEndToEnd:
                 if not self._check_auth():
                     return
                 if self.path in ("/admin/api/hf/download", "/admin/api/ms/download"):
+                    state["last_pull_repo_id"] = body.get("repo_id") or body.get(
+                        "model_id"
+                    )
                     task = state["pull_status_sequence"][0]
                     self._send_json(200, {"success": True, "task": task})
                     return
@@ -4076,6 +4106,333 @@ class TestCLIModelCommandsEndToEnd:
             "secret chain of thought" not in msg["content"]
             for msg in chat_posts[2]["messages"]
         )
+
+    def test_run_preflight_missing_model_leaf_match_and_no_pull(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+
+        # Bare missing model fails preflight before prompting
+        missing_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="missing-local-model",
+            prompt=None,
+            system=None,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=AssertionError("should not prompt")),
+        ):
+            assert run_command(missing_args) == 1
+        err = capsys.readouterr().err
+        assert "missing-local-model" in err
+        assert not [r for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert not [r for r in state["requests"] if "/download" in r[1]]
+
+        # Missing repo ID with --no-pull fails preflight without downloading
+        no_pull_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Uninstalled-Model",
+            prompt="Hi",
+            system=None,
+            no_pull=True,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(no_pull_args) == 1
+        err = capsys.readouterr().err
+        assert "--no-pull" in err
+        assert not [r for r in state["requests"] if "/download" in r[1]]
+        assert not [r for r in state["requests"] if r[1] == "/v1/chat/completions"]
+
+        # Repo ID whose leaf already exists locally resolves without pulling
+        leaf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Qwen3-8B-4bit",
+            prompt="Hi",
+            system=None,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(leaf_args) == 0
+        assert capsys.readouterr().out == "Hello world!\n"
+        assert not [r for r in state["requests"] if "/download" in r[1]]
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "Qwen3-8B-4bit"
+
+    def test_run_auto_pull_resolves_local_model_and_handles_interrupt(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["add_pulled_to_models"] = True
+
+        # Missing HuggingFace repo auto-pulls, re-queries /admin/api/models, and chats
+        hf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Fresh-HF-Model",
+            prompt="Hi",
+            system=None,
+            source="hf",
+            token="hf-tok",
+            no_pull=False,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(hf_args, poll_interval=0.0) == 0
+        out = capsys.readouterr().out
+        assert "Successfully pulled mlx-community/Fresh-HF-Model" in out
+        assert "Hello world!" in out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {"repo_id": "mlx-community/Fresh-HF-Model", "hf_token": "hf-tok"},
+        ) in state["requests"]
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "Fresh-HF-Model"
+
+        # Missing ModelScope repo forwards --source ms and --token
+        state["pull_polls"] = 0
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen/Fresh-MS-Model",
+            prompt="Hi",
+            system=None,
+            source="ms",
+            token="ms-tok",
+            no_pull=False,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(ms_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/ms/download",
+            {"model_id": "Qwen/Fresh-MS-Model", "ms_token": "ms-tok"},
+        ) in state["requests"]
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "Fresh-MS-Model"
+
+        # KeyboardInterrupt during auto-pull cancels task and returns 130 without chatting
+        state["pull_polls"] = 0
+        state["pull_status_sequence"] = [
+            {
+                "task_id": "t-run-cancel",
+                "repo_id": "mlx-community/Cancelled-Model",
+                "status": "downloading",
+                "progress": 10.0,
+                "total_size": 1000,
+                "downloaded_size": 100,
+            }
+        ]
+        cancel_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Cancelled-Model",
+            prompt="Hi",
+            system=None,
+        )
+        before_chats = len(
+            [r for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("omlx.cli_models.time.sleep", side_effect=KeyboardInterrupt),
+        ):
+            assert run_command(cancel_args, poll_interval=0.1) == 130
+        assert "t-run-cancel" in state["cancelled_tasks"]
+        after_chats = len(
+            [r for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        )
+        assert after_chats == before_chats
+
+    def test_run_repl_readline_history_fallback_and_unwritable_path(
+        self, mock_server, tmp_path, monkeypatch
+    ):
+        import omlx.cli_models as cli_models
+
+        port, _ = mock_server
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+
+        # Persists history under ~/.omlx/run_history when readline is available
+        history_file = tmp_path / ".omlx" / "run_history"
+        history_file.parent.mkdir(parents=True)
+        history_file.write_text("previous prompt\n", encoding="utf-8")
+
+        events: list[tuple[str, object]] = []
+
+        class _FakeReadline:
+            def set_history_length(self, length: int) -> None:
+                events.append(("length", length))
+
+            def read_history_file(self, path: str) -> None:
+                events.append(("read", path))
+
+            def write_history_file(self, path: str) -> None:
+                events.append(("write", path))
+
+        with (
+            patch.object(cli_models, "readline", _FakeReadline()),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["/bye"]),
+        ):
+            assert cli_models.run_command(repl_args) == 0
+
+        assert ("read", str(history_file)) in events
+        assert ("write", str(history_file)) in events
+
+        # Falls back cleanly when readline is unavailable
+        with (
+            patch.object(cli_models, "readline", None),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["/bye"]),
+        ):
+            assert cli_models.run_command(repl_args) == 0
+
+        # Suppresses OSError for unwritable history paths
+        class _FailingReadline:
+            def set_history_length(self, length: int) -> None:
+                raise OSError("unwritable")
+
+            def read_history_file(self, path: str) -> None:
+                raise OSError("unreadable")
+
+            def write_history_file(self, path: str) -> None:
+                raise OSError("unwritable")
+
+        with (
+            patch.object(cli_models, "readline", _FailingReadline()),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch("builtins.input", side_effect=["/bye"]),
+        ):
+            assert cli_models.run_command(repl_args) == 0
+
+    def test_run_repl_multiline_show_bye_and_set_commands(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=256,
+            verbose=False,
+        )
+
+        prompts_seen: list[str] = []
+        scripted_inputs = iter(
+            [
+                "/help",
+                "/show",
+                '"""',
+                "line one",
+                "    indented line two",
+                '"""',
+                "/set system You are concise.",
+                "/set temperature 0.3",
+                "/set thinking off",
+                "/show",
+                '"""single line block"""',
+                "/set system Be even briefer.",
+                "/set temperature -1",
+                "/set temperature nope",
+                "/set temperature default",
+                "/set thinking bogus",
+                "/set thinking auto",
+                "third turn",
+                "/set system",
+                "/clear",
+                "fourth turn",
+                "/bye",
+            ]
+        )
+
+        def _fake_input(prompt: str) -> str:
+            prompts_seen.append(prompt)
+            return str(next(scripted_inputs))
+
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=_fake_input),
+        ):
+            assert run_command(repl_args) == 0
+
+        out = capsys.readouterr().out
+        assert "/show" in out
+        assert "/set system" in out
+        assert "/set temperature" in out
+        assert "/set thinking" in out
+        assert "/bye" in out
+        assert "model:       Qwen3-8B-4bit" in out
+        assert "system:      You are concise." in out
+        assert "temperature: 0.3" in out
+        assert "thinking:    off" in out
+        assert "max_tokens:  256" in out
+        assert "Invalid temperature: -1" in out
+        assert "Invalid temperature: nope" in out
+        assert "Invalid thinking mode: bogus" in out
+        assert "... " in prompts_seen
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 4
+
+        # Turn 1: multiline prompt preserves newlines and indentation
+        assert chat_posts[0]["messages"] == [
+            {"role": "user", "content": "line one\n    indented line two"}
+        ]
+        assert "temperature" not in chat_posts[0]
+        assert "enable_thinking" not in chat_posts[0]
+
+        # Turn 2: single-line """block""" with mid-session /set system, temperature, thinking
+        assert chat_posts[1]["temperature"] == pytest.approx(0.3)
+        assert chat_posts[1]["enable_thinking"] is False
+        assert chat_posts[1]["messages"] == [
+            {"role": "system", "content": "You are concise."},
+            {"role": "user", "content": "line one\n    indented line two"},
+            {"role": "assistant", "content": "Hello world!"},
+            {"role": "user", "content": "single line block"},
+        ]
+
+        # Turn 3: /set system refreshed in-place (no duplicate system message), temp/thinking reset
+        assert "temperature" not in chat_posts[2]
+        assert "enable_thinking" not in chat_posts[2]
+        assert chat_posts[2]["messages"][0] == {
+            "role": "system",
+            "content": "Be even briefer.",
+        }
+        assert sum(1 for m in chat_posts[2]["messages"] if m["role"] == "system") == 1
+
+        # Turn 4: after /set system (clear) and /clear, no system message remains
+        assert chat_posts[3]["messages"] == [{"role": "user", "content": "fourth turn"}]
 
 
 class TestCLIQuantizeAndHelpOverhaul:

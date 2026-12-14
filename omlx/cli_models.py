@@ -7,8 +7,18 @@ import math
 import os
 import sys
 import time
+from collections.abc import Iterator
+from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
+
+readline: ModuleType | None
+try:
+    import readline as _readline_mod
+
+    readline = _readline_mod
+except ImportError:
+    readline = None
 
 import requests
 from rich.progress import (
@@ -846,13 +856,134 @@ def rm_command(args) -> int:
 
 
 _REPL_HELP_TEXT = """Available commands:
-  /set verbose   Toggle token usage and speed stats
-  /clear         Reset conversation history
-  /help          Show this help message
-  /exit, /quit   Exit interactive chat"""
+  /show                     Show current model and session settings
+  /set system <prompt>      Set or clear the system prompt
+  /set temperature <float>  Set sampling temperature (or 'default')
+  /set thinking <mode>      Set thinking mode (auto, show, hide, off)
+  /set verbose [on|off]     Toggle token usage and speed stats
+  /clear                    Reset conversation history
+  /help                     Show this help message
+  /bye, /exit, /quit        Exit interactive chat"""
+
+_THINKING_MODES = ("auto", "show", "hide", "off")
 
 
-def _run_impl(args) -> int:
+def _is_repo_id(model_id: str) -> bool:
+    parts = model_id.split("/")
+    return len(parts) == 2 and all(bool(p.strip()) for p in parts)
+
+
+def _match_local_model(model_id: str, models: list[dict]) -> str | None:
+    local_ids = [
+        str(m["id"])
+        for m in models
+        if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    if model_id in local_ids:
+        return model_id
+    if "/" in model_id:
+        leaf = model_id.rsplit("/", 1)[-1]
+        if leaf and leaf in local_ids:
+            return leaf
+    return None
+
+
+def _ensure_model_available(
+    client: CLIModelClient,
+    model_id: str,
+    *,
+    source: str,
+    token: str,
+    no_pull: bool,
+    poll_interval: float,
+) -> tuple[str | None, int]:
+    _, data = client.request_json("GET", "/admin/api/models")
+    models = data.get("models", [])
+    matched = _match_local_model(model_id, models if isinstance(models, list) else [])
+    if matched is not None:
+        return matched, 0
+
+    if not _is_repo_id(model_id):
+        raise CLIError(
+            f"Model '{model_id}' not found locally. "
+            "Run `omlx ls` to see available models or pass a repository ID (e.g. org/model) to pull it."
+        )
+
+    if no_pull:
+        raise CLIError(
+            f"Model '{model_id}' not found locally and --no-pull was specified."
+        )
+
+    pull_rc = _pull_model(
+        client,
+        model_id,
+        source=source,
+        token=token,
+        poll_interval=poll_interval,
+    )
+    if pull_rc != 0:
+        return None, pull_rc
+
+    _, refreshed = client.request_json("GET", "/admin/api/models")
+    refreshed_models = refreshed.get("models", [])
+    matched = _match_local_model(
+        model_id, refreshed_models if isinstance(refreshed_models, list) else []
+    )
+    if matched is None:
+        raise CLIError(
+            f"Model '{model_id}' was pulled but could not be found in server models."
+        )
+    return matched, 0
+
+
+@contextlib.contextmanager
+def _repl_history() -> Iterator[None]:
+    if readline is None:
+        yield
+        return
+
+    history_path = os.path.expanduser("~/.omlx/run_history")
+    with contextlib.suppress(OSError):
+        readline.set_history_length(1000)
+        if os.path.exists(history_path):
+            readline.read_history_file(history_path)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(history_path), exist_ok=True)
+            readline.write_history_file(history_path)
+
+
+def _read_repl_input() -> str:
+    raw = input(">>> ")
+    stripped = raw.strip()
+    if not stripped.startswith('"""'):
+        return stripped
+
+    after_open = stripped[3:]
+    if '"""' in after_open:
+        return after_open.split('"""', 1)[0].strip()
+
+    lines: list[str] = []
+    if after_open:
+        lines.append(after_open)
+    while True:
+        try:
+            cont = input("... ")
+        except KeyboardInterrupt:
+            print()
+            return ""
+        if '"""' in cont:
+            before_close = cont.split('"""', 1)[0]
+            if before_close:
+                lines.append(before_close)
+            break
+        lines.append(cont)
+    return "\n".join(lines).strip()
+
+
+def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     max_tokens = getattr(args, "max_tokens", None)
     if max_tokens is not None and max_tokens <= 0:
         raise CLIError("--max-tokens must be a positive integer.")
@@ -860,7 +991,21 @@ def _run_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    model_id = args.model_id
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    no_pull = bool(getattr(args, "no_pull", False))
+    resolved_model_id, rc = _ensure_model_available(
+        client,
+        args.model_id,
+        source=source,
+        token=token,
+        no_pull=no_pull,
+        poll_interval=poll_interval,
+    )
+    if rc != 0 or resolved_model_id is None:
+        return rc
+
+    model_id = resolved_model_id
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
@@ -898,70 +1043,143 @@ def _run_impl(args) -> int:
     messages = _base_messages()
     print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
-    while True:
-        try:
-            user_input = input(">>> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
+    with _repl_history():
+        while True:
+            try:
+                user_input = _read_repl_input()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
 
-        if not user_input:
-            continue
-        if user_input in ("/exit", "/quit"):
-            return 0
-        if user_input == "/clear":
-            messages = _base_messages()
-            print("Conversation cleared.")
-            continue
-        if user_input == "/help":
-            print(_REPL_HELP_TEXT)
-            continue
-        if user_input == "/set" or user_input.startswith("/set "):
-            parts = user_input.split()
-            option = parts[1].lower() if len(parts) >= 2 else ""
-            if option == "verbose" and len(parts) in (2, 3):
-                if len(parts) == 2:
-                    verbose = not verbose
-                elif parts[2].lower() in ("on", "true", "1"):
-                    verbose = True
-                elif parts[2].lower() in ("off", "false", "0"):
-                    verbose = False
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit", "/bye"):
+                return 0
+            if user_input == "/clear":
+                messages = _base_messages()
+                print("Conversation cleared.")
+                continue
+            if user_input == "/help":
+                print(_REPL_HELP_TEXT)
+                continue
+            if user_input == "/show":
+                print(f"model:       {model_id}")
+                print(f"system:      {system_prompt or '(none)'}")
+                print(
+                    f"temperature: {temperature if temperature is not None else '(default)'}"
+                )
+                print(f"thinking:    {thinking}")
+                if max_tokens is not None:
+                    print(f"max_tokens:  {max_tokens}")
+                print(f"verbose:     {'on' if verbose else 'off'}")
+                continue
+            if user_input == "/set" or user_input.startswith("/set "):
+                rest = user_input[4:].strip()
+                option, _, value = rest.partition(" ")
+                option = option.lower()
+                value = value.strip()
+                if option == "verbose":
+                    val_parts = value.split()
+                    if len(val_parts) == 0:
+                        verbose = not verbose
+                    elif len(val_parts) == 1 and val_parts[0].lower() in (
+                        "on",
+                        "true",
+                        "1",
+                    ):
+                        verbose = True
+                    elif len(val_parts) == 1 and val_parts[0].lower() in (
+                        "off",
+                        "false",
+                        "0",
+                    ):
+                        verbose = False
+                    else:
+                        print(
+                            f"Unknown /set option: {user_input}. Type /help for available commands."
+                        )
+                        continue
+                    print(
+                        "Verbose stats enabled."
+                        if verbose
+                        else "Verbose stats disabled."
+                    )
+                elif option == "system":
+                    if not value:
+                        system_prompt = None
+                        if messages and messages[0].get("role") == "system":
+                            messages.pop(0)
+                        print("System prompt cleared.")
+                    else:
+                        system_prompt = value
+                        if messages and messages[0].get("role") == "system":
+                            messages[0]["content"] = system_prompt
+                        else:
+                            messages.insert(
+                                0, {"role": "system", "content": system_prompt}
+                            )
+                        print("System prompt updated.")
+                elif option == "temperature":
+                    if not value:
+                        print("Usage: /set temperature <float|default>")
+                    elif value.lower() in ("default", "none"):
+                        temperature = None
+                        print("Temperature reset to default.")
+                    else:
+                        try:
+                            parsed_temp = float(value)
+                        except ValueError:
+                            print(
+                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                            )
+                            continue
+                        if not math.isfinite(parsed_temp) or parsed_temp < 0.0:
+                            print(
+                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                            )
+                            continue
+                        temperature = parsed_temp
+                        print(f"Temperature set to {temperature}.")
+                elif option == "thinking":
+                    mode = value.lower()
+                    if mode in _THINKING_MODES:
+                        thinking = mode
+                        print(f"Thinking mode set to {thinking}.")
+                    else:
+                        print(
+                            f"Invalid thinking mode: {value or '(missing)'}. "
+                            f"Choose from: {', '.join(_THINKING_MODES)}."
+                        )
                 else:
                     print(
                         f"Unknown /set option: {user_input}. Type /help for available commands."
                     )
-                    continue
-                print(
-                    "Verbose stats enabled." if verbose else "Verbose stats disabled."
+                continue
+
+            messages.append({"role": "user", "content": user_input})
+            try:
+                assistant_reply = client.stream_chat(
+                    model_id,
+                    messages,
+                    thinking=thinking,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    verbose=verbose,
                 )
-            else:
-                print(
-                    f"Unknown /set option: {user_input}. Type /help for available commands."
-                )
-            continue
+            except KeyboardInterrupt:
+                print()
+                messages.pop()
+                continue
+            except CLIError as exc:
+                print(f"Error: {exc.message}", file=sys.stderr)
+                messages.pop()
+                continue
 
-        messages.append({"role": "user", "content": user_input})
-        try:
-            assistant_reply = client.stream_chat(
-                model_id,
-                messages,
-                thinking=thinking,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                verbose=verbose,
-            )
-        except KeyboardInterrupt:
-            print()
-            messages.pop()
-            continue
-        except CLIError as exc:
-            print(f"Error: {exc.message}", file=sys.stderr)
-            messages.pop()
-            continue
-
-        messages.append({"role": "assistant", "content": assistant_reply})
+            messages.append({"role": "assistant", "content": assistant_reply})
 
 
-def run_command(args) -> int:
+def run_command(args, *, poll_interval: float = 0.5) -> int:
     """Run one-shot or interactive streaming chat against a model."""
-    return _run_with_error_handling(_run_impl, args)
+    return _run_with_error_handling(
+        lambda a: _run_impl(a, poll_interval=poll_interval), args
+    )

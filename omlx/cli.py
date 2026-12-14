@@ -2259,7 +2259,7 @@ Example directory structure:
     run_parser.add_argument(
         "model_id",
         type=str,
-        help="Model ID to run",
+        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or mlx-community/Qwen3-8B-4bit)",
     )
     run_parser.add_argument(
         "prompt",
@@ -2296,6 +2296,24 @@ Example directory structure:
         action="store_true",
         default=False,
         help="Print token usage and generation speed statistics to stderr",
+    )
+    run_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Download source when auto-pulling: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    run_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token",
+    )
+    run_parser.add_argument(
+        "--no-pull",
+        action="store_true",
+        default=False,
+        help="Do not automatically pull missing repository models",
     )
     _add_connection_args(run_parser)
 
