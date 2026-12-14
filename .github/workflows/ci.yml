@@ -133,6 +133,17 @@ jobs:
       - name: Check Homebrew formula syntax
         run: ruby -c Formula/omlx.rb
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Check CUDA helper Dockerfile
+        run: docker buildx build --check apps/omlx-cuda-helper
+
+      - name: Check CUDA helper build scripts
+        run: |
+          bash -n apps/omlx-cuda-helper/mlx-build/*.sh
+          shellcheck apps/omlx-cuda-helper/mlx-build/*.sh
+
   formal:
     runs-on: ubuntu-latest
     timeout-minutes: 10
