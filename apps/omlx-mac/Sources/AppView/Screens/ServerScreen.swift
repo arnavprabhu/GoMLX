@@ -17,9 +17,14 @@ struct ServerScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: vm.lastError,
-                onRetry: { Task { await vm.load(client: services.client) } },
-                onDismiss: { vm.lastError = nil }
+                message: services.serverActionError ?? vm.lastError,
+                onRetry: services.serverActionError == nil
+                    ? { Task { await vm.load(client: services.client) } }
+                    : nil,
+                onDismiss: {
+                    services.serverActionError = nil
+                    vm.lastError = nil
+                }
             )
             ServerHeroCard(vm: vm)
 
@@ -418,9 +423,10 @@ struct ServerHeroCard: View {
                     // restarting on the cached endpoint. When the hero is
                     // mounted without a VM (Status screen) we simply bounce.
                     if let vm {
+                        services.serverActionError = nil
                         vm.restart(services: services)
                     } else {
-                        Task { try? await services.restartServer() }
+                        Task { await Self.performRestart(services: services) }
                     }
                 } label: {
                     Label(String(localized: "server.hero.restart",
@@ -452,7 +458,7 @@ struct ServerHeroCard: View {
 
         case .stopped, .failed:
             Button {
-                _ = try? services.startServer()
+                Self.performStart(services: services)
             } label: {
                 Label(String(localized: "server.hero.start",
                              defaultValue: "Start Server",
@@ -462,6 +468,26 @@ struct ServerHeroCard: View {
             }
             .buttonStyle(.omlx(.primary))
             .disabled(!services.hasServer)
+        }
+    }
+
+    @MainActor
+    static func performStart(services: AppServices) {
+        services.serverActionError = nil
+        do {
+            _ = try services.startServer()
+        } catch {
+            services.serverActionError = error.omlxDescription
+        }
+    }
+
+    @MainActor
+    static func performRestart(services: AppServices) async {
+        services.serverActionError = nil
+        do {
+            try await services.restartServer()
+        } catch {
+            services.serverActionError = error.omlxDescription
         }
     }
 
