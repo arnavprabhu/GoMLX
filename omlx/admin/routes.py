@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import hashlib
 import importlib
 import inspect
 import json
@@ -6867,8 +6868,25 @@ async def test_web_search(
 # =============================================================================
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True if an If-None-Match header matches the given ETag."""
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
+
+
 @router.get("/api/logs")
 async def get_logs(
+    request: Request,
+    response: Response,
     lines: int = 100,
     file: str | None = None,
     q: str | None = None,
@@ -6923,14 +6941,48 @@ async def get_logs(
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid file name") from None
         log_file = log_dir / safe_name
-        if not log_file.exists():
-            raise HTTPException(status_code=404, detail=f"Log file not found: {file}")
+        try:
+            st = await asyncio.to_thread(log_file.stat)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=404, detail=f"Log file not found: {file}"
+            ) from None
+        file_exists = True
     else:
         # Default to current log file
         log_file = log_dir / "server.log"
+        try:
+            st = await asyncio.to_thread(log_file.stat)
+            file_exists = True
+        except FileNotFoundError:
+            st = None
+            file_exists = False
+
+    etag_payload = json.dumps(
+        [
+            log_file.name,
+            st.st_ino if st is not None else 0,
+            st.st_size if st is not None else 0,
+            st.st_mtime_ns if st is not None else 0,
+            lines,
+            q or "",
+            available_files,
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    etag = f'"{hashlib.sha256(etag_payload).hexdigest()[:32]}"'
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "no-cache",
+            },
+        )
 
     # Read log content
-    if log_file.exists():
+    if file_exists:
         content, total_lines = await asyncio.to_thread(tail_log_file, log_file, lines)
     else:
         content = ""
@@ -6938,6 +6990,9 @@ async def get_logs(
 
     if q:
         content = filter_log_lines(content, q)
+
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
 
     return {
         "logs": content,
