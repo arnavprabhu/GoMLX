@@ -3322,7 +3322,16 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
     return {"adapters": await asyncio.to_thread(_rows)}
 
 
-@router.post("/api/models/{model_id}/unload")
+def _resolve_model_id(engine_pool, model_id: str) -> str:
+    resolver = getattr(engine_pool, "resolve_model_id", None)
+    if not callable(resolver):
+        return model_id
+    settings_manager = _get_settings_manager() if _get_settings_manager else None
+    resolved = resolver(model_id, settings_manager)
+    return resolved if isinstance(resolved, str) else model_id
+
+
+@router.post("/api/models/{model_id:path}/unload")
 async def unload_model(
     model_id: str,
     is_admin: bool = Depends(require_admin),
@@ -3332,28 +3341,37 @@ async def unload_model(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {resolved_id}")
     if entry.is_loading:
-        raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+        raise HTTPException(
+            status_code=409, detail=f"Model still loading: {resolved_id}"
+        )
 
-    unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
+    unloaded = await engine_pool.request_unload(
+        resolved_id, reason="manual admin unload"
+    )
     if not unloaded:
-        logger.info("Queued manual unload for active model: %s", model_id)
+        logger.info("Queued manual unload for active model: %s", resolved_id)
         return JSONResponse(
             status_code=202,
             content={
                 "status": "unloading",
-                "model_id": model_id,
-                "message": f"Aborting active requests before unloading {model_id}",
+                "model_id": resolved_id,
+                "message": f"Aborting active requests before unloading {resolved_id}",
             },
         )
 
-    logger.info("Manually unloaded model: %s", model_id)
-    return {"status": "ok", "model_id": model_id, "message": f"Unloaded {model_id}"}
+    logger.info("Manually unloaded model: %s", resolved_id)
+    return {
+        "status": "ok",
+        "model_id": resolved_id,
+        "message": f"Unloaded {resolved_id}",
+    }
 
 
 @router.post("/api/models/{model_id}/requests/{request_id}/abort")
@@ -3452,7 +3470,7 @@ async def unload_all_models(
     }
 
 
-@router.post("/api/models/{model_id}/load")
+@router.post("/api/models/{model_id:path}/load")
 async def load_model(
     model_id: str,
     request: LoadModelRequest | None = None,
@@ -3463,7 +3481,8 @@ async def load_model(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
@@ -3481,12 +3500,12 @@ async def load_model(
     ):
         return {
             "status": "ok",
-            "model_id": model_id,
-            "message": f"Already loaded: {model_id}",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
         }
     if entry.is_loading:
         raise HTTPException(
-            status_code=409, detail=f"Model is already loading: {model_id}"
+            status_code=409, detail=f"Model is already loading: {resolved_id}"
         )
 
     runtime_settings: ModelSettings | None = None
@@ -3503,7 +3522,7 @@ async def load_model(
             )
         settings_manager = _get_settings_manager() if _get_settings_manager else None
         base_settings = (
-            settings_manager.get_settings(model_id)
+            settings_manager.get_settings(resolved_id)
             if settings_manager is not None
             else ModelSettings()
         )
@@ -3529,9 +3548,9 @@ async def load_model(
 
     try:
         if runtime_settings is not None:
-            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+            await engine_pool.get_engine(resolved_id, runtime_settings=runtime_settings)
         else:
-            await engine_pool.get_engine(model_id)
+            await engine_pool.get_engine(resolved_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3545,7 +3564,7 @@ async def load_model(
         raise HTTPException(status_code=500, detail=str(e))
 
     if has_overrides and request is not None:
-        loaded_entry = engine_pool.get_entry(model_id) or entry
+        loaded_entry = engine_pool.get_entry(resolved_id) or entry
         if request.ttl_seconds is not None:
             loaded_entry.runtime_ttl_seconds = request.ttl_seconds
         if request.is_pinned is not None:
@@ -3553,8 +3572,8 @@ async def load_model(
         if request.max_context_window is not None:
             loaded_entry.runtime_max_context_window = request.max_context_window
 
-    logger.info(f"Manually loaded model: {model_id}")
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    logger.info(f"Manually loaded model: {resolved_id}")
+    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 @router.get("/api/models/{model_id}/moe-offload-fit")
