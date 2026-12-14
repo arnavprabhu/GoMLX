@@ -73,6 +73,14 @@
         // i18n locale strings
         window._t = {{ locale_data | tojson }};
         window.t = function(key) { return window._t[key] !== undefined ? window._t[key] : key; };
+        // Distribution metadata
+        window._distribution = {{ {
+            "product_name": product_name,
+            "repo_url": repo_url,
+            "homebrew_install_command": homebrew_install_command,
+            "homebrew_upgrade_command": homebrew_upgrade_command,
+            "cuda_helper_image": cuda_helper_image,
+        } | tojson }};
     </script>
 
     <style>
