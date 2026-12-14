@@ -2532,20 +2532,33 @@ def parse_qwen_tool_calls(
         function_end = None
         if text.startswith(_XML_FUNCTION_OPEN, function_start):
             scan_end = found[0] if found else len(text)
-            relative_end = _naked_function_end(
-                text[function_start:scan_end], len(_XML_FUNCTION_OPEN)
-            )
+            body = text[function_start:scan_end]
+            relative_end = _naked_function_end(body, len(_XML_FUNCTION_OPEN))
             if relative_end is not None:
-                function_end = function_start + relative_end
-                if (
-                    paired
-                    and found is not None
-                    and function_end < found[0]
-                    and _QWEN_OPEN_RE.search(text[function_end : found[0]])
-                ):
-                    # The outer close belongs to a later call. Split here so
-                    # the first call is not merged into the second.
-                    found = None
+                if paired and found is not None:
+                    cursor = _skip_ws(body, relative_end)
+                    while cursor < len(body) and body.startswith(
+                        _XML_FUNCTION_OPEN, cursor
+                    ):
+                        sibling_end = _naked_function_end(
+                            body, cursor + len(_XML_FUNCTION_OPEN)
+                        )
+                        if sibling_end is None:
+                            relative_end = None
+                            break
+                        relative_end = sibling_end
+                        cursor = _skip_ws(body, relative_end)
+                    if relative_end is not None:
+                        function_end = function_start + relative_end
+                        if (
+                            function_end < found[0]
+                            and "<tool_call>" in body[relative_end:]
+                        ):
+                            # The outer close belongs to a later call. Split here so
+                            # the first call is not merged into the second.
+                            found = None
+                else:
+                    function_end = function_start + relative_end
             elif (
                 paired
                 and found
