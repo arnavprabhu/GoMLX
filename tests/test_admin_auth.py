@@ -288,6 +288,142 @@ class TestSkipAdminAuth:
         assert response.status_code == 401
 
 
+class TestUnconfiguredLoopbackAdminApi:
+    """Tests for unconfigured loopback /admin/api/* requests."""
+
+    @staticmethod
+    def _make_gs(
+        *,
+        api_key: str | None = None,
+        skip: bool = False,
+        host: str = "127.0.0.1",
+    ):
+        gs = GlobalSettings()
+        gs.server.host = host
+        gs.auth.api_key = api_key
+        gs.auth.skip_api_key_verification = skip
+        return gs
+
+    @staticmethod
+    def _make_request(
+        *,
+        path: str = "/admin/api/models",
+        peer_host: str = "127.0.0.1",
+        url_host: str = "127.0.0.1",
+        url_netloc: str | None = None,
+        headers: dict[str, str] | None = None,
+        server_host: str = "127.0.0.1",
+    ):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_host),
+            scope={"server": (server_host, 8000)},
+            url=SimpleNamespace(
+                hostname=url_host,
+                netloc=url_netloc or f"{url_host}:8000",
+                path=path,
+            ),
+            headers=headers or {},
+            cookies={},
+        )
+
+    @pytest.mark.parametrize("web_ui_enabled", [True, False])
+    def test_allows_unconfigured_loopback_api_request(
+        self, monkeypatch, web_ui_enabled: bool
+    ):
+        """Local non-HTML /admin/api/* requests succeed when no API key is configured."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", web_ui_enabled)
+
+        req = self._make_request(headers={"accept": "application/json"})
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"headers": {"origin": "https://evil.example"}},
+            {"url_host": "evil.example", "url_netloc": "evil.example:8000"},
+            {"peer_host": "192.168.1.50"},
+            {"path": "/admin/dashboard"},
+        ],
+    )
+    def test_rejects_foreign_origin_rebound_host_remote_peer_or_non_api_path(
+        self, monkeypatch, kwargs: dict
+    ):
+        """Foreign origins, DNS-rebound hosts, remote peers, and non-API paths get 401."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(**kwargs)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+
+    @pytest.mark.parametrize("bind_host", ["0.0.0.0", "::", "192.168.1.10"])
+    def test_rejects_non_loopback_server_bind(self, monkeypatch, bind_host: str):
+        """Unconfigured servers bound beyond loopback must never bypass require_admin."""
+        gs = self._make_gs(api_key=None, skip=False, host=bind_host)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request()
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+
+    def test_html_request_still_redirects_and_is_admin_request_stays_false(
+        self, monkeypatch
+    ):
+        """Browser HTML navigation still hits the setup/login flow on fresh loopback servers."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", True)
+
+        req = self._make_request(
+            headers={"accept": "text/html,application/xhtml+xml"},
+        )
+        assert admin_routes.is_admin_request(req) is False
+        with pytest.raises(admin_auth._RedirectToLogin):
+            asyncio.run(admin_auth.require_admin(req))
+
+    def test_bearer_token_on_unconfigured_server_returns_specific_401(
+        self, monkeypatch
+    ):
+        """Sending a Bearer token when no server API key is set returns a specific 401 detail."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(headers={"authorization": "Bearer stale-key"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "No server API key is configured"
+
+    def test_configured_api_key_blocks_unauthenticated_loopback_and_sub_keys(
+        self, monkeypatch
+    ):
+        """Setting api_key immediately requires auth on loopback and still rejects sub-keys."""
+        from omlx.settings import SubKeyEntry
+
+        gs = self._make_gs(api_key="main-secret-key", skip=False, host="127.0.0.1")
+        gs.auth.sub_keys = [SubKeyEntry(key="sub-secret-key", name="inference")]
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        unauth_req = self._make_request(headers={"accept": "application/json"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(unauth_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Admin authentication required"
+
+        sub_key_req = self._make_request(
+            headers={"authorization": "Bearer sub-secret-key"}
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(sub_key_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Invalid API key"
+
+
 class TestInitAuth:
     """Tests for init_auth() persistent secret key initialization."""
 

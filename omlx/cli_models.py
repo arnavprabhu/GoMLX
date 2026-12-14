@@ -178,6 +178,12 @@ def _raise_for_http_error(resp: requests.Response) -> None:
         return
     detail = _extract_error_detail(resp)
     if code == 401:
+        if "no server api key" in detail.lower():
+            raise CLIError(
+                f"Authentication failed (HTTP 401): {detail}. "
+                "Remove --api-key / unset OMLX_API_KEY for local unconfigured "
+                "servers, or configure an API key on the server."
+            )
         raise CLIError(
             f"Authentication failed (HTTP 401): {detail}. "
             "Pass --api-key or set OMLX_API_KEY."

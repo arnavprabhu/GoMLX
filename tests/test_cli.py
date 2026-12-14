@@ -3316,6 +3316,32 @@ class TestCLIModelCommandsEndToEnd:
         assert unload_command(args) == 0
         assert "Aborting active requests" in capsys.readouterr().out
 
+    def test_raise_for_http_error_distinguishes_unconfigured_server_from_invalid_key(
+        self,
+    ):
+        from omlx.cli_models import CLIError, _raise_for_http_error
+
+        unconfigured_resp = MagicMock()
+        unconfigured_resp.status_code = 401
+        unconfigured_resp.json.return_value = {
+            "detail": "No server API key is configured"
+        }
+        with pytest.raises(CLIError) as exc_unconfigured:
+            _raise_for_http_error(unconfigured_resp)
+        msg_unconfigured = str(exc_unconfigured.value)
+        assert "No server API key is configured" in msg_unconfigured
+        assert "Remove --api-key / unset OMLX_API_KEY" in msg_unconfigured
+        assert "Pass --api-key or set OMLX_API_KEY." not in msg_unconfigured
+
+        invalid_key_resp = MagicMock()
+        invalid_key_resp.status_code = 401
+        invalid_key_resp.json.return_value = {"detail": "Invalid API key"}
+        with pytest.raises(CLIError) as exc_invalid:
+            _raise_for_http_error(invalid_key_resp)
+        msg_invalid = str(exc_invalid.value)
+        assert "Invalid API key" in msg_invalid
+        assert "Pass --api-key or set OMLX_API_KEY." in msg_invalid
+
     def test_load_overrides_payload_and_validation(self, mock_server, capsys):
         from omlx.cli_models import load_command
 
