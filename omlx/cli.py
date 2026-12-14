@@ -2125,6 +2125,11 @@ Example directory structure:
         description="List discovered models with format, size, and load state.",
     )
     ls_parser.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Show architecture, native context length, and source columns",
+    )
+    ls_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON",
@@ -2151,7 +2156,7 @@ Example directory structure:
     pull_parser.add_argument(
         "repo_id",
         type=str,
-        help="Repository ID to download (e.g. mlx-community/Qwen3-8B-4bit)",
+        help="Repository ID (owner/model) or search query to download",
     )
     pull_parser.add_argument(
         "--source",
@@ -2299,6 +2304,103 @@ Example directory structure:
     )
     _add_connection_args(run_parser)
 
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search models on HuggingFace or ModelScope via the server",
+        description="Search remote models with size and memory-fit previews.",
+    )
+    search_parser.add_argument(
+        "query",
+        type=str,
+        help="Search query string (e.g. qwen3)",
+    )
+    search_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    search_parser.add_argument(
+        "--format",
+        choices=["mlx", "gguf", "all"],
+        default="mlx",
+        help="Model format filter: mlx (default), gguf, or all",
+    )
+    search_parser.add_argument(
+        "--sort",
+        choices=[
+            "trending",
+            "downloads",
+            "created",
+            "updated",
+            "most_params",
+            "least_params",
+            "largest",
+            "smallest",
+        ],
+        default="trending",
+        help="Sort order (default: trending)",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of results to display (default: 20)",
+    )
+    search_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(search_parser)
+
+    recommended_parser = subparsers.add_parser(
+        "recommended",
+        help="List hardware-fit recommended models from the server",
+        description="Display hardware-fit model recommendations and available disk space.",
+    )
+    recommended_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    recommended_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(recommended_parser)
+
+    show_parser = subparsers.add_parser(
+        "show",
+        help="Show detailed metadata for a local or remote model",
+        description="Inspect metadata for a local model or a remote owner/model repository.",
+    )
+    show_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Local model ID or remote owner/model repository ID",
+    )
+    show_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Remote hub source when model is not local: hf (default) or ms",
+    )
+    show_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token for remote lookup",
+    )
+    show_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(show_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2336,14 +2438,28 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
-        elif args.command in {"ls", "ps", "pull", "load", "unload", "rm", "run"}:
+        elif args.command in {
+            "ls",
+            "ps",
+            "pull",
+            "load",
+            "unload",
+            "rm",
+            "run",
+            "search",
+            "recommended",
+            "show",
+        }:
             from .cli_models import (
                 load_command,
                 ls_command,
                 ps_command,
                 pull_command,
+                recommended_command,
                 rm_command,
                 run_command,
+                search_command,
+                show_command,
                 unload_command,
             )
 
@@ -2355,6 +2471,9 @@ Example directory structure:
                 "unload": unload_command,
                 "rm": rm_command,
                 "run": run_command,
+                "search": search_command,
+                "recommended": recommended_command,
+                "show": show_command,
             }
             sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
