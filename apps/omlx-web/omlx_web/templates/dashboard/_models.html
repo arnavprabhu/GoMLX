@@ -246,24 +246,15 @@
                                                 <!-- Desktop Pin Toggle -->
                                                 <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-5">
                                                     <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                        <button
-                                                            type="button"
-                                                            @click.stop="updateModelSetting(model.name, 'is_pinned', !model.pinned)"
-                                                            @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
-                                                            @mouseleave="hideTip()"
-                                                            @focus="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
-                                                            @blur="hideTip()"
-                                                            :class="model.pinned ? 'bg-black' : 'bg-neutral-200'"
-                                                            role="switch"
-                                                            :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
-                                                            :aria-checked="model.pinned ? 'true' : 'false'"
-                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
-                                                        >
-                                                            <span
-                                                                :class="model.pinned ? 'translate-x-5' : 'translate-x-0'"
-                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                            ></span>
-                                                        </button>
+                                                        {{ ui.switch(
+                                                            'model.pinned',
+                                                            "updateModelSetting(model.name, 'is_pinned', !model.pinned)",
+                                                            click_stop=True,
+                                                            inactive_class='bg-neutral-200',
+                                                            extra_cls='flex-shrink-0 focus:ring-2 focus:ring-offset-2 focus:ring-black',
+                                                            aria_label_expr="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'",
+                                                            attrs='@mouseenter="showTip($event.currentTarget, model.pinned ? window.t(\'settings.models.table.pin_on_tooltip\') : window.t(\'settings.models.table.pin_off_tooltip\'))" @mouseleave="hideTip()" @focus="showTip($event.currentTarget, model.pinned ? window.t(\'settings.models.table.pin_on_tooltip\') : window.t(\'settings.models.table.pin_off_tooltip\'))" @blur="hideTip()"',
+                                                        ) }}
                                                     </template>
                                                     <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
                                                         <span class="text-xs text-neutral-300">—</span>
@@ -273,24 +264,15 @@
                                                 <!-- Desktop Visibility Toggle (on = visible in /v1/models) -->
                                                 <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-6">
                                                     <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                        <button
-                                                            type="button"
-                                                            @click.stop="updateModelSetting(model.name, 'is_hidden', !model.is_hidden)"
-                                                            @mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
-                                                            @mouseleave="hideTip()"
-                                                            @focus="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
-                                                            @blur="hideTip()"
-                                                            :class="!model.is_hidden ? 'bg-black' : 'bg-neutral-200'"
-                                                            role="switch"
-                                                            :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
-                                                            :aria-checked="!model.is_hidden ? 'true' : 'false'"
-                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
-                                                        >
-                                                            <span
-                                                                :class="!model.is_hidden ? 'translate-x-5' : 'translate-x-0'"
-                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                            ></span>
-                                                        </button>
+                                                        {{ ui.switch(
+                                                            '!model.is_hidden',
+                                                            "updateModelSetting(model.name, 'is_hidden', !model.is_hidden)",
+                                                            click_stop=True,
+                                                            inactive_class='bg-neutral-200',
+                                                            extra_cls='flex-shrink-0 focus:ring-2 focus:ring-offset-2 focus:ring-black',
+                                                            aria_label_expr="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'",
+                                                            attrs='@mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t(\'settings.models.table.visible_on_tooltip\') : window.t(\'settings.models.table.visible_off_tooltip\'))" @mouseleave="hideTip()" @focus="showTip($event.currentTarget, !model.is_hidden ? window.t(\'settings.models.table.visible_on_tooltip\') : window.t(\'settings.models.table.visible_off_tooltip\'))" @blur="hideTip()"',
+                                                        ) }}
                                                     </template>
                                                     <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
                                                         <span class="text-xs text-neutral-300">—</span>

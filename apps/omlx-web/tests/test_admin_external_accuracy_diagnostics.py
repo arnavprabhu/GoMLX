@@ -64,8 +64,9 @@ const context = {
     URL: {createObjectURL: blob => {download = blob; return 'blob:test';},
           revokeObjectURL() {}},
 };
+const commonSource = fs.readFileSync('omlx_web/static/js/common.js', 'utf8');
 const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
-const state = vm.runInNewContext(source + '\n dashboard;', context)();
+const state = vm.runInNewContext(commonSource + '\n' + source + '\n dashboard;', context)();
 
 (async () => {
     for (const value of ['ordinary answer', "$$ $& $` $'", '한글\n日本語']) {
@@ -161,8 +162,9 @@ const context = {
     URL: {createObjectURL: blob => {download = blob; return 'blob:test';},
           revokeObjectURL() {}},
 };
+const commonSource = fs.readFileSync('omlx_web/static/js/common.js', 'utf8');
 const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
-const state = vm.runInNewContext(source + '\n dashboard;', context)();
+const state = vm.runInNewContext(commonSource + '\n' + source + '\n dashboard;', context)();
 const summary = 'Hit token limit: 2/5 (1 of them scored correct) · '
     + 'Accuracy on finished answers: 66.7% (n = 3)';
 

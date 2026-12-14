@@ -276,15 +276,13 @@
                                 </div>
                             </div>
                             <!-- Per-question progress bar -->
-                            <div class="w-full bg-neutral-100 rounded-full h-2 overflow-hidden"
-                                 role="progressbar"
-                                 aria-valuemin="0"
-                                 aria-valuemax="100"
-                                 :aria-valuenow="Math.round(accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0)"
-                                 aria-label="{{ t('acc_bench.progress.aria_label') }}">
-                                <div class="h-full bg-neutral-900 rounded-full transition-all duration-500"
-                                     :style="'width: ' + (accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0) + '%'"></div>
-                            </div>
+                            {{ ui.progress_bar(
+                                'accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0',
+                                aria_label=t('acc_bench.progress.aria_label'),
+                                valuenow_expr='Math.round(accProgress?.bench_total ? (accProgress.bench_current / accProgress.bench_total * 100) : 0)',
+                                track_cls='w-full bg-neutral-100 rounded-full h-2 overflow-hidden',
+                                fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500',
+                            ) }}
                             <div class="flex items-center gap-2 mt-2">
                                 <span class="text-xs text-neutral-400" x-text="accProgress?.benchmark ? window.t('acc_bench.progress.running').replace('{name}', accProgress.benchmark.toUpperCase()) : ''"></span>
                                 <span class="text-xs text-neutral-300">·</span>

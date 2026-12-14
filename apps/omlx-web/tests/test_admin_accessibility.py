@@ -934,14 +934,14 @@ def test_benchmark_progress_bars_and_milestones():
             if attr_map.get("role") == "progressbar":
                 self.bars.append(attr_map)
 
-    for rel_path in (
-        "omlx_web/templates/dashboard/_bench.html",
-        "omlx_web/templates/dashboard/_bench_context.html",
-        "omlx_web/templates/dashboard/_bench_accuracy.html",
+    for template_name in (
+        "dashboard/_bench.html",
+        "dashboard/_bench_context.html",
+        "dashboard/_bench_accuracy.html",
     ):
         parser = _ProgressBarParser()
-        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
-        assert parser.bars, f"{rel_path} missing role=progressbar"
+        parser.feed(_render_template(template_name))
+        assert parser.bars, f"{template_name} missing role=progressbar"
         attrs = parser.bars[0]
         assert attrs.get("aria-valuemin") == "0"
         assert attrs.get("aria-valuemax") == "100"

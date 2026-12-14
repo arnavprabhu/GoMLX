@@ -328,41 +328,16 @@
                 this.clearError();
             },
 
-            _copyFallback(text) {
-                const el = document.createElement('textarea');
-                el.value = text;
-                el.setAttribute('readonly', '');
-                el.style.position = 'fixed';
-                el.style.opacity = '0';
-                document.body.appendChild(el);
-                el.select();
-                document.execCommand('copy');
-                document.body.removeChild(el);
-            },
-
             async copySetupKey() {
                 if (!this.apiKey) return;
-                const markCopied = () => {
-                    this.copied = true;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('login.setup.copied'), 'polite');
-                    }
-                    if (this.copyTimer) clearTimeout(this.copyTimer);
-                    this.copyTimer = setTimeout(() => {
-                        this.copied = false;
-                    }, 1500);
-                };
-                if (navigator.clipboard && window.isSecureContext) {
-                    try {
-                        await navigator.clipboard.writeText(this.apiKey);
-                        markCopied();
-                        return;
-                    } catch (_) {
-                        // Fall back to execCommand when Clipboard API rejects.
-                    }
-                }
-                this._copyFallback(this.apiKey);
-                markCopied();
+                await window.omlxCommon.copyText(this.apiKey, {
+                    announceKey: 'login.setup.copied',
+                });
+                this.copied = true;
+                if (this.copyTimer) clearTimeout(this.copyTimer);
+                this.copyTimer = setTimeout(() => {
+                    this.copied = false;
+                }, 1500);
             },
 
             async login() {
