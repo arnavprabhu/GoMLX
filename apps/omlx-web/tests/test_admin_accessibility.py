@@ -406,7 +406,12 @@ def test_toggle_controls_expose_their_state():
         tags += [
             tag
             for tag in COMPOSER_SWITCH_BTN.findall(source)
-            if 'role="switch"' not in tag or "aria-checked" not in tag
+            if (
+                'role="switch"' not in tag
+                and 'role="menuitemcheckbox"' not in tag
+                and 'role="{{ role }}"' not in tag
+            )
+            or "aria-checked" not in tag
         ]
         unexposed += [
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
@@ -1491,14 +1496,19 @@ def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
             controls = b["attrs"].get("aria-controls", "")
             assert controls and controls in parser.ids
 
-        # Navbar desktop & mobile theme buttons expose :aria-pressed
+        # Navbar desktop theme menu items expose role="menuitemradio" + :aria-checked;
+        # mobile theme buttons expose :aria-pressed.
         theme_btns = [
             b for b in parser.buttons if "setTheme(" in b["attrs"].get("@click", "")
         ]
         assert len(theme_btns) >= 6
         for b in theme_btns:
             assert b["attrs"].get("type") == "button"
-            assert ":aria-pressed" in b["attrs"]
+            if b["attrs"].get("role") == "menuitemradio":
+                assert ":aria-checked" in b["attrs"]
+                assert ":aria-pressed" not in b["attrs"]
+            else:
+                assert ":aria-pressed" in b["attrs"]
 
         # Navbar mobile nav buttons expose :aria-current
         mobile_nav_btns = [
@@ -1521,7 +1531,7 @@ def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
                 parent is not None
             ), f"chat.html:{sw['line']} .composer-switch not inside <button>"
             assert parent.get("type") == "button"
-            assert parent.get("role") == "switch"
+            assert parent.get("role") in ("switch", "menuitemcheckbox")
             assert ":aria-checked" in parent
 
         # Response variants expose :aria-pressed inside a labeled group
@@ -1830,3 +1840,109 @@ def test_no_orphaned_labels_in_remediated_templates():
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+
+
+def test_unified_menus_and_popovers_contract():
+    navbar = (ROOT / "omlx_web/templates/dashboard/_navbar.html").read_text(
+        encoding="utf-8"
+    )
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    modal_ms = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    menu_js = (ROOT / "omlx_web/static/js/menu_tooltip.js").read_text(encoding="utf-8")
+
+    # Shared controller exports menu and popover helpers
+    assert "function omlxMenu(" in menu_js
+    assert "function omlxPopover(" in menu_js
+    assert "function handlePopoverKeydown(" in menu_js
+    assert "global.omlxMenu = omlxMenu;" in menu_js
+    assert "global.omlxPopover = omlxPopover;" in menu_js
+
+    # ui.dropdown_panel supports dynamic Alpine loop expressions and custom panel classes
+    assert "id_expr=" in UI_MACROS
+    assert "aria_labelledby_expr=" in UI_MACROS
+    assert "trigger_ref_expr=" in UI_MACROS
+    assert "panel_cls=" in UI_MACROS
+
+    # All migrated menus use ui.dropdown_panel
+    assert "ui.dropdown_panel(" in navbar
+    assert "ui.dropdown_panel(" in bench_acc
+    assert "ui.dropdown_panel(" in modal_ms
+    assert CHAT.count("ui.dropdown_panel(") >= 5
+
+    class _MenuAuditParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.invalid_menuitem_pressed: list[tuple[int, dict[str, str]]] = []
+            self.menus: list[dict[str, str]] = []
+            self.triggers_by_controls: dict[str, dict[str, str]] = {}
+            self.dialogs_by_id: dict[str, dict[str, str]] = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            role = attr_map.get("role", "")
+            if role == "menuitem" and (
+                "aria-pressed" in attr_map or ":aria-pressed" in attr_map
+            ):
+                self.invalid_menuitem_pressed.append((self.getpos()[0], attr_map))
+            if role == "menu":
+                self.menus.append(attr_map)
+            if role == "dialog" and attr_map.get("id"):
+                self.dialogs_by_id[attr_map["id"]] = attr_map
+            controls = attr_map.get("aria-controls") or attr_map.get(":aria-controls")
+            if controls and tag == "button":
+                self.triggers_by_controls[controls] = attr_map
+
+    for template_name in ("dashboard.html", "chat.html"):
+        parser = _MenuAuditParser()
+        parser.feed(_render_template(template_name))
+        assert not parser.invalid_menuitem_pressed, (
+            f"{template_name} pairs role='menuitem' with aria-pressed: "
+            f"{parser.invalid_menuitem_pressed}"
+        )
+        menus_by_id = {
+            (m.get("id") or m.get(":id")): m
+            for m in parser.menus
+            if m.get("id") or m.get(":id")
+        }
+
+        if template_name == "dashboard.html":
+            for menu_key in ("dashboard-theme-menu", "mms-add-kwarg-menu", "'acc-download-menu-' + idx"):
+                trigger = parser.triggers_by_controls.get(menu_key)
+                assert trigger is not None, f"Missing trigger for {menu_key}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "menu"
+                assert ":aria-expanded" in trigger
+                menu = menus_by_id.get(menu_key)
+                assert menu is not None, f"Missing role='menu' panel for {menu_key}"
+                assert "handleMenuKeydown(" in menu.get("@keydown", "")
+        else:
+            for menu_key in (
+                "'chat-history-menu-' + chat.id",
+                "'user-msg-menu-' + index",
+                "'assistant-msg-menu-' + index",
+                "chat-attach-menu",
+                "chat-model-picker-menu",
+            ):
+                trigger = parser.triggers_by_controls.get(menu_key)
+                assert trigger is not None, f"Missing trigger for {menu_key}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "menu"
+                assert ":aria-expanded" in trigger
+                menu = menus_by_id.get(menu_key)
+                assert menu is not None, f"Missing role='menu' panel for {menu_key}"
+                assert "handleMenuKeydown(" in menu.get("@keydown", "")
+
+            for pop_id in ("chat-settings-popover", "chat-reasoning-popover"):
+                trigger = parser.triggers_by_controls.get(pop_id)
+                assert trigger is not None, f"Missing trigger for {pop_id}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "dialog"
+                assert ":aria-expanded" in trigger
+                panel = parser.dialogs_by_id.get(pop_id)
+                assert panel is not None, f"Missing role='dialog' panel for {pop_id}"
+                assert panel.get("aria-label")
+
