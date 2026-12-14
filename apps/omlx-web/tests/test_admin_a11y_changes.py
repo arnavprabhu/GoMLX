@@ -1139,19 +1139,11 @@ def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
     assert ".code-block-wrapper:focus-within .code-btn-row" in chat_html
     assert ".user-message:focus-within .user-message-actions" in chat_html
 
-    # Composer wrapper border and slider thumb ring stay the focus indicators
+    # Composer wrapper keeps :focus-within border without suppressing :focus-visible
     assert re.search(
         r"\.input-container:focus-within\s*\{[^}]*border-color:", chat_html
     )
-    textarea_focus = re.search(
-        r"\.input-container\s+textarea:focus\s*\{([^}]*)\}", chat_html
-    )
-    assert textarea_focus is not None
-    assert "outline: none !important;" in textarea_focus.group(1)
-    assert re.search(
-        r'\.reasoning-slider\s+input\[type="range"\]:focus\s*\{[^}]*outline:\s*none\s*!important;',
-        chat_html,
-    )
+    assert "outline: none !important" not in chat_html
 
 
 @pytest.mark.integration

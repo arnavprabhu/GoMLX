@@ -81,29 +81,6 @@
     [data-theme="dark"] .bg-neutral-800 { background-color: rgb(var(--palette-night-900)) !important; }
     [data-theme="dark"] .border-neutral-700 { border-color: rgb(var(--palette-zinc-700)) !important; }
 
-    /* === Input fields === */
-    input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
-    select:not(.border-0):not([aria-invalid="true"]),
-    textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
-        border-color: var(--border-control);
-    }
-    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0),
-    [data-theme="dark"] select:not(.border-0),
-    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0) {
-        background-color: var(--bg-secondary) !important;
-        color: var(--text-primary) !important;
-        border-color: var(--border-control) !important;
-    }
-    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):focus,
-    [data-theme="dark"] select:not(.border-0):focus,
-    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):focus {
-        border-color: var(--focus-ring-color) !important;
-    }
-    [data-theme="dark"] select option {
-        background-color: var(--bg-secondary);
-        color: var(--text-primary);
-    }
-
     /* === Code/pre blocks === */
     [data-theme="dark"] code:not([class]) { background-color: var(--code-bg) !important; color: var(--text-primary) !important; }
     [data-theme="dark"] pre:not(.bg-neutral-100) { background-color: var(--code-bg) !important; color: var(--text-primary) !important; }
@@ -111,32 +88,6 @@
     /* === Focus rings === */
     .focus\:ring-neutral-900:focus,
     .focus\:ring-black:focus { --tw-ring-color: var(--focus-ring-color); }
-
-    /* === Toggle switches and selected choices (ON state: bg-black) === */
-    button.bg-black { background-color: var(--switch-on); }
-    button.border-black { border-color: var(--switch-on); }
-    button[role="switch"].switch-off,
-    button[role="switch"].bg-neutral-200 {
-        background-color: var(--switch-off-track);
-        box-shadow: inset 0 0 0 1px var(--switch-off-border);
-    }
-    button[role="switch"][aria-checked="false"] > span {
-        background-color: var(--switch-knob-off);
-    }
-    button[role="switch"][aria-checked="true"] > span {
-        background-color: var(--switch-knob-on);
-    }
-    [data-theme="dark"] button.hover\:border-neutral-400:hover {
-        border-color: var(--text-muted) !important;
-    }
-
-    /* === Range slider === */
-    [data-theme="dark"] input[type="range"] {
-        background-color: var(--border-faint) !important;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-        background-color: var(--switch-on);
-    }
 
     /* === Decorative tag hues (dark mode adjustments) ===
        Fixed hues, not theme roles; the status roles are in status.css. */

@@ -394,3 +394,133 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     outline-offset: 2px;
     scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
 }
+
+/* === Shared form controls === */
+input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
+select:not(.border-0):not([aria-invalid="true"]),
+textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
+    border-color: var(--border-control);
+}
+[data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not(:checked),
+[data-theme="dark"] select:not(.border-0),
+[data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):not(.bg-transparent) {
+    background-color: var(--bg-secondary) !important;
+    color: var(--text-primary) !important;
+}
+[data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]):not(:checked),
+[data-theme="dark"] select:not(.border-0):not([aria-invalid="true"]),
+[data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
+    border-color: var(--border-control) !important;
+}
+[data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]):focus,
+[data-theme="dark"] select:not(.border-0):not([aria-invalid="true"]):focus,
+[data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]):focus {
+    border-color: var(--focus-ring-color) !important;
+}
+[data-theme="dark"] select option {
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
+/* === Toggle switches and selected choices (ON state: bg-black) === */
+button.bg-black { background-color: var(--switch-on); }
+button.border-black { border-color: var(--switch-on); }
+button[role="switch"].switch-off,
+button[role="switch"].bg-neutral-200 {
+    background-color: var(--switch-off-track);
+    border-color: var(--border-control);
+    color: var(--switch-knob-off);
+    box-shadow: inset 0 0 0 1px var(--switch-off-border);
+}
+button[role="switch"]:not(.composer-menu-item)[aria-checked="false"] > span {
+    background-color: var(--switch-knob-off);
+}
+button[role="switch"]:not(.composer-menu-item)[aria-checked="true"] > span {
+    background-color: var(--switch-knob-on);
+}
+[data-theme="dark"] button.hover\:border-neutral-400:hover {
+    border-color: var(--text-muted) !important;
+}
+
+/* === Range slider === */
+input[type="range"] {
+    background-color: var(--border-control);
+}
+[data-theme="dark"] input[type="range"] {
+    background-color: var(--border-control) !important;
+}
+input[type="range"]::-webkit-slider-thumb {
+    background-color: var(--switch-on);
+}
+input[type="range"]::-moz-range-thumb {
+    background-color: var(--switch-on);
+}
+
+/* === Forced colors (Windows High Contrast) === */
+@media (forced-colors: active) {
+    :focus-visible {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+    }
+    input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0),
+    select:not(.border-0),
+    textarea:not(.border-0) {
+        border: 1px solid ButtonText !important;
+    }
+    button[role="switch"]:not(.composer-menu-item),
+    .composer-switch,
+    .svg-allow-switch {
+        forced-color-adjust: none;
+        border: 1px solid ButtonText !important;
+        background-color: Canvas !important;
+        color: ButtonText !important;
+    }
+    button[role="switch"]:not(.composer-menu-item)[aria-checked="true"],
+    .composer-switch.is-on,
+    .svg-allow-switch.is-on {
+        forced-color-adjust: none;
+        border-color: Highlight !important;
+        background-color: Highlight !important;
+        color: HighlightText !important;
+    }
+    button[role="switch"]:not(.composer-menu-item) > span,
+    .composer-switch::after,
+    .svg-allow-switch-knob {
+        border: 1px solid ButtonText;
+        background-color: ButtonText !important;
+    }
+    button[role="switch"]:not(.composer-menu-item)[aria-checked="true"] > span,
+    .composer-switch.is-on::after,
+    .svg-allow-switch.is-on .svg-allow-switch-knob {
+        border-color: HighlightText;
+        background-color: HighlightText !important;
+    }
+    input[type="range"] {
+        border: 1px solid ButtonText;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+        border: 1px solid ButtonText;
+        background-color: Highlight !important;
+    }
+    input[type="range"]::-moz-range-thumb {
+        border: 1px solid ButtonText;
+        background-color: Highlight !important;
+    }
+    .reasoning-slider {
+        border: 1px solid ButtonText !important;
+    }
+    .reasoning-slider-fill {
+        background-color: Highlight !important;
+    }
+    .reasoning-slider input[type="range"] {
+        border: none;
+    }
+    .reasoning-slider input[type="range"]::-webkit-slider-thumb {
+        border: 2px solid ButtonText;
+        background-color: Canvas !important;
+    }
+    .reasoning-slider input[type="range"]::-moz-range-thumb {
+        border: 2px solid ButtonText;
+        background-color: Canvas !important;
+    }
+}
