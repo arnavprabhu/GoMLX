@@ -13,7 +13,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify release version parity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            python3 scripts/check_release_version.py --tag "$RELEASE_TAG"
+          else
+            python3 scripts/check_release_version.py
+          fi
+
   build-dmg:
+    needs: verify-version
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -47,6 +67,7 @@ jobs:
           test -f "$APP_PATH/Contents/Resources/omlx_web/templates/dashboard.html"
           find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.so" | grep -q . || { echo "No custom kernel .so files in app bundle" >&2; exit 1; }
           find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.metallib" | grep -q . || { echo "No custom kernel .metallib files in app bundle" >&2; exit 1; }
+          python scripts/check_release_version.py --info-plist "$APP_PATH/Contents/Info.plist"
           codesign --verify --strict "$APP_PATH"
 
       - name: Optional Developer ID signing
