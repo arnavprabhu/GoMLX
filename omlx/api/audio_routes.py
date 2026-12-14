@@ -874,7 +874,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         await _reject(f"Failed to load model '{model_id}': {exc}")
         return
 
-    from ..engine.stt import STTEngine
+    from ..engine.stt import RealtimeBufferOverflowError, STTEngine
 
     if not isinstance(engine, STTEngine):
         await _reject(
@@ -912,7 +912,13 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                 return
             data = message.get("bytes")
             if data:
-                session.feed_pcm16(data)
+                try:
+                    session.feed_pcm16(data)
+                except RealtimeBufferOverflowError as exc:
+                    client_gone = True
+                    stop_event.set()
+                    await _reject(str(exc), close_code=1009)
+                    return
                 continue
             text = message.get("text")
             if text:
@@ -931,11 +937,14 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             full_text.append(delta)
             await websocket.send_json({"type": "transcript.delta", "delta": delta})
 
-    receiver = asyncio.create_task(_receiver())
+    receiver: asyncio.Task[None] | None = None
     try:
         await websocket.send_json({"type": "ready"})
+        receiver = asyncio.create_task(_receiver())
         while not stop_event.is_set():
             deltas = await session.poll()
+            if client_gone:
+                break
             if deltas:
                 await _send_deltas(deltas)
             else:
@@ -958,9 +967,10 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             await websocket.send_json({"type": "error", "detail": str(exc)})
             await websocket.close(code=1011)
     finally:
-        receiver.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await receiver
+        if receiver is not None:
+            receiver.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await receiver
         await session.release()
 
 
