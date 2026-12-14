@@ -1910,7 +1910,11 @@ def test_unified_menus_and_popovers_contract():
         }
 
         if template_name == "dashboard.html":
-            for menu_key in ("dashboard-theme-menu", "mms-add-kwarg-menu", "'acc-download-menu-' + idx"):
+            for menu_key in (
+                "dashboard-theme-menu",
+                "mms-add-kwarg-menu",
+                "'acc-download-menu-' + idx",
+            ):
                 trigger = parser.triggers_by_controls.get(menu_key)
                 assert trigger is not None, f"Missing trigger for {menu_key}"
                 assert trigger.get("type") == "button"
@@ -1945,4 +1949,3 @@ def test_unified_menus_and_popovers_contract():
                 panel = parser.dialogs_by_id.get(pop_id)
                 assert panel is not None, f"Missing role='dialog' panel for {pop_id}"
                 assert panel.get("aria-label")
-

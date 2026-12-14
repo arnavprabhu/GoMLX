@@ -303,7 +303,9 @@ def test_dashboard_tab_keyboard_navigation(keyboard_page):
         radios = theme_menu.locator('[role="menuitemradio"]')
         assert radios.count() == 3
         expect(radios.first).to_be_focused()
-        expect(theme_menu.locator('[role="menuitemradio"][aria-checked="true"]')).to_have_count(1)
+        expect(
+            theme_menu.locator('[role="menuitemradio"][aria-checked="true"]')
+        ).to_have_count(1)
         readability = theme_menu.locator('[role="menuitemcheckbox"]')
         expect(readability).to_have_attribute("aria-checked", "false")
         page.keyboard.press("Escape")
