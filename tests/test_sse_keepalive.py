@@ -1306,8 +1306,9 @@ class TestStreamLifecycleProtocolFraming:
             )
         )
         assert not any("[DONE]" in chunk for chunk in chunks)
-        assert chunks[-2].startswith("event: error\n")
-        error_payload = json.loads(chunks[-2].split("data: ", 1)[1])
+        assert not any(chunk.startswith("event: message_stop\n") for chunk in chunks)
+        assert chunks[-1].startswith("event: error\n")
+        error_payload = json.loads(chunks[-1].split("data: ", 1)[1])
         assert error_payload == {
             "type": "error",
             "error": {
@@ -1315,7 +1316,42 @@ class TestStreamLifecycleProtocolFraming:
                 "message": "anthropic backend failure",
             },
         }
-        assert chunks[-1].startswith("event: message_stop\n")
+
+    @pytest.mark.asyncio
+    async def test_sse_keepalive_anthropic_closes_open_block_on_escaped_exception(self):
+        from omlx.api.stream_lifecycle import AnthropicStreamState, StreamProtocol
+
+        state = AnthropicStreamState()
+
+        async def failing_gen():
+            yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
+            state.open_block("thinking")
+            yield 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n'
+            raise RuntimeError("keepalive escaped failure")
+
+        chunks = await _collect(
+            _with_sse_keepalive(
+                failing_gen(),
+                keepalive_chunk=None,
+                protocol=StreamProtocol.ANTHROPIC,
+                anthropic_state=state,
+            )
+        )
+        assert not any("[DONE]" in chunk for chunk in chunks)
+        assert not any(chunk.startswith("event: message_stop\n") for chunk in chunks)
+        assert chunks[-2].startswith("event: content_block_stop\n")
+        stop_payload = json.loads(chunks[-2].split("data: ", 1)[1])
+        assert stop_payload == {"type": "content_block_stop", "index": 0}
+        assert chunks[-1].startswith("event: error\n")
+        error_payload = json.loads(chunks[-1].split("data: ", 1)[1])
+        assert error_payload == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "keepalive escaped failure",
+            },
+        }
+        assert state.open_block_type is None
 
     @pytest.mark.asyncio
     async def test_sse_keepalive_responses_emits_response_failed_without_done(self):
@@ -1402,19 +1438,46 @@ class TestStreamLifecycleProtocolFraming:
         abort_err = RequestAbortedError("Model unloading", request_id="r2")
         http_err = HTTPException(status_code=503, detail="Overloaded")
 
-        # Anthropic: always event: error + message_stop, never [DONE]
+        # Anthropic: single event: error when no block is open, never message_stop or [DONE]
         for exc, expected_type in (
             (prefill_err, "invalid_request_error"),
-            (abort_err, "invalid_request_error"),
-            (http_err, "api_error"),
+            (abort_err, "api_error"),
+            (http_err, "overloaded_error"),
+            (HTTPException(status_code=403, detail="Forbidden"), "permission_error"),
+            (HTTPException(status_code=413, detail="Too large"), "request_too_large"),
+            (HTTPException(status_code=529, detail="Overloaded"), "overloaded_error"),
         ):
             frames = format_sse_error_frames(StreamProtocol.ANTHROPIC, exc)
-            assert len(frames) == 2
+            assert len(frames) == 1
             assert not any("[DONE]" in f for f in frames)
+            assert not any(f.startswith("event: message_stop\n") for f in frames)
             payload = json.loads(frames[0].split("data: ", 1)[1])
             assert payload["type"] == "error"
             assert payload["error"]["type"] == expected_type
-            assert frames[1].startswith("event: message_stop\n")
+            assert set(payload["error"].keys()) == {"type", "message"}
+
+        # Anthropic with open block: content_block_stop followed by event: error, no message_stop
+        from omlx.api.stream_lifecycle import AnthropicStreamState
+
+        for block_type, block_idx in (("thinking", 0), ("text", 1)):
+            anth_state = AnthropicStreamState(
+                block_index=block_idx, open_block_type=block_type
+            )
+            frames = format_sse_error_frames(
+                StreamProtocol.ANTHROPIC, abort_err, anthropic_state=anth_state
+            )
+            assert len(frames) == 2
+            assert frames[0].startswith("event: content_block_stop\n")
+            assert json.loads(frames[0].split("data: ", 1)[1]) == {
+                "type": "content_block_stop",
+                "index": block_idx,
+            }
+            assert frames[1].startswith("event: error\n")
+            assert json.loads(frames[1].split("data: ", 1)[1]) == {
+                "type": "error",
+                "error": {"type": "api_error", "message": "Model unloading"},
+            }
+            assert anth_state.open_block_type is None
 
         # Responses: always single response.failed frame, never [DONE]
         state = _ResponsesStreamState(sequence_number=0)
@@ -1443,3 +1506,44 @@ class TestStreamLifecycleProtocolFraming:
             assert frames[1] == "data: [DONE]\n\n"
             payload = json.loads(frames[0].removeprefix("data: ").strip())
             assert payload["error"]["message"] == "Model unloading"
+
+    @pytest.mark.parametrize(
+        "status_code,expected_type",
+        [
+            (400, "invalid_request_error"),
+            (401, "authentication_error"),
+            (403, "permission_error"),
+            (404, "not_found_error"),
+            (413, "request_too_large"),
+            (429, "rate_limit_error"),
+            (500, "api_error"),
+            (503, "overloaded_error"),
+            (529, "overloaded_error"),
+        ],
+    )
+    def test_anthropic_status_mapping_and_error_body_have_no_openai_keys(
+        self, status_code, expected_type
+    ):
+        from omlx.api.stream_lifecycle import (
+            StreamProtocol,
+            anthropic_error_body,
+            error_body_for_protocol,
+            status_to_anthropic_error_type,
+        )
+
+        assert status_to_anthropic_error_type(status_code) == expected_type
+        expected_body = {
+            "type": "error",
+            "error": {"type": expected_type, "message": "boom"},
+        }
+        assert anthropic_error_body("boom", status_code) == expected_body
+        assert (
+            error_body_for_protocol(
+                StreamProtocol.ANTHROPIC,
+                "boom",
+                status_code,
+                param="messages",
+                code="some_code",
+            )
+            == expected_body
+        )

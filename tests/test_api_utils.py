@@ -2633,15 +2633,177 @@ class TestAnthropicStreamLifecycleAndErrors:
         ]
         assert not any("[DONE]" in frame for frame in frames)
         events = self._parse_anthropic_sse(frames)
-        assert events[-2][0] == "error"
-        assert events[-2][1] == {
-            "type": "error",
-            "error": {
-                "type": "api_error",
-                "message": f"{phase} failure",
+        assert not any(name == "message_stop" for name, _ in events)
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": f"{phase} failure",
+                },
             },
+        )
+        if phase == "finalization":
+            assert events[-2] == (
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("open_block", ["thinking", "text"])
+    async def test_mid_stream_exception_closes_open_block_without_message_stop(
+        self, open_block
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+        from omlx.exceptions import RequestAbortedError
+
+        async def stream_chat(**kwargs):
+            chunk = "<think>reasoning" if open_block == "thinking" else "partial text"
+            yield GenerationOutput(
+                text=chunk,
+                new_text=chunk,
+                prompt_tokens=5,
+                completion_tokens=2,
+                finished=False,
+            )
+            raise RequestAbortedError("Model unloading", request_id="req-abort")
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="qwen3",
+            stream_chat=stream_chat,
+        )
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        events = self._parse_anthropic_sse(frames)
+        event_names = [name for name, _ in events]
+        assert "message_stop" not in event_names
+        assert events[-2] == (
+            "content_block_stop",
+            {"type": "content_block_stop", "index": 0},
+        )
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Model unloading",
+                },
+            },
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("open_block", [None, "thinking", "text"])
+    async def test_tool_failure_closes_open_block_skips_tool_use_and_message_stop(
+        self, monkeypatch, open_block
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.api.openai_models import FunctionCall, ToolCall
+        from omlx.engine.base import GenerationOutput
+
+        async def stream_chat(**kwargs):
+            if open_block == "thinking":
+                chunk = "<think>planning</think>"
+            elif open_block == "text":
+                chunk = "calling tool"
+            else:
+                chunk = ""
+            yield GenerationOutput(
+                text=chunk,
+                new_text=chunk,
+                prompt_tokens=5,
+                completion_tokens=2,
+                finished=True,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="qwen3",
+            stream_chat=stream_chat,
+        )
+        partial_tool_call = ToolCall(
+            id="call_partial",
+            type="function",
+            function=FunctionCall(name="search", arguments="{}"),
+        )
+        fake_tool_failure = {
+            "error": {
+                "message": "malformed tool call",
+                "code": "tool_call_parse_error",
+            }
         }
-        assert events[-1] == ("message_stop", {"type": "message_stop"})
+        monkeypatch.setattr(
+            server,
+            "_resolve_stream_terminal_phase",
+            lambda *args, **kwargs: (
+                "",
+                [partial_tool_call],
+                fake_tool_failure,
+                (),
+                None,
+                "",
+                "",
+            ),
+        )
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                tools=[{"type": "function", "function": {"name": "search"}}],
+            )
+        ]
+        events = self._parse_anthropic_sse(frames)
+        event_names = [name for name, _ in events]
+        assert "message_stop" not in event_names
+        assert not any(
+            name == "content_block_start"
+            and data["content_block"]["type"] == "tool_use"
+            for name, data in events
+        )
+        if open_block is None:
+            assert event_names == ["message_start", "error"]
+        else:
+            assert events[-2] == (
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            )
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "malformed tool call",
+                },
+            },
+        )
 
 
 class TestExtractHarmonyMessages:

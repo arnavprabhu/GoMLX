@@ -129,7 +129,7 @@ def test_body_size_limit_middleware_enforces_cap(limit: int, payload_size: int) 
             "/metrics",
         ]
     ),
-    status_code=st.sampled_from([400, 401, 404, 422, 500, 503]),
+    status_code=st.sampled_from([400, 401, 403, 404, 413, 422, 429, 500, 503, 529]),
     message=st.text(min_size=1, max_size=48),
     queue_depth=st.integers(min_value=1, max_value=64),
     est_bytes=st.integers(min_value=1024, max_value=64 * 1024**3),
@@ -167,14 +167,25 @@ def test_server_http_error_envelopes_and_route_classification(
         assert "error" in body
         assert body["error"]["message"] == message
         if is_anthropic:
-            assert body.get("type") == "error"
-            if status_code >= 500:
-                assert body["error"]["type"] == "api_error"
+            from omlx.api.stream_lifecycle import status_to_anthropic_error_type
+
+            assert body == {
+                "type": "error",
+                "error": {
+                    "type": status_to_anthropic_error_type(status_code),
+                    "message": message,
+                },
+            }
 
     q_exc = SchedulerQueueFullError(current_depth=queue_depth, max_depth=queue_depth)
     q_resp = asyncio.run(scheduler_queue_full_handler(req, q_exc))
     assert q_resp.status_code == 503
     assert q_resp.headers.get("retry-after") == "1"
+    if is_anthropic:
+        q_body = json.loads(q_resp.body.decode("utf-8"))
+        assert q_body["type"] == "error"
+        assert q_body["error"]["type"] == "overloaded_error"
+        assert set(q_body["error"].keys()) == {"type", "message"}
 
     mem_exc = PrefillMemoryExceededError(
         message,

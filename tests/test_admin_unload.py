@@ -183,10 +183,29 @@ async def test_unload_abort_after_json_keepalive_on_messages_includes_anthropic_
     assert json.loads("".join(chunks)) == {
         "type": "error",
         "error": {
+            "type": "api_error",
             "message": UNLOAD_ABORT_MESSAGE,
-            "type": "invalid_request_error",
-            "param": None,
-            "code": None,
+        },
+    }
+
+
+def test_unload_abort_on_messages_returns_409_api_error_without_openai_keys():
+    app = FastAPI()
+    app.add_exception_handler(RequestAbortedError, server.request_aborted_handler)
+
+    @app.post("/v1/messages")
+    async def messages():
+        raise _unload_abort_error()
+
+    with TestClient(app) as client:
+        response = client.post("/v1/messages")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": UNLOAD_ABORT_MESSAGE,
         },
     }
 

@@ -188,6 +188,7 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
+from .api.stream_lifecycle import AnthropicStreamState as _AnthropicStreamState
 from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
@@ -196,6 +197,7 @@ from .api.stream_lifecycle import (
     resolve_stream_protocol,
 )
 from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
+from .api.stream_lifecycle import anthropic_error_body as _anthropic_error_body
 from .api.stream_lifecycle import openai_error_body as _openai_error_body
 from .api.stream_lifecycle import (
     prefill_memory_error_body as _prefill_memory_openai_error_body,
@@ -1085,12 +1087,9 @@ def _error_body_for(
 ) -> dict:
     if not _is_api_route(request):
         return {"detail": message}
-    content = _openai_error_body(message, status_code, param=param, code=code)
     if _is_anthropic_route(request):
-        content["type"] = "error"
-        if status_code >= 500:
-            content["error"]["type"] = "api_error"
-    return content
+        return _anthropic_error_body(message, status_code)
+    return _openai_error_body(message, status_code, param=param, code=code)
 
 
 def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
@@ -1199,6 +1198,18 @@ async def invalid_request_error_handler(
 @app.exception_handler(RequestAbortedError)
 async def request_aborted_handler(request: FastAPIRequest, exc: RequestAbortedError):
     """Map a request aborted by a model unload to HTTP 409."""
+    if _is_anthropic_route(request):
+        _record_http_error(request, 409)
+        logger.warning(
+            "%s %s → 409: %s",
+            request.method,
+            request.url.path,
+            exc,
+        )
+        return JSONResponse(
+            status_code=409,
+            content=_anthropic_error_body(str(exc), error_type="api_error"),
+        )
     return await http_exception_handler(
         request, HTTPException(status_code=409, detail=str(exc))
     )
@@ -3130,6 +3141,7 @@ async def _with_sse_keepalive(
     *,
     protocol: str | StreamProtocol = StreamProtocol.OPENAI_CHAT,
     responses_state: _ResponsesStreamState | None = None,
+    anthropic_state: _AnthropicStreamState | None = None,
 ) -> AsyncIterator[str]:
     """Wrap an SSE generator to send periodic keepalive frames.
 
@@ -3226,7 +3238,10 @@ async def _with_sse_keepalive(
                     else:
                         logger.error(f"SSE generator error: {e}")
                     for frame in format_sse_error_frames(
-                        protocol, e, responses_state=responses_state
+                        protocol,
+                        e,
+                        responses_state=responses_state,
+                        anthropic_state=anthropic_state,
                     ):
                         yield frame
                     return
@@ -4854,6 +4869,7 @@ async def _streaming_sse_response(
     keepalive_chunk,
     protocol: str | StreamProtocol = StreamProtocol.OPENAI_CHAT,
     responses_state: _ResponsesStreamState | None = None,
+    anthropic_state: _AnthropicStreamState | None = None,
     serving_attribution: str | None = None,
     response_format_warning: str | None = None,
 ) -> StreamingResponse:
@@ -4880,6 +4896,7 @@ async def _streaming_sse_response(
                     keepalive_chunk=keepalive_chunk,
                     protocol=protocol,
                     responses_state=responses_state,
+                    anthropic_state=anthropic_state,
                 ),
                 http_request,
                 engine,
@@ -7919,6 +7936,8 @@ async def stream_anthropic_messages(
     messages: list,
     request: AnthropicMessagesRequest,
     resolved_model: Optional[str] = None,
+    *,
+    anthropic_state: _AnthropicStreamState | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -7946,6 +7965,9 @@ async def stream_anthropic_messages(
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     accumulated_text = ""
     engine_stream = None
+    stream_state = (
+        anthropic_state if anthropic_state is not None else _AnthropicStreamState()
+    )
 
     try:
         # Track content blocks with thinking separation. Some templates open the
@@ -7954,9 +7976,6 @@ async def stream_anthropic_messages(
         thinking_parser, leading_only, start_in_thinking = _init_stream_thinking_parser(
             engine, messages, kwargs
         )
-        thinking_block_started = False
-        text_block_started = False
-        block_index = 0
         last_output = None  # Track last output for tool_calls and token counts
 
         # Filter tool-call markup from streamed content when tools are present.
@@ -8006,48 +8025,54 @@ async def stream_anthropic_messages(
         )
 
         def _emit_thinking_events(text: str):
-            nonlocal block_index, thinking_block_started, text_block_started
             if not text:
                 return ()
             events = []
-            if text_block_started:
-                events.append(create_content_block_stop_event(index=block_index))
-                block_index += 1
-                text_block_started = False
-            if not thinking_block_started:
+            if stream_state.open_block_type == "text":
+                events.append(
+                    create_content_block_stop_event(index=stream_state.block_index)
+                )
+                stream_state.close_block(advance=True)
+            if stream_state.open_block_type != "thinking":
                 events.append(
                     create_content_block_start_event(
-                        index=block_index, block_type="thinking"
+                        index=stream_state.block_index, block_type="thinking"
                     )
                 )
-                thinking_block_started = True
-            events.append(create_thinking_delta_event(index=block_index, thinking=text))
+                stream_state.open_block("thinking")
+            events.append(
+                create_thinking_delta_event(
+                    index=stream_state.block_index, thinking=text
+                )
+            )
             return events
 
         def _emit_text_events(text: str, *, skip_leading_ws: bool = False):
-            nonlocal block_index, thinking_block_started, text_block_started
             if not text:
                 return ()
             if (
                 skip_leading_ws
-                and not text_block_started
+                and stream_state.open_block_type != "text"
                 and kwargs.get("tools")
                 and not text.strip()
             ):
                 return ()
             events = []
-            if thinking_block_started and not text_block_started:
-                events.append(create_content_block_stop_event(index=block_index))
-                block_index += 1
-                thinking_block_started = False
-            if not text_block_started:
+            if stream_state.open_block_type == "thinking":
+                events.append(
+                    create_content_block_stop_event(index=stream_state.block_index)
+                )
+                stream_state.close_block(advance=True)
+            if stream_state.open_block_type != "text":
                 events.append(
                     create_content_block_start_event(
-                        index=block_index, block_type="text"
+                        index=stream_state.block_index, block_type="text"
                     )
                 )
-                text_block_started = True
-            events.append(create_text_delta_event(index=block_index, text=text))
+                stream_state.open_block("text")
+            events.append(
+                create_text_delta_event(index=stream_state.block_index, text=text)
+            )
             return events
 
         # 3. Stream content with thinking/content separation
@@ -8124,35 +8149,35 @@ async def stream_anthropic_messages(
             for ev in _emit_text_events(recovered_content):
                 yield ev
 
-        # 4. Close open blocks
-        if thinking_block_started and not text_block_started:
-            # Only thinking was emitted. Keep block_index on the just-closed
-            # block so following tool_use blocks start at the next contiguous index.
-            yield create_content_block_stop_event(index=block_index)
-        if text_block_started:
-            yield create_content_block_stop_event(index=block_index)
-        elif not thinking_block_started and not tool_calls:
+        # 4. Close any open thinking or text block before handling tool
+        # failures, fallback empty text blocks, or tool_use blocks.
+        closed_event = stream_state.close_open_block_event(advance=True)
+        if closed_event is not None:
+            yield closed_event
+
+        if tool_failure:
+            get_server_metrics().record_tool_failure("messages")
+            error = tool_failure["error"]
+            yield create_error_event("api_error", error["message"])
+            return
+
+        if stream_state.block_index == 0 and not tool_calls:
             # No content AND no tool_calls — emit an empty text block so the
             # message is well-formed. When tool_calls will follow, skip this —
             # the tool_use blocks carry the semantic content, and an empty
             # preceding text block confuses SDK clients that treat content[0]
             # as authoritative.
-            yield create_content_block_start_event(index=block_index, block_type="text")
-            yield create_content_block_stop_event(index=block_index)
+            yield create_content_block_start_event(
+                index=stream_state.block_index, block_type="text"
+            )
+            yield create_content_block_stop_event(index=stream_state.block_index)
+            stream_state.block_index += 1
 
         _restore_gemma_tool_calls(tool_calls, resolved_model or request.model)
 
         # Emit tool_use blocks if present
-        # When neither text nor thinking was streamed AND the empty-text-block
-        # emission was skipped (because tool_calls are about to follow), the
-        # tool_use block takes index 0. Otherwise it follows the last emitted
-        # text/thinking block at block_index+1.
-        if not text_block_started and not thinking_block_started:
-            tool_block_start = 0
-        else:
-            tool_block_start = block_index + 1
         if tool_calls:
-            for i, tc in enumerate(tool_calls, start=tool_block_start):
+            for i, tc in enumerate(tool_calls, start=stream_state.block_index):
                 # Start tool_use block
                 yield create_content_block_start_event(
                     index=i,
@@ -8166,23 +8191,7 @@ async def stream_anthropic_messages(
                 )
                 # Close tool block
                 yield create_content_block_stop_event(index=i)
-
-        if tool_failure:
-            get_server_metrics().record_tool_failure("messages")
-            error = tool_failure["error"]
-            yield format_sse_event(
-                "error",
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": error["message"],
-                        "code": error["code"],
-                    },
-                },
-            )
-            yield create_message_stop_event()
-            return
+            stream_state.block_index += len(tool_calls)
 
         # 6. Send message_delta with stop_reason and actual token counts
         final_finish_reason = last_output.finish_reason if last_output else "stop"
@@ -8245,7 +8254,9 @@ async def stream_anthropic_messages(
             logger.warning(f"Anthropic streaming aborted/failed: {e}")
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
-        for frame in format_sse_error_frames(StreamProtocol.ANTHROPIC, e):
+        for frame in format_sse_error_frames(
+            StreamProtocol.ANTHROPIC, e, anthropic_state=stream_state
+        ):
             yield frame
         return
     finally:
@@ -8495,12 +8506,14 @@ async def create_anthropic_message(
         )
 
         if request.stream:
+            anthropic_state = _AnthropicStreamState()
             return await _streaming_sse_response(
                 stream_anthropic_messages(
                     engine,
                     messages,
                     request,
                     resolved_model=resolved_model,
+                    anthropic_state=anthropic_state,
                     **chat_kwargs,
                 ),
                 http_request,
@@ -8509,6 +8522,7 @@ async def create_anthropic_message(
                 inference_request_id,
                 keepalive_chunk=_resolve_keepalive("anthropic"),
                 protocol=StreamProtocol.ANTHROPIC,
+                anthropic_state=anthropic_state,
             )
 
         # Non-streaming response with keepalive during prefill
