@@ -36,7 +36,7 @@ extension Error {
 }
 
 @MainActor
-final class OMLXClient: ObservableObject {
+final class OMLXClient {
     private(set) var host: String
     private(set) var port: Int
     private(set) var apiKey: String?
