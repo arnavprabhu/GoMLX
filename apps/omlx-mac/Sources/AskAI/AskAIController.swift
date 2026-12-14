@@ -5,6 +5,7 @@
 import AppKit
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor
 @Observable
@@ -15,6 +16,7 @@ final class AskAIController {
     }
 
     let store: AskAIStore
+    let historyStore: AskAIHistoryStore
     let conversation = AskAIConversation()
     /// Voice mode shares this store and hears about its preference changes.
     let talk: TalkAIController
@@ -28,6 +30,11 @@ final class AskAIController {
     }
     var selectedSuggestion = 0
     private(set) var attachments: [AskAIImage] = []
+    private(set) var fileAttachments: [AskAIFile] = []
+    private(set) var availableModels: [ModelDTO] = []
+    private(set) var isLoadingModels = false
+    var showsHistory = false
+    private(set) var isPickingFiles = false
     private(set) var notice: Notice?
     private(set) var hotKeyError: String?
     private(set) var showsCopied = false
@@ -35,6 +42,10 @@ final class AskAIController {
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
     private(set) var maxPanelHeight: CGFloat = 600
+
+    /// True while a popover or file picker owns focus over the floating panel.
+    var suppressesAutoHide: Bool { showsHistory || isPickingFiles }
+    var hasAttachments: Bool { !attachments.isEmpty || !fileAttachments.isEmpty }
 
     @ObservationIgnored let inputFocus = AskAIInputFocus()
     @ObservationIgnored private let hotKey = GlobalHotKey()
@@ -50,16 +61,29 @@ final class AskAIController {
     @ObservationIgnored private var lastClosedAt = Date.distantPast
     /// The app in front when the panel opened, for the `{app}` placeholder.
     @ObservationIgnored private var sourceApp: String?
-    /// Pastes whose images are still being checked or encoded.
+    /// Pastes or picks whose images/files are still being checked or encoded.
     @ObservationIgnored private var loadingAttachments = 0
     @ObservationIgnored private var submitAfterAttachments = false
+    /// Model chosen inline in the footer for the current conversation.
+    @ObservationIgnored private var conversationModelOverride: String?
     private var suggestionsDismissed = false
 
-    init(store: AskAIStore = AskAIStore()) {
+    init(store: AskAIStore = AskAIStore(), historyStore: AskAIHistoryStore = AskAIHistoryStore()) {
         self.store = store
+        self.historyStore = historyStore
         talk = TalkAIController(store: store)
         talk.willOpen = { [weak self] in self?.panel?.hide(animated: true) }
         talk.openText = { [weak self] in self?.showPanel(animated: true) }
+        conversation.onChange = { [weak self] in
+            self?.archiveCurrentConversation()
+        }
+        if let latest = historyStore.threads.first {
+            let idleTimeout = store.prefs.newConversationAfter
+            if idleTimeout < 0 || Date().timeIntervalSince(latest.updatedAt) <= idleTimeout {
+                conversation.restore(from: latest)
+                conversationModelOverride = latest.profile.model.isEmpty ? nil : latest.profile.model
+            }
+        }
     }
 
     func start(services: AppServices, openSettings: @escaping () -> Void) {
@@ -82,6 +106,8 @@ final class AskAIController {
     }
 
     func shutdown() {
+        archiveCurrentConversation()
+        historyStore.flush()
         talk.shutdown()
         store.flush()
         hotKey.invalidate()
@@ -135,12 +161,7 @@ final class AskAIController {
 
     func showPanel(animated: Bool = false) {
         guard store.prefs.enabled else { return }
-        // Idle time counts from the last send, answer, or close.
-        let lastUse = max(conversation.lastActivity, lastClosedAt)
-        if !conversation.isStreaming,
-           Date().timeIntervalSince(lastUse) > store.prefs.newConversationAfter {
-            conversation.reset()
-        }
+        applyIdleResetIfNeeded()
         notice = nil
         // The panel never activates oMLX, so the user's app is still in front.
         sourceApp = NSWorkspace.shared.frontmostApplication?.localizedName
@@ -148,21 +169,93 @@ final class AskAIController {
         self.panel = panel
         panel.show(animated: animated)
         inputFocus.focus()
-        // Model types only feed the image check and rarely change; a miss
-        // refreshes on demand.
         dropModelTypesIfServerChanged()
-        if modelTypes.isEmpty {
-            Task { await refreshModelTypes() }
+        Task { await refreshAvailableModels() }
+    }
+
+    /// Archives and resets the conversation when the idle timeout has elapsed,
+    /// unless the user chose "Never" (`newConversationAfter < 0`).
+    func applyIdleResetIfNeeded(now: Date = Date()) {
+        let idleTimeout = store.prefs.newConversationAfter
+        guard idleTimeout >= 0, !conversation.isStreaming else { return }
+        // Idle time counts from the last send, answer, or close.
+        let lastUse = max(conversation.lastActivity, lastClosedAt)
+        if now.timeIntervalSince(lastUse) > idleTimeout {
+            archiveCurrentConversation()
+            conversationModelOverride = nil
+            conversation.reset()
         }
     }
 
     func hidePanel() {
+        showsHistory = false
         panel?.hide()
     }
 
     /// Called by the panel controller on every hide, whatever the cause.
     func panelDidHide() {
+        showsHistory = false
         lastClosedAt = Date()
+    }
+
+    // MARK: - History
+
+    func archiveCurrentConversation() {
+        if let thread = conversation.snapshot() {
+            historyStore.upsert(thread)
+        }
+    }
+
+    func toggleHistory() {
+        archiveCurrentConversation()
+        showsHistory.toggle()
+    }
+
+    func selectHistoryThread(_ id: UUID) {
+        guard let thread = historyStore.threads.first(where: { $0.id == id }) else { return }
+        if conversation.id != thread.id {
+            archiveCurrentConversation()
+        }
+        conversation.restore(from: thread)
+        conversationModelOverride = thread.profile.model.isEmpty ? nil : thread.profile.model
+        notice = nil
+        showsHistory = false
+        inputFocus.focus()
+    }
+
+    func deleteHistoryThread(_ id: UUID) {
+        historyStore.delete(id)
+        if conversation.id == id, !conversation.isStreaming {
+            conversationModelOverride = nil
+            conversation.reset()
+        }
+    }
+
+    // MARK: - Model Selection
+
+    func refreshAvailableModels() async {
+        dropModelTypesIfServerChanged()
+        guard let endpoint = currentEndpoint() else { return }
+        isLoadingModels = true
+        defer { isLoadingModels = false }
+        guard let models = try? await listModels(on: endpoint) else { return }
+        modelTypesSource = endpoint
+        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        availableModels = models.filter { AskAIScreen.isChatModel(type: $0.modelType, virtual: $0.virtual) }
+    }
+
+    /// Updates the model for the active conversation (and regeneration) or the
+    /// default model when starting a fresh conversation.
+    func selectModel(_ modelID: String) {
+        guard !modelID.isEmpty else { return }
+        notice = nil
+        if conversation.profile != nil {
+            conversationModelOverride = modelID
+            conversation.updateModel(modelID)
+        } else {
+            store.prefs.defaultModel = modelID
+        }
     }
 
     func updatePanelLayout(width: CGFloat, maxHeight: CGFloat) {
@@ -211,6 +304,8 @@ final class AskAIController {
         case .submit: submit()
         case .stop: conversation.stop()
         case .newConversation:
+            archiveCurrentConversation()
+            conversationModelOverride = nil
             conversation.reset()
             notice = nil
         case .copyLastAnswer: copyLastAnswer()
@@ -232,21 +327,22 @@ final class AskAIController {
     func submit() {
         guard !conversation.isStreaming, !isSubmitting else { return }
         if loadingAttachments > 0 {
-            // Send once the pasted images are ready.
+            // Send once the pasted/picked attachments are ready.
             submitAfterAttachments = true
             return
         }
         notice = nil
         dropModelTypesIfServerChanged()
         let images = attachments
+        let files = fileAttachments
         let submittedDraft = draft
-        guard let pending = resolveSend(hasImages: !images.isEmpty) else { return }
+        guard let pending = resolveSend(hasAttachments: !images.isEmpty || !files.isEmpty) else { return }
         let model = pending.profile.model
         // Screen capture is offered only to models known to read images.
         let needsModelType = pending.profile.tools.enabled && pending.profile.tools.screenCapture
             && modelTypes[model] == nil
         guard !images.isEmpty || needsModelType else {
-            start(pending, images: [], submittedDraft: submittedDraft)
+            start(pending, images: [], files: files, submittedDraft: submittedDraft)
             return
         }
         isSubmitting = true
@@ -261,17 +357,17 @@ final class AskAIController {
             if modelTypes[model] == nil {
                 await refreshModelTypes()
             }
-            start(pending, images: images, submittedDraft: submittedDraft)
+            start(pending, images: images, files: files, submittedDraft: submittedDraft)
         }
     }
 
-    private func resolveSend(hasImages: Bool) -> PendingSend? {
+    private func resolveSend(hasAttachments: Bool) -> PendingSend? {
         switch AskAIInput.parse(draft, presets: store.prefs.presets) {
         case .unknownCommand(let command):
             notice = Self.unknownPresetNotice(command)
             return nil
         case .preset(let preset, let body):
-            guard !body.isEmpty || hasImages else {
+            guard !body.isEmpty || hasAttachments else {
                 notice = Notice(text: String(
                     localized: "askai.notice.empty_body",
                     defaultValue: "Type the text to send after /\(preset.command).",
@@ -286,7 +382,7 @@ final class AskAIController {
             return PendingSend(profile: preset.profile, command: preset.command,
                                text: body, startsConversation: true)
         case .plain(let text):
-            guard !text.isEmpty || hasImages else { return nil }
+            guard !text.isEmpty || hasAttachments else { return nil }
             if let profile = conversation.profile {
                 return PendingSend(profile: currentProfile(command: conversation.command, fallback: profile),
                                    command: conversation.command, text: text, startsConversation: false)
@@ -302,15 +398,19 @@ final class AskAIController {
 
     /// Latest settings for the conversation's preset, or the default profile
     /// for a plain conversation, so a toggle such as Auto Copy changed
-    /// mid-conversation applies to the next follow-up.
+    /// mid-conversation applies to the next follow-up while respecting an
+    /// inline model switch in the footer.
     private func currentProfile(command: String?, fallback: AskAIProfile) -> AskAIProfile {
         let latest = if let command {
             store.prefs.presets.first { $0.command == command }?.profile
         } else {
             store.prefs.defaultProfile
         }
-        guard let latest, !latest.model.isEmpty else { return fallback }
-        return latest
+        var resolved = (latest != nil && !latest!.model.isEmpty) ? latest! : fallback
+        if let override = conversationModelOverride, !override.isEmpty {
+            resolved.model = override
+        }
+        return resolved
     }
 
     /// Nil when "another server" is chosen but its address is empty or invalid.
@@ -329,10 +429,11 @@ final class AskAIController {
         let current = currentEndpoint()
         guard current != modelTypesSource else { return }
         modelTypes = [:]
+        availableModels = []
         modelTypesSource = current
     }
 
-    private func start(_ pending: PendingSend, images: [AskAIImage], submittedDraft: String) {
+    private func start(_ pending: PendingSend, images: [AskAIImage], files: [AskAIFile], submittedDraft: String) {
         guard let endpoint = currentEndpoint(),
               let url = endpoint.httpURL(path: "/v1/chat/completions")
         else {
@@ -340,6 +441,8 @@ final class AskAIController {
             return
         }
         if pending.startsConversation {
+            archiveCurrentConversation()
+            conversationModelOverride = nil
             conversation.begin(profile: pending.profile, command: pending.command,
                                context: PromptContext(app: sourceApp))
         } else {
@@ -350,7 +453,7 @@ final class AskAIController {
         let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
         // A reset during the image check leaves nothing to follow up on.
         // Keep the input so the user can send again.
-        guard conversation.send(pending.text, images: images,
+        guard conversation.send(pending.text, images: images, files: files,
                                 gpuPowerLimitW: store.prefs.requestGPUPowerLimit,
                                 tools: tools,
                                 using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
@@ -358,6 +461,7 @@ final class AskAIController {
         else { return }
         if draft == submittedDraft { draft = "" }
         attachments.removeAll { images.contains($0) }
+        fileAttachments.removeAll { files.contains($0) }
     }
 
     func retryTurn(_ turnID: UUID) {
@@ -384,6 +488,54 @@ final class AskAIController {
             using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
             runner: runner
         )
+    }
+
+    func regenerateTurn(_ turnID: UUID) {
+        guard !conversation.isStreaming, !isSubmitting,
+              let profile = conversation.profile,
+              let turn = conversation.turns.first(where: { $0.id == turnID && !$0.isStreaming && $0.error == nil })
+        else { return }
+        guard let endpoint = currentEndpoint(),
+              let url = endpoint.httpURL(path: "/v1/chat/completions")
+        else {
+            if store.prefs.serverMode == .remote { notice = Self.noServerAddressNotice }
+            return
+        }
+        notice = nil
+        dropModelTypesIfServerChanged()
+        let latestProfile = currentProfile(command: conversation.command, fallback: profile)
+        let model = latestProfile.model
+        let needsModelType = latestProfile.tools.enabled && latestProfile.tools.screenCapture
+            && modelTypes[model] == nil
+        let performRegenerate: @MainActor () -> Void = {
+            self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
+            let tools = AskAITool.tools(for: latestProfile.tools,
+                                        vision: self.modelTypes[model] == "vlm")
+            let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
+            self.conversation.regenerate(
+                turnID,
+                gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
+                tools: tools,
+                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                runner: runner
+            )
+        }
+        guard !turn.images.isEmpty || needsModelType else {
+            performRegenerate()
+            return
+        }
+        isSubmitting = true
+        Task {
+            defer { isSubmitting = false }
+            if !turn.images.isEmpty, let refusal = await imageRefusal(model: model) {
+                notice = refusal
+                return
+            }
+            if modelTypes[model] == nil {
+                await refreshModelTypes()
+            }
+            performRegenerate()
+        }
     }
 
     /// Nil for a vision model, otherwise the notice that explains why images
@@ -452,14 +604,76 @@ final class AskAIController {
 
     // MARK: - Attachments
 
-    /// Handles a paste that carries images. Returns false to let the text
-    /// view paste normally. Images attach only when the model the next send
-    /// targets is a vision model.
-    func attachImages(from pasteboard: NSPasteboard) -> Bool {
-        let sources = AskAIImage.sources(on: pasteboard)
-        guard !sources.isEmpty else { return false }
+    /// Handles a paste or drop that carries images or supported document/code files.
+    /// Returns false to let the text view paste normally. Images require a vision
+    /// model; document and code files are allowed on text-only models.
+    func attach(from pasteboard: NSPasteboard) -> Bool {
+        let imageSources = AskAIImage.sources(on: pasteboard)
+        let fileURLs = AskAIFile.urls(on: pasteboard)
+        guard !imageSources.isEmpty || !fileURLs.isEmpty else { return false }
         notice = nil
-        guard let model = imageTargetModel() else { return true }
+        if !fileURLs.isEmpty {
+            loadFiles(from: fileURLs)
+        }
+        if !imageSources.isEmpty {
+            loadImages(from: imageSources)
+        }
+        return true
+    }
+
+    /// Backwards-compatible wrapper for callers that only referenced image pasting.
+    func attachImages(from pasteboard: NSPasteboard) -> Bool {
+        attach(from: pasteboard)
+    }
+
+    /// Opens a file picker for images, PDFs, Office documents, Markdown, and source code.
+    func pickAttachments() {
+        guard !isPickingFiles else { return }
+        isPickingFiles = true
+        let openPanel = NSOpenPanel()
+        openPanel.canChooseFiles = true
+        openPanel.canChooseDirectories = false
+        openPanel.allowsMultipleSelection = true
+        openPanel.allowedContentTypes = AskAIFile.allowedPickerContentTypes
+        openPanel.prompt = String(
+            localized: "askai.attach.picker.prompt",
+            defaultValue: "Attach",
+            comment: "NSOpenPanel button label for attaching files to Ask AI"
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let response = await openPanel.begin()
+            self.isPickingFiles = false
+            if response == .OK {
+                self.attachURLs(openPanel.urls)
+            }
+            self.panel?.refocus()
+            self.inputFocus.focus()
+        }
+    }
+
+    func attachURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        notice = nil
+        var imageSources: [AskAIImage.Source] = []
+        var fileURLs: [URL] = []
+        for url in urls {
+            if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image) {
+                imageSources.append(.file(url))
+            } else {
+                fileURLs.append(url)
+            }
+        }
+        if !fileURLs.isEmpty {
+            loadFiles(from: fileURLs)
+        }
+        if !imageSources.isEmpty {
+            loadImages(from: imageSources)
+        }
+    }
+
+    private func loadImages(from sources: [AskAIImage.Source]) {
+        guard let model = imageTargetModel() else { return }
         loadingAttachments += 1
         Task {
             defer { finishAttachmentLoad() }
@@ -481,7 +695,29 @@ final class AskAIController {
                 attachments.append(image)
             }
         }
-        return true
+    }
+
+    private func loadFiles(from urls: [URL]) {
+        loadingAttachments += 1
+        Task {
+            defer { finishAttachmentLoad() }
+            for url in urls {
+                guard fileAttachments.count < AskAIFile.maxCount else {
+                    notice = Notice(text: String(
+                        localized: "askai.notice.too_many_files",
+                        defaultValue: "You can attach up to \(AskAIFile.maxCount) files.",
+                        comment: "Shown when more files are attached than the Ask AI limit"
+                    ))
+                    break
+                }
+                switch await AskAIFile.make(from: url) {
+                case .success(let file):
+                    fileAttachments.append(file)
+                case .failure(let error):
+                    notice = Notice(text: error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// Model the next send would go to. Nil after setting the notice that
@@ -518,8 +754,14 @@ final class AskAIController {
         attachments.removeAll { $0.id == id }
     }
 
+    func removeFileAttachment(_ id: UUID) {
+        fileAttachments.removeAll { $0.id == id }
+    }
+
     private func escape() {
-        if !visibleSuggestions.isEmpty {
+        if showsHistory {
+            showsHistory = false
+        } else if !visibleSuggestions.isEmpty {
             suggestionsDismissed = true
         } else if conversation.isStreaming {
             conversation.stop()

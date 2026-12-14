@@ -39,10 +39,10 @@ private final class AskAIPanel: NSPanel {
     }
 }
 
-/// Takes image drops anywhere on the panel. The prompt field handles drops
-/// over itself, so this covers the transcript, footer, and margins.
+/// Takes image and file drops anywhere on the panel. The prompt field handles
+/// drops over itself, so this covers the transcript, footer, and margins.
 private final class AskAIHostingView: NSHostingView<AnyView> {
-    var onDropImages: ((NSPasteboard) -> Bool)?
+    var onDropAttachments: ((NSPasteboard) -> Bool)?
 
     required init(rootView: AnyView) {
         super.init(rootView: rootView)
@@ -55,21 +55,22 @@ private final class AskAIHostingView: NSHostingView<AnyView> {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        carriesImages(sender) ? .copy : []
+        carriesAttachments(sender) ? .copy : []
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        carriesImages(sender) ? .copy : []
+        carriesAttachments(sender) ? .copy : []
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard carriesImages(sender), onDropImages?(sender.draggingPasteboard) == true else { return false }
+        guard carriesAttachments(sender), onDropAttachments?(sender.draggingPasteboard) == true else { return false }
         window?.makeKey()
         return true
     }
 
-    private func carriesImages(_ sender: NSDraggingInfo) -> Bool {
-        !AskAIImage.sources(on: sender.draggingPasteboard).isEmpty
+    private func carriesAttachments(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        return !AskAIImage.sources(on: pb).isEmpty || !AskAIFile.urls(on: pb).isEmpty
     }
 }
 
@@ -123,8 +124,8 @@ final class AskAIPanelController: NSObject, NSWindowDelegate {
         let root = AskAIPanelView(controller: controller, chrome: chrome)
             .omlxThemed()
         let hosting = AskAIHostingView(rootView: AnyView(root))
-        hosting.onDropImages = { [weak controller] pasteboard in
-            guard let controller, controller.attachImages(from: pasteboard) else { return false }
+        hosting.onDropAttachments = { [weak controller] pasteboard in
+            guard let controller, controller.attach(from: pasteboard) else { return false }
             controller.inputFocus.focus()
             return true
         }
@@ -164,6 +165,13 @@ final class AskAIPanelController: NSObject, NSWindowDelegate {
         panel.makeKey()
         scheduleShadowUpdate()
         if animated { fade(to: 1) {} }
+    }
+
+    /// Restores key focus to the floating panel after a modal picker closes.
+    func refocus() {
+        guard panel.isVisible else { return }
+        panel.orderFrontRegardless()
+        panel.makeKey()
     }
 
     /// Animated when the voice card takes the bar's place.
@@ -336,6 +344,11 @@ final class AskAIPanelController: NSObject, NSWindowDelegate {
 
     nonisolated func windowDidResignKey(_ notification: Notification) {
         MainActor.assumeIsolated {
+            if controller?.suppressesAutoHide == true { return }
+            if let keyWindow = NSApp.keyWindow,
+               panel.childWindows?.contains(keyWindow) == true {
+                return
+            }
             hide()
         }
     }

@@ -633,6 +633,143 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(conversation.turns.count, 1)
     }
 
+    func testChatCompletionBodyEncodesFileParts() throws {
+        let file = AskAIFile(
+            filename: "architecture.pdf",
+            mimeType: "application/pdf",
+            data: Data("pdf-bytes".utf8)
+        )
+        let msg = ChatMessage(
+            role: .user,
+            content: "Summarize this report",
+            files: [file.chatAttachment]
+        )
+        let body = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(model: "qwen", messages: [msg], allowThinking: false).encoded()
+        ) as! [String: Any]
+        let parts = (body["messages"] as! [[String: Any]])[0]["content"] as! [[String: Any]]
+        XCTAssertEqual(parts.map { $0["type"] as? String }, ["file", "text"])
+        let filePart = try XCTUnwrap(parts[0]["file"] as? [String: String])
+        XCTAssertEqual(filePart["filename"], "architecture.pdf")
+        XCTAssertEqual(filePart["mime_type"], "application/pdf")
+        XCTAssertEqual(filePart["file_data"], Data("pdf-bytes".utf8).base64EncodedString())
+        XCTAssertEqual(parts[1]["text"] as? String, "Summarize this report")
+    }
+
+    func testAskAIFileValidationAndSizeCap() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIFileTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let swiftURL = dir.appendingPathComponent("AskAIConversation.swift")
+        try Data("struct Demo {}".utf8).write(to: swiftURL)
+        XCTAssertTrue(AskAIFile.isSupported(url: swiftURL))
+        XCTAssertEqual(AskAIFile.kind(for: swiftURL.lastPathComponent), .code)
+
+        let pdfURL = dir.appendingPathComponent("architecture.pdf")
+        try Data("%PDF-1.4".utf8).write(to: pdfURL)
+        XCTAssertTrue(AskAIFile.isSupported(url: pdfURL))
+        XCTAssertEqual(AskAIFile.kind(for: pdfURL.lastPathComponent), .document)
+        XCTAssertEqual(AskAIFile.mimeType(for: pdfURL), "application/pdf")
+
+        let xlsxURL = dir.appendingPathComponent("sheet.xlsx")
+        try Data("xlsx".utf8).write(to: xlsxURL)
+        XCTAssertFalse(AskAIFile.isSupported(url: xlsxURL))
+
+        let loaded = try AskAIFile.loadSync(from: swiftURL, maxBytes: 1024).get()
+        XCTAssertEqual(loaded.filename, "AskAIConversation.swift")
+        XCTAssertEqual(loaded.byteCount, "struct Demo {}".utf8.count)
+
+        let tooLarge = AskAIFile.loadSync(from: swiftURL, maxBytes: 4)
+        XCTAssertEqual(tooLarge, .failure(.tooLarge(filename: "AskAIConversation.swift", maxMB: 1)))
+    }
+
+    @MainActor
+    func testConversationRegenerateReplacesCompletedAndStoppedTurnsWithNewModel() async throws {
+        let chat = ScriptedChat([
+            [.content("First answer.")],
+            [.content("Regenerated with stronger model.")],
+        ])
+        let profile = AskAIProfile(model: "small-model", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        let file = AskAIFile(filename: "notes.md", mimeType: "text/markdown", data: Data("# Notes".utf8))
+        XCTAssertTrue(conversation.send("Summarize", files: [file], using: chat))
+        try await waitUntilDone(conversation)
+
+        let turnID = try XCTUnwrap(conversation.turns.first?.id)
+        XCTAssertEqual(conversation.turns.first?.reply, "First answer.")
+        XCTAssertEqual(chat.bodies[0]["model"] as? String, "small-model")
+
+        // Switch model inline and regenerate the completed turn.
+        conversation.updateModel("large-model")
+        XCTAssertTrue(conversation.regenerate(turnID, using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        let updated = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(updated.id, turnID)
+        XCTAssertEqual(updated.reply, "Regenerated with stronger model.")
+        XCTAssertEqual(updated.files, [file])
+        XCTAssertEqual(chat.bodies[1]["model"] as? String, "large-model")
+
+        let sentMessages = chat.bodies[1]["messages"] as! [[String: Any]]
+        let parts = sentMessages[0]["content"] as! [[String: Any]]
+        XCTAssertEqual(parts.map { $0["type"] as? String }, ["file", "text"])
+    }
+
+    @MainActor
+    func testHistoryStorePersistsRestoresAndIdleResetArchives() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        store.prefs.newConversationAfter = 300
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let chat = ScriptedChat([[.content("Prefix cache uses 256-token blocks.")]])
+        let profile = AskAIProfile(model: "Qwen3-30B-A3B-4bit", systemPrompt: "", allowThinking: false, autoCopy: false)
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Explain caching", using: chat))
+        try await waitUntilDone(controller.conversation)
+
+        let threadID = controller.conversation.id
+        // Idle timeout resets active panel but preserves thread in history.
+        controller.applyIdleResetIfNeeded(now: Date().addingTimeInterval(600))
+        XCTAssertTrue(controller.conversation.isEmpty)
+        XCTAssertEqual(historyStore.threads.count, 1)
+        XCTAssertEqual(historyStore.threads.first?.id, threadID)
+        XCTAssertEqual(historyStore.threads.first?.title, "Explain caching")
+
+        // Flush and reload from disk to verify persistence across app restarts.
+        historyStore.flush()
+        let reloaded = AskAIHistoryStore(url: historyURL)
+        XCTAssertEqual(reloaded.threads.count, 1)
+        XCTAssertEqual(reloaded.threads.first?.turns.first?.answer, "Prefix cache uses 256-token blocks.")
+
+        // Selecting a thread restores its full transcript.
+        controller.selectHistoryThread(threadID)
+        XCTAssertEqual(controller.conversation.id, threadID)
+        XCTAssertEqual(controller.conversation.turns.first?.reply, "Prefix cache uses 256-token blocks.")
+
+        // With "Never" selected, idle time does not reset the active conversation.
+        store.prefs.newConversationAfter = AskAIPrefs.neverResetInterval
+        controller.applyIdleResetIfNeeded(now: Date().addingTimeInterval(3600))
+        XCTAssertFalse(controller.conversation.isEmpty)
+        XCTAssertEqual(controller.conversation.id, threadID)
+
+        // Deleting removes the thread from history.
+        controller.deleteHistoryThread(threadID)
+        XCTAssertTrue(historyStore.threads.isEmpty)
+    }
+
     @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)

@@ -14,7 +14,7 @@ final class AskAIImage: Identifiable, Equatable, @unchecked Sendable {
         case data(Data)
     }
 
-    let id = UUID()
+    let id: UUID
     let jpegData: Data
     let thumbnail: CGImage
 
@@ -62,6 +62,16 @@ final class AskAIImage: Identifiable, Equatable, @unchecked Sendable {
         }.value
     }
 
+    /// Reconstructs an image and thumbnail from persisted JPEG bytes.
+    init?(id: UUID, jpegData: Data) {
+        guard let imageSource = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let small = Self.decode(imageSource, maxPixelSize: Self.thumbnailPixelSize)
+        else { return nil }
+        self.id = id
+        self.jpegData = jpegData
+        self.thumbnail = small
+    }
+
     private init?(source: Source, maxPixelSize: Int) {
         let imageSource: CGImageSource? = switch source {
         case .file(let url): CGImageSourceCreateWithURL(url as CFURL, nil)
@@ -72,6 +82,7 @@ final class AskAIImage: Identifiable, Equatable, @unchecked Sendable {
               let small = Self.decode(imageSource, maxPixelSize: Self.thumbnailPixelSize),
               let jpeg = Self.jpeg(full)
         else { return nil }
+        self.id = UUID()
         self.jpegData = jpeg
         self.thumbnail = small
     }
