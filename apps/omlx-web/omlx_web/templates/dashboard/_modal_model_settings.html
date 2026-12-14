@@ -1379,28 +1379,32 @@
                              class="pills-scrollbar">
                             <div class="flex flex-wrap items-center gap-2">
                                 <template x-for="tmpl in templates" :key="tmpl.name">
-                                    <div class="inline-flex items-center gap-1">
+                                    <div class="inline-flex items-center gap-2">
                                         <button type="button" @click="applyTemplateToForm(tmpl)"
                                                 :class="activeTemplateName === tmpl.name ? 'bg-neutral-900 text-white border-neutral-900' : 'border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100'"
                                                 class="px-3 py-1 text-xs font-medium rounded-full border transition-all"
                                                 x-text="tmpl.display_name || tmpl.name"></button>
-                                        <button type="button" @click="editingTemplate = tmpl.name"
-                                                class="p-0.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 rounded-lg transition-colors"
-                                                :title="t('modal.model_settings.profiles.update_from_form')"
-                                                :aria-label="t('modal.model_settings.profiles.update_from_form')">
-                                            <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
-                                        </button>
-                                        <button type="button" @click="templateDeleteConfirm = tmpl.name"
-                                                class="p-0.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
-                                                :title="t('modal.model_settings.profiles.delete')"
-                                                :aria-label="t('modal.model_settings.profiles.delete')">
-                                            <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
-                                        </button>
-                                        <span x-show="templateDeleteConfirm === tmpl.name" x-cloak class="flex items-center gap-1">
+                                        {{ ui.icon_button(
+                                            'pencil',
+                                            'editingTemplate = tmpl.name',
+                                            aria_label_expr="t('modal.model_settings.profiles.update_from_form')",
+                                            title_expr="t('modal.model_settings.profiles.update_from_form')",
+                                            cls='p-0.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 rounded-lg transition-colors',
+                                            icon_cls='w-3 h-3'
+                                        ) }}
+                                        {{ ui.icon_button(
+                                            'trash-2',
+                                            'templateDeleteConfirm = tmpl.name',
+                                            aria_label_expr="t('modal.model_settings.profiles.delete')",
+                                            title_expr="t('modal.model_settings.profiles.delete')",
+                                            cls='p-0.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors',
+                                            icon_cls='w-3 h-3'
+                                        ) }}
+                                        <span x-show="templateDeleteConfirm === tmpl.name" x-cloak class="flex items-center gap-2">
                                             <button type="button" @click="deleteTemplate(tmpl.name)"
-                                                    class="px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
+                                                    class="target-min-24 px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
                                             <button type="button" @click="templateDeleteConfirm = null"
-                                                    class="px-1.5 py-0.5 text-caption text-neutral-600">{{ t('models.manager.delete_no') }}</button>
+                                                    class="target-min-24 px-1.5 py-0.5 text-caption text-neutral-600 rounded-lg">{{ t('models.manager.delete_no') }}</button>
                                         </span>
                                     </div>
                                 </template>
@@ -1453,7 +1457,7 @@
                              class="pills-scrollbar">
                             <div class="flex flex-wrap items-center gap-2">
                                 <template x-for="p in visibleModelProfiles" :key="p.name">
-                                    <div class="inline-flex items-center gap-1">
+                                    <div class="inline-flex items-center gap-2">
                                         <button type="button" @click="applyProfileToForm(p)"
                                                 @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                                 @mouseleave="hideTip()"
@@ -1476,22 +1480,25 @@
                                                 title_expr="t('modal.model_settings.profiles.drift_hint')"
                                             ) }}
                                         </button>
-                                        <button type="button"
-                                                @click="editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''"
-                                                aria-label="{{ t('chat.composer.edit_profile') }}"
-                                                class="p-0.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 rounded-lg transition-colors">
-                                            <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
-                                        </button>
-                                        <button type="button" @click="profileDeleteConfirm = p.name"
-                                                aria-label="{{ t('modal.model_settings.profiles.delete') }}"
-                                                class="p-0.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
-                                            <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
-                                        </button>
-                                        <span x-show="profileDeleteConfirm === p.name" x-cloak class="flex items-center gap-1">
+                                        {{ ui.icon_button(
+                                            'pencil',
+                                            "editingProfile = p.name; p._editDisplayName = p.display_name || p.name; p._editApiName = p.api_name || p.name; p._editDescription = p.description || ''; p._editExposeAsModel = !!p.expose_as_model; profileError = ''",
+                                            aria_label=t('chat.composer.edit_profile'),
+                                            cls='p-0.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 rounded-lg transition-colors',
+                                            icon_cls='w-3 h-3'
+                                        ) }}
+                                        {{ ui.icon_button(
+                                            'trash-2',
+                                            'profileDeleteConfirm = p.name',
+                                            aria_label=t('modal.model_settings.profiles.delete'),
+                                            cls='p-0.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors',
+                                            icon_cls='w-3 h-3'
+                                        ) }}
+                                        <span x-show="profileDeleteConfirm === p.name" x-cloak class="flex items-center gap-2">
                                             <button type="button" @click="deleteProfile(p.name)"
-                                                    class="px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
+                                                    class="target-min-24 px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
                                             <button type="button" @click="profileDeleteConfirm = null"
-                                                    class="px-1.5 py-0.5 text-caption text-neutral-600">{{ t('models.manager.delete_no') }}</button>
+                                                    class="target-min-24 px-1.5 py-0.5 text-caption text-neutral-600 rounded-lg">{{ t('models.manager.delete_no') }}</button>
                                         </span>
                                     </div>
                                 </template>
@@ -1782,11 +1789,13 @@
                         {% call ui.status_banner('!(modelSettingsValidation.message || modelSettingsSaveError) && modelSettingsStatusBanner.visible', kind='status', cls='inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium max-w-full') %}
                             <span class="w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0"></span>
                             <span class="truncate" x-text="modelSettingsStatusBanner.message"></span>
-                            <button type="button" @click="dismissModelSettingsStatusBanner()"
-                                    aria-label="{{ t('modal.model_settings.status.dismiss') }}"
-                                    class="text-amber-700 hover:text-amber-900 flex-shrink-0">
-                                <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                            </button>
+                            {{ ui.icon_button(
+                                'x',
+                                'dismissModelSettingsStatusBanner()',
+                                aria_label=t('modal.model_settings.status.dismiss'),
+                                cls='rounded text-amber-700 hover:text-amber-900 flex-shrink-0',
+                                icon_cls='w-3.5 h-3.5'
+                            ) }}
                         {% endcall %}
                         <!-- Validated pill -->
                         <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible"

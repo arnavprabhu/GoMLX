@@ -194,6 +194,20 @@
 </span>
 {%- endmacro %}
 
+{#- Accessible tooltip trigger button with a 24x24px minimum target. Requires `aria_label` or `aria_label_expr`. -#}
+{% macro tooltip_button(aria_label='', aria_label_expr='', describedby='', icon='info', icon_cls='w-3.5 h-3.5', cls='text-neutral-400 hover:text-neutral-600 cursor-help rounded', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_tooltip_button() }}
+{%- endif -%}
+<button type="button"
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if describedby %}aria-describedby="{{ describedby }}"{% endif %}
+        class="target-min-24 {{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caller is defined %}{{ caller() }}{% else %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>{% endif -%}
+</button>
+{%- endmacro %}
+
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
 <th class="{{ th_cls }}"
     :aria-sort="hfTableSort === '{{ col }}' ? (hfTableSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">

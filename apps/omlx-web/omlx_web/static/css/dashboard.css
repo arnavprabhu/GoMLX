@@ -777,6 +777,13 @@
     }
     .log-chip__label { color: var(--text-tertiary); }
     .log-chip__value { font-weight: 600; color: var(--text-primary); }
+    .target-min-24 {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 1.5rem;
+        min-height: 1.5rem;
+    }
     .log-action {
         display: inline-flex;
         align-items: center;
