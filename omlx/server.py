@@ -9203,7 +9203,7 @@ async def create_response(
                     input_messages=current_input_messages,
                 )
 
-            return response_obj.model_dump_json()
+            return response_obj.model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if response_format_warning:
