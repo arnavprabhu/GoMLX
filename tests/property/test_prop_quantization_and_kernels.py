@@ -20,7 +20,12 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    invariant,
+    rule,
+    run_state_machine_as_test,
+)
 
 from omlx import _sym_vq, oq, sym_block_int
 from omlx.gguf import (
@@ -1912,3 +1917,533 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
     assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
     if extreme_rhs:
         assert float(mx.max(sc.astype(mx.float32))) < 10.0
+
+
+# ---------------------------------------------------------------------------
+# oQ Budget Allocator: Stateful _QuantBudget & Stateless Plan Properties
+# ---------------------------------------------------------------------------
+
+
+@profile_settings(ci_max_examples=20, ci_stateful_step_count=15, deadline=None)
+class OQBudgetStateMachine(RuleBasedStateMachine):
+    """Stateful property tests for oq._QuantBudget conservation and hard-cap compliance."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.named_shapes: dict[str, tuple[int, ...]] = {
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.self_attn.k_proj": (128, 256),
+            "model.layers.0.mlp.down_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (64, 256),
+            "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 128),
+        }
+        self.paths = tuple(self.named_shapes.keys())
+        self.base_bits = 2
+        self.base_gs = 64
+        self.base_mode = "affine"
+        self.base = {
+            "bits": self.base_bits,
+            "group_size": self.base_gs,
+            "mode": self.base_mode,
+        }
+        self.total_params = sum(math.prod(s) for s in self.named_shapes.values())
+        init_bpw = oq._estimate_effective_bpw(
+            self.named_shapes,
+            self.base_bits,
+            self.base_gs,
+            self.base_mode,
+        )
+        self.boost_map: dict[str, dict] = {}
+        self.budget = oq._QuantBudget(
+            boost_map=self.boost_map,
+            base=dict(self.base),
+            total_params=self.total_params,
+            total_bits=init_bpw * self.total_params,
+            hard_cap_bpw=init_bpw + 2.5,
+        )
+
+    @rule(
+        idx=st.integers(min_value=0, max_value=4),
+        bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+        gs=st.sampled_from((64, 128)),
+    )
+    def try_set_tensor(self, idx: int, bits: int, gs: int) -> None:
+        path = self.paths[idx]
+        shape = self.named_shapes[path]
+        prev_bits = self.budget.total_bits
+        prev_map = {k: dict(v) for k, v in self.boost_map.items()}
+        accepted = self.budget.try_set(path, shape, bits, gs, "affine", check_cap=True)
+        if not accepted:
+            assert self.budget.total_bits == prev_bits
+            assert self.boost_map == prev_map
+        else:
+            assert self.budget.total_bits > prev_bits
+            assert self.boost_map[path] == {
+                "bits": bits,
+                "group_size": gs,
+                "mode": "affine",
+            }
+
+    @rule(
+        indices=st.lists(
+            st.integers(min_value=0, max_value=4),
+            min_size=1,
+            max_size=3,
+            unique=True,
+        ),
+        bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+        gs=st.sampled_from((64, 128)),
+    )
+    def try_group_tensors(self, indices: list[int], bits: int, gs: int) -> None:
+        items = [(self.paths[i], self.named_shapes[self.paths[i]]) for i in indices]
+        prev_bits = self.budget.total_bits
+        prev_map = {k: dict(v) for k, v in self.boost_map.items()}
+        accepted = self.budget.try_group(items, bits, gs, "affine")
+        if not accepted:
+            assert self.budget.total_bits == prev_bits
+            assert self.boost_map == prev_map
+        else:
+            assert self.budget.total_bits > prev_bits
+
+    @rule(
+        indices=st.lists(
+            st.integers(min_value=0, max_value=4),
+            min_size=1,
+            max_size=3,
+            unique=True,
+        ),
+        supported=st.sets(
+            st.sampled_from((2, 3, 4, 5, 6, 8)),
+            min_size=1,
+            max_size=6,
+        ),
+    )
+    def raise_ladder_tensors(self, indices: list[int], supported: set[int]) -> None:
+        items = [(self.paths[i], self.named_shapes[self.paths[i]]) for i in indices]
+        supported_tuple = tuple(sorted(supported))
+        before_bits = {p: int(self.budget.spec_for(p)["bits"]) for p, _ in items}
+        self.budget.raise_ladder(items, supported_tuple)
+        for p, _ in items:
+            after_b = int(self.budget.spec_for(p)["bits"])
+            assert after_b >= before_bits[p]
+            if after_b > before_bits[p]:
+                assert after_b in supported_tuple
+
+    @invariant()
+    def check_budget_conservation_and_hard_cap(self) -> None:
+        expected_bpw = oq._estimate_effective_bpw(
+            self.named_shapes,
+            self.base_bits,
+            self.base_gs,
+            self.base_mode,
+            overrides=self.boost_map,
+        )
+        assert math.isclose(self.budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+        assert math.isclose(
+            self.budget.total_bits,
+            expected_bpw * self.total_params,
+            rel_tol=1e-9,
+            abs_tol=1e-5,
+        )
+        assert self.budget.bpw <= self.budget.hard_cap_bpw + 1e-12
+
+
+def test_prop_oq_budget_state_machine() -> None:
+    """Run OQBudgetStateMachine under the active profile_settings budget."""
+    run_state_machine_as_test(OQBudgetStateMachine)
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    topology=st.sampled_from(["dense", "moe", "muse_spark", "mtp_moe"]),
+    oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8]),
+    extra_target=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    extra_cap=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    fix_first=st.booleans(),
+)
+def test_prop_oq_budget_quant_plan_invariants(
+    topology: str,
+    oq_level,
+    extra_target: float,
+    extra_cap: float,
+    score0: float,
+    score1: float,
+    fix_first: bool,
+) -> None:
+    """_build_quant_plan conserves bits, protects fixed_overrides, respects supported_bits, fused groups, and MTP isolation."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    base_gs = oq._gs_for_mode(base_bits, oq._OQ_DEFAULT_GROUP_SIZE)
+    base_mode = oq._mode_for_bits(base_bits)
+    base_spec = {"bits": base_bits, "group_size": base_gs, "mode": base_mode}
+    scores = {"0": score0, "1": score1}
+
+    if topology == "dense":
+        config: dict[str, object] = {
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes: dict[str, tuple[int, ...]] = {
+            "model.embed_tokens": (128, 256),
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.mlp.gate_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.mlp.down_proj": (128, 256),
+            "lm_head": (128, 256),
+        }
+    elif topology == "muse_spark":
+        config = {
+            "model_type": "muse_spark",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes = {
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.self_attn.k_proj": (128, 256),
+            "model.layers.0.self_attn.v_proj": (128, 256),
+            "model.layers.0.self_attn.gate_proj": (128, 256),
+            "model.layers.0.self_attn.o_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.self_attn.k_proj": (128, 256),
+            "model.layers.1.self_attn.v_proj": (128, 256),
+            "model.layers.1.self_attn.gate_proj": (128, 256),
+            "lm_head": (128, 256),
+        }
+    else:
+        config = {
+            "model_type": "deepseek_v3",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes = {
+            "model.embed_tokens": (128, 256),
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.mlp.switch_mlp.down_proj": (2, 64, 256),
+            "model.layers.0.mlp.switch_mlp.gate_proj": (2, 64, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 256),
+            "model.layers.1.mlp.switch_mlp.up_proj": (2, 64, 256),
+            "lm_head": (128, 256),
+        }
+        if topology == "mtp_moe":
+            named_shapes["mtp.layers.0.self_attn.q_proj"] = (128, 256)
+            named_shapes["mtp.layers.0.mlp.down_proj"] = (128, 256)
+
+    fixed_overrides: dict[str, dict] = {}
+    if fix_first:
+        fixed_overrides["model.layers.1.self_attn.q_proj"] = dict(base_spec)
+
+    target_bpw = float(base_bits) + 0.4 + extra_target
+    hard_cap_bpw = target_bpw + 0.1 + extra_cap
+    plan = oq._build_quant_plan(
+        named_shapes,
+        config,
+        oq_level,
+        target_bpw=target_bpw,
+        hard_cap_bpw=hard_cap_bpw,
+        fixed_overrides=fixed_overrides,
+        supported_bits=oq._VALID_QUANT_BITS,
+    )
+
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in plan.boost_map
+    for spec in plan.boost_map.values():
+        assert spec["bits"] in oq._VALID_QUANT_BITS
+        assert spec["bits"] >= base_bits
+
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base_bits,
+        base_gs,
+        base_mode,
+        overrides={**fixed_overrides, **plan.boost_map},
+    )
+    assert math.isclose(plan.effective_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+
+    if topology == "muse_spark":
+        for layer_idx in (0, 1):
+            members = [
+                f"model.layers.{layer_idx}.self_attn.{proj}"
+                for proj in ("q_proj", "k_proj", "v_proj", "gate_proj")
+                if f"model.layers.{layer_idx}.self_attn.{proj}" not in fixed_overrides
+            ]
+            specs = [plan.boost_map.get(p, base_spec) for p in members]
+            assert all(s == specs[0] for s in specs)
+
+    if topology == "mtp_moe":
+        bb_shapes = {p: s for p, s in named_shapes.items() if not oq._is_mtp_tensor(p)}
+        bb_plan = oq._build_quant_plan(
+            bb_shapes,
+            config,
+            oq_level,
+            target_bpw=target_bpw,
+            hard_cap_bpw=hard_cap_bpw,
+            fixed_overrides=fixed_overrides,
+            supported_bits=oq._VALID_QUANT_BITS,
+        )
+        for bb_path in bb_shapes:
+            assert plan.boost_map.get(bb_path) == bb_plan.boost_map.get(bb_path)
+
+
+@profile_settings(ci_max_examples=15, deadline=None)
+@given(oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8]))
+def test_prop_oq_budget_quant_plan_rejects_unsupported_base_bits(
+    oq_level,
+) -> None:
+    """_build_quant_plan raises ValueError whenever base_bits is excluded from supported_bits."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    unsupported = tuple(b for b in oq._VALID_QUANT_BITS if b != base_bits)
+    shapes = {"model.layers.0.self_attn.q_proj": (128, 256)}
+    with pytest.raises(ValueError, match="not supported"):
+        oq._build_quant_plan(
+            shapes,
+            {"model_type": "llama", "num_hidden_layers": 1},
+            oq_level,
+            supported_bits=unsupported,
+        )
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    specs=st.lists(
+        st.tuples(
+            st.sampled_from((2, 3, 4, 5, 6, 8)),
+            st.sampled_from((64, 128)),
+        ),
+        min_size=4,
+        max_size=4,
+    ),
+    fixed_flags=st.lists(st.booleans(), min_size=4, max_size=4),
+)
+def test_prop_oq_budget_unify_shared_bits_invariants(
+    specs: list[tuple[int, int]],
+    fixed_flags: list[bool],
+) -> None:
+    """_unify_shared_bits unifies non-fixed fused members to widest (bits, -group_size), conserves added_bits, and is idempotent."""
+    projs = ("q_proj", "k_proj", "v_proj", "gate_proj")
+    named_shapes = {f"model.layers.0.self_attn.{p}": (128, 256) for p in projs}
+    config = {"model_type": "muse_spark"}
+    base = {"bits": 2, "group_size": 128, "mode": "affine"}
+    boost_map: dict[str, dict] = {}
+    fixed_overrides: dict[str, dict] = {}
+    for p, (bits, gs), is_fixed in zip(projs, specs, fixed_flags):
+        full_path = f"model.layers.0.self_attn.{p}"
+        spec = {"bits": bits, "group_size": gs, "mode": "affine"}
+        if is_fixed:
+            fixed_overrides[full_path] = spec
+        else:
+            boost_map[full_path] = spec
+
+    def total_bits() -> int:
+        total = 0
+        for path, shape in named_shapes.items():
+            eff = fixed_overrides.get(path) or {**base, **boost_map.get(path, {})}
+            total += 8 * oq._tensor_quantized_bytes(
+                shape, eff["bits"], eff["group_size"], eff["mode"]
+            )
+        return total
+
+    before = total_bits()
+    added = oq._unify_shared_bits(
+        named_shapes, config, boost_map, fixed_overrides, base
+    )
+    after = total_bits()
+    assert added == after - before
+
+    non_fixed = [
+        f"model.layers.0.self_attn.{p}"
+        for p, is_fixed in zip(projs, fixed_flags)
+        if not is_fixed
+    ]
+    if non_fixed:
+        eff_specs = [{**base, **boost_map.get(p, {})} for p in non_fixed]
+        assert all(s == eff_specs[0] for s in eff_specs)
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in boost_map
+
+    snap = {k: dict(v) for k, v in boost_map.items()}
+    assert (
+        oq._unify_shared_bits(named_shapes, config, boost_map, fixed_overrides, base)
+        == 0
+    )
+    assert boost_map == snap
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4]),
+    base_bits=st.sampled_from([2, 3, 4]),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    target_slack=st.floats(
+        min_value=-0.1, max_value=1.2, allow_nan=False, allow_infinity=False
+    ),
+    cap_slack=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    fix_down0=st.booleans(),
+)
+def test_prop_oq_budget_routed_layer_boosts_invariants(
+    oq_level: float,
+    base_bits: int,
+    score0: float,
+    score1: float,
+    target_slack: float,
+    cap_slack: float,
+    fix_down0: bool,
+) -> None:
+    """_apply_routed_layer_boosts conserves bits, respects gating/hard_cap/fixed_overrides, and only boosts to 3-bit."""
+    named_shapes: dict[str, tuple[int, ...]] = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (2, 64, 128),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (2, 64, 128),
+        "model.layers.0.mlp.switch_mlp.up_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.gate_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.up_proj": (2, 64, 128),
+    }
+    config = {
+        "model_type": "mixtral",
+        "_oq_sensitivity_map": {"0": score0, "1": score1},
+    }
+    fixed_overrides: dict[str, dict] = {}
+    if fix_down0:
+        fixed_overrides["model.layers.0.mlp.switch_mlp.down_proj"] = {
+            "bits": base_bits,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    total_params = sum(math.prod(s) for s in named_shapes.values())
+    init_bpw = oq._estimate_effective_bpw(
+        named_shapes, base_bits, 64, "affine", overrides=fixed_overrides
+    )
+    init_bits = init_bpw * total_params
+    target_bpw = init_bpw + target_slack
+    hard_cap_bpw = init_bpw + cap_slack
+    boost_map: dict[str, dict] = {}
+
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        named_shapes,
+        config,
+        oq_level,
+        boost_map,
+        fixed_overrides,
+        base_bits,
+        64,
+        "affine",
+        init_bits,
+        total_params,
+        init_bpw,
+        target_bpw,
+        hard_cap_bpw,
+    )
+
+    if oq_level not in oq._ROUTED_LAYER_BOOST_LEVELS or base_bits >= 3:
+        assert boost_map == {}
+        assert out_bits == init_bits
+        assert out_bpw == init_bpw
+        return
+
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in boost_map
+    for spec in boost_map.values():
+        assert spec["bits"] == 3
+    assert out_bpw <= hard_cap_bpw + 1e-12
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base_bits,
+        64,
+        "affine",
+        overrides={**fixed_overrides, **boost_map},
+    )
+    assert math.isclose(out_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(
+        out_bits, expected_bpw * total_params, rel_tol=1e-9, abs_tol=1e-5
+    )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    oq_level=st.sampled_from([2, 2.5, 3, 4, 5, 6]),
+    fix_head=st.booleans(),
+    extra_cap=st.floats(
+        min_value=0.2, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_prop_oq_budget_plan_mtp_head_invariants(
+    oq_level,
+    fix_head: bool,
+    extra_cap: float,
+) -> None:
+    """_plan_mtp_head never mutates backbone boost_map entries and conserves combined effective_bpw."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    base_gs = oq._gs_for_mode(base_bits, oq._OQ_DEFAULT_GROUP_SIZE)
+    base_mode = oq._mode_for_bits(base_bits)
+    backbone_shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens": (128, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.down_proj": (128, 256),
+        "lm_head": (128, 256),
+    }
+    head_shapes: dict[str, tuple[int, ...]] = {
+        "mtp.layers.0.self_attn.q_proj": (128, 256),
+        "mtp.layers.0.mlp.down_proj": (128, 256),
+    }
+    config = {"model_type": "deepseek_v3", "num_hidden_layers": 1}
+    fixed_overrides: dict[str, dict] = {}
+    if fix_head:
+        fixed_overrides["mtp.layers.0.mlp.down_proj"] = {
+            "bits": base_bits,
+            "group_size": base_gs,
+            "mode": base_mode,
+        }
+    bb_plan = oq._build_quant_plan(
+        backbone_shapes,
+        config,
+        oq_level,
+        target_bpw=float(base_bits) + 0.5,
+        hard_cap_bpw=float(base_bits) + 0.5 + extra_cap,
+        fixed_overrides=fixed_overrides,
+        supported_bits=oq._VALID_QUANT_BITS,
+    )
+    bb_snap = {k: dict(v) for k, v in bb_plan.boost_map.items()}
+    mtp_plan = oq._plan_mtp_head(
+        bb_plan,
+        backbone_shapes,
+        head_shapes,
+        config,
+        oq_level,
+        fixed_overrides,
+        oq._VALID_QUANT_BITS,
+    )
+
+    assert bb_plan.boost_map == bb_snap
+    for bb_path in backbone_shapes:
+        assert mtp_plan.boost_map.get(bb_path) == bb_snap.get(bb_path)
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in mtp_plan.boost_map
+
+    combined_shapes = {**backbone_shapes, **head_shapes}
+    expected_bpw = oq._estimate_effective_bpw(
+        combined_shapes,
+        base_bits,
+        base_gs,
+        base_mode,
+        overrides={**fixed_overrides, **mtp_plan.boost_map},
+    )
+    assert math.isclose(
+        mtp_plan.effective_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )

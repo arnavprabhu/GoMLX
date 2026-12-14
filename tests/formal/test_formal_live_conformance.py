@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -4681,3 +4682,346 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+def test_live_inv_q37_oq_budget_and_routed_layer_boosts():
+    """Live conformance for INV-Q37: _QuantBudget and _apply_routed_layer_boosts invariants."""
+    base = {"bits": 2, "group_size": 64, "mode": "affine"}
+    named_shapes = {
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.self_attn.k_proj": (128, 256),
+        "model.layers.1.self_attn.q_proj": (128, 256),
+        "model.layers.1.self_attn.k_proj": (128, 256),
+    }
+    total_params = sum(r * c for r, c in named_shapes.values())
+    init_bpw = oq._estimate_effective_bpw(
+        named_shapes, base["bits"], base["group_size"], base["mode"]
+    )
+    boost_map: dict[str, dict] = {}
+    hard_cap_bpw = init_bpw + 0.6
+    budget = oq._QuantBudget(
+        boost_map=boost_map,
+        base=base,
+        total_params=total_params,
+        total_bits=init_bpw * total_params,
+        hard_cap_bpw=hard_cap_bpw,
+    )
+
+    # Non-positive delta is rejected and leaves boost_map & total_bits unchanged.
+    snap_bits = budget.total_bits
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 2, 64, "affine")
+        is False
+    )
+    assert budget.total_bits == snap_bits
+    assert boost_map == {}
+
+    # Valid try_set conserves total_bits against _estimate_effective_bpw and obeys hard_cap_bpw.
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 4, 64, "affine")
+        is True
+    )
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base["bits"],
+        base["group_size"],
+        base["mode"],
+        overrides=boost_map,
+    )
+    assert math.isclose(budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert budget.bpw <= hard_cap_bpw + 1e-12
+
+    # Downgrade (negative delta) is rejected.
+    snap_bits = budget.total_bits
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 3, 64, "affine")
+        is False
+    )
+    assert budget.total_bits == snap_bits
+    assert boost_map["model.layers.0.self_attn.q_proj"]["bits"] == 4
+
+    # Atomic try_group rollback: upgrading two tensors to 8-bit exceeds hard_cap_bpw even if one fits.
+    snap_bits = budget.total_bits
+    snap_map = dict(boost_map)
+    group_items = [
+        ("model.layers.1.self_attn.q_proj", (128, 256)),
+        ("model.layers.1.self_attn.k_proj", (128, 256)),
+    ]
+    assert budget.try_group(group_items, 8, 64, "affine") is False
+    assert budget.total_bits == snap_bits
+    assert boost_map == snap_map
+
+    # Group that fits commits atomically and conserves total_bits.
+    budget.hard_cap_bpw = init_bpw + 2.5
+    assert budget.try_group(group_items, 3, 64, "affine") is True
+    assert boost_map["model.layers.1.self_attn.q_proj"]["bits"] == 3
+    assert boost_map["model.layers.1.self_attn.k_proj"]["bits"] == 3
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base["bits"],
+        base["group_size"],
+        base["mode"],
+        overrides=boost_map,
+    )
+    assert math.isclose(budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+
+    # raise_ladder climbs within supported_bits and hard_cap_bpw.
+    budget.raise_ladder(group_items, (2, 3, 4, 6))
+    for path, _ in group_items:
+        assert boost_map[path]["bits"] in (2, 3, 4, 6)
+    assert budget.bpw <= budget.hard_cap_bpw + 1e-12
+
+    # _apply_routed_layer_boosts on concrete MoE topology: phase ordering & target-BPW stopping.
+    moe_shapes = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 64, 128),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (4, 64, 128),
+        "model.layers.0.mlp.switch_mlp.up_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.gate_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.up_proj": (4, 64, 128),
+    }
+    moe_params = sum(math.prod(s) for s in moe_shapes.values())
+    moe_init_bpw = oq._estimate_effective_bpw(moe_shapes, 2, 64, "affine")
+    moe_init_bits = moe_init_bpw * moe_params
+    moe_cfg = {"model_type": "mixtral", "_oq_sensitivity_map": {"0": 0.2, "1": 0.9}}
+
+    # Non-routed level (oq_level=3) is a no-op.
+    noop_map: dict[str, dict] = {}
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        moe_shapes,
+        moe_cfg,
+        3,
+        noop_map,
+        {},
+        2,
+        64,
+        "affine",
+        moe_init_bits,
+        moe_params,
+        moe_init_bpw,
+        moe_init_bpw + 1.0,
+        moe_init_bpw + 2.0,
+    )
+    assert noop_map == {}
+    assert out_bits == moe_init_bits and out_bpw == moe_init_bpw
+
+    # At oq_level=2.5 with tight target_bpw just above one layer's down_proj boost,
+    # only layer 1 (higher sensitivity) down_proj is boosted; gate_up phase never runs.
+    one_down_delta = 8 * (
+        oq._tensor_quantized_bytes((4, 64, 128), 3, 64, "affine")
+        - oq._tensor_quantized_bytes((4, 64, 128), 2, 64, "affine")
+    )
+    tight_target = moe_init_bpw + (one_down_delta / moe_params) * 0.5
+    routed_map: dict[str, dict] = {}
+    fixed_ovr = {
+        "model.layers.1.mlp.switch_mlp.gate_proj": {
+            "bits": 2,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    }
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        moe_shapes,
+        moe_cfg,
+        2.5,
+        routed_map,
+        fixed_ovr,
+        2,
+        64,
+        "affine",
+        moe_init_bits,
+        moe_params,
+        moe_init_bpw,
+        tight_target,
+        moe_init_bpw + 2.0,
+    )
+    assert list(routed_map.keys()) == ["model.layers.1.mlp.switch_mlp.down_proj"]
+    assert routed_map["model.layers.1.mlp.switch_mlp.down_proj"]["bits"] == 3
+    assert "model.layers.1.mlp.switch_mlp.gate_proj" not in routed_map
+    assert out_bpw >= tight_target
+    expected_moe_bpw = oq._estimate_effective_bpw(
+        moe_shapes, 2, 64, "affine", overrides={**fixed_ovr, **routed_map}
+    )
+    assert math.isclose(out_bpw, expected_moe_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(
+        out_bits, expected_moe_bpw * moe_params, rel_tol=1e-9, abs_tol=1e-6
+    )
+
+
+def test_live_inv_q38_oq_unify_shared_bits_mtp_head_and_quant_plan():
+    """Live conformance for INV-Q38: _unify_shared_bits, _plan_mtp_head, and _build_quant_plan."""
+    # (a) _unify_shared_bits on Muse Spark fused attention group.
+    muse_cfg = {"model_type": "muse_spark", "num_hidden_layers": 2}
+    muse_shapes = {
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.self_attn.k_proj": (128, 256),
+        "model.layers.0.self_attn.v_proj": (128, 256),
+        "model.layers.0.self_attn.gate_proj": (128, 256),
+        "model.layers.0.self_attn.o_proj": (128, 256),
+    }
+    base = {"bits": 4, "group_size": 64, "mode": "affine"}
+    fixed_muse = {
+        "model.layers.0.self_attn.v_proj": {
+            "bits": 4,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    }
+    muse_boost: dict[str, dict] = {
+        "model.layers.0.self_attn.q_proj": {
+            "bits": 6,
+            "group_size": 64,
+            "mode": "affine",
+        },
+        "model.layers.0.self_attn.k_proj": {
+            "bits": 6,
+            "group_size": 128,
+            "mode": "affine",
+        },
+    }
+    before_bits = sum(
+        8
+        * oq._tensor_quantized_bytes(
+            shape,
+            {**base, **muse_boost.get(p, {})}["bits"],
+            {**base, **muse_boost.get(p, {})}["group_size"],
+            {**base, **muse_boost.get(p, {})}["mode"],
+        )
+        for p, shape in muse_shapes.items()
+    )
+    added = oq._unify_shared_bits(muse_shapes, muse_cfg, muse_boost, fixed_muse, base)
+    after_bits = sum(
+        8
+        * oq._tensor_quantized_bytes(
+            shape,
+            {**base, **muse_boost.get(p, {})}["bits"],
+            {**base, **muse_boost.get(p, {})}["group_size"],
+            {**base, **muse_boost.get(p, {})}["mode"],
+        )
+        for p, shape in muse_shapes.items()
+    )
+    assert added == after_bits - before_bits and added > 0
+    # Widest spec is (bits=6, group_size=64) because (6, -64) > (6, -128) > (4, -64).
+    for p in (
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.gate_proj",
+    ):
+        assert muse_boost[p] == {"bits": 6, "group_size": 64, "mode": "affine"}
+    assert "model.layers.0.self_attn.v_proj" not in muse_boost
+    # Idempotency: second pass adds zero bits and makes no changes.
+    snap = {k: dict(v) for k, v in muse_boost.items()}
+    assert (
+        oq._unify_shared_bits(muse_shapes, muse_cfg, muse_boost, fixed_muse, base) == 0
+    )
+    assert muse_boost == snap
+
+    # (b) _build_quant_plan on dense topology + unsupported base_bits rejection.
+    dense_shapes = {
+        "model.embed_tokens": (256, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.gate_proj": (128, 256),
+        "model.layers.1.self_attn.q_proj": (128, 256),
+        "model.layers.1.mlp.down_proj": (128, 256),
+        "lm_head": (256, 256),
+    }
+    dense_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "_oq_sensitivity_map": {"0": 0.9, "1": 0.3},
+    }
+    fixed_dense = {
+        "model.layers.1.mlp.down_proj": {"bits": 4, "group_size": 64, "mode": "affine"}
+    }
+    with pytest.raises(ValueError, match="not supported"):
+        oq._build_quant_plan(
+            dense_shapes, dense_cfg, oq_level=4, supported_bits=(2, 3, 6, 8)
+        )
+
+    dense_plan = oq._build_quant_plan(
+        dense_shapes,
+        dense_cfg,
+        oq_level=4,
+        target_bpw=4.9,
+        hard_cap_bpw=5.2,
+        fixed_overrides=fixed_dense,
+        supported_bits=(2, 3, 4, 5, 6, 8),
+    )
+    assert "model.layers.1.mlp.down_proj" not in dense_plan.boost_map
+    for spec in dense_plan.boost_map.values():
+        assert spec["bits"] >= 4
+        assert spec["bits"] in (2, 3, 4, 5, 6, 8)
+    expected_dense_bpw = oq._estimate_effective_bpw(
+        dense_shapes, 4, 64, "affine", overrides={**fixed_dense, **dense_plan.boost_map}
+    )
+    assert math.isclose(
+        dense_plan.effective_bpw, expected_dense_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )
+
+    # (c) _build_quant_plan on Muse Spark fused-attention topology enforces fused uniformity end-to-end.
+    muse_plan = oq._build_quant_plan(
+        muse_shapes,
+        {**muse_cfg, "_oq_sensitivity_map": {"0": 1.0}},
+        oq_level=4,
+        target_bpw=4.8,
+        hard_cap_bpw=5.0,
+    )
+    fused_specs = [
+        muse_plan.boost_map.get(p, base)
+        for p in (
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            "model.layers.0.self_attn.gate_proj",
+        )
+    ]
+    assert all(s == fused_specs[0] for s in fused_specs)
+
+    # (d) _plan_mtp_head & _build_quant_plan on MoE + MTP topology: backbone boost_map immutability.
+    backbone_shapes = {
+        "model.embed_tokens": (128, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 64, 256),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (4, 64, 256),
+        "lm_head": (128, 256),
+    }
+    head_shapes = {
+        "mtp.layers.0.self_attn.q_proj": (128, 256),
+        "mtp.layers.0.mlp.down_proj": (128, 256),
+    }
+    moe_mtp_cfg = {
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 1,
+        "_oq_sensitivity_map": {"0": 0.8},
+    }
+    bb_plan = oq._build_quant_plan(
+        backbone_shapes, moe_mtp_cfg, oq_level=2.5, target_bpw=3.2, hard_cap_bpw=3.6
+    )
+    bb_snap = {k: dict(v) for k, v in bb_plan.boost_map.items()}
+    direct_mtp_plan = oq._plan_mtp_head(
+        bb_plan, backbone_shapes, head_shapes, moe_mtp_cfg, 2.5, {}, (2, 3, 4, 5, 6, 8)
+    )
+    # Original backbone plan was not mutated in-place and backbone entries match identically.
+    assert bb_plan.boost_map == bb_snap
+    for k in backbone_shapes:
+        assert direct_mtp_plan.boost_map.get(k) == bb_snap.get(k)
+
+    # End-to-end _build_quant_plan with combined backbone + MTP shapes matches _plan_mtp_head.
+    combined_plan = oq._build_quant_plan(
+        {**backbone_shapes, **head_shapes},
+        moe_mtp_cfg,
+        oq_level=2.5,
+        target_bpw=3.2,
+        hard_cap_bpw=3.6,
+    )
+    assert combined_plan.boost_map == direct_mtp_plan.boost_map
+    expected_combined_bpw = oq._estimate_effective_bpw(
+        {**backbone_shapes, **head_shapes},
+        2,
+        64,
+        "affine",
+        overrides=combined_plan.boost_map,
+    )
+    assert math.isclose(
+        combined_plan.effective_bpw, expected_combined_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )
