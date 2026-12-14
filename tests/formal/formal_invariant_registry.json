@@ -182,7 +182,15 @@
       "production_symbols": [
         "SharedHotCacheBudget",
         "put",
-        "total_bytes"
+        "total_bytes",
+        "shrink_to",
+        "releasable_bytes",
+        "forget",
+        "forget_owner",
+        "touch",
+        "_leaf_heap",
+        "_children",
+        "_rebuild_leaf_heap"
       ]
     },
     "INV-CAC-07": {
