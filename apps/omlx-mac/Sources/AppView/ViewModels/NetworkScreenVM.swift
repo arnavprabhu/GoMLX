@@ -2,7 +2,7 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class NetworkScreenVM {
+final class NetworkScreenVM: SettingsResettable {
     // Editable drafts
     var httpProxy: String = ""
     var httpsProxy: String = ""
@@ -17,10 +17,10 @@ final class NetworkScreenVM {
 
     private(set) var isSaving: Bool = false
     @ObservationIgnored
-    private var restoreBeforeReset: (() -> Void)?
+    var restoreBeforeReset: (@MainActor () -> Void)?
     var showResetNotice = false
     private(set) var isLoading = false
-    private(set) var isResetting = false
+    var isResetting = false
     var lastError: String?
 
     /// Trimmed draft != loaded for at least one field. Whitespace-only edits
@@ -33,45 +33,29 @@ final class NetworkScreenVM {
     }
 
     func resetDefaults(client: OMLXClient) async {
-        guard !isLoading, !isResetting, !showResetNotice else { return }
-        isResetting = true
-        defer { isResetting = false }
-        let previous = (
-            httpProxy: httpProxy,
-            httpsProxy: httpsProxy,
-            noProxy: noProxy,
-            lastError: lastError
+        await performResetDefaults(
+            client: client,
+            snapshot: {
+                let previous = (
+                    httpProxy: httpProxy,
+                    httpsProxy: httpsProxy,
+                    noProxy: noProxy
+                )
+                return { [weak self] in
+                    guard let self else { return }
+                    self.httpProxy = previous.httpProxy
+                    self.httpsProxy = previous.httpsProxy
+                    self.noProxy = previous.noProxy
+                }
+            },
+            apply: { settings in
+                if let net = settings.network {
+                    self.httpProxy = net.httpProxy
+                    self.httpsProxy = net.httpsProxy
+                    self.noProxy = net.noProxy
+                }
+            }
         )
-        do {
-            let settings = try await client.getGlobalSettingsDefaults()
-            restoreBeforeReset = { [weak self] in
-                guard let self else { return }
-                self.httpProxy = previous.httpProxy
-                self.httpsProxy = previous.httpsProxy
-                self.noProxy = previous.noProxy
-                self.lastError = previous.lastError
-            }
-            if let net = settings.network {
-                self.httpProxy = net.httpProxy
-                self.httpsProxy = net.httpsProxy
-                self.noProxy = net.noProxy
-            }
-
-            self.lastError = nil
-            self.showResetNotice = true
-        } catch {
-            self.lastError = error.omlxDescription
-        }
-    }
-
-    func cancelReset() {
-        restoreBeforeReset?()
-        confirmReset()
-    }
-
-    func confirmReset() {
-        restoreBeforeReset = nil
-        showResetNotice = false
     }
 
     func load(client: OMLXClient) async {

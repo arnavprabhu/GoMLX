@@ -230,3 +230,45 @@ extension FooterBar where Actions == EmptyView {
         self.init(hint: hint) { EmptyView() }
     }
 }
+
+/// Footer button shared by settings screens that stage default values before
+/// Apply.
+struct ResetDefaultsButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(String(localized: "settings.button.reset_defaults",
+                      defaultValue: "Reset Defaults",
+                      comment: "Fill this screen with defaults before applying"),
+               action: action)
+            .buttonStyle(.omlx(.normal))
+            .help(String(localized: "settings.reset_defaults.help",
+                         defaultValue: "Restore default values. Paths and API keys are kept. Click Apply to save."))
+    }
+}
+
+extension View {
+    /// Confirmation alert shown after staging default values on a settings
+    /// screen, allowing the user to undo or keep the staged drafts.
+    func settingsResetAlert(
+        isPresented: Binding<Bool>,
+        onCancel: @escaping () -> Void,
+        onConfirm: @escaping () -> Void
+    ) -> some View {
+        alert(
+            String(localized: "settings.reset_defaults.title",
+                   defaultValue: "Settings Reset"),
+            isPresented: isPresented
+        ) {
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {
+                onCancel()
+            }
+            Button(String(localized: "common.ok", defaultValue: "OK")) {
+                onConfirm()
+            }
+        } message: {
+            Text(String(localized: "settings.reset_defaults.message",
+                        defaultValue: "Settings have been reset to defaults. Click Apply to save the changes."))
+        }
+    }
+}

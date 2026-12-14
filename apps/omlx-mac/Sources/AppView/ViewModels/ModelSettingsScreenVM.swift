@@ -33,7 +33,7 @@ enum ModelSettingsPage: Hashable, Sendable {
 
 @MainActor
 @Observable
-final class ModelSettingsScreenVM {
+final class ModelSettingsScreenVM: SettingsBindable {
     enum Field: Sendable {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
@@ -652,32 +652,13 @@ final class ModelSettingsScreenVM {
         }
     }
 
-    func bind<T: Equatable>(
-        _ binding: Binding<T>,
-        save: @escaping () -> Void
-    ) -> Binding<T> {
-        Binding(
-            get: { binding.wrappedValue },
-            set: { newValue in
-                let changed = binding.wrappedValue != newValue
-                binding.wrappedValue = newValue
-                if changed { save() }
-            }
-        )
-    }
-
     /// Binding helper for profile-eligible fields. An edit updates
     /// `profileDirty` and schedules one auto-save of all profile fields
     /// instead of a per-field PUT.
     func bindProfile<T: Equatable>(_ binding: Binding<T>) -> Binding<T> {
-        Binding(
-            get: { binding.wrappedValue },
-            set: { newValue in
-                let changed = binding.wrappedValue != newValue
-                binding.wrappedValue = newValue
-                if changed { self.refreshProfileDirty() }
-            }
-        )
+        bind(binding) {
+            self.refreshProfileDirty()
+        }
     }
 
     /// Compare the working values with the last load and schedule an
