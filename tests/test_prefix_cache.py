@@ -618,6 +618,12 @@ class TestBlockAwarePrefixCache:
         prefix_cache._hits = 5
         prefix_cache._misses = 3
         prefix_cache._tokens_saved = 100
+        prefix_cache._gdn_checkpoint_loads = 4
+        prefix_cache._gdn_checkpoint_walkbacks = 1
+        prefix_cache._last_gdn_restore = {
+            "chosen_endpoint_tokens": 12,
+            "walkback_blocks": 1,
+        }
 
         stats = prefix_cache.get_stats()
 
@@ -628,12 +634,24 @@ class TestBlockAwarePrefixCache:
         assert stats.partial_block_skips == 0
         assert stats.partial_tokens_skipped == 0
         assert stats.block_size == prefix_cache.block_size
+        assert stats.gdn_checkpoint_loads == 4
+        assert stats.gdn_checkpoint_walkbacks == 1
+        assert stats.gdn_last_restore == {
+            "chosen_endpoint_tokens": 12,
+            "walkback_blocks": 1,
+        }
+        stats.gdn_last_restore["walkback_blocks"] = 99
+        assert prefix_cache._last_gdn_restore["walkback_blocks"] == 1
 
     def test_get_stats_dict(self, prefix_cache):
         """Test getting statistics as dictionary."""
         prefix_cache._hits = 10
         prefix_cache._misses = 5
+        prefix_cache._gdn_checkpoint_loads = 3
+        prefix_cache._gdn_checkpoint_walkbacks = 1
+        prefix_cache._last_gdn_restore = {"chosen_endpoint_tokens": 8}
 
+        stats = prefix_cache.get_stats()
         stats_dict = prefix_cache.get_stats_dict()
 
         assert "hits" in stats_dict
@@ -642,7 +660,19 @@ class TestBlockAwarePrefixCache:
         assert "partial_block_skips" in stats_dict
         assert "partial_tokens_skipped" in stats_dict
         assert "last_tokens_to_next_block" in stats_dict
+        assert "_total_queries" not in stats_dict
         assert stats_dict["hit_rate"] == pytest.approx(10 / 15)
+        assert stats_dict["gdn_checkpoint_loads"] == stats.gdn_checkpoint_loads == 3
+        assert (
+            stats_dict["gdn_checkpoint_walkbacks"]
+            == stats.gdn_checkpoint_walkbacks
+            == 1
+        )
+        assert (
+            stats_dict["gdn_last_restore"]
+            == stats.gdn_last_restore
+            == {"chosen_endpoint_tokens": 8}
+        )
 
     def test_reset_stats(self, prefix_cache):
         """Test resetting statistics."""
@@ -653,6 +683,9 @@ class TestBlockAwarePrefixCache:
         prefix_cache._partial_tokens_skipped = 42
         prefix_cache._last_partial_tokens_skipped = 2
         prefix_cache._last_tokens_to_next_block = 254
+        prefix_cache._gdn_checkpoint_loads = 7
+        prefix_cache._gdn_checkpoint_walkbacks = 2
+        prefix_cache._last_gdn_restore = {"chosen_endpoint_tokens": 16}
 
         prefix_cache.reset_stats()
 
@@ -663,6 +696,13 @@ class TestBlockAwarePrefixCache:
         assert prefix_cache._partial_tokens_skipped == 0
         assert prefix_cache._last_partial_tokens_skipped == 0
         assert prefix_cache._last_tokens_to_next_block == 0
+        assert prefix_cache._gdn_checkpoint_loads == 0
+        assert prefix_cache._gdn_checkpoint_walkbacks == 0
+        assert prefix_cache._last_gdn_restore is None
+        stats = prefix_cache.get_stats()
+        assert stats.gdn_checkpoint_loads == 0
+        assert stats.gdn_checkpoint_walkbacks == 0
+        assert stats.gdn_last_restore is None
 
     def test_clear(self, prefix_cache, paged_cache):
         """Test clearing all cache data."""
