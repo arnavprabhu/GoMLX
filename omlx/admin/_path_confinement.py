@@ -50,3 +50,40 @@ def resolve_confined_model_path(
         )
 
     return resolved
+
+
+def resolve_confined_imatrix_cache_path(
+    raw_path: str | Path,
+    model_dirs: Sequence[Path | str],
+    *,
+    label: str = "Imatrix cache path",
+) -> Path:
+    """Resolve *raw_path* to a confined .npz imatrix cache path and check its sidecar.
+
+    Confines both the .npz file and its companion .npz.json metadata sidecar to
+    configured model directories, rejecting empty/whitespace strings, directories,
+    and paths whose resolved filename does not end with .npz.
+    """
+    raw_str = str(raw_path).strip()
+    if not raw_str:
+        raise ValueError(f"{label} must not be empty")
+    if raw_str.endswith(("/", "\\")):
+        raise ValueError(f"{label} must be a .npz file, not a directory: {raw_path}")
+
+    resolved = resolve_confined_model_path(raw_str, model_dirs, label=label)
+    if resolved.suffix != ".npz":
+        raise ValueError(f"{label} must end with .npz: {raw_path}")
+    if resolved.exists() and resolved.is_dir():
+        raise ValueError(f"{label} must be a .npz file, not a directory: {raw_path}")
+
+    metadata_path = resolved.with_suffix(resolved.suffix + ".json")
+    resolved_metadata = resolve_confined_model_path(
+        metadata_path, model_dirs, label=f"{label} metadata"
+    )
+    if resolved_metadata.exists() and resolved_metadata.is_dir():
+        raise ValueError(
+            f"{label} metadata must be a file, not a directory: {raw_path}"
+        )
+
+    return resolved
+
