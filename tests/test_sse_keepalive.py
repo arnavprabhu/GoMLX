@@ -938,7 +938,7 @@ def responses_route(monkeypatch):
             headers={}, scope={}, is_disconnected=AsyncMock(return_value=False)
         )
         requests.append(http_request)
-        response = await server.create_response(request, http_request)
+        response = await server.create_response(request, http_request, True)
         return response.body_iterator
 
     return SimpleNamespace(
