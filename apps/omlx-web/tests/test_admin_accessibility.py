@@ -1920,10 +1920,13 @@ def test_chat_and_usage_scrollable_regions_and_heatmap_a11y_contracts():
     assert 'id="usage-heatmap-readout"' in usage_html
     assert 'role="grid"' in usage_html
     assert 'role="gridcell"' in usage_html
-    assert ":tabindex=\"(rowIdx === activeRow && hour === activeCol) ? 0 : -1\"" in usage_html
-    assert ":tabindex=\"activeTrendHour === hour ? 0 : -1\"" in usage_html
-    assert "@keydown=\"handleGridKeydown($event, rowIdx, hour)\"" in usage_html
-    assert "@keydown=\"handleTrendKeydown($event, hour)\"" in usage_html
+    assert (
+        ':tabindex="(rowIdx === activeRow && hour === activeCol) ? 0 : -1"'
+        in usage_html
+    )
+    assert ':tabindex="activeTrendHour === hour ? 0 : -1"' in usage_html
+    assert '@keydown="handleGridKeydown($event, rowIdx, hour)"' in usage_html
+    assert '@keydown="handleTrendKeydown($event, hour)"' in usage_html
     assert "intensityTier(tokens)" in usage_js
     assert "event.key === 'Escape'" in usage_js
 
@@ -1932,7 +1935,9 @@ def test_chat_and_usage_scrollable_regions_and_heatmap_a11y_contracts():
     assert '[data-theme="dark"] .heat-swatch' in DASHBOARD
 
     rendered_dashboard = _render_template("dashboard.html")
-    assert 'role="region" aria-label="Token Usage by Day and Hour"' in rendered_dashboard
+    assert (
+        'role="region" aria-label="Token Usage by Day and Hour"' in rendered_dashboard
+    )
     assert 'aria-label="Token usage intensity scale"' in rendered_dashboard
 
     en_data = json.loads((ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8"))
