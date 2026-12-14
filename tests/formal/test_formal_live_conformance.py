@@ -2427,12 +2427,12 @@ def test_live_inv_q6_q7_q8_affine4_codec_invariants():
 
 
 def test_live_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
-    """Live conformance for INV-Q10: oq._pack_affine_codes / _unpack_affine_codes roundtrip for 4-bit & 5-bit."""
+    """Live conformance for INV-Q10: oq._pack_affine_codes / _unpack_affine_codes roundtrip for all widths."""
     rng = np.random.default_rng(10)
     w = mx.array((rng.standard_normal((16, 256)) * 0.2).astype(np.float32))
     grouped = w.reshape(16, 4, 64)
 
-    for bits in (4, 5):
+    for bits in (2, 3, 4, 5, 6, 8):
         scales, biases = oq._affine_minmax_params(grouped, bits)
         packed = oq._pack_affine_codes(w, scales, biases, group_size=64, bits=bits)
         unpacked = oq._unpack_affine_codes(packed, bits=bits, group_size=64, in_dim=256)
@@ -3538,6 +3538,152 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
                 "p.oqh_biases": mx.zeros((out_dims, 3), dtype=mx.bfloat16),
             },
         )
+
+
+def test_live_inv_q37_oq_refine_code_block_monotonic_rollback():
+    """Live conformance for INV-Q37: _refine_code_block commits improving sweeps and rolls back worse/NaN sweeps."""
+    import math
+
+    n_exp, n_rows, n_in, gs, bits = 1, 4, 64, 32, 4
+    n_groups = n_in // gs
+    scales = mx.full((n_exp, n_rows, n_groups), 0.25, dtype=mx.float32)
+    biases = mx.zeros((n_exp, n_rows, n_groups), dtype=mx.float32)
+    h = mx.eye(n_in, dtype=mx.float32)[None]
+
+    # Target weights correspond to codes == 5.0; start at codes == 8.0
+    w = mx.full((n_exp, n_rows, n_in), 5.0 * 0.25, dtype=mx.float32)
+    init_codes = mx.full((n_exp, n_rows, n_in), 8.0, dtype=mx.float32)
+
+    def _make_stub_kernel(sweep_targets: list[float]):
+        call_idx = [0]
+
+        def _stub_kernel(*, inputs, **_kwargs):
+            codes_g, scales_g = inputs[0], inputs[1]
+            sweep = call_idx[0] // n_groups
+            call_idx[0] += 1
+            val = sweep_targets[min(sweep, len(sweep_targets) - 1)]
+            new_codes = mx.full(codes_g.shape, val, dtype=mx.float32)
+            delta = (new_codes - codes_g) * scales_g[:, None]
+            return new_codes, delta
+
+        return _stub_kernel
+
+    # (a) Sweep 0 improves (8 -> 6), Sweep 1 worsens (6 -> 15): keeps Sweep 0
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([6.0, 15.0])
+    ):
+        out_codes, before, after = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_codes)
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after < before
+    np.testing.assert_allclose(np.array(out_codes), 6.0, atol=1e-5)
+
+    # (b) Sweep 0 improves (8 -> 6), Sweep 1 emits NaN: rolls back to Sweep 0
+    with patch.object(
+        oq,
+        "_code_refine_kernel",
+        return_value=_make_stub_kernel([6.0, float("nan")]),
+    ):
+        out_nan, before_nan, after_nan = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_nan)
+    assert math.isfinite(before_nan) and math.isfinite(after_nan)
+    assert after_nan < before_nan
+    assert bool(mx.all(mx.isfinite(out_nan)).item())
+    np.testing.assert_allclose(np.array(out_nan), 6.0, atol=1e-5)
+
+    # (c) First sweep worsens (8 -> 15): rolls back to initial codes
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([15.0])
+    ):
+        out_worse, before_w, after_w = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_worse)
+    assert math.isfinite(after_w) and after_w == before_w
+    np.testing.assert_allclose(np.array(out_worse), 8.0, atol=1e-5)
+
+    # (d) Non-finite initial before returns early without overwriting codes
+    w_nan = mx.full((n_exp, n_rows, n_in), float("nan"), dtype=mx.float32)
+    out_early, before_early, after_early = oq._refine_code_block(
+        w_nan, init_codes, scales, biases, h, bits, gs
+    )
+    mx.eval(out_early)
+    assert not math.isfinite(before_early)
+    assert not math.isfinite(after_early)
+    np.testing.assert_allclose(np.array(out_early), 8.0, atol=1e-5)
+
+    # (e) End-to-end _refine_affine_codes with stubbed kernel improves and repacks
+    one = mx.ones((1, 1, 1), mx.float32)
+    packed_init = oq._pack_affine_codes(
+        init_codes[0], one, mx.zeros_like(one), gs, bits
+    )
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([6.0, 15.0])
+    ):
+        refined = oq._refine_affine_codes(
+            w[0], packed_init, scales[0], biases[0], h, bits, gs
+        )
+    assert refined is not None
+    new_packed, ref_before, ref_after = refined
+    assert math.isfinite(ref_after) and ref_after < ref_before
+    unpacked_ref = oq._unpack_affine_codes(
+        new_packed, bits=bits, group_size=gs, in_dim=n_in
+    )
+    mx.eval(unpacked_ref)
+    np.testing.assert_allclose(np.array(unpacked_ref), 6.0, atol=1e-5)
+
+
+def test_live_inv_q38_oq_weighted_lsq_refit_monotonic_and_guarded():
+    """Live conformance for INV-Q38: _weighted_lsq_refit is monotonic and guards degenerate groups."""
+    rng = np.random.default_rng(38)
+    n_rows, n_groups, gs = 8, 2, 32
+    in_dim = n_groups * gs
+    w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Make last two rows constant-value degenerate groups (denom <= 0)
+    w_np[-2, :] = 0.0
+    w_np[-1, :] = 0.375
+    w = mx.array(w_np, dtype=mx.float16)
+    grouped = w.astype(mx.float32).reshape(n_rows, n_groups, gs)
+
+    # Non-uniform positive importance so _importance_is_uniform is False
+    imp_1d = mx.array(
+        np.linspace(0.1, 10.0, in_dim, dtype=np.float32), dtype=mx.float32
+    )
+    imp = mx.broadcast_to(imp_1d, (n_rows, in_dim)).reshape(n_rows, n_groups, gs)
+    assert not oq._importance_is_uniform(imp_1d)
+
+    for bits in (2, 3, 4, 5, 6, 8):
+        n_bins = mx.array((1 << bits) - 1, mx.float32)
+        s0, b0 = oq._affine_minmax_params(grouped, bits)
+        s0_st = s0.astype(mx.float16).astype(mx.float32)
+        b0_st = b0.astype(mx.float16).astype(mx.float32)
+        c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
+        err0 = mx.sum(
+            imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True
+        )
+
+        s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
+        c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
+        err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
+        mx.eval(s1, b1, err0, err1)
+
+        assert bool(mx.all(mx.isfinite(s1)).item())
+        assert bool(mx.all(mx.isfinite(b1)).item())
+        assert float(mx.min(mx.abs(s1)).item()) > 0.0
+        assert bool(mx.all(err1 <= err0 + 1e-6).item())
+
+    # End-to-end _weighted_affine_quantize with non-uniform importance
+    packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
+    mx.eval(packed, scales, biases)
+    assert tuple(packed.shape) == (n_rows, (in_dim * 4) // 32)
+    assert tuple(scales.shape) == (n_rows, n_groups)
+    assert tuple(biases.shape) == (n_rows, n_groups)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+    assert bool(mx.all(mx.isfinite(biases)).item())
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
