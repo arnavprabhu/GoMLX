@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 BUILD_WHEELS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-wheels.yml"
 VERIFY_SCRIPT_PATH = REPO_ROOT / "scripts" / "verify_custom_kernels.py"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
 
 EXPECTED_KERNEL_PACKAGES = (
     "attention",
@@ -25,6 +26,21 @@ EXPECTED_KERNEL_PACKAGES = (
     "oqh",
     "quant_matmul",
     "sparse_index",
+)
+
+EXPECTED_NATIVE_KERNEL_TESTS = (
+    "tests/test_custom_kernel_abi_probe.py",
+    "tests/test_custom_kernel_import_warning.py",
+    "tests/test_oqh.py",
+    "tests/formal/test_formal_live_conformance.py",
+    "tests/test_sym_block_int.py",
+    "tests/test_decode_fast_sdpa.py",
+    "tests/test_qwen4_qsa_native_indexer.py",
+    "tests/test_qwen4_qsa_native_topk.py",
+    "tests/test_qwen4_qsa_sparse_gqa.py",
+    "tests/test_dsa_indexer_scores_mma.py",
+    "tests/test_deepseek_v41_native_attention.py",
+    "tests/property/test_prop_quantization_and_kernels.py",
 )
 
 
@@ -301,16 +317,21 @@ class TestCustomKernelsWorkflow:
             "omlx/patches/_shared_metal.py",
             "omlx/oq.py",
             "omlx/sym_block_int.py",
+            "omlx/_sym_streaming.py",
             "omlx/oqh/runtime.py",
+            "omlx/utils/fast_attention.py",
+            "omlx/utils/nax_attention.py",
+            "omlx/utils/model_loading.py",
+            "omlx/diagnostics.py",
+            "omlx/cli.py",
+            "omlx/scheduler.py",
             "setup.py",
             "pyproject.toml",
             "Makefile",
             ".github/workflows/ci.yml",
             ".github/workflows/build-wheels.yml",
             "scripts/verify_custom_kernels.py",
-            "tests/test_custom_kernel_abi_probe.py",
-            "tests/test_oqh.py",
-            "tests/formal/test_formal_live_conformance.py",
+            *EXPECTED_NATIVE_KERNEL_TESTS,
         ],
     )
     def test_path_filter_runs_on_kernel_relevant_pr_changes(
@@ -331,6 +352,48 @@ class TestCustomKernelsWorkflow:
             _run_change_detector(repo, event_name="push", push_before_sha=base_sha)
             == "true"
         )
+
+    def test_custom_kernels_runs_all_native_suites_and_uploads_results(self) -> None:
+        ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        steps = ci["jobs"]["custom-kernels"]["steps"]
+
+        pytest_step = next(
+            step
+            for step in steps
+            if step.get("name") == "Run targeted native kernel tests"
+        )
+        run_cmd = pytest_step["run"]
+        assert '-m "not slow and not integration"' in run_cmd
+        assert "-n 3 --dist loadgroup --no-loadscope-reorder" in run_cmd
+        assert "--junitxml=custom-kernels-test-results.xml" in run_cmd
+        for test_path in EXPECTED_NATIVE_KERNEL_TESTS:
+            assert (REPO_ROOT / test_path).is_file(), f"missing test file: {test_path}"
+            assert (
+                test_path in run_cmd
+            ), f"missing from custom-kernels step: {test_path}"
+
+        upload_step = next(
+            step
+            for step in steps
+            if step.get("name") == "Upload custom-kernels test results"
+        )
+        assert upload_step["with"]["name"] == "custom-kernels-test-results"
+        assert upload_step["with"]["path"] == "custom-kernels-test-results.xml"
+        assert "always()" in upload_step["if"]
+        assert "steps.changes.outputs.run == 'true'" in upload_step["if"]
+
+    def test_makefile_test_kernels_matches_ci_suite(self) -> None:
+        makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+        match = re.search(
+            r"^test-kernels:\n((?:\t.*\n)+)", makefile_text, flags=re.MULTILINE
+        )
+        assert match is not None, "missing test-kernels target in Makefile"
+        recipe = match.group(1)
+        assert "scripts/verify_custom_kernels.py" in recipe
+        assert '-m "not slow and not integration"' in recipe
+        assert "-n 3 --dist loadgroup --no-loadscope-reorder" in recipe
+        for test_path in EXPECTED_NATIVE_KERNEL_TESTS:
+            assert test_path in recipe, f"missing from make test-kernels: {test_path}"
 
     @pytest.mark.parametrize(
         "changed_path",
