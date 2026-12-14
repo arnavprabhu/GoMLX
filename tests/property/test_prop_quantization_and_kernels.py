@@ -1842,13 +1842,18 @@ def _make_v4_fault_stubs(fault_mode: str):
     """Build (uniform, non-uniform, VQ) CD kernel stubs for rollback property testing."""
 
     def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        u_blk, s_blk = inputs[0], inputs[1]
+        u_blk, s_blk, r_blk = inputs[0], inputs[1], inputs[2]
         if fault_mode == "noop":
             return u_blk, mx.zeros_like(u_blk)
         qmax_u = float(dict(template)["QMAX"])
         if fault_mode == "worsen":
-            new_u = mx.where(
+            flip_u = mx.where(
                 u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, qmax_u),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
             )
             return new_u, (new_u - u_blk) * s_blk[:, None]
         bad = (
@@ -1859,15 +1864,20 @@ def _make_v4_fault_stubs(fault_mode: str):
         return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
 
     def _stub_nu(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        u_blk, s_blk, lut = inputs[0], inputs[1], inputs[4]
+        u_blk, s_blk, r_blk, lut = inputs[0], inputs[1], inputs[2], inputs[4]
         if fault_mode == "noop":
             return u_blk, mx.zeros_like(u_blk)
         n_lev = int(dict(template)["NLEV"])
         if fault_mode == "worsen":
-            new_u = mx.where(
+            flip_u = mx.where(
                 u_blk >= float(n_lev // 2),
                 mx.zeros_like(u_blk),
                 mx.full(u_blk.shape, float(n_lev - 1)),
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, float(n_lev - 1)),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
             )
             delta = (lut[new_u.astype(mx.int32)] - lut[u_blk.astype(mx.int32)]) * s_blk[
                 :, None
@@ -1881,11 +1891,21 @@ def _make_v4_fault_stubs(fault_mode: str):
         return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
 
     def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
+        q_blk, idx_blk, sgn_blk, s_blk, r_blk = (
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+        )
         if fault_mode == "noop":
             return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
         if fault_mode == "worsen":
-            new_q = -q_blk - 5.0
+            new_q = mx.where(
+                r_blk >= 0.0,
+                mx.maximum(q_blk, 0.0) + 5.0,
+                mx.minimum(q_blk, 0.0) - 5.0,
+            )
             return (
                 new_q,
                 (new_q - q_blk) * s_blk[:, None],
