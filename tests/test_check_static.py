@@ -405,6 +405,140 @@ def test_staged_partial_staging_checks_only_staged_lines(tmp_path: Path) -> None
     assert rc_staged != 0
 
 
+@_REQUIRES_ALL_TOOLS
+def test_staged_unstaged_lines_inserted_above_staged_hunk(tmp_path: Path) -> None:
+    initial = (
+        "def first(v: int) -> int:\n"
+        "    return v + 1\n"
+        "\n"
+        "\n"
+        "def second(v: int) -> int:\n"
+        "    return v + 1\n"
+    )
+    repo, _ = _init_repo(tmp_path, {"pkg/shifted.py": initial})
+
+    staged_content = initial.replace(
+        "def second(v: int) -> int:\n    return v + 1\n",
+        "def second(v: int) -> int:\n    return v + 2\n",
+    )
+    (repo / "pkg/shifted.py").write_text(staged_content, encoding="utf-8")
+    _git(repo, "add", "pkg/shifted.py")
+
+    # Insert unstaged violating lines ABOVE the staged hunk so working-tree line
+    # numbers shift relative to the staged diff.
+    unstaged_prefix = (
+        "import os\n"
+        "\n"
+        "\n"
+        "def bad_top(x:int)->int:\n"
+        "    unused = 1\n"
+        "    return 'wrong'\n"
+        "\n"
+        "\n"
+    )
+    (repo / "pkg/shifted.py").write_text(
+        unstaged_prefix + staged_content, encoding="utf-8"
+    )
+
+    rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+    assert rc == 0
+
+
+@pytest.mark.parametrize(
+    ("check_name", "staged_replacement"),
+    [
+        ("ruff", "    unused = 1\n    return v + 2\n"),
+        ("black", "    return v+2\n"),
+        ("mypy", "    return 'bad-type'\n"),
+    ],
+)
+def test_staged_violation_fixed_only_on_disk_still_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    check_name: str,
+    staged_replacement: str,
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    initial = "def helper(v: int) -> int:\n    return v + 1\n"
+    repo, _ = _init_repo(tmp_path, {"pkg/skew.py": initial})
+
+    (repo / "pkg/skew.py").write_text(
+        initial.replace("    return v + 1\n", staged_replacement),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pkg/skew.py")
+
+    # Fix the violation only in the working tree without re-staging.
+    (repo / "pkg/skew.py").write_text(
+        "def helper(v: int) -> int:\n    return v + 2\n",
+        encoding="utf-8",
+    )
+
+    rc = check_static.main(
+        ["--check", check_name, "--staged", "--repo-root", str(repo)]
+    )
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert rc != 0
+    assert "pkg/skew.py" in combined
+    assert "gomlx-staged-" not in combined
+
+
+@pytest.mark.parametrize(
+    ("check_name", "bad_content"),
+    [
+        ("ruff", "import os\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n"),
+        ("black", "def add(a:int,b:int)->int:\n    return a+b\n"),
+        ("mypy", "def add(a: int, b: int) -> int:\n    return 'bad'\n"),
+    ],
+)
+def test_staged_file_deleted_on_disk_still_checked(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    check_name: str,
+    bad_content: str,
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    repo, _ = _init_repo(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/helper.py": "def inc(x: int) -> int:\n    return x + 1\n",
+        },
+    )
+    target = repo / "pkg/deleted_staged.py"
+    target.write_text(bad_content, encoding="utf-8")
+    _git(repo, "add", "pkg/deleted_staged.py")
+    target.unlink()
+
+    rc_bad = check_static.main(
+        ["--check", check_name, "--staged", "--repo-root", str(repo)]
+    )
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert rc_bad != 0
+    assert "pkg/deleted_staged.py" in combined
+    assert "gomlx-staged-" not in combined
+
+    clean_content = (
+        "from pkg.helper import inc\n"
+        "\n"
+        "\n"
+        "def use_inc(x: int) -> int:\n"
+        "    return inc(x)\n"
+    )
+    target.write_text(clean_content, encoding="utf-8")
+    _git(repo, "add", "pkg/deleted_staged.py")
+    target.unlink()
+
+    rc_clean = check_static.main(
+        ["--check", check_name, "--staged", "--repo-root", str(repo)]
+    )
+    assert rc_clean == 0
+
+
 def test_staged_excludes_vendor_files(tmp_path: Path) -> None:
     bad_vendor = "import os\ndef bad(x:int)->int:\n    return 'wrong'\n"
     repo, _ = _init_repo(tmp_path, {})
