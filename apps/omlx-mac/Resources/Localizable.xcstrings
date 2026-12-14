@@ -2138,7 +2138,8 @@
             "value" : ""
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "appearance.model_scope.all" : {
       "comment" : "Models submenu scope option that lists the whole library",
@@ -4572,7 +4573,8 @@
             "value" : "—"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "@%@" : {
       "localizations" : {
@@ -4594,7 +4596,8 @@
             "value" : "@%@"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "%@ · %@" : {
       "localizations" : {
@@ -4628,7 +4631,8 @@
             "value" : "%1$@ · %2$@"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "%@/" : {
       "localizations" : {
@@ -4650,7 +4654,8 @@
             "value" : "%@/"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "%lld%%" : {
       "localizations" : {
@@ -4672,7 +4677,8 @@
             "value" : "%lld%%"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "<namespace>/" : {
       "localizations" : {
@@ -4694,7 +4700,8 @@
             "value" : "<namespace>/"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "about.credits.mlx_audio.role" : {
       "comment" : "About screen Credits row: role/description for the mlx-audio project",
@@ -5312,10 +5319,28 @@
       "comment" : "About screen action row label to export a redacted diagnostic .zip bundle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diagnosedaten exportieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Export Diagnostics"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esporta diagnostica"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出诊断信息"
           }
         }
       }
@@ -5324,10 +5349,28 @@
       "comment" : "Sublabel under the Export Diagnostics action on the About screen",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein bereinigtes .zip-Archiv mit Protokollen und Systeminfos zum Anhängen an Problemberichte speichern"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Save a redacted .zip archive with logs and system info to attach to issues"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salva un archivio .zip oscurato con log e informazioni di sistema da allegare alle segnalazioni"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存脱敏后的 .zip 压缩包（含日志与系统信息），便于附加到问题反馈"
           }
         }
       }
@@ -12281,10 +12324,28 @@
       "comment" : "Non-blocking warning beside the download buttons when selected files exceed usable unified memory",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Überschreitet nutzbaren Speicher — Laden kann fehlschlagen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Exceeds usable memory — may fail to load"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supera la memoria utilizzabile — il caricamento potrebbe non riuscire"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "超出可用内存 — 可能无法加载"
           }
         }
       }
@@ -12761,10 +12822,28 @@
       "comment" : "Compact badge label indicating a model fits comfortably in unified memory",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Fits"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compatibile"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可运行"
           }
         }
       }
@@ -12773,10 +12852,28 @@
       "comment" : "Compact badge label indicating a model fits tightly in unified memory",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Knapp"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tight fit"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al limite"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "较紧张"
           }
         }
       }
@@ -12785,10 +12882,28 @@
       "comment" : "Compact badge label indicating a model exceeds usable unified memory",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passt nicht"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Won't fit"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non compatibile"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内存不足"
           }
         }
       }
@@ -12797,10 +12912,28 @@
       "comment" : "Tooltip on a memory fit badge when the memory guard tier is binding. Placeholders: estimated model memory, usable memory budget, guard tier name.",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschätzt %@ gegenüber %@ nutzbar (Speicherschutz: %@)"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Est. %@ vs %@ usable (Memory guard: %@)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stimati %@ su %@ utilizzabili (limite memoria: %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预计占用 %@，可用 %@（内存保护：%@）"
           }
         }
       }
@@ -12809,10 +12942,28 @@
       "comment" : "Tooltip on a memory fit badge when the Metal wired memory limit is binding. Placeholders: estimated model memory, usable memory budget.",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschätzt %@ gegenüber %@ nutzbar (Metal-Limit)"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Est. %@ vs %@ usable (Metal wired limit)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stimati %@ su %@ utilizzabili (limite Metal wired)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预计占用 %@，可用 %@（Metal 锁定内存上限）"
           }
         }
       }
@@ -13649,10 +13800,28 @@
       "comment" : "Usable unified memory budget shown in the Suggested Models header subtitle. Placeholder: formatted memory size such as 24.0 GB",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ nutzbar"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ usable"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ utilizzabili"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 可用"
           }
         }
       }
@@ -13857,7 +14026,8 @@
             "value" : "enable_thinking"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "integrations.claude.haiku" : {
       "comment" : "Row label for the Haiku model picker",
@@ -15075,6 +15245,12 @@
             "value" : "Applications"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Applicazioni"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15105,6 +15281,12 @@
             "value" : "Model and launcher command for each tool that talks to %@."
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello e comando di avvio per ciascuno strumento che comunica con %@."
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15130,6 +15312,12 @@
           }
         },
         "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code"
+          }
+        },
+        "it" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Claude Code"
@@ -15165,6 +15353,12 @@
             "value" : "Pick a tool to see its launcher command."
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli uno strumento per visualizzarne il comando di avvio."
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15193,6 +15387,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Default model"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello predefinito"
           }
         },
         "zh-Hans" : {
@@ -16526,6 +16726,18 @@
             "state" : "translated",
             "value" : "Download"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载"
+          }
         }
       }
     },
@@ -16543,6 +16755,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Enable Transformers Engine"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abilita motore Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 Transformers 引擎"
           }
         }
       }
@@ -16562,6 +16786,18 @@
             "state" : "translated",
             "value" : "Download the PyTorch runtime first."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica prima il runtime PyTorch."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先下载 PyTorch 运行时。"
+          }
         }
       }
     },
@@ -16579,6 +16815,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch loads when the server starts."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch viene caricato all'avvio del server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器启动时加载 PyTorch。"
           }
         }
       }
@@ -16598,6 +16846,18 @@
             "state" : "translated",
             "value" : "Latest Transformers"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ultima versione di Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新版 Transformers"
+          }
         }
       }
     },
@@ -16615,6 +16875,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Bundled %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inclusa %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 %@"
           }
         }
       }
@@ -16634,6 +16906,18 @@
             "state" : "translated",
             "value" : "Checking that %@ starts with it…"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verifica che %@ si avvii correttamente…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查 %@ 能否正常启动…"
+          }
         }
       }
     },
@@ -16651,6 +16935,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Download Latest"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica l'ultima versione"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载最新版"
           }
         }
       }
@@ -16670,6 +16966,18 @@
             "state" : "translated",
             "value" : "downloaded %@"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "scaricata %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载 %@"
+          }
         }
       }
     },
@@ -16687,6 +16995,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Use Latest Transformers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa l'ultima versione di Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用最新版 Transformers"
           }
         }
       }
@@ -16706,6 +17026,18 @@
             "state" : "translated",
             "value" : "The server is using it. Turn it off and restart the server to remove it."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server la sta usando. Disattivala e riavvia il server per rimuoverla."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器正在使用该版本。请先关闭并重启服务器后再移除。"
+          }
         }
       }
     },
@@ -16723,6 +17055,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Download a newer transformers first."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica prima una versione più recente di transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先下载更新版本的 transformers。"
           }
         }
       }
@@ -16742,6 +17086,18 @@
             "state" : "translated",
             "value" : "with %@"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "con %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "含 %@"
+          }
         }
       }
     },
@@ -16759,6 +17115,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "latest on PyPI %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ultima su PyPI %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyPI 最新版 %@"
           }
         }
       }
@@ -16778,6 +17146,18 @@
             "state" : "translated",
             "value" : "Experimental. Also used by MLX models. Restart required."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Usata anche dai modelli MLX. Riavvio richiesto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。MLX 模型也会使用此版本。需要重启。"
+          }
         }
       }
     },
@@ -16795,6 +17175,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Remove"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除"
           }
         }
       }
@@ -16814,6 +17206,18 @@
             "state" : "translated",
             "value" : "The server is using it. Turn off the engine and restart the server to remove it."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server lo sta usando. Disattiva il motore e riavvia il server per rimuoverlo."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器正在使用中。请先关闭引擎并重启服务器后再移除。"
+          }
         }
       }
     },
@@ -16831,6 +17235,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Restart Server"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riavvia server"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启服务器"
           }
         }
       }
@@ -16850,6 +17266,18 @@
             "state" : "translated",
             "value" : "Restart the server to apply this change."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riavvia il server per applicare questa modifica."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启服务器以应用此更改。"
+          }
         }
       }
     },
@@ -16867,6 +17295,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch Runtime"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Runtime PyTorch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch 运行时"
           }
         }
       }
@@ -16886,6 +17326,18 @@
             "state" : "translated",
             "value" : "Downloading %1$@ of %2$@…"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download di %1$@ su %2$@…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载 %1$@ / %2$@…"
+          }
         }
       }
     },
@@ -16903,6 +17355,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch %1$@ installed, %2$@ on disk."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installato, %2$@ su disco."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已安装 PyTorch %1$@，占用磁盘 %2$@。"
           }
         }
       }
@@ -16922,6 +17386,18 @@
             "state" : "translated",
             "value" : "PyTorch %1$@ is not included in the app. The download is %2$@."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ non è incluso nell'app. Il download è di %2$@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用未内置 PyTorch %1$@。下载大小为 %2$@。"
+          }
         }
       }
     },
@@ -16940,6 +17416,18 @@
             "state" : "translated",
             "value" : "Uses PyTorch %@ from this Python environment."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa PyTorch %@ da questo ambiente Python."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用当前 Python 环境中的 PyTorch %@。"
+          }
         }
       }
     },
@@ -16957,6 +17445,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the %@ server. Choose it per model in Model Settings → Advanced."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Esegue modelli chat (con input immagine sui modelli vision supportati), modelli di embedding e reranker con Hugging Face Transformers su PyTorch anziché MLX, all'interno del server %@. Selezionalo per modello in Impostazioni modello → Avanzate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。在 %@ 服务器内使用基于 PyTorch 的 Hugging Face Transformers（而非 MLX）运行对话模型（支持视觉模型的图像输入）、嵌入模型和重排模型。可在“模型设置 → 高级”中按模型选择。"
           }
         }
       }
@@ -18153,10 +18653,28 @@
       "comment" : "Empty-state text shown when the keyword search hides every log line",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Protokolleinträge entsprechen Ihrer Suche."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "No log entries match your search."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessuna voce di log corrisponde alla ricerca."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有匹配搜索条件的日志条目。"
           }
         }
       }
@@ -18165,10 +18683,28 @@
       "comment" : "Button label to export a redacted diagnostic .zip bundle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diagnosedaten exportieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Export Diagnostics"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esporta diagnostica"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出诊断信息"
           }
         }
       }
@@ -18177,10 +18713,28 @@
       "comment" : "Button label while downloading a diagnostic bundle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird exportiert…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Exporting…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esportazione…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在导出…"
           }
         }
       }
@@ -18189,10 +18743,28 @@
       "comment" : "Row label for the keyword search field on the Logs screen",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Search"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerca"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索"
           }
         }
       }
@@ -18201,10 +18773,28 @@
       "comment" : "Tooltip for the button that clears the log search field",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suche löschen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Clear search"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancella ricerca"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除搜索"
           }
         }
       }
@@ -18213,10 +18803,28 @@
       "comment" : "Placeholder text inside the keyword search box on the Logs screen",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle nach Stichwort filtern…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Filter logs by keyword…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Filtra i log per parola chiave…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按关键词筛选日志…"
           }
         }
       }
@@ -20385,10 +20993,28 @@
       "comment" : "Button label to dismiss an inline model load or unload error",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schließen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Dismiss"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiudi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
           }
         }
       }
@@ -20397,10 +21023,28 @@
       "comment" : "Button label to retry a failed model load or unload",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut versuchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Retry"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riprova"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
           }
         }
       }
@@ -21295,7 +21939,8 @@
             "value" : "%@"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "performance.button.apply" : {
       "comment" : "Apply button at the bottom of the Performance screen",
@@ -25948,7 +26593,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Noch keine Profile."
+            "value" : "Noch keine %@-Profile."
           }
         },
         "en" : {
@@ -28500,6 +29145,18 @@
     "quant.error.cancel_failed" : {
       "comment" : "Banner error when cancelling a quant task throws. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbrechen fehlgeschlagen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel failed: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -28523,6 +29180,18 @@
     "quant.error.load_models" : {
       "comment" : "Banner error message when listing OQ models fails. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle konnten nicht geladen werden: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load models: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -28546,6 +29215,18 @@
     "quant.error.remove_failed" : {
       "comment" : "Banner error when removing a quant task throws. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen fehlgeschlagen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove failed: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -28605,6 +29286,18 @@
     "quant.error.start_failed" : {
       "comment" : "Banner error when starting a quant job throws. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start fehlgeschlagen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to start: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -31034,6 +31727,18 @@
     "quant.upload.error.cancel_failed" : {
       "comment" : "Error when cancelling an upload task throws. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbrechen fehlgeschlagen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel failed: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -31057,6 +31762,18 @@
     "quant.upload.error.remove_failed" : {
       "comment" : "Error when removing an upload task throws. Placeholder is the underlying error",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen fehlgeschlagen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove failed: %@"
+          }
+        },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
@@ -31415,7 +32132,8 @@
             "value" : "reasoning_effort"
           }
         }
-      }
+      },
+      "shouldTranslate" : false
     },
     "security.api_key.copy" : {
       "comment" : "Tooltip on the API key copy button",
@@ -36464,10 +37182,28 @@
       "comment" : "Row label for the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle auf Festplatte speichern"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Save logs to disk"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salva i log su disco"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将日志保存到磁盘"
           }
         }
       }
@@ -36476,10 +37212,28 @@
       "comment" : "Sublabel explaining the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus: Es werden keine Protokolldateien geschrieben und die Serverausgabe wird verworfen. Bestehende Protokolle bleiben erhalten. Wird nach einem Serverneustart wirksam."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivato: non viene scritto alcun file di log e l'output del server viene scartato. I log esistenti vengono mantenuti. Ha effetto dopo il riavvio del server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭后不写入日志文件并丢弃服务器输出，现有日志会保留。重启服务器后生效。"
           }
         }
       }
@@ -39180,6 +39934,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Esegui questo modello con Hugging Face Transformers su PyTorch anziché MLX. Attiva prima il motore in Impostazioni → Integrazioni."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。使用基于 PyTorch 的 Hugging Face Transformers（而非 MLX）运行此模型。请先在“设置 → 集成”中启用该引擎。"
           }
         }
       }
@@ -51772,7 +52538,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prüfen Sie die Versionshinweise, bevor Sie herunterladen und %@ neu starten."
+            "value" : "Prüfen Sie die Versionshinweise vor dem Herunterladen und Neustarten."
           }
         },
         "en" : {
@@ -62632,7 +63398,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Das Update ist heruntergeladen. Prüfen Sie die Versionshinweise, bevor Sie %@ neu starten."
+            "value" : "Das Update ist heruntergeladen. Prüfen Sie die Versionshinweise vor dem Neustarten."
           }
         },
         "en" : {
@@ -62677,6 +63443,12 @@
             "value" : "Expose claude-opus / claude-sonnet / claude-haiku as aliases of the tier models"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esponi claude-opus / claude-sonnet / claude-haiku come alias dei modelli di fascia"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -62695,6 +63467,12 @@
           }
         },
         "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
+        "it" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "OK"
@@ -62724,6 +63502,12 @@
             "value" : "Copy command"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia comando"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -62736,10 +63520,28 @@
       "comment" : "Button label to dismiss a top alert banner",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schließen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Dismiss"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiudi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
           }
         }
       }
@@ -62748,10 +63550,28 @@
       "comment" : "Button label to retry a failed operation",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut versuchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Retry"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riprova"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
           }
         }
       }
@@ -62760,10 +63580,28 @@
       "comment" : "Inline error message shown inside the autocomplete dropdown when model search fails",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die %@-Suche konnte nicht erreicht werden. Sie können weiterhin eine vollständige Repo-ID zum Herunterladen einfügen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Could not reach %@ search. You can still paste a full repo ID to download."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossibile raggiungere la ricerca %@. Puoi comunque incollare un ID repository completo per scaricare."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法连接 %@ 搜索。你仍可粘贴完整的仓库 ID 进行下载。"
           }
         }
       }
@@ -62772,10 +63610,28 @@
       "comment" : "Banner shown on StatusScreen while waiting for the first stats response",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung zum lokalen Server wird hergestellt…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Connecting to local server…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connessione al server locale…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在连接本地服务器…"
           }
         }
       }
@@ -62784,10 +63640,28 @@
       "comment" : "Banner shown on StatusScreen when the server is offline or unreachable",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server ist offline. Starten Sie den Server oder versuchen Sie es erneut, um Metriken zu laden."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Server is offline. Start the server or retry to load metrics."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server è offline. Avvia il server o riprova per caricare le metriche."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器已离线。请启动服务器或重试以加载指标。"
           }
         }
       }
@@ -62796,10 +63670,28 @@
       "comment" : "Button label in the setup banner to reopen the Welcome wizard",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server einrichten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Set Up Server"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configura server"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置服务器"
           }
         }
       }
@@ -62808,10 +63700,28 @@
       "comment" : "Banner shown on StatusScreen when the user closed the Welcome wizard before starting the server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der lokale Server ist noch nicht eingerichtet. Schließen Sie die Einrichtung ab, um Modelle bereitzustellen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Local server is not configured yet. Complete setup to start serving models."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server locale non è ancora configurato. Completa la configurazione per iniziare a servire i modelli."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本地服务器尚未配置。请完成设置以开始提供模型服务。"
           }
         }
       }
@@ -62820,10 +63730,28 @@
       "comment" : "Placeholder subtitle inside a metric tile while connecting to the server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird geladen…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loading…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caricamento…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在加载…"
           }
         }
       }
@@ -62832,10 +63760,28 @@
       "comment" : "Placeholder subtitle inside a metric tile when the server is offline",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server offline"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Server offline"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server offline"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器离线"
           }
         }
       }
@@ -62844,10 +63790,28 @@
       "comment" : "Button label to generate a new random API key in the Welcome wizard",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erzeugen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Generate"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Genera"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "生成"
           }
         }
       }
@@ -62856,10 +63820,28 @@
       "comment" : "Primary footer button that opens the native oMLX window",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ öffnen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Open %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开 %@"
           }
         }
       }
@@ -62868,10 +63850,28 @@
       "comment" : "Footer button shown when server startup fails in Welcome wizard",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "View Logs"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Visualizza log"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看日志"
           }
         }
       }
@@ -62880,10 +63880,28 @@
       "comment" : "Welcome wizard: server process stopped during startup",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Serverprozess wurde beendet, bevor er bereit war."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "The server process exited before becoming ready."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il processo del server è terminato prima di diventare pronto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器进程在就绪前已退出。"
           }
         }
       }
@@ -62892,10 +63910,28 @@
       "comment" : "Welcome wizard: server crashed or failed during startup; placeholder is the failure reason",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server konnte nicht gestartet werden: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Server failed to start: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avvio del server non riuscito: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器启动失败：%@"
           }
         }
       }
@@ -62904,10 +63940,28 @@
       "comment" : "Welcome wizard: server did not answer /health before timeout",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server wurde nicht innerhalb von 8 Sekunden betriebsbereit. Prüfen Sie die Serverprotokolle oder versuchen Sie einen anderen Port."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Server did not become healthy within 8 seconds. Check the server logs or try another port."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server non è diventato operativo entro 8 secondi. Controlla i log del server o prova un'altra porta."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器未能在 8 秒内就绪。请检查服务器日志或尝试更换端口。"
           }
         }
       }
@@ -62916,10 +63970,28 @@
       "comment" : "Warning shown on the Welcome completion step when setup-api-key failed",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server wurde gestartet, aber das Anwenden des API-Schlüssels ist fehlgeschlagen. Sie können ihn in den Sicherheitseinstellungen prüfen oder aktualisieren."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "The server started, but applying the API key failed. You can verify or update it in Security settings."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server è stato avviato, ma l'applicazione della chiave API non è riuscita. Puoi verificarla o aggiornarla nelle impostazioni di Sicurezza."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器已启动，但应用 API 密钥失败。你可以在安全设置中检查或更新它。"
           }
         }
       }
@@ -62928,10 +64000,28 @@
       "comment" : "Short confirmation label shown briefly after copying an error message",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiert"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copied"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiato"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已复制"
           }
         }
       }
@@ -62940,10 +64030,28 @@
       "comment" : "Button that copies the full error message of a failed Ask AI turn",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fehler kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copy error"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia errore"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制错误"
           }
         }
       }
@@ -62952,10 +64060,28 @@
       "comment" : "Button that collapses an expanded error message on a failed Ask AI turn",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details ausblenden"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hide details"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nascondi dettagli"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隐藏详情"
           }
         }
       }
@@ -62964,10 +64090,28 @@
       "comment" : "Button that expands a long error message on a failed Ask AI turn",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Show details"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mostra dettagli"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示详情"
           }
         }
       }
@@ -62976,10 +64120,28 @@
       "comment" : "Warning shown when fetching a quantization estimate fails. Placeholder is the error message",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schätzung fehlgeschlagen: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Estimate failed: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stima non riuscita: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "估算失败：%@"
           }
         }
       }
@@ -62988,10 +64150,28 @@
       "comment" : "Hard blocking alert when free disk space is insufficient for quantization",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht genügend freier Speicherplatz auf dem Zielvolume: %1$@ benötigt (inkl. 5%% Sicherheitspuffer), nur %2$@ frei."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Not enough free disk space on output volume: need %1$@ (includes 5%% safety buffer), only %2$@ free."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spazio libero insufficiente sul volume di destinazione: necessari %1$@ (incluso margine di sicurezza del 5%%), solo %2$@ disponibili."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输出卷可用磁盘空间不足：需要 %1$@（含 5%% 安全余量），当前仅剩 %2$@。"
           }
         }
       }
@@ -63000,10 +64180,28 @@
       "comment" : "Inline hardware fit pill when free disk space is insufficient",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenig Speicherplatz · %1$@ frei / %2$@ benötigt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Low Disk · %1$@ free / %2$@ needed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spazio basso · %1$@ liberi / %2$@ necessari"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "磁盘空间偏低 · 可用 %1$@ / 需要 %2$@"
           }
         }
       }
@@ -63012,10 +64210,28 @@
       "comment" : "Inline hardware fit pill when free disk space is sufficient",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speicherplatz OK · %1$@ frei / %2$@ benötigt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disk OK · %1$@ free / %2$@ needed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spazio OK · %1$@ liberi / %2$@ necessari"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "磁盘空间充足 · 可用 %1$@ / 需要 %2$@"
           }
         }
       }
@@ -63024,10 +64240,28 @@
       "comment" : "Memory mode label when full-model RAM is required",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständiges Modell"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Full-model"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello completo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完整模型"
           }
         }
       }
@@ -63036,10 +64270,28 @@
       "comment" : "Memory mode label when streaming RAM is used",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streaming"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Streaming"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streaming"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "流式"
           }
         }
       }
@@ -63048,10 +64300,28 @@
       "comment" : "Soft warning when estimated quantization memory exceeds available RAM",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschätzter %1$@-Speicher (%2$@) überschreitet den verfügbaren RAM (%3$@). Die Quantisierung kann stark auslagern oder fehlschlagen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Estimated %1$@ memory (%2$@) exceeds available RAM (%3$@). Quantization may swap heavily or fail."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La memoria stimata in modalità %1$@ (%2$@) supera la RAM disponibile (%3$@). La quantizzazione potrebbe fare molto swap o non riuscire."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预计%1$@内存占用（%2$@）超出可用 RAM（%3$@）。量化过程可能频繁交换内存或失败。"
           }
         }
       }
@@ -63060,10 +64330,28 @@
       "comment" : "Inline hardware fit pill when available RAM is tight",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenig RAM · %1$@ verfügbar / %2$@ benötigt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Low RAM · %1$@ available / %2$@ needed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM bassa · %1$@ disponibili / %2$@ necessari"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM 偏低 · 可用 %1$@ / 需要 %2$@"
           }
         }
       }
@@ -63072,10 +64360,28 @@
       "comment" : "Inline hardware fit pill when available RAM is sufficient",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM OK · %1$@ verfügbar / %2$@ benötigt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "RAM OK · %1$@ available / %2$@ needed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM OK · %1$@ disponibili / %2$@ necessari"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM 充足 · 可用 %1$@ / 需要 %2$@"
           }
         }
       }
@@ -63084,10 +64390,28 @@
       "comment" : "Checkbox label allowing quantization to start despite tight RAM",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ich verstehe und möchte trotzdem starten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "I understand and want to start anyway"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ho capito e voglio avviare comunque"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "我已了解并仍要启动"
           }
         }
       }

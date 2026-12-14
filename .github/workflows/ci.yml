@@ -83,6 +83,9 @@ jobs:
       - name: Run i18n coverage gate
         run: python -m pytest -o addopts="" --noconftest -v apps/omlx-web/tests/test_i18n_coverage_gate.py
 
+      - name: Run macOS localization coverage gate
+        run: python -m pytest -o addopts="" --noconftest -v apps/omlx-mac/Tests/python/test_localization_coverage_gate.py
+
       - name: Run web UI script tests
         working-directory: apps/omlx-web/tests
         run: node --test
