@@ -5224,3 +5224,67 @@ class TestBatchedSaveAndCachedTypeSerialization:
         finally:
             mgr.close()
 
+    @pytest.mark.parametrize("use_metadata", [False, True])
+    def test_load_block_updates_mtime_for_reopen_lru_order(
+        self, tmp_path: Path, use_metadata: bool
+    ):
+        import mlx.core as mx
+
+        cache_dir = tmp_path / f"ssd_utime_{use_metadata}"
+        hash_a = b"a" * 32
+        hash_b = b"b" * 32
+        k = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+        mx.eval(k, v)
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            assert mgr.save_block(hash_a, [(k, v)], 16, model_name="test-model")
+            assert mgr.save_block(hash_b, [(k, v)], 16, model_name="test-model")
+        finally:
+            mgr.close()
+
+        reader = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            meta_a = reader._index.get(hash_a)
+            meta_b = reader._index.get(hash_b)
+            assert meta_a is not None
+            assert meta_b is not None
+            path_a = Path(meta_a.file_path)
+            path_b = Path(meta_b.file_path)
+            # Make A older than B on disk, then read A so os.utime refreshes A.
+            os.utime(path_a, (1_000_000_000, 1_000_000_000))
+            os.utime(path_b, (1_000_000_100, 1_000_000_100))
+
+            if use_metadata:
+                loaded, _meta = reader.load_block_with_metadata(hash_a)
+                assert loaded is not None
+            else:
+                assert reader.load_block(hash_a) is not None
+
+            assert path_a.stat().st_mtime > path_b.stat().st_mtime
+            one_block_limit = path_a.stat().st_size + 64
+        finally:
+            reader.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=one_block_limit,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            assert reopened.has_block(hash_a)
+            assert not reopened.has_block(hash_b)
+        finally:
+            reopened.close()
