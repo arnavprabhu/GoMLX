@@ -75,14 +75,35 @@ final class ModelsScreenSortingTests: XCTestCase {
         XCTAssertEqual(sortModelsByName(Array(models.reversed())).map(\.id), ["first", "second"])
     }
 
+    func testIsChatCapableAllowsOnlyLLMAndVLMNonVirtualNonLoRAModels() throws {
+        XCTAssertTrue(try makeModel("llm-model", modelType: "llm").isChatCapable)
+        XCTAssertTrue(try makeModel("vlm-model", modelType: "vlm").isChatCapable)
+        XCTAssertTrue(try makeModel("untyped-model", modelType: nil).isChatCapable)
+
+        XCTAssertFalse(try makeModel("embed-model", modelType: "embedding").isChatCapable)
+        XCTAssertFalse(try makeModel("rerank-model", modelType: "reranker").isChatCapable)
+        XCTAssertFalse(try makeModel("tts-model", modelType: "audio_tts").isChatCapable)
+        XCTAssertFalse(try makeModel("stt-model", modelType: "audio_stt").isChatCapable)
+        XCTAssertFalse(try makeModel("lora-model", modelType: "llm", modelFormat: "lora").isChatCapable)
+        XCTAssertFalse(try makeModel("virtual-model", modelType: "llm", virtual: true).isChatCapable)
+    }
+
     private func makeModel(
-        _ id: String, displayName: String? = nil, settings: Any? = nil
+        _ id: String,
+        displayName: String? = nil,
+        settings: Any? = nil,
+        modelType: String? = nil,
+        modelFormat: String? = nil,
+        virtual: Bool? = nil
     ) throws -> ModelDTO {
         var json: [String: Any] = [
             "id": id, "loaded": false, "is_loading": false, "estimated_size": 0,
         ]
         json["display_name"] = displayName
         json["settings"] = settings
+        json["model_type"] = modelType
+        json["model_format"] = modelFormat
+        json["virtual"] = virtual
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))

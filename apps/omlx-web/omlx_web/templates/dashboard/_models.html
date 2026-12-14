@@ -88,7 +88,7 @@
                                     {{ ui.sort_button('pinned', t('settings.models.table.pin'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-12 text-center flex items-center justify-center gap-1') }}
                                     {{ ui.sort_button('is_hidden', t('settings.models.table.visible'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-12 text-center flex items-center justify-center gap-1') }}
                                     {{ ui.sort_button('is_default', t('settings.models.table.default'), 'toggleManagerSort', 'managerSortBy', 'managerSortOrder', 'w-14 text-center flex items-center justify-center gap-1') }}
-                                    <div class="w-20 text-center"></div>
+                                    <div class="w-24 text-center"></div>
                                 </div>
 
                                 <!-- Body -->
@@ -377,8 +377,17 @@
                                                         </template>
                                                     </div>
 
-                                                    <!-- Actions: Settings + Delete -->
-                                                    <div class="flex items-center justify-end gap-1 shrink-0 ml-auto sm:ml-0 sm:min-w-20 sm:order-8">
+                                                    <!-- Actions: Chat + Settings + Delete -->
+                                                    <div class="flex items-center justify-end gap-1 shrink-0 ml-auto sm:ml-0 sm:w-24 sm:order-8">
+                                                        <template x-if="!model.virtual && model.model_format !== 'lora' && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm')">
+                                                            <a :href="'/admin/chat?model=' + encodeURIComponent(model.name)"
+                                                               @click.stop
+                                                               :aria-label="window.t('models.manager.chat_tooltip') + ' (' + model.name + ')'"
+                                                               :title="window.t('models.manager.chat_tooltip')"
+                                                               class="min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all">
+                                                                <i data-lucide="message-square" class="w-4 h-4" aria-hidden="true"></i>
+                                                            </a>
+                                                        </template>
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>

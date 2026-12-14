@@ -160,4 +160,229 @@ final class WelcomeViewModelTests: XCTestCase {
         vm.apiKey = "  omlx-secret-123  "
         XCTAssertEqual(vm.configuredApiKey, "omlx-secret-123")
     }
+
+    // MARK: - starterModel
+
+    func testSkipStarterModelAdvancesToCompleteAndClearsError() {
+        let vm = makeVM()
+        vm.step = .starterModel
+        vm.starterError = "Offline"
+
+        vm.skipStarterModel()
+
+        XCTAssertEqual(vm.step, .complete)
+        XCTAssertNil(vm.starterError)
+        XCTAssertNil(vm.downloadedStarterModelID)
+    }
+
+    func testSelectStarterModelsDeduplicatesFiltersNonChatAndCapsAtThree() throws {
+        let json = #"""
+        {
+          "device": {
+            "chip": "Apple M3 Pro",
+            "generation": "M3",
+            "variant": "Pro",
+            "gpu_cores": 18,
+            "memory_bytes": 38654705664,
+            "bandwidth_gbps": 150,
+            "prefers_fp16": false
+          },
+          "memory": {
+            "total_bytes": 38654705664,
+            "tier": "standard",
+            "guard_enabled": true,
+            "reserve_bytes": 8589934592,
+            "static_ceiling_bytes": 30064771072,
+            "wired_limit_set": false,
+            "binding": "guard",
+            "scenarios": {
+              "now": { "tier": "standard", "metal_cap_bytes": 25769803776, "ceiling_bytes": 25769803776, "usable_bytes": 25769803776 },
+              "memory_guard": { "tier": "standard", "metal_cap_bytes": 25769803776, "ceiling_bytes": 25769803776, "usable_bytes": 25769803776 },
+              "wired_limit": { "tier": "standard", "metal_cap_bytes": 25769803776, "ceiling_bytes": 25769803776, "usable_bytes": 25769803776 },
+              "both": { "tier": "standard", "metal_cap_bytes": 25769803776, "ceiling_bytes": 25769803776, "usable_bytes": 25769803776 }
+            }
+          },
+          "sections": {
+            "best": [
+              {
+                "repo_id": "mlx-community/bge-embed",
+                "name": "bge-embed",
+                "model_type": "embedding",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": false,
+                "audio": false,
+                "moe": false,
+                "total_params": 300000000,
+                "active_params": 300000000,
+                "downloads": 1000,
+                "download_bytes": 600000000,
+                "resident_bytes": 700000000,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 512,
+                "model_max_context": 512,
+                "smarts": 50,
+                "smarts_level": 50,
+                "speed_level": 5,
+                "tokens_per_second": 200,
+                "base_name": "bge",
+                "relative_speed": 1.0
+              },
+              {
+                "repo_id": "mlx-community/Qwen3-8B-4bit",
+                "name": "Qwen3-8B-4bit",
+                "model_type": "llm",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": false,
+                "audio": false,
+                "moe": false,
+                "total_params": 8000000000,
+                "active_params": 8000000000,
+                "downloads": 50000,
+                "download_bytes": 5261334937,
+                "resident_bytes": 5261334937,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 32768,
+                "model_max_context": 32768,
+                "smarts": 80,
+                "smarts_level": 80,
+                "speed_level": 4,
+                "tokens_per_second": 45,
+                "base_name": "Qwen3-8B",
+                "relative_speed": 1.0
+              }
+            ],
+            "faster": [
+              {
+                "repo_id": "mlx-community/Qwen3-8B-4bit",
+                "name": "Qwen3-8B-4bit",
+                "model_type": "llm",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": false,
+                "audio": false,
+                "moe": false,
+                "total_params": 8000000000,
+                "active_params": 8000000000,
+                "downloads": 50000,
+                "download_bytes": 5261334937,
+                "resident_bytes": 5261334937,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 32768,
+                "model_max_context": 32768,
+                "smarts": 80,
+                "smarts_level": 80,
+                "speed_level": 4,
+                "tokens_per_second": 45,
+                "base_name": "Qwen3-8B",
+                "relative_speed": 1.0
+              },
+              {
+                "repo_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+                "name": "Llama-3.2-3B-Instruct-4bit",
+                "model_type": "llm",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": false,
+                "audio": false,
+                "moe": false,
+                "total_params": 3000000000,
+                "active_params": 3000000000,
+                "downloads": 40000,
+                "download_bytes": 2254857830,
+                "resident_bytes": 2254857830,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 32768,
+                "model_max_context": 32768,
+                "smarts": 70,
+                "smarts_level": 70,
+                "speed_level": 5,
+                "tokens_per_second": 90,
+                "base_name": "Llama-3.2-3B",
+                "relative_speed": 2.0
+              }
+            ],
+            "bigger": [
+              {
+                "repo_id": "mlx-community/Gemma-3-12B-4bit",
+                "name": "Gemma-3-12B-4bit",
+                "model_type": "vlm",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": true,
+                "audio": false,
+                "moe": false,
+                "total_params": 12000000000,
+                "active_params": 12000000000,
+                "downloads": 30000,
+                "download_bytes": 7945689497,
+                "resident_bytes": 22000000000,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 32768,
+                "model_max_context": 32768,
+                "smarts": 85,
+                "smarts_level": 85,
+                "speed_level": 3,
+                "tokens_per_second": 25,
+                "base_name": "Gemma-3-12B",
+                "relative_speed": 0.6
+              },
+              {
+                "repo_id": "mlx-community/Extra-Model-4bit",
+                "name": "Extra-Model-4bit",
+                "model_type": "llm",
+                "level": 4,
+                "fp16": false,
+                "mtp": false,
+                "vision": false,
+                "audio": false,
+                "moe": false,
+                "total_params": 14000000000,
+                "active_params": 14000000000,
+                "downloads": 10000,
+                "download_bytes": 8000000000,
+                "resident_bytes": 9000000000,
+                "table_on_ssd": false,
+                "table_bytes": 0,
+                "max_context": 32768,
+                "model_max_context": 32768,
+                "smarts": 86,
+                "smarts_level": 86,
+                "speed_level": 3,
+                "tokens_per_second": 20,
+                "base_name": "Extra-Model",
+                "relative_speed": 0.5
+              }
+            ],
+            "precise": [],
+            "unlock": []
+          }
+        }
+        """#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let response = try decoder.decode(HFRecommendationsResponse.self, from: Data(json.utf8))
+
+        let selected = WelcomeViewModel.selectStarterModels(from: response, limit: 3)
+        XCTAssertEqual(selected.map(\.repoId), [
+            "mlx-community/Qwen3-8B-4bit",
+            "mlx-community/Llama-3.2-3B-Instruct-4bit",
+            "mlx-community/Gemma-3-12B-4bit",
+        ])
+
+        let usable = response.memory.scenarios.now.usableBytes
+        XCTAssertEqual(WelcomeViewModel.starterFitStatus(for: selected[0], usableBytes: usable), .safe)
+        XCTAssertEqual(WelcomeViewModel.starterFitStatus(for: selected[2], usableBytes: usable), .warning)
+    }
 }

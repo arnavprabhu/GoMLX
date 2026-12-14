@@ -3307,6 +3307,7 @@
             // Model State
             availableModels: [],
             currentModel: null,
+            requestedModelFromUrl: null,
 
             // Streaming State
             streamSessions: {},
@@ -3834,6 +3835,21 @@
                 if (!this.availableModels?.length) {
                     this.currentModel = null;
                     return;
+                }
+                if (this.requestedModelFromUrl) {
+                    const requested = this.requestedModelFromUrl;
+                    this.requestedModelFromUrl = null;
+                    if (this.isModelAvailableOnServer(requested)) {
+                        const gatewayId = this.resolveGatewayModelId(requested);
+                        const matched = this.availableModels.find(m =>
+                            m.id === gatewayId
+                            || m.id === requested
+                            || m.name === requested
+                            || m.name === gatewayId
+                        );
+                        this.currentModel = matched ? matched.id : gatewayId;
+                        return;
+                    }
                 }
                 if (!this.currentModel || !this.isModelAvailableOnServer(this.currentModel)) {
                     this.currentModel = this.resolvePreferredDefaultModel(defaultModel);
@@ -4853,6 +4869,9 @@
             },
 
             async init() {
+
+        const urlModel = new URLSearchParams(window.location?.search || '').get('model');
+        this.requestedModelFromUrl = urlModel ? urlModel.trim() || null : null;
 
         this.loadPromptProfiles();
         this.resetProfileParamsDraft();
