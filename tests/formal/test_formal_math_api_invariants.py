@@ -1007,17 +1007,68 @@ def test_inv_q8_affine_mpp_tensorops_accumulator_headroom():
 
 
 def test_bug_q2_and_inv_q9_turboquant_kv_invariants():
-    """BUG-Q2 (pre-fix sat) & INV-Q9 (post-fix unsat): _infer_head_dim & BatchTQKV offset."""
-    # Pre-fix BUG-Q2
-    s_pre = z3.Solver()
-    hd = z3.Int("hd")
-    bits = z3.Int("bits")
-    s_pre.add(hd >= 32, hd <= 256, hd % 8 == 0, z3.Or(bits == 2, bits == 3, bits == 4))
-    packed_width = z3_ceil_div(hd * bits, 32)
-    inferred = (packed_width * 32) / bits
-    s_pre.add(inferred != hd)
+    """BUG-Q2 (pre-fix sat) & INV-Q9 (post-fix unsat): head_dim ambiguity & BatchTQKV lifecycle."""
+    # 1. Head-dim inference: reject ambiguous packed widths when explicit_dim is absent,
+    #    and guarantee exact recovery whenever accepted.
+    for bits_val in (1, 2, 3, 4):
+        hd = z3.Int(f"hd_{bits_val}")
+        explicit_present = z3.Bool(f"explicit_{bits_val}")
+        hd_explicit = z3.Int(f"hd_exp_{bits_val}")
+        pw = z3_ceil_div(hd * bits_val, 32)
+        lo = ((pw - 1) * 32) / bits_val + 1
+        hi = (pw * 32) / bits_val
+        first = ((lo + 7) / 8) * 8
+        last = (hi / 8) * 8
+        unique = first == last
 
-    # Post-fix INV-Q9
+        hd_premises = [
+            hd >= 32,
+            hd <= 256,
+            hd % 8 == 0,
+            z3.Implies(explicit_present, hd_explicit == hd),
+        ]
+        accepted = z3.Or(explicit_present, unique)
+        inferred_safe = z3.If(explicit_present, hd_explicit, first)
+
+        if bits_val < 4:
+            # Pre-fix BUG-Q2 mutation: accept ambiguous widths via heuristic without rejecting.
+            inferred_legacy = z3.If(
+                explicit_present,
+                hd_explicit,
+                z3.If(
+                    (pw * 32) % bits_val != 0,
+                    last,
+                    z3.If(z3.And(hi % 32 != 0, lo <= hi - 8), hi - 8, hi),
+                ),
+            )
+            m = assert_proven_invariant(
+                name=f"INV-Q9-head-dim-{bits_val}b",
+                premises=hd_premises,
+                violation=z3.And(accepted, inferred_safe != hd),
+                mutated_violation=inferred_legacy != hd,
+            )
+            assert eval_int(m, inferred_legacy) != eval_int(m, hd)
+        else:
+            # 4-bit caches are always uniquely invertible for every multiple-of-8 head_dim.
+            s_mut_4b = z3.Solver()
+            hd_m = z3.Int("hd_m2")
+            pw_m = z3_ceil_div(hd_m * 2, 32)
+            lo_m = ((pw_m - 1) * 32) / 2 + 1
+            hi_m = (pw_m * 32) / 2
+            s_mut_4b.add(
+                hd_m >= 32,
+                hd_m <= 256,
+                hd_m % 8 == 0,
+                ((lo_m + 7) / 8) * 8 != (hi_m / 8) * 8,
+            )
+            assert_proven_invariant(
+                name="INV-Q9-head-dim-4b-unique",
+                premises=hd_premises,
+                violation=z3.Or(z3.Not(unique), inferred_safe != hd),
+                mutated_solver=s_mut_4b,
+            )
+
+    # 2. filter() compaction invariant (B=3).
     B = 3
     lp = [z3.Int(f"lp_{b}") for b in range(B)]
     off = [z3.Int(f"off_{b}") for b in range(B)]
@@ -1025,12 +1076,10 @@ def test_bug_q2_and_inv_q9_turboquant_kv_invariants():
     keep = [z3.Bool(f"keep_{b}") for b in range(B)]
     cap = z3.Int("cap")
     phys_end = z3_max(row_ends[0], z3_max(row_ends[1], row_ends[2]))
-    hd_stored = z3.Int("hd_stored")
-    hd_true = z3.Int("hd_true")
 
-    premises = [cap >= 1, z3.Or(*keep), phys_end <= cap, hd_stored == hd_true]
+    filter_premises = [cap >= 1, z3.Or(*keep), phys_end <= cap]
     for b in range(B):
-        premises.extend([lp[b] >= 0, off[b] >= 0, lp[b] + off[b] == row_ends[b]])
+        filter_premises.extend([lp[b] >= 0, off[b] >= 0, lp[b] + off[b] == row_ends[b]])
 
     BIG = cap + 1000000
     min_lp = z3_min(
@@ -1041,24 +1090,210 @@ def test_bug_q2_and_inv_q9_turboquant_kv_invariants():
     re_f = [row_ends[b] - min_lp for b in range(B)]
     phys_end_f = phys_end - min_lp
 
-    violation = z3.Or(
-        hd_stored != hd_true,
-        phys_end_f < 0,
+    assert_proven_invariant(
+        name="INV-Q9-filter",
+        premises=filter_premises,
+        violation=z3.Or(
+            phys_end_f < 0,
+            *[
+                z3.And(
+                    keep[b],
+                    z3.Or(
+                        lp_f[b] < 0,
+                        lp_f[b] + off[b] != re_f[b],
+                        re_f[b] > phys_end_f,
+                    ),
+                )
+                for b in range(B)
+            ],
+        ),
+        mutated_violation=z3.Or(
+            phys_end_f < 0,
+            *[
+                z3.And(
+                    keep[b],
+                    z3.Or(
+                        lp[b] < 0,
+                        lp[b] + off[b] != re_f[b],
+                        re_f[b] > phys_end_f,
+                    ),
+                )
+                for b in range(B)
+            ],
+        ),
+    )
+
+    # 3. _align_row_ends() invariant (B=3).
+    a_lp = [z3.Int(f"a_lp_{b}") for b in range(B)]
+    a_off = [z3.Int(f"a_off_{b}") for b in range(B)]
+    a_re = [z3.Int(f"a_re_{b}") for b in range(B)]
+    a_phys = z3_max(a_re[0], z3_max(a_re[1], a_re[2]))
+    align_premises = [
+        c
+        for b in range(B)
+        for c in (a_lp[b] >= 0, a_off[b] >= 0, a_lp[b] + a_off[b] == a_re[b])
+    ]
+    shifts = [a_phys - a_re[b] for b in range(B)]
+    a_lp_new = [a_lp[b] + shifts[b] for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-align-row-ends",
+        premises=align_premises,
+        violation=z3.Or(
+            *[
+                z3.Or(
+                    shifts[b] < 0,
+                    a_lp_new[b] < 0,
+                    a_lp_new[b] + a_off[b] != a_phys,
+                    a_re[b] - a_lp[b] != a_off[b],
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(*[a_lp[b] + a_off[b] != a_phys for b in range(B)]),
+    )
+
+    # 4. prepare(right_padding) -> update_and_fetch(n_new) -> finalize() invariant (B=3).
+    p_lp = [z3.Int(f"p_lp_{b}") for b in range(B)]
+    p_off = [z3.Int(f"p_off_{b}") for b in range(B)]
+    p_re = [z3.Int(f"p_re_{b}") for b in range(B)]
+    rp = [z3.Int(f"rp_{b}") for b in range(B)]
+    n_new = z3.Int("n_new")
+    p_phys0 = z3_max(p_re[0], z3_max(p_re[1], p_re[2]))
+    prep_premises = [n_new >= 1]
+    for b in range(B):
+        prep_premises.extend(
+            [
+                p_lp[b] >= 0,
+                p_off[b] >= 0,
+                p_lp[b] + p_off[b] == p_re[b],
+                rp[b] >= 0,
+                rp[b] <= n_new,
+            ]
+        )
+    p_off1 = [p_off[b] + n_new for b in range(B)]
+    p_re1 = [p_re[b] + n_new for b in range(B)]
+    p_phys1 = p_phys0 + n_new
+    p_lp_aligned = [p_lp[b] + (p_phys1 - p_re1[b]) for b in range(B)]
+    p_off_fin = [p_off1[b] - rp[b] for b in range(B)]
+    p_lp_fin = [p_lp_aligned[b] + rp[b] for b in range(B)]
+    p_lp_fin_mut = [p_lp[b] + rp[b] for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-prepare-finalize",
+        premises=prep_premises,
+        violation=z3.Or(
+            *[
+                z3.Or(
+                    p_lp_fin[b] < 0,
+                    p_off_fin[b] < 0,
+                    p_lp_fin[b] + p_off_fin[b] != p_phys1,
+                    p_off_fin[b] != p_off[b] + n_new - rp[b],
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(
+            *[p_lp_fin_mut[b] + p_off_fin[b] != p_phys1 for b in range(B)]
+        ),
+    )
+
+    # 5. extend() invariant (b1=2, b2=2).
+    b1, b2 = 2, 2
+    s_lp = [z3.Int(f"s_lp_{i}") for i in range(b1)]
+    s_off = [z3.Int(f"s_off_{i}") for i in range(b1)]
+    s_re = [z3.Int(f"s_re_{i}") for i in range(b1)]
+    o_lp = [z3.Int(f"o_lp_{j}") for j in range(b2)]
+    o_off = [z3.Int(f"o_off_{j}") for j in range(b2)]
+    o_re = [z3.Int(f"o_re_{j}") for j in range(b2)]
+    s_idx = z3_max(s_re[0], s_re[1])
+    o_idx = z3_max(o_re[0], o_re[1])
+    max_idx = z3_max(s_idx, o_idx)
+    ext_premises = [
         *[
-            z3.And(
-                keep[b],
-                z3.Or(lp_f[b] < 0, lp_f[b] + off[b] != re_f[b], re_f[b] > phys_end_f),
-            )
-            for b in range(B)
+            c
+            for i in range(b1)
+            for c in (s_lp[i] >= 0, s_off[i] >= 0, s_lp[i] + s_off[i] == s_re[i])
         ],
+        *[
+            c
+            for j in range(b2)
+            for c in (o_lp[j] >= 0, o_off[j] >= 0, o_lp[j] + o_off[j] == o_re[j])
+        ],
+    ]
+    s_lp_a = [s_lp[i] + (s_idx - s_re[i]) for i in range(b1)]
+    o_lp_a = [o_lp[j] + (o_idx - o_re[j]) for j in range(b2)]
+    s_lp_out = [s_lp_a[i] + (max_idx - s_idx) for i in range(b1)]
+    o_lp_out = [o_lp_a[j] + (max_idx - o_idx) for j in range(b2)]
+    assert_proven_invariant(
+        name="INV-Q9-extend",
+        premises=ext_premises,
+        violation=z3.Or(
+            max_idx - s_idx < 0,
+            max_idx - o_idx < 0,
+            *[
+                z3.Or(s_lp_out[i] < 0, s_lp_out[i] + s_off[i] != max_idx)
+                for i in range(b1)
+            ],
+            *[
+                z3.Or(o_lp_out[j] < 0, o_lp_out[j] + o_off[j] != max_idx)
+                for j in range(b2)
+            ],
+        ),
+        mutated_violation=z3.Or(*[s_lp_a[i] + s_off[i] != max_idx for i in range(b1)]),
     )
-    m = assert_proven_invariant(
-        name="INV-Q9",
-        premises=premises,
-        violation=violation,
-        mutated_solver=s_pre,
+
+    # 6. extract(idx) invariant (B=3, symbolic idx).
+    e_lp = [z3.Int(f"e_lp_{b}") for b in range(B)]
+    e_off = [z3.Int(f"e_off_{b}") for b in range(B)]
+    e_re = [z3.Int(f"e_re_{b}") for b in range(B)]
+    e_idx = z3.Int("e_idx")
+    e_phys = z3_max(e_re[0], z3_max(e_re[1], e_re[2]))
+    ext_row_premises = [
+        e_idx >= 0,
+        e_idx < B,
+        *[
+            c
+            for b in range(B)
+            for c in (e_lp[b] >= 0, e_off[b] >= 0, e_lp[b] + e_off[b] == e_re[b])
+        ],
+    ]
+    sel_pad = z3.If(e_idx == 0, e_lp[0], z3.If(e_idx == 1, e_lp[1], e_lp[2]))
+    sel_off = z3.If(e_idx == 0, e_off[0], z3.If(e_idx == 1, e_off[1], e_off[2]))
+    sel_re = z3.If(e_idx == 0, e_re[0], z3.If(e_idx == 1, e_re[1], e_re[2]))
+    sel_end = sel_pad + sel_off
+    assert_proven_invariant(
+        name="INV-Q9-extract",
+        premises=ext_row_premises,
+        violation=z3.Or(
+            sel_pad < 0,
+            sel_end < sel_pad,
+            sel_end > e_phys,
+            sel_end - sel_pad != sel_off,
+            sel_end != sel_re,
+        ),
+        mutated_violation=sel_end - 0 != sel_off,
     )
-    assert eval_int(m, inferred) != eval_int(m, hd)
+
+    # 7. merge() invariant (B=3).
+    m_len = [z3.Int(f"m_len_{b}") for b in range(B)]
+    m_max = z3_max(m_len[0], z3_max(m_len[1], m_len[2]))
+    m_pad = [m_max - m_len[b] for b in range(B)]
+    m_off = [-m_pad[b] + m_max for b in range(B)]
+    m_off_mut = [-m_pad[b] + m_len[b] for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-merge",
+        premises=[m_len[b] >= 0 for b in range(B)],
+        violation=z3.Or(
+            *[
+                z3.Or(
+                    m_pad[b] < 0,
+                    m_off[b] != m_len[b],
+                    m_pad[b] + m_off[b] != m_max,
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(*[m_off_mut[b] != m_len[b] for b in range(B)]),
+    )
 
 
 def test_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():

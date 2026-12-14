@@ -1250,6 +1250,60 @@ def test_infer_head_dim():
     assert _infer_head_dim(ks, 4) == 128
 
 
+def test_single_tq_meta_state_slot_5_and_prefix_cache_reconstruction():
+    """Single-request TurboQuantKVCache persists head_dim in slot 5 for SSD restore."""
+    from types import SimpleNamespace
+
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    keys = mx.random.normal((1, 2, 8, 80))
+    values = mx.random.normal((1, 2, 8, 80))
+    tq = TurboQuantKVCache(bits=2.0, seed=5)
+    tq.update_and_fetch(keys, values)
+    expected_k, expected_v = tq.dequantize()
+    ms = tq.meta_state
+    assert len(ms) == 6
+    assert ms[5] == "80"
+
+    ks, vs = tq.state
+    pc = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    pc.paged_ssd_cache = SimpleNamespace(_expected_turboquant_kv_bits=None)
+
+    assert pc._tq_block_params([[ms]], [ms], 0, 0) == (2.0, 5, 80)
+    assert pc._tq_block_params([[ms[:5]]], [ms[:5]], 0, 0) == (2.0, 5, None)
+
+    rebuilt, healed = pc._reconstruct_turboquant_layer(
+        [[("__turboquant_v2__", (ks, vs))]],
+        [[ms]],
+        [ms],
+        layer_idx=0,
+        healed_tq_layers=0,
+    )
+    assert rebuilt is not None
+    assert healed == 0
+    assert rebuilt._head_dim == 80
+    rk, rv = rebuilt.dequantize()
+    assert mx.allclose(expected_k, rk, atol=1e-5).item()
+    assert mx.allclose(expected_v, rv, atol=1e-5).item()
+
+    # Legacy block at ambiguous (head_dim=80, bits=2.0) without slot 5 rejects cleanly.
+    rejected, _ = pc._reconstruct_turboquant_layer(
+        [[("__turboquant_v2__", (ks, vs))]],
+        [[ms[:5]]],
+        [ms[:5]],
+        layer_idx=0,
+        healed_tq_layers=0,
+    )
+    assert rejected is None
+
+    # Mixed-format _dequantize_tq_run also propagates head_dim and rejects ambiguous legacy runs.
+    dq_ok = pc._dequantize_tq_run([(ks, vs)], 2.0, 5, layer_idx=0, head_dim=80)
+    assert dq_ok is not None
+    assert mx.allclose(expected_k, dq_ok[0], atol=1e-5).item()
+    assert mx.allclose(expected_v, dq_ok[1], atol=1e-5).item()
+    assert pc._dequantize_tq_run([(ks, vs)], 2.0, 5, layer_idx=0, head_dim=None) is None
+
+
 def test_concat_state_token_axis_mse_matches_pairwise_concat():
     codec = _TurboQuantMSECodec(32, 4, seed=0)
     first = codec.quantize(mx.random.normal((1, 2, 3, 32)))

@@ -548,7 +548,11 @@
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q2_turboquant_infer_head_dim",
       "production_target": "omlx/turboquant_kv.py",
       "production_symbols": [
-        "_infer_head_dim"
+        "_infer_packed_head_dim",
+        "_infer_head_dim",
+        "_rebuild_codecs",
+        "TurboQuantKVCache",
+        "BatchTurboQuantKVCache"
       ]
     },
     "INV-Q10": {

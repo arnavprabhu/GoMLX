@@ -101,15 +101,22 @@ def _quantization_config(cache):
 
 
 def _infer_packed_head_dim(packed_width: int, bits: int) -> int:
-    raw_dim = (packed_width * 32) // bits
+    if packed_width <= 0 or bits <= 0:
+        raise ValueError(
+            f"Invalid TurboQuant packed shape: packed_width={packed_width}, bits={bits}"
+        )
     lo = ((packed_width - 1) * 32) // bits + 1
-    if (packed_width * 32) % bits != 0:
-        snapped = (raw_dim // 8) * 8
-        if lo <= snapped <= raw_dim:
-            return snapped
-    elif raw_dim % 32 != 0 and (raw_dim & (raw_dim - 1)) != 0 and lo <= raw_dim - 8:
-        return raw_dim - 8
-    return raw_dim
+    hi = (packed_width * 32) // bits
+    first = ((lo + 7) // 8) * 8
+    candidates = list(range(first, hi + 1, 8))
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates and lo == hi:
+        return lo
+    raise ValueError(
+        f"Ambiguous TurboQuant head_dim for packed_width={packed_width}, "
+        f"bits={bits}: candidates={candidates}; explicit head_dim required"
+    )
 
 
 def _infer_head_dim(state, bits: int | float, head_dim: int | None = None) -> int:
@@ -155,7 +162,13 @@ def _rebuild_codecs(tq_cache, key_state, value_state) -> None:
     explicit_dim = getattr(tq_cache, "_head_dim", 0) or (
         tq_cache.key_codec.dim if tq_cache.key_codec is not None else 0
     )
-    head_dim = _infer_head_dim(key_state, key_bits, head_dim=explicit_dim or None)
+    try:
+        head_dim = _infer_head_dim(key_state, key_bits, head_dim=explicit_dim or None)
+    except ValueError:
+        if value_state is not None and val_bits != key_bits and not explicit_dim:
+            head_dim = _infer_head_dim(value_state, val_bits)
+        else:
+            raise
     tq_cache._head_dim = head_dim
 
     dummy = mx.zeros((1, 1, 1, head_dim))
@@ -557,6 +570,8 @@ def _build_batch_class(tq_base):
         def _ends(self) -> list[int]:
             if self._row_ends is not None:
                 return list(self._row_ends)
+            if isinstance(self._offset, int):
+                return [self._idx]
             return [self._phys_end] * int(self._offset.shape[0])
 
         def _set_ends(self, ends: list[int]) -> None:
@@ -1101,6 +1116,25 @@ def _ensure_deps() -> None:
     )
 
     TurboQuantKVCache.from_cache = _from_cache
+    if not getattr(TurboQuantKVCache, "_omlx_head_dim_meta_state", False):
+        _orig_meta_state = TurboQuantKVCache.meta_state
+
+        def _tq_meta_state_get(self):
+            base = _orig_meta_state.fget(self)
+            dim = getattr(self, "_head_dim", 0) or (
+                self.key_codec.dim if self.key_codec is not None else 0
+            )
+            return (*base, str(dim)) if dim > 0 else base
+
+        def _tq_meta_state_set(self, value):
+            _orig_meta_state.fset(self, value)
+            if len(value) > 5:
+                dim = int(value[5])
+                if dim > 0:
+                    self._head_dim = dim
+
+        TurboQuantKVCache.meta_state = property(_tq_meta_state_get, _tq_meta_state_set)
+        TurboQuantKVCache._omlx_head_dim_meta_state = True
     g = globals()
     g.update(
         {
