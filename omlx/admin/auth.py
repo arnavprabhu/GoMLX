@@ -526,12 +526,52 @@ def is_local_origin(conn: HTTPConnection) -> bool:
     return origin is None or urlsplit(origin).netloc == url.netloc
 
 
+def _active_bind_host(gs: object) -> str:
+    """Return the active bind host for the running server or configured settings."""
+    from ..server import _server_state
+
+    server_cfg = getattr(gs, "server", None)
+    active_host = getattr(server_cfg, "host", "")
+    if getattr(_server_state, "global_settings", None) is gs:
+        bind_host = getattr(_server_state, "bind_host", None)
+        if isinstance(bind_host, str):
+            return bind_host
+    return active_host if isinstance(active_host, str) else ""
+
+
+def _has_configured_api_key(gs: object) -> bool:
+    """Return whether a non-empty main API key is configured."""
+    auth_cfg = getattr(gs, "auth", None)
+    api_key = getattr(auth_cfg, "api_key", None)
+    if isinstance(api_key, str):
+        return bool(api_key.strip())
+    return bool(api_key)
+
+
+def _is_unconfigured_loopback_api_request(
+    request: Request, gs: object, accept: str
+) -> bool:
+    """Return whether an unauthenticated non-HTML API request may use keyless loopback."""
+    if gs is None or _has_configured_api_key(gs):
+        return False
+    if "text/html" in accept.lower():
+        return False
+    peer_host = getattr(getattr(request, "client", None), "host", None)
+    return bool(
+        is_loopback_bind(_active_bind_host(gs))
+        and isinstance(peer_host, str)
+        and is_loopback_bind_host(peer_host)
+        and is_local_origin(request)
+    )
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
     This dependency can be used in route definitions to protect
     admin-only endpoints. It accepts a valid session cookie or the main
-    API key as a Bearer token.
+    API key as a Bearer token. When no main API key is configured, direct
+    loopback non-HTML API requests are also allowed.
 
     Args:
         request: The FastAPI request object (injected by FastAPI).
@@ -548,25 +588,20 @@ async def require_admin(request: Request) -> bool:
         ... async def get_settings(is_admin: bool = Depends(require_admin)):
         ...     return {"settings": "..."}
     """
-    if _get_global_settings is not None:
-        gs = _get_global_settings()
-        if gs is not None and gs.auth.skip_api_key_verification:
-            from ..server import _server_state
-
-            active_host = gs.server.host
-            if getattr(_server_state, "global_settings", None) is gs:
-                bind_host = getattr(_server_state, "bind_host", None)
-                if isinstance(bind_host, str):
-                    active_host = bind_host
-            if is_loopback_bind(active_host) and is_local_origin(request):
-                return True
+    gs = _get_global_settings() if _get_global_settings is not None else None
+    if (
+        gs is not None
+        and gs.auth.skip_api_key_verification
+        and is_loopback_bind(_active_bind_host(gs))
+        and is_local_origin(request)
+    ):
+        return True
 
     if verify_session(request):
         return True
 
     token = _bearer_token(request)
     if token is not None:
-        gs = _get_global_settings() if _get_global_settings is not None else None
         main_key = gs.auth.api_key if gs is not None else None
         if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
             return True
@@ -577,12 +612,21 @@ async def require_admin(request: Request) -> bool:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    accept = request.headers.get("accept", "")
-    if "text/html" in accept and _web_ui_enabled:
+    raw_accept = request.headers.get("accept", "")
+    accept = raw_accept if isinstance(raw_accept, str) else ""
+    if "text/html" in accept.lower() and _web_ui_enabled:
         raise _RedirectToLogin()
+    if _is_unconfigured_loopback_api_request(request, gs, accept):
+        return True
+    detail = (
+        "Admin authentication required: no API key is configured on the server "
+        "(keyless access is only allowed over direct loopback)"
+        if gs is not None and not _has_configured_api_key(gs)
+        else "Admin authentication required"
+    )
     raise HTTPException(
         status_code=401,
-        detail="Admin authentication required",
+        detail=detail,
         headers={"WWW-Authenticate": "Cookie"},
     )
 

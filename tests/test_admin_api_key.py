@@ -1567,3 +1567,238 @@ def test_offline_gdn_scan_preserves_symlink_targets(tmp_path, link_level):
     assert admin_routes._scan_offline_gdn_sidecars(cache_dir) == (0, 0)
     assert admin_routes._scan_offline_gdn_sidecars(cache_dir, clear=True) == (0, 0)
     assert target.read_bytes() == b"keep"
+
+
+class TestKeylessLoopbackAdminAccess:
+    """Tests for keyless loopback admin API access when no API key is set."""
+
+    @staticmethod
+    def _make_request(
+        *,
+        peer_host: str = "127.0.0.1",
+        url: str = "http://127.0.0.1:8000/admin/api/models",
+        headers: dict[str, str] | None = None,
+        server_host: str = "127.0.0.1",
+    ):
+        from starlette.datastructures import URL, Headers
+
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_host),
+            url=URL(url),
+            headers=Headers(headers or {"accept": "*/*"}),
+            cookies={},
+            scope={"server": (server_host, 8000)},
+        )
+
+    @pytest.mark.parametrize(
+        ("peer_host", "url", "bind_host"),
+        [
+            ("127.0.0.1", "http://127.0.0.1:8000/admin/api/models", "127.0.0.1"),
+            ("::1", "http://[::1]:8000/admin/api/models", "::1"),
+            ("127.0.0.1", "http://localhost:8000/admin/api/models", "localhost"),
+        ],
+    )
+    @pytest.mark.parametrize("web_ui", [True, False])
+    def test_unconfigured_loopback_allows_non_html_api_requests(
+        self, monkeypatch, peer_host, url, bind_host, web_ui
+    ):
+        import omlx.admin.auth as admin_auth
+
+        gs = _mock_global_settings(api_key=None)
+        gs.server.host = bind_host
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", web_ui)
+
+        req = self._make_request(peer_host=peer_host, url=url, server_host=bind_host)
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+    def test_unconfigured_loopback_html_request_still_redirects_to_login(
+        self, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        import omlx.admin.auth as admin_auth
+
+        gs = _mock_global_settings(api_key=None)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", True)
+
+        html_req = self._make_request(
+            headers={"accept": "text/html,application/xhtml+xml"}
+        )
+        with pytest.raises(admin_auth._RedirectToLogin):
+            asyncio.run(admin_auth.require_admin(html_req))
+
+        # In headless mode (_web_ui_enabled=False), HTML requests are not bypassed.
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", False)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(html_req))
+        assert exc_info.value.status_code == 401
+
+    def test_unconfigured_loopback_rejects_bearer_token(self, monkeypatch):
+        from fastapi import HTTPException
+
+        import omlx.admin.auth as admin_auth
+
+        gs = _mock_global_settings(api_key=None)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(
+            headers={"accept": "application/json", "authorization": "Bearer wrong-key"}
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Invalid API key"
+
+    @pytest.mark.parametrize(
+        ("url", "headers"),
+        [
+            (
+                "http://127.0.0.1:8000/admin/api/models",
+                {"accept": "application/json", "origin": "https://evil.example"},
+            ),
+            (
+                "http://evil.example:8000/admin/api/models",
+                {"accept": "application/json"},
+            ),
+        ],
+    )
+    def test_unconfigured_loopback_rejects_cross_origin_and_dns_rebinding(
+        self, monkeypatch, url, headers
+    ):
+        from fastapi import HTTPException
+
+        import omlx.admin.auth as admin_auth
+
+        gs = _mock_global_settings(api_key=None)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(url=url, headers=headers)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+
+    @pytest.mark.parametrize(
+        ("bind_host", "peer_host"),
+        [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "192.168.1.50"),
+            ("127.0.0.1,10.0.0.5", "127.0.0.1"),
+        ],
+    )
+    def test_unconfigured_rejects_non_loopback_bind_or_peer(
+        self, monkeypatch, bind_host, peer_host
+    ):
+        from fastapi import HTTPException
+
+        import omlx.admin.auth as admin_auth
+        from omlx.utils.network import network_auth_error
+
+        gs = _mock_global_settings(api_key=None)
+        gs.server.host = bind_host
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(peer_host=peer_host)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+        assert "no API key is configured" in exc_info.value.detail
+
+        if bind_host != "127.0.0.1":
+            err = network_auth_error(bind_host, None, False)
+            assert err is not None
+            assert "non-loopback host" in err
+
+    def test_post_key_enforcement_and_auth_settings_default(self, monkeypatch):
+        from fastapi import HTTPException
+
+        import omlx.admin.auth as admin_auth
+        from omlx.settings import AuthSettings
+
+        defaults = AuthSettings()
+        assert defaults.api_key is None
+        assert defaults.skip_api_key_verification is False
+
+        gs = _mock_global_settings(api_key=None)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        req = self._make_request()
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+        # Once an API key is configured, unauthenticated loopback access is rejected.
+        gs.auth.api_key = "configured-key-1234"
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Admin authentication required"
+
+        # Valid main API key as Bearer token is accepted.
+        authed_req = self._make_request(
+            headers={"authorization": "Bearer configured-key-1234"}
+        )
+        assert asyncio.run(admin_auth.require_admin(authed_req)) is True
+
+    def test_route_level_admin_models_and_html_redirect(self, monkeypatch):
+        from fastapi import Depends, FastAPI
+        from fastapi.responses import RedirectResponse
+        from fastapi.testclient import TestClient
+
+        import omlx.admin.auth as admin_auth
+
+        gs = _mock_global_settings(api_key=None)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", True)
+
+        app = FastAPI()
+
+        @app.exception_handler(admin_auth._RedirectToLogin)
+        async def _redirect_handler(_request, _exc):
+            return RedirectResponse(url="/admin/login", status_code=302)
+
+        @app.get("/admin/api/models")
+        async def _models(_is_admin: bool = Depends(admin_auth.require_admin)):
+            return {"models": []}
+
+        @app.get("/admin")
+        async def _admin_home(_is_admin: bool = Depends(admin_auth.require_admin)):
+            return {"page": "admin"}
+
+        client = TestClient(
+            app,
+            base_url="http://127.0.0.1:8000",
+            client=("127.0.0.1", 50000),
+            follow_redirects=False,
+        )
+
+        # Unconfigured loopback API access succeeds with HTTP 200.
+        assert client.get("/admin/api/models").status_code == 200
+
+        # Foreign Origin and non-loopback Host return HTTP 401.
+        assert (
+            client.get(
+                "/admin/api/models", headers={"Origin": "https://evil.example"}
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                "/admin/api/models", headers={"Host": "evil.example:8000"}
+            ).status_code
+            == 401
+        )
+
+        # Browser HTML request still redirects to /admin/login.
+        html_resp = client.get("/admin", headers={"Accept": "text/html"})
+        assert html_resp.status_code == 302
+        assert html_resp.headers["location"] == "/admin/login"
+
+        # After setting an API key, unauthenticated API access returns 401.
+        gs.auth.api_key = "secret-key-5678"
+        assert client.get("/admin/api/models").status_code == 401
+        assert (
+            client.get(
+                "/admin/api/models",
+                headers={"Authorization": "Bearer secret-key-5678"},
+            ).status_code
+            == 200
+        )
