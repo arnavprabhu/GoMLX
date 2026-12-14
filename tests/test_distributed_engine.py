@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import signal
 import tempfile
@@ -18,6 +19,7 @@ from omlx.engine import distributed
 from omlx.engine.distributed import (
     DistributedBatchedEngine,
     DistributedInferenceError,
+    DistributedRequestAborted,
 )
 from omlx.exceptions import InvalidRequestError
 
@@ -1573,3 +1575,45 @@ async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content(
     for output in outputs:
         parser.feed(output.new_text)
     assert parser.finish() == ("", "Paris is it.")
+
+
+@pytest.mark.asyncio
+async def test_distributed_abort_closes_in_flight_non_streaming_request():
+    body_started = asyncio.Event()
+    release = asyncio.Event()
+    closed = False
+
+    class _HangingJsonStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            body_started.set()
+            await release.wait()
+            if closed:
+                raise httpx.StreamClosed()
+            yield b'{"choices": [{"text": "late"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}'
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+            release.set()
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["stream"] is False
+        return httpx.Response(200, stream=_HangingJsonStream())
+
+    engine = _ready_engine(handler)
+    try:
+        task = asyncio.create_task(
+            engine.generate("Hello", max_tokens=8, _request_id="req-nonstream-abort")
+        )
+        await body_started.wait()
+        aborted = await engine.abort_request(
+            "req-nonstream-abort", reason="client disconnected"
+        )
+        assert aborted is True
+        assert closed is True
+        with pytest.raises(DistributedRequestAborted, match="req-nonstream-abort"):
+            await task
+        assert engine.has_active_requests() is False
+    finally:
+        await engine._client.aclose()
