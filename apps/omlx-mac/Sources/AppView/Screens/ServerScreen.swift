@@ -739,7 +739,22 @@ private struct ServerAdvancedSection: View {
     @Bindable var vm: ServerScreenVM
 
     @State private var expanded: Bool = false
+    @Environment(AppServices.self) private var services
     @Environment(\.omlxTheme) private var theme
+
+    private var distributedInferenceWarning: String? {
+        if services.config.tlsEnabled && vm.distributedInferenceEnabled {
+            return String(localized: "server.advanced.distributed_inference.tls_warning",
+                          defaultValue: "TLS cannot be enabled together with Distributed Inference. Disable TLS before restarting the server.",
+                          comment: "Warning shown when both TLS and Distributed Inference are enabled")
+        }
+        if vm.distributedInferenceNeedsRestart {
+            return String(localized: "server.advanced.distributed_inference.restart_required",
+                          defaultValue: "Restart the server to apply Distributed Inference changes.",
+                          comment: "Warning shown when Distributed Inference toggle differs from active runtime state")
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -820,8 +835,7 @@ private struct ServerAdvancedSection: View {
                                       comment: "Advanced row label for the server aliases input"),
                         sublabel: String(localized: "server.advanced.aliases.sub",
                                          defaultValue: "Extra host names the server identifies as. Comma-separated. Used for cookie / Host header matching.",
-                                         comment: "Sublabel describing the server aliases input format"),
-                        isLast: true
+                                         comment: "Sublabel describing the server aliases input format")
                     ) {
                         TextInput(
                             text: $vm.serverAliasesText,
@@ -829,6 +843,18 @@ private struct ServerAdvancedSection: View {
                             mono: true,
                             width: .controlWide
                         )
+                    }
+                    Row(
+                        label: String(localized: "server.advanced.distributed_inference",
+                                      defaultValue: "Distributed Inference",
+                                      comment: "Advanced row label for enabling multi-Mac distributed inference"),
+                        sublabel: String(localized: "server.advanced.distributed_inference.sub",
+                                         defaultValue: "Share prompt prefill and model layers across paired Apple Silicon Macs. Requires server restart.",
+                                         comment: "Sublabel describing the distributed inference toggle"),
+                        warning: distributedInferenceWarning,
+                        isLast: true
+                    ) {
+                        RowSwitch(isOn: vm.bind($vm.distributedInferenceEnabled, save: vm.saveDistributedInference))
                     }
                 }
             }

@@ -897,6 +897,12 @@ private struct PrefillLendingBanner: View {
                         .foregroundStyle(theme.warningText)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
+                    Button(String(localized: "status.prefill_lending.open_cluster",
+                                  defaultValue: "Cluster",
+                                  comment: "Button that opens the native Cluster screen from the prefill lending banner")) {
+                        services.requestedSection = .cluster
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
                     Button(String(localized: "status.prefill_lending.stop",
                                   defaultValue: "Stop",
                                   comment: "Button that stops lending this Mac to another Mac's prefill")) {

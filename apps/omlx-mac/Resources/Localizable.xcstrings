@@ -63091,6 +63091,618 @@
           }
         }
       }
+    },
+    "sidebar.cluster" : {
+      "comment" : "Sidebar item",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster"
+          }
+        }
+      }
+    },
+    "server.advanced.distributed_inference" : {
+      "comment" : "Server advanced settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributed Inference"
+          }
+        }
+      }
+    },
+    "server.advanced.distributed_inference.sub" : {
+      "comment" : "Server advanced settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share prompt prefill and model layers across paired Apple Silicon Macs. Requires a server restart."
+          }
+        }
+      }
+    },
+    "server.advanced.distributed_inference.tls_warning" : {
+      "comment" : "Server advanced settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS cannot be enabled together with Distributed Inference. Disable TLS before restarting the server."
+          }
+        }
+      }
+    },
+    "server.advanced.distributed_inference.restart_required" : {
+      "comment" : "Server advanced settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart the server to apply the Distributed Inference change."
+          }
+        }
+      }
+    },
+    "status.prefill_lending.open_cluster" : {
+      "comment" : "Status screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster"
+          }
+        }
+      }
+    },
+    "cluster.section.distributed_inference" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributed Inference"
+          }
+        }
+      }
+    },
+    "cluster.section.paired_macs" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paired Macs"
+          }
+        }
+      }
+    },
+    "cluster.section.deployments" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributed Deployments"
+          }
+        }
+      }
+    },
+    "cluster.search.paired_macs" : {
+      "comment" : "Settings search",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paired Macs & Peer Pairing"
+          }
+        }
+      }
+    },
+    "cluster.search.deployments" : {
+      "comment" : "Settings search",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Configure & Deployments"
+          }
+        }
+      }
+    },
+    "cluster.row.enable_distributed_inference" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Distributed Inference"
+          }
+        }
+      }
+    },
+    "cluster.row.enable_distributed_inference.sub" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share prompt prefill and model layers across paired Apple Silicon Macs."
+          }
+        }
+      }
+    },
+    "cluster.row.runtime_status" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Runtime Status"
+          }
+        }
+      }
+    },
+    "cluster.warning.tls_conflict" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS cannot be enabled together with Distributed Inference. Disable TLS before restarting the server."
+          }
+        }
+      }
+    },
+    "cluster.warning.restart_required" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributed Inference setting changed. Restart the server to apply."
+          }
+        }
+      }
+    },
+    "cluster.button.restarting" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting…"
+          }
+        }
+      }
+    },
+    "cluster.button.restart_server" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Server"
+          }
+        }
+      }
+    },
+    "cluster.button.pair_peer" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pair Peer Mac"
+          }
+        }
+      }
+    },
+    "cluster.button.refresh_budgets" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Budgets"
+          }
+        }
+      }
+    },
+    "cluster.button.forget" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forget"
+          }
+        }
+      }
+    },
+    "cluster.button.autoconfigure" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Configure Deployment"
+          }
+        }
+      }
+    },
+    "cluster.button.refresh" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh"
+          }
+        }
+      }
+    },
+    "cluster.button.load" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Load"
+          }
+        }
+      }
+    },
+    "cluster.button.replan" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replan"
+          }
+        }
+      }
+    },
+    "cluster.button.unload" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unload"
+          }
+        }
+      }
+    },
+    "cluster.button.remove" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        }
+      }
+    },
+    "cluster.pair.hint" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probe a trusted SSH peer in known_hosts. SSH keys and credentials are never stored by oMLX."
+          }
+        }
+      }
+    },
+    "cluster.pair.probing" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probing…"
+          }
+        }
+      }
+    },
+    "cluster.pair.probe" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probe Peer"
+          }
+        }
+      }
+    },
+    "cluster.paired.empty" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No cluster nodes detected yet."
+          }
+        }
+      }
+    },
+    "cluster.deployments.empty" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No distributed deployments configured yet."
+          }
+        }
+      }
+    },
+    "cluster.autoconfigure.no_models" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No cluster models discovered yet. Refresh or download a model first."
+          }
+        }
+      }
+    },
+    "cluster.autoconfigure.previewing" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Planning…"
+          }
+        }
+      }
+    },
+    "cluster.autoconfigure.preview" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preview Plan"
+          }
+        }
+      }
+    },
+    "cluster.preview.title" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Placement Preview"
+          }
+        }
+      }
+    },
+    "cluster.stage.staging" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Staging…"
+          }
+        }
+      }
+    },
+    "cluster.stage.start" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stage Weights"
+          }
+        }
+      }
+    },
+    "cluster.activate.activating" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activating…"
+          }
+        }
+      }
+    },
+    "cluster.activate.approve" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Approve & Activate"
+          }
+        }
+      }
+    },
+    "cluster.replan.preview_title" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replan Preview"
+          }
+        }
+      }
+    },
+    "cluster.replan.no_changes" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recomputed placement matches the current layer split."
+          }
+        }
+      }
+    },
+    "cluster.replan.applying" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Applying…"
+          }
+        }
+      }
+    },
+    "cluster.replan.apply" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apply Replan"
+          }
+        }
+      }
+    },
+    "cluster.runtime.restart_needed" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart server to activate Distributed Inference."
+          }
+        }
+      }
+    },
+    "cluster.runtime.disabled_sub" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Distributed Inference to connect paired Apple Silicon Macs."
+          }
+        }
+      }
+    },
+    "cluster.runtime.single_mac" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Mac ready · Pair a peer Mac to span layers across machines."
+          }
+        }
+      }
+    },
+    "cluster.error.ssh_required" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter an SSH target (for example user@macbook.local) to probe."
+          }
+        }
+      }
+    },
+    "cluster.error.model_required" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select a model before running Auto-Configure."
+          }
+        }
+      }
+    },
+    "cluster.error.nodes_required" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "At least one Mac with a measured memory budget is required."
+          }
+        }
+      }
+    },
+    "cluster.notice.peer_probed" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connected to %@."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

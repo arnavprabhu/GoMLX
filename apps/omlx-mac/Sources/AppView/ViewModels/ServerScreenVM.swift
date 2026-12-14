@@ -15,6 +15,11 @@ final class ServerScreenVM {
     /// so the user can edit incrementally without intermediate trips to the
     /// server. Empty string clears all aliases.
     var serverAliasesText: String = ""
+    var distributedInferenceEnabled: Bool = false
+    private(set) var distributedInferenceActive: Bool = false
+    var distributedInferenceNeedsRestart: Bool {
+        distributedInferenceEnabled != distributedInferenceActive
+    }
     var basePathText: String = AppConfig.defaultBasePath()
     var modelDirTexts: [String] = [""]
     var hfCacheEnabled: Bool = true
@@ -84,6 +89,7 @@ final class ServerScreenVM {
             sseKeepaliveMode: sseKeepaliveMode,
             maxAudioUploadSizeText: maxAudioUploadSizeText,
             serverAliasesText: serverAliasesText,
+            distributedInferenceEnabled: distributedInferenceEnabled,
             hfCacheEnabled: hfCacheEnabled,
             usageHistoryEnabled: usageHistoryEnabled,
             saveLogsToDisk: saveLogsToDisk,
@@ -107,6 +113,7 @@ final class ServerScreenVM {
                 self.sseKeepaliveMode = previous.sseKeepaliveMode
                 self.maxAudioUploadSizeText = previous.maxAudioUploadSizeText
                 self.serverAliasesText = previous.serverAliasesText
+                self.distributedInferenceEnabled = previous.distributedInferenceEnabled
                 self.hfCacheEnabled = previous.hfCacheEnabled
                 self.usageHistoryEnabled = previous.usageHistoryEnabled
                 self.saveLogsToDisk = previous.saveLogsToDisk
@@ -126,6 +133,7 @@ final class ServerScreenVM {
             self.sseKeepaliveMode = dto.server.sseKeepaliveMode ?? "chunk"
             self.maxAudioUploadSizeText = dto.server.maxAudioUploadSize ?? "100MB"
             self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
+            self.distributedInferenceEnabled = dto.server.distributedInferenceEnabled ?? false
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
@@ -173,6 +181,8 @@ final class ServerScreenVM {
             self.sseKeepaliveMode = dto.server.sseKeepaliveMode ?? "chunk"
             self.maxAudioUploadSizeText = dto.server.maxAudioUploadSize ?? "100MB"
             self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
+            self.distributedInferenceEnabled = dto.server.distributedInferenceEnabled ?? false
+            self.distributedInferenceActive = dto.server.distributedInferenceActive ?? false
             let modelDirs = Self.cleanedModelDirs(
                 dto.model?.modelDirs ?? dto.model?.modelDir.map { [$0] } ?? []
             )
@@ -257,6 +267,7 @@ final class ServerScreenVM {
             patch.logLevel = logLevel
             patch.sseKeepaliveMode = sseKeepaliveMode
             patch.autoStartOnLaunch = autoStartOnLaunch
+            patch.distributedInferenceEnabled = distributedInferenceEnabled
             patch.usageHistory = usageHistoryEnabled
             patch.saveLogsToDisk = saveLogsToDisk
         }
@@ -711,6 +722,11 @@ final class ServerScreenVM {
 
     func saveSseKeepaliveMode() {
         Task { await commit(GlobalSettingsPatch(sseKeepaliveMode: sseKeepaliveMode)) }
+    }
+
+    func saveDistributedInference() {
+        let enabled = distributedInferenceEnabled
+        Task { await commit(GlobalSettingsPatch(distributedInferenceEnabled: enabled)) }
     }
 
     func clearHfToken() {

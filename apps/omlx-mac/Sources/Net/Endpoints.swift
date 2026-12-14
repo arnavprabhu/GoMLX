@@ -41,6 +41,24 @@ enum AdminAPI {
     }
     static let prefillLending = "\(prefillHelper)/lending"
     static let prefillLendingStop = "\(prefillHelper)/lending/stop"
+
+    // Distributed Cluster (omlx/cluster/routes.py)
+    static let cluster = "\(prefix)/cluster"
+    static let clusterAutoconfigure = "\(cluster)/autoconfigure"
+    static let clusterStage = "\(cluster)/stage"
+    static func clusterStageStatus(_ jobId: String) -> String { "\(cluster)/stage/\(jobId)" }
+    static let clusterRuntime = "\(cluster)/runtime"
+    static let clusterPeerProbe = "\(cluster)/peer-probe"
+    static let clusterNodeRoles = "\(cluster)/node-roles"
+    static let clusterNodeBudgets = "\(cluster)/node-budgets"
+    static let clusterModels = "\(cluster)/models"
+    static let clusterCatalogue = "\(cluster)/catalogue"
+    static let clusterDeployments = "\(cluster)/deployments"
+    static let clusterReplan = "\(cluster)/replan"
+    static let clusterForget = "\(cluster)/forget"
+    static func clusterDeployment(_ id: String) -> String { "\(clusterDeployments)/\(id)" }
+    static func clusterDeploymentUnload(_ id: String) -> String { "\(clusterDeployments)/\(id)/unload" }
+    static func clusterDeploymentLoad(_ id: String) -> String { "\(clusterDeployments)/\(id)/load" }
     static func modelGenerationConfig(_ id: String) -> String { "\(models)/\(id)/generation_config" }
     static func modelLoRAAdapters(_ id: String) -> String { "\(models)/\(id)/lora-adapters" }
     static let reloadModels    = "\(prefix)/reload"

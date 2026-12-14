@@ -89,6 +89,17 @@ enum SettingsSearch {
             ("server.advanced.max_audio_upload_size", "file limit MB speech"),
             ("server.advanced.sse_keepalive", "streaming heartbeat timeout"),
             ("server.advanced.aliases", "hostname names"),
+            ("server.advanced.distributed_inference", "cluster multi-mac prefill RDMA thunderbolt"),
+        ])
+        add(.cluster, ["cluster.section.distributed_inference"], [
+            ("cluster.row.enable_distributed_inference", "multi-mac cluster prefill accelerator RDMA thunderbolt"),
+            ("cluster.row.runtime_status", "peer pair macs active nodes"),
+        ])
+        add(.cluster, ["cluster.section.paired_macs"], [
+            ("cluster.search.paired_macs", "nodes roles budgets memory ssh probe forget"),
+        ])
+        add(.cluster, ["cluster.section.deployments"], [
+            ("cluster.search.deployments", "autoconfigure stage weights replan load unload pipeline tensor split"),
         ])
         add(.network, ["network.section.proxies.title"], [
             ("network.row.http_proxy.label", "connection endpoint"),
