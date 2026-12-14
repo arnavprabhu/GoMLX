@@ -192,6 +192,7 @@ from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
     format_json_error_body,
+    format_openai_sse_error_body,
     format_sse_error_frames,
     resolve_stream_protocol,
 )
@@ -1251,21 +1252,27 @@ async def distributed_unavailable_handler(
     return JSONResponse(status_code=503, content=content)
 
 
-def _streaming_error_payload(e: Exception, context: str) -> dict:
-    """Error body for a failure inside an OpenAI SSE generator.
-
-    A prefill-guard rejection raised during streaming must keep its
-    structured body (root ``type``, ``omlx_code``, byte fields) — the
-    blanket ``except`` in the generators would otherwise flatten it to a
-    generic ``server_error`` that clients cannot classify, and the correct
-    handler in ``_with_sse_keepalive`` never sees the exception because the
-    generator's own handler is the innermost one (#3036).
-    """
+def _log_stream_exception(e: Exception, context: str) -> None:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
-        return _prefill_memory_openai_error_body(e)
-    logger.error(f"Error during {context}: {e}")
-    return {"error": {"message": str(e), "type": "server_error"}}
+    elif isinstance(
+        e,
+        (
+            InvalidRequestError,
+            RequestAbortedError,
+            SchedulerQueueFullError,
+            HTTPException,
+        ),
+    ):
+        logger.warning(f"{context} aborted/failed: {e}")
+    else:
+        logger.error(f"Error during {context}: {e}")
+
+
+def _streaming_error_payload(e: Exception, context: str) -> dict:
+    """Error body for a failure inside an OpenAI SSE generator."""
+    _log_stream_exception(e, context)
+    return format_openai_sse_error_body(e)
 
 
 @app.exception_handler(PrefillMemoryExceededError)
@@ -3219,12 +3226,7 @@ async def _with_sse_keepalive(
                     result = finished_task.result()
                 except Exception as e:
                     _record_stream_exception(e)
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                    elif isinstance(e, (RequestAbortedError, HTTPException)):
-                        logger.warning(f"SSE generator aborted/failed: {e}")
-                    else:
-                        logger.error(f"SSE generator error: {e}")
+                    _log_stream_exception(e, "SSE generator")
                     for frame in format_sse_error_frames(
                         protocol, e, responses_state=responses_state
                     ):
@@ -5642,6 +5644,20 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
+        gen_kwargs, _temperature, _top_p, max_tokens = (
+            _build_sampling_generation_kwargs(
+                request,
+                engine,
+                resolved_model,
+                http_request=http_request,
+                req_max_tokens=request.max_tokens,
+            )
+        )
+        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
+        thinking_budget = _resolve_thinking_budget(request, request.model)
+        if thinking_budget is not None:
+            gen_kwargs["thinking_budget"] = thinking_budget
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -5650,15 +5666,18 @@ async def create_completion(
             return await _streaming_sse_response(
                 stream_completion(
                     engine,
-                    prompts[0],
+                    prompts,
                     request,
                     model_load_duration=model_load_duration,
-                    prompt_token_ids=prompt_token_ids_by_prompt[0],
+                    prompt_token_ids=prompt_token_ids_by_prompt,
                     resolved_model=resolved_model,
                     response_id=response_id,
-                    inference_request_id=inference_request_id,
+                    inference_request_id=(
+                        inference_request_id if len(prompts) == 1 else None
+                    ),
                     skip_cache_store=bool(_cache_store_kwargs(http_request)),
                     compiled_grammar=compiled_grammar,
+                    gen_kwargs=gen_kwargs,
                 ),
                 http_request,
                 engine,
@@ -5677,19 +5696,6 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
-                request,
-                engine,
-                resolved_model,
-                http_request=http_request,
-                req_max_tokens=request.max_tokens,
-            )
-            _apply_compiled_grammar_kwargs(
-                gen_kwargs, compiled_grammar, None, max_tokens
-            )
-            thinking_budget = _resolve_thinking_budget(request, request.model)
-            if thinking_budget is not None:
-                gen_kwargs["thinking_budget"] = thinking_budget
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
 
@@ -6849,12 +6855,18 @@ class _CompletionSSEChunkEncoder:
 
     __slots__ = ("_prefix", "_unfinished_suffix")
 
-    def __init__(self, response_id: str, model: str, created: int | None = None) -> None:
+    def __init__(
+        self,
+        response_id: str,
+        model: str,
+        created: int | None = None,
+        choice_index: int = 0,
+    ) -> None:
         ts = int(time.time()) if created is None else created
         self._prefix = (
             f'data: {{"id": {json.dumps(response_id)}, "object": "text_completion", '
             f'"created": {ts}, "model": {json.dumps(model)}, '
-            f'"choices": [{{"index": 0, "text": '
+            f'"choices": [{{"index": {choice_index}, "text": '
         )
         self._unfinished_suffix = ', "finish_reason": null}]}\n\n'
 
@@ -6870,116 +6882,176 @@ class _CompletionSSEChunkEncoder:
 
 async def stream_completion(
     engine: BaseEngine,
-    prompt: str,
+    prompt: str | list[str],
     request: CompletionRequest,
     model_load_duration: float = 0.0,
-    prompt_token_ids: list[int] | None = None,
+    prompt_token_ids: list[int] | list[list[int]] | None = None,
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
     compiled_grammar: object | None = None,
+    gen_kwargs: dict | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
-    sse_encoder = _CompletionSSEChunkEncoder(response_id, request.model)
+    prompts: list[str] = prompt if isinstance(prompt, list) else [prompt]
+    token_ids_by_prompt: list[list[int] | None]
+    if prompt_token_ids is None:
+        token_ids_by_prompt = [None] * len(prompts)
+    elif prompt_token_ids and isinstance(prompt_token_ids[0], list):
+        nested_ids: list[list[int] | None] = [
+            item if isinstance(item, list) else None for item in prompt_token_ids
+        ]
+        if len(nested_ids) < len(prompts):
+            nested_ids.extend([None] * (len(prompts) - len(nested_ids)))
+        token_ids_by_prompt = nested_ids[: len(prompts)]
+    elif isinstance(prompt, list):
+        flat_ids: list[int] | None = [
+            item for item in prompt_token_ids if isinstance(item, int)
+        ]
+        token_ids_by_prompt = [flat_ids] if len(prompts) == 1 else [None] * len(prompts)
+    else:
+        token_ids_by_prompt = [
+            [item for item in prompt_token_ids if isinstance(item, int)]
+        ]
+
+    if gen_kwargs is None:
+        gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
+            request,
+            engine,
+            resolved_model,
+            req_max_tokens=request.max_tokens,
+            skip_cache_store=skip_cache_store,
+        )
+        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
+        thinking_budget = _resolve_thinking_budget(request, request.model)
+        if thinking_budget is not None:
+            gen_kwargs["thinking_budget"] = thinking_budget
+    base_gen_kwargs = dict(gen_kwargs)
+
+    single_prompt = len(prompts) == 1
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
-    # Parity with the non-streaming path: when the prompt opens a thinking
-    # block, the first chunk carries the scheduler's synthetic think opener;
-    # strip it once so the stream is a pure continuation of the prompt.
-    pending_think_prefix_strip, think_tag = prompt_opens_thinking(
-        getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
-    )
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_cached_tokens = 0
+    finished_prompts = 0
 
-    gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
-        request,
-        engine,
-        resolved_model,
-        req_max_tokens=request.max_tokens,
-        skip_cache_store=skip_cache_store,
-    )
-    _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None:
-        gen_kwargs["thinking_budget"] = thinking_budget
-    if inference_request_id is not None:
-        gen_kwargs["_request_id"] = inference_request_id
-    progress_request_id = None
-    if request.return_progress:
-        # The engine keys the prefill tracker by this id.
-        progress_request_id = gen_kwargs.setdefault("_request_id", str(uuid.uuid4()))
-    outputs = engine.stream_generate(
-        prompt=prompt,
-        stop=request.stop,
-        seed=request.seed,
-        **gen_kwargs,
-    )
-    if progress_request_id is not None:
-        outputs = _with_prompt_progress(outputs, progress_request_id)
-    try:
-        async for output in outputs:
-            if isinstance(output, _PromptProgress):
-                data = {
-                    "id": response_id,
-                    "object": "text_completion",
-                    "created": int(time.time()),
-                    "model": request.model,
-                    "choices": [{"index": 0, "text": "", "finish_reason": None}],
-                    "prompt_progress": asdict(output),
-                }
-                yield f"data: {json.dumps(data)}\n\n"
-                continue
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
-            last_output = output
-
-            chunk_text = output.new_text
-            if pending_think_prefix_strip and chunk_text:
-                chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
-                pending_think_prefix_strip = False
-
-            yield sse_encoder.chunk(
-                chunk_text, output.finish_reason if output.finished else None
+    for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
+        zip(prompts, token_ids_by_prompt)
+    ):
+        sse_encoder = _CompletionSSEChunkEncoder(
+            response_id, request.model, choice_index=choice_index
+        )
+        # Parity with the non-streaming path: when the prompt opens a thinking
+        # block, the first chunk carries the scheduler's synthetic think opener;
+        # strip it once so the stream is a pure continuation of the prompt.
+        pending_think_prefix_strip, think_tag = prompt_opens_thinking(
+            getattr(engine, "tokenizer", None),
+            item_prompt,
+            prompt_token_ids=item_prompt_token_ids,
+        )
+        gen_kwargs = dict(base_gen_kwargs)
+        if single_prompt and inference_request_id is not None:
+            gen_kwargs["_request_id"] = inference_request_id
+        else:
+            gen_kwargs.pop("_request_id", None)
+        progress_request_id = None
+        if request.return_progress:
+            # The engine keys the prefill tracker by this id.
+            progress_request_id = gen_kwargs.setdefault(
+                "_request_id", str(uuid.uuid4())
             )
-    except Exception as e:
-        _record_stream_exception(e)
-        error_data = _streaming_error_payload(e, "completion streaming")
-        yield f"data: {json.dumps(error_data)}\n\n"
-        yield "data: [DONE]\n\n"
-        return
-    finally:
-        await _aclose_async_iterator(outputs)
+
+        outputs = None
+        prompt_last_output = None
+        try:
+            outputs = engine.stream_generate(
+                prompt=item_prompt,
+                stop=request.stop,
+                seed=request.seed,
+                **gen_kwargs,
+            )
+            if progress_request_id is not None:
+                outputs = _with_prompt_progress(outputs, progress_request_id)
+            async for output in outputs:
+                if isinstance(output, _PromptProgress):
+                    data = {
+                        "id": response_id,
+                        "object": "text_completion",
+                        "created": int(time.time()),
+                        "model": request.model,
+                        "choices": [
+                            {"index": choice_index, "text": "", "finish_reason": None}
+                        ],
+                        "prompt_progress": asdict(output),
+                    }
+                    yield f"data: {json.dumps(data)}\n\n"
+                    continue
+                if choice_index == 0 and first_token_time is None and output.new_text:
+                    first_token_time = time.perf_counter()
+                prompt_last_output = output
+                last_output = output
+
+                chunk_text = output.new_text
+                if pending_think_prefix_strip and chunk_text:
+                    chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
+                    pending_think_prefix_strip = False
+
+                yield sse_encoder.chunk(
+                    chunk_text, output.finish_reason if output.finished else None
+                )
+        except Exception as e:
+            _record_stream_exception(e)
+            _log_stream_exception(e, "completion streaming")
+            for frame in format_sse_error_frames(StreamProtocol.OPENAI_COMPLETION, e):
+                yield frame
+            return
+        finally:
+            if outputs is not None:
+                await _aclose_async_iterator(outputs)
+
+        if prompt_last_output and prompt_last_output.finished:
+            finished_prompts += 1
+            total_prompt_tokens += prompt_last_output.prompt_tokens
+            total_completion_tokens += prompt_last_output.completion_tokens
+            total_cached_tokens += prompt_last_output.cached_tokens
 
     # Record metrics
-    if last_output and last_output.finished:
+    if finished_prompts > 0:
         serving_model = (
             resolved_model or resolve_model_id(request.model) or request.model
         )
-        total_duration, metric_prefill_duration, metric_gen_duration, ttft, tokens_per_sec = (
-            _record_generation_metrics(
-                engine,
-                prompt_tokens=last_output.prompt_tokens,
-                completion_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                start_time=start_time,
-                first_token_time=first_token_time,
-                resolved_model=serving_model,
-                output=last_output,
-                none_ttft_uses_total=True,
-            )
+        metric_output = last_output if single_prompt else None
+        (
+            total_duration,
+            metric_prefill_duration,
+            metric_gen_duration,
+            ttft,
+            tokens_per_sec,
+        ) = _record_generation_metrics(
+            engine,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            cached_tokens=total_cached_tokens,
+            start_time=start_time,
+            first_token_time=first_token_time,
+            resolved_model=serving_model,
+            output=metric_output,
+            none_ttft_uses_total=True,
         )
         speed_text = _format_generation_speed_for_log(
-            last_output,
+            metric_output,
             tokens_per_sec,
             is_diffusion=getattr(engine, "is_diffusion_model", False),
         )
         logger.info(
             f"Completion: model={serving_model}, "
-            f"{last_output.completion_tokens} tokens in "
+            f"{total_completion_tokens} tokens in "
             f"{total_duration:.2f}s ({speed_text}), "
-            f"prompt: {last_output.prompt_tokens}"
+            f"prompt: {total_prompt_tokens}"
         )
 
         # Emit usage chunk if requested
@@ -6991,14 +7063,15 @@ async def stream_completion(
                 "model": request.model,
                 "choices": [],
                 "usage": _build_usage_model(
-                    last_output.prompt_tokens,
-                    last_output.completion_tokens,
-                    last_output.cached_tokens,
+                    total_prompt_tokens,
+                    total_completion_tokens,
+                    total_cached_tokens,
                     model_load_duration=model_load_duration,
                     total_duration=total_duration,
                     ttft=ttft,
                     prefill_duration=metric_prefill_duration,
                     generation_duration=metric_gen_duration,
+                    include_timing=single_prompt,
                 ).model_dump(exclude_none=True),
             }
             yield f"data: {json.dumps(usage_data)}\n\n"
@@ -7699,9 +7772,9 @@ async def stream_chat_completion(
                             yield event
     except Exception as e:
         _record_stream_exception(e)
-        error_data = _streaming_error_payload(e, "chat streaming")
-        yield f"data: {json.dumps(error_data)}\n\n"
-        yield "data: [DONE]\n\n"
+        _log_stream_exception(e, "chat streaming")
+        for frame in format_sse_error_frames(StreamProtocol.OPENAI_CHAT, e):
+            yield frame
         return
 
     finally:

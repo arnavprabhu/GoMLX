@@ -3032,3 +3032,195 @@ def test_systemone_text_question_requires_d1_model(monkeypatch, is_decision):
 
     assert response.status_code == 400
     assert "d1" in response.text
+
+
+def _setup_completion_route_client(monkeypatch, engine):
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+
+def test_completions_streaming_rejects_invalid_logit_bias_before_sse_commit(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    stream_called = False
+
+    async def fail_if_called(**kwargs):
+        nonlocal stream_called
+        stream_called = True
+        if False:
+            yield None
+
+    engine.stream_generate = fail_if_called
+    _setup_completion_route_client(monkeypatch, engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logit_bias": {"not-a-token-id": 1.0},
+            },
+        )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["param"] == "logit_bias"
+    assert not stream_called
+
+
+def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    calls = []
+
+    async def streamed(**kwargs):
+        calls.append(kwargs)
+        prompt = kwargs["prompt"]
+        if prompt == "first":
+            yield GenerationOutput(
+                text="A",
+                new_text="A",
+                prompt_tokens=3,
+                completion_tokens=1,
+                cached_tokens=1,
+                finished=False,
+            )
+            yield GenerationOutput(
+                text="AB",
+                new_text="B",
+                prompt_tokens=3,
+                completion_tokens=2,
+                cached_tokens=1,
+                finished=True,
+                finish_reason="stop",
+            )
+        else:
+            yield GenerationOutput(
+                text="Z",
+                new_text="Z",
+                prompt_tokens=5,
+                completion_tokens=1,
+                cached_tokens=2,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    engine.stream_generate = streamed
+    _setup_completion_route_client(monkeypatch, engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": ["first", "second"],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert [c["prompt"] for c in calls] == ["first", "second"]
+    assert all("_request_id" not in c for c in calls)
+
+    data_lines = [
+        line.removeprefix("data: ")
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert data_lines[-1] == "[DONE]"
+    events = [json.loads(line) for line in data_lines[:-1]]
+
+    choice_events = [
+        ev
+        for ev in events
+        if ev.get("choices")
+        and (ev["choices"][0]["text"] or ev["choices"][0]["finish_reason"] is not None)
+    ]
+    assert [
+        (
+            ev["choices"][0]["index"],
+            ev["choices"][0]["text"],
+            ev["choices"][0]["finish_reason"],
+        )
+        for ev in choice_events
+    ] == [
+        (0, "A", None),
+        (0, "B", "stop"),
+        (1, "Z", "stop"),
+    ]
+
+    usage_events = [ev for ev in events if ev.get("usage")]
+    assert len(usage_events) == 1
+    assert usage_events[0]["usage"]["prompt_tokens"] == 8
+    assert usage_events[0]["usage"]["completion_tokens"] == 3
+    assert usage_events[0]["usage"]["total_tokens"] == 11
+
+
+@pytest.mark.asyncio
+async def test_stream_completion_closes_each_prompt_iterator_on_later_failure():
+    from fastapi import HTTPException
+
+    from omlx.api.openai_models import CompletionRequest
+    from omlx.server import stream_completion
+
+    closed_prompts = []
+
+    class _Engine:
+        tokenizer = None
+
+        async def stream_generate(self, **kwargs):
+            prompt = kwargs["prompt"]
+            try:
+                if prompt == "p0":
+                    yield GenerationOutput(
+                        text="ok",
+                        new_text="ok",
+                        prompt_tokens=2,
+                        completion_tokens=1,
+                        finished=True,
+                        finish_reason="stop",
+                    )
+                else:
+                    raise HTTPException(status_code=429, detail="rate limited")
+            finally:
+                closed_prompts.append(prompt)
+
+    request = CompletionRequest(model="model", prompt=["p0", "p1"], stream=True)
+    chunks = [
+        chunk
+        async for chunk in stream_completion(
+            _Engine(),
+            ["p0", "p1"],
+            request,
+            prompt_token_ids=[[1, 2], [3, 4]],
+            inference_request_id="shared-id",
+        )
+    ]
+
+    assert closed_prompts == ["p0", "p1"]
+    assert chunks[-1] == "data: [DONE]\n\n"
+    first_chunk = json.loads(chunks[0].removeprefix("data: ").strip())
+    assert first_chunk["choices"][0]["index"] == 0
+    assert first_chunk["choices"][0]["text"] == "ok"
+    err_chunk = json.loads(chunks[-2].removeprefix("data: ").strip())
+    assert err_chunk["error"]["type"] == "rate_limit_error"
+    assert err_chunk["error"]["message"] == "rate limited"
