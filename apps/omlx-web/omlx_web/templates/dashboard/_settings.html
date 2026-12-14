@@ -43,19 +43,64 @@
                             ('settings-advanced', t('settings.advanced.section_label'))
                     ] %}
                     <div class="settings-layout" x-init="settingsWatchScroll()">
-                        <nav class="settings-rail" aria-label="{{ t('settings.sections.label') }}">
-                            {%- for sid, title in settings_rail %}
-                            <a href="#{{ sid }}" class="settings-rail__item"
-                               :class="settingsActiveSection === '{{ sid }}' ? 'settings-rail__item--active' : ''"
-                               :aria-current="settingsActiveSection === '{{ sid }}' ? 'location' : null"
-                               @click.prevent="settingsGoToSection('{{ sid }}')">
-                                <span>{{ title }}</span>
-                                <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="settings-rail__dot" aria-hidden="true"></span>
-                                <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="sr-only">({{ t('settings.save.unsaved_badge') }})</span>
-                            </a>
-                            {%- endfor %}
-                        </nav>
+                        <aside class="settings-rail" aria-label="{{ t('settings.sections.label') }}">
+                            <div class="settings-rail__search">
+                                <i data-lucide="search" class="settings-rail__search-icon w-4 h-4" aria-hidden="true"></i>
+                                <input id="global-settings-search"
+                                       type="text"
+                                       x-model="globalSettingsSearch"
+                                       @input="applyGlobalSettingsSearch()"
+                                       @keydown.escape="if (globalSettingsSearch.trim()) { $event.preventDefault(); $event.stopPropagation(); clearGlobalSettingsSearch(); }"
+                                       placeholder="{{ t('settings.search.placeholder') }}"
+                                       aria-label="{{ t('settings.search.aria_label') }}"
+                                       autocomplete="off"
+                                       spellcheck="false"
+                                       class="settings-rail__search-input">
+                                <button type="button"
+                                        x-show="globalSettingsSearch.trim().length > 0"
+                                        x-cloak
+                                        @click="clearGlobalSettingsSearch()"
+                                        aria-label="{{ t('settings.search.clear') }}"
+                                        title="{{ t('settings.search.clear') }}"
+                                        class="settings-rail__search-clear">
+                                    <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                                </button>
+                            </div>
+                            <nav class="settings-rail__nav" aria-label="{{ t('settings.sections.label') }}">
+                                {%- for sid, title in settings_rail %}
+                                <a href="#{{ sid }}" class="settings-rail__item"
+                                   x-show="isGlobalSettingsSectionVisible('{{ sid }}')"
+                                   :class="settingsActiveSection === '{{ sid }}' ? 'settings-rail__item--active' : ''"
+                                   :aria-current="settingsActiveSection === '{{ sid }}' ? 'location' : null"
+                                   @click.prevent="settingsGoToSection('{{ sid }}')">
+                                    <span class="settings-rail__label">
+                                        <span class="truncate">{{ title }}</span>
+                                        <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="settings-rail__dot" aria-hidden="true"></span>
+                                        <span x-show="isSettingsSectionDirty('{{ sid }}')" x-cloak class="sr-only">({{ t('settings.save.unsaved_badge') }})</span>
+                                    </span>
+                                    <span x-show="globalSettingsSearchActive && globalSettingsSectionMatchCount('{{ sid }}') > 0"
+                                          x-cloak
+                                          class="settings-rail__count"
+                                          x-text="globalSettingsSectionMatchCount('{{ sid }}')"></span>
+                                </a>
+                                {%- endfor %}
+                            </nav>
+                        </aside>
                     <div class="space-y-4 min-w-0">
+
+                        <!-- Browser & UI Preferences Boundary -->
+                        <div class="settings-group-header"
+                             data-settings-group="preferences"
+                             x-show="hasVisiblePreferencesGroup">
+                            <div>
+                                <h3 class="settings-group-title">{{ t('settings.preferences.heading') }}</h3>
+                                <p class="settings-group-subtitle">{{ t('settings.preferences.subtitle') }}</p>
+                            </div>
+                            <span class="settings-group-badge">
+                                <i data-lucide="check-circle" class="w-3.5 h-3.5 shrink-0" aria-hidden="true"></i>
+                                <span>{{ t('settings.preferences.saved_automatically') }}</span>
+                            </span>
+                        </div>
 
                         <!-- Language Section -->
                         <div id="settings-language" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
@@ -110,6 +155,14 @@
                             </div>
                         </div>
 
+                        <!-- Server Configuration Boundary -->
+                        <div class="settings-group-divider"
+                             data-settings-group="server-config"
+                             x-show="hasVisibleServerConfigGroup"
+                             :class="!hasVisiblePreferencesGroup ? '!mt-0 !pt-0 !border-t-0' : ''">
+                            <h3 class="settings-group-title">{{ t('settings.server_config.heading') }}</h3>
+                        </div>
+
                         <!-- Auth & Info Section -->
                         <div id="settings-auth" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                             {{ ui.section_head('shield', 'settings.auth.section_label', copy_id='settings-auth') }}
@@ -157,7 +210,10 @@
                                 <div class="px-6 py-4">
                                     <div class="flex items-center justify-between mb-3">
                                         <div>
-                                            <label class="text-sm text-neutral-700">{{ t('settings.auth.sub_keys_label') }}</label>
+                                            <div class="flex flex-wrap items-center gap-2">
+                                                <label class="text-sm text-neutral-700">{{ t('settings.auth.sub_keys_label') }}</label>
+                                                <span class="settings-inline-immediate">{{ t('settings.save.saves_immediately') }}</span>
+                                            </div>
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.auth.sub_keys_hint') }}</p>
                                         </div>
                                         <button type="button" @click="showNewSubKeyForm = !showNewSubKeyForm"
@@ -368,7 +424,7 @@
                                     </div>
                                     {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled', id_attr='settings-model-hf-cache', aria_labelledby='settings-model-hf-cache-label') }}
                                 </div>
-                                {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token') %}
+                                {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"
                                                x-model="hfTokenInput"
@@ -692,9 +748,9 @@
 
                         <!-- Advanced Settings (collapsible, collapsed by default) -->
                         <div id="settings-advanced" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden"
-                             x-data="{ advancedOpen: false }"
-                             @settings-open-section.window="if ($event.detail === 'settings-advanced') advancedOpen = true">
-                            <button @click="advancedOpen = !advancedOpen"
+                             @settings-open-section.window="if ($event.detail === 'settings-advanced') settingsAdvancedOpen = true">
+                            <button type="button" @click="settingsAdvancedOpen = !settingsAdvancedOpen"
+                                    :aria-expanded="settingsAdvancedOpen ? 'true' : 'false'"
                                     class="w-full flex items-center justify-between px-6 py-4 bg-neutral-50 hover:bg-neutral-100 transition-colors cursor-pointer">
                                 <div class="flex items-center gap-3">
                                     <i data-lucide="settings-2" class="w-4 h-4 text-neutral-400"></i>
@@ -705,156 +761,183 @@
                                         {{ t('settings.advanced.restart_badge') }}
                                     </span>
                                     <i data-lucide="chevron-down" class="w-4 h-4 text-neutral-400 transition-transform duration-200"
-                                       :class="advancedOpen && 'rotate-180'"></i>
+                                       :class="settingsAdvancedOpen && 'rotate-180'"></i>
                                 </div>
                             </button>
-                            <div x-show="advancedOpen" x-cloak>
+                            <div x-show="settingsAdvancedOpen" x-cloak>
                                 <div class="border-t border-neutral-200">
                                     <!-- Distributed inference subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="network" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.distributed_inference') }}</span>
+                                    <div class="settings-advanced-subsection" data-subsection="distributed_inference">
+                                        <div class="px-6 py-3 bg-neutral-50">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="network" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.distributed_inference') }}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {{ ui.setting_switch('settings.advanced.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled', 'settings.advanced.distributed_inference_hint', extra_cls='flex-shrink-0', input_id='settings-distributed-inference') }}
+                                        <div class="divide-y divide-neutral-100">
+                                            {{ ui.setting_switch('settings.advanced.distributed_inference_enabled', 'globalSettings.server.distributed_inference_enabled', 'settings.advanced.distributed_inference_hint', extra_cls='flex-shrink-0', input_id='settings-distributed-inference') }}
+                                        </div>
                                     </div>
 
                                     <!-- Performance subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="zap" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.performance') }}</span>
+                                    <div class="settings-advanced-subsection" data-subsection="performance">
+                                        <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="zap" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.performance') }}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {% call ui.setting_row('settings.advanced.burst_decode', 'settings.advanced.burst_decode_hint', gap='gap-2', input_id='settings-burst-decode-mode') %}
-                                            <select id="settings-burst-decode-mode" x-model="globalSettings.server.burst_decode_mode"
-                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                                <option value="off">{{ t('settings.advanced.burst_decode_off') }}</option>
-                                                <option value="light">{{ t('settings.advanced.burst_decode_light') }}</option>
-                                                <option value="balanced">{{ t('settings.advanced.burst_decode_balanced') }}</option>
-                                                <option value="aggressive">{{ t('settings.advanced.burst_decode_aggressive') }}</option>
-                                            </select>
-                                        {% endcall %}
-                                        {{ ui.setting_switch('settings.advanced.preserve_mid_system_cache', 'globalSettings.server.preserve_mid_system_cache', 'settings.advanced.preserve_mid_system_cache_hint') }}
-                                        {% call ui.setting_row('settings.advanced.gpu_keep_warm_idle_window', 'settings.advanced.gpu_keep_warm_idle_window_hint', gap='gap-2', input_id='settings-gpu-keep-warm-window') %}
-                                            <select id="settings-gpu-keep-warm-window" x-model.number="globalSettings.server.gpu_keep_warm_idle_window"
-                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                                <option value="0">{{ t('settings.advanced.gpu_keep_warm_idle_window_off') }}</option>
-                                                <option value="300">{{ t('settings.advanced.gpu_keep_warm_idle_window_default') }}</option>
-                                                <option value="900">{{ t('settings.model.idle_timeout_15m') }}</option>
-                                                <option value="1800">{{ t('settings.model.idle_timeout_30m') }}</option>
-                                                <option value="3600">{{ t('settings.model.idle_timeout_1h') }}</option>
-                                                <option value="7200">{{ t('settings.model.idle_timeout_2h') }}</option>
-                                                <!-- A settings.json value outside the presets. "selected" is needed because x-model runs before x-if inserts this option. -->
-                                                <template x-if="![0, 300, 900, 1800, 3600, 7200].includes(globalSettings.server.gpu_keep_warm_idle_window)">
-                                                    <option :value="globalSettings.server.gpu_keep_warm_idle_window" selected
-                                                            x-text="window.t('settings.advanced.gpu_keep_warm_idle_window_custom').replace('{seconds}', globalSettings.server.gpu_keep_warm_idle_window)"></option>
-                                                </template>
-                                            </select>
-                                        {% endcall %}
+                                        <div class="divide-y divide-neutral-100">
+                                            {% call ui.setting_row('settings.advanced.burst_decode', 'settings.advanced.burst_decode_hint', gap='gap-2', input_id='settings-burst-decode-mode') %}
+                                                <select id="settings-burst-decode-mode" x-model="globalSettings.server.burst_decode_mode"
+                                                        class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                    <option value="off">{{ t('settings.advanced.burst_decode_off') }}</option>
+                                                    <option value="light">{{ t('settings.advanced.burst_decode_light') }}</option>
+                                                    <option value="balanced">{{ t('settings.advanced.burst_decode_balanced') }}</option>
+                                                    <option value="aggressive">{{ t('settings.advanced.burst_decode_aggressive') }}</option>
+                                                </select>
+                                            {% endcall %}
+                                            {{ ui.setting_switch('settings.advanced.preserve_mid_system_cache', 'globalSettings.server.preserve_mid_system_cache', 'settings.advanced.preserve_mid_system_cache_hint') }}
+                                            {% call ui.setting_row('settings.advanced.gpu_keep_warm_idle_window', 'settings.advanced.gpu_keep_warm_idle_window_hint', gap='gap-2', input_id='settings-gpu-keep-warm-window') %}
+                                                <select id="settings-gpu-keep-warm-window" x-model.number="globalSettings.server.gpu_keep_warm_idle_window"
+                                                        class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                    <option value="0">{{ t('settings.advanced.gpu_keep_warm_idle_window_off') }}</option>
+                                                    <option value="300">{{ t('settings.advanced.gpu_keep_warm_idle_window_default') }}</option>
+                                                    <option value="900">{{ t('settings.model.idle_timeout_15m') }}</option>
+                                                    <option value="1800">{{ t('settings.model.idle_timeout_30m') }}</option>
+                                                    <option value="3600">{{ t('settings.model.idle_timeout_1h') }}</option>
+                                                    <option value="7200">{{ t('settings.model.idle_timeout_2h') }}</option>
+                                                    <!-- A settings.json value outside the presets. "selected" is needed because x-model runs before x-if inserts this option. -->
+                                                    <template x-if="![0, 300, 900, 1800, 3600, 7200].includes(globalSettings.server.gpu_keep_warm_idle_window)">
+                                                        <option :value="globalSettings.server.gpu_keep_warm_idle_window" selected
+                                                                x-text="window.t('settings.advanced.gpu_keep_warm_idle_window_custom').replace('{seconds}', globalSettings.server.gpu_keep_warm_idle_window)"></option>
+                                                    </template>
+                                                </select>
+                                            {% endcall %}
+                                        </div>
                                     </div>
 
                                     <!-- Cache subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.cache') }}</span>
+                                    <div class="settings-advanced-subsection" data-subsection="cache">
+                                        <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.cache') }}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {% call(input_id, label_id) ui.setting_row('settings.advanced.initial_cache_blocks', 'settings.advanced.initial_cache_blocks_hint', gap='gap-2') %}
-                                            <input id="{{ input_id }}" type="number" x-model.number="globalSettings.cache.initial_cache_blocks" min="1"
-                                                   class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                        {% endcall %}
-                                        {{ ui.setting_switch('settings.advanced.hot_cache_write_through', 'globalSettings.cache.hot_cache_write_through', 'settings.advanced.hot_cache_write_through_hint') }}
-                                        {{ ui.setting_switch('settings.advanced.ane_compile_cache', 'globalSettings.cache.ane_compile_cache', 'settings.advanced.ane_compile_cache_hint') }}
+                                        <div class="divide-y divide-neutral-100">
+                                            {% call(input_id, label_id) ui.setting_row('settings.advanced.initial_cache_blocks', 'settings.advanced.initial_cache_blocks_hint', gap='gap-2') %}
+                                                <input id="{{ input_id }}" type="number" x-model.number="globalSettings.cache.initial_cache_blocks" min="1"
+                                                       class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                            {% endcall %}
+                                            {{ ui.setting_switch('settings.advanced.hot_cache_write_through', 'globalSettings.cache.hot_cache_write_through', 'settings.advanced.hot_cache_write_through_hint') }}
+                                            {{ ui.setting_switch('settings.advanced.ane_compile_cache', 'globalSettings.cache.ane_compile_cache', 'settings.advanced.ane_compile_cache_hint') }}
+                                        </div>
                                     </div>
 
                                     <!-- GDN cache policy subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="database-zap" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.gdn_cache_policy') }}</span>
-                                        </div>
-                                        <p class="text-xs text-neutral-400 mt-1.5">{{ t('settings.advanced.gdn_cache_policy_hint') }}</p>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {% call ui.setting_row('settings.advanced.gdn_snapshot_storage', 'settings.advanced.gdn_snapshot_storage_hint', gap='gap-2', input_id='settings-gdn-snapshot-storage') %}
-                                            <select id="settings-gdn-snapshot-storage" x-model="globalSettings.cache.gdn_snapshot_storage"
-                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                                <option value="auto">{{ t('settings.advanced.gdn_snapshot_storage_auto') }}</option>
-                                                <option value="ssd_sidecar">{{ t('settings.advanced.gdn_snapshot_storage_ssd') }}</option>
-                                                <option value="embedded">{{ t('settings.advanced.gdn_snapshot_storage_embedded') }}</option>
-                                            </select>
-                                        {% endcall %}
-                                        {% call ui.setting_row('settings.advanced.gdn_pending_write_limit', 'settings.advanced.gdn_pending_write_limit_hint', gap='gap-2', input_id='settings-gdn-pending-write-limit') %}
-                                            <input id="settings-gdn-pending-write-limit" type="text"
-                                                   x-model="globalSettings.cache.gdn_ssd_pending_max_size"
-                                                   :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
-                                                   placeholder="512MB"
-                                                   class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs disabled:opacity-50 disabled:cursor-not-allowed">
-                                        {% endcall %}
-                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                            <div class="flex-1">
-                                                <label for="settings-gdn-sidecar-precision" class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_sidecar_state_precision') }}</label>
-                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gdn_sidecar_state_precision_hint') }}</p>
-                                                <p x-show="globalSettings.cache.gdn_sidecar_precision !== 'fp32'"
-                                                   x-cloak
-                                                   class="mt-2 flex items-start gap-1.5 text-xs font-medium text-red-600">
-                                                    <i data-lucide="triangle-alert" class="mt-0.5 h-3.5 w-3.5 shrink-0"></i>
-                                                    <span>{{ t('settings.advanced.gdn_sidecar_state_precision_warning') }}</span>
-                                                </p>
+                                    <div class="settings-advanced-subsection" data-subsection="gdn_cache_policy">
+                                        <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="database-zap" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.gdn_cache_policy') }}</span>
                                             </div>
-                                            <select id="settings-gdn-sidecar-precision" x-model="globalSettings.cache.gdn_sidecar_precision"
-                                                    :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
-                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-50 disabled:cursor-not-allowed">
-                                                <option value="fp32">{{ t('settings.advanced.gdn_sidecar_state_precision_fp32') }}</option>
-                                                <option value="rht_int16">{{ t('settings.advanced.gdn_sidecar_state_precision_rht_int16') }}</option>
-                                                <option value="bf16">{{ t('settings.advanced.gdn_sidecar_state_precision_bf16') }}</option>
-                                                <option value="int8">{{ t('settings.advanced.gdn_sidecar_state_precision_int8') }}</option>
-                                                <option value="rht_int8">{{ t('settings.advanced.gdn_sidecar_state_precision_rht_int8') }}</option>
-                                            </select>
+                                            <p class="text-xs text-neutral-400 mt-1.5">{{ t('settings.advanced.gdn_cache_policy_hint') }}</p>
+                                        </div>
+                                        <div class="divide-y divide-neutral-100">
+                                            {% call ui.setting_row('settings.advanced.gdn_snapshot_storage', 'settings.advanced.gdn_snapshot_storage_hint', gap='gap-2', input_id='settings-gdn-snapshot-storage') %}
+                                                <select id="settings-gdn-snapshot-storage" x-model="globalSettings.cache.gdn_snapshot_storage"
+                                                        class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                    <option value="auto">{{ t('settings.advanced.gdn_snapshot_storage_auto') }}</option>
+                                                    <option value="ssd_sidecar">{{ t('settings.advanced.gdn_snapshot_storage_ssd') }}</option>
+                                                    <option value="embedded">{{ t('settings.advanced.gdn_snapshot_storage_embedded') }}</option>
+                                                </select>
+                                            {% endcall %}
+                                            {% call ui.setting_row('settings.advanced.gdn_pending_write_limit', 'settings.advanced.gdn_pending_write_limit_hint', gap='gap-2', input_id='settings-gdn-pending-write-limit') %}
+                                                <input id="settings-gdn-pending-write-limit" type="text"
+                                                       x-model="globalSettings.cache.gdn_ssd_pending_max_size"
+                                                       :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
+                                                       placeholder="512MB"
+                                                       class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs disabled:opacity-50 disabled:cursor-not-allowed">
+                                            {% endcall %}
+                                            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                                <div class="flex-1">
+                                                    <label for="settings-gdn-sidecar-precision" class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_sidecar_state_precision') }}</label>
+                                                    <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gdn_sidecar_state_precision_hint') }}</p>
+                                                    <p x-show="globalSettings.cache.gdn_sidecar_precision !== 'fp32'"
+                                                       x-cloak
+                                                       class="mt-2 flex items-start gap-1.5 text-xs font-medium text-red-600">
+                                                        <i data-lucide="triangle-alert" class="mt-0.5 h-3.5 w-3.5 shrink-0"></i>
+                                                        <span>{{ t('settings.advanced.gdn_sidecar_state_precision_warning') }}</span>
+                                                    </p>
+                                                </div>
+                                                <select id="settings-gdn-sidecar-precision" x-model="globalSettings.cache.gdn_sidecar_precision"
+                                                        :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
+                                                        class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-50 disabled:cursor-not-allowed">
+                                                    <option value="fp32">{{ t('settings.advanced.gdn_sidecar_state_precision_fp32') }}</option>
+                                                    <option value="rht_int16">{{ t('settings.advanced.gdn_sidecar_state_precision_rht_int16') }}</option>
+                                                    <option value="bf16">{{ t('settings.advanced.gdn_sidecar_state_precision_bf16') }}</option>
+                                                    <option value="int8">{{ t('settings.advanced.gdn_sidecar_state_precision_int8') }}</option>
+                                                    <option value="rht_int8">{{ t('settings.advanced.gdn_sidecar_state_precision_rht_int8') }}</option>
+                                                </select>
+                                            </div>
                                         </div>
                                     </div>
 
                                     <!-- Uploads subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="upload" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.uploads') }}</span>
+                                    <div class="settings-advanced-subsection" data-subsection="uploads">
+                                        <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="upload" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.uploads') }}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {% call ui.setting_row('settings.advanced.max_audio_upload_size', 'settings.advanced.max_audio_upload_size_hint', gap='gap-2', input_id='settings-max-audio-upload-size') %}
-                                            <input id="settings-max-audio-upload-size" type="text"
-                                                   x-model.trim="globalSettings.server.max_audio_upload_size"
-                                                   placeholder="100MB"
-                                                   class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                        {% endcall %}
+                                        <div class="divide-y divide-neutral-100">
+                                            {% call ui.setting_row('settings.advanced.max_audio_upload_size', 'settings.advanced.max_audio_upload_size_hint', gap='gap-2', input_id='settings-max-audio-upload-size') %}
+                                                <input id="settings-max-audio-upload-size" type="text"
+                                                       x-model.trim="globalSettings.server.max_audio_upload_size"
+                                                       placeholder="100MB"
+                                                       class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                            {% endcall %}
+                                        </div>
                                     </div>
 
                                     <!-- Streaming subsection -->
-                                    <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
-                                        <div class="flex items-center gap-2">
-                                            <i data-lucide="radio" class="w-3.5 h-3.5 text-neutral-400"></i>
-                                            <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.streaming') }}</span>
+                                    <div class="settings-advanced-subsection" data-subsection="streaming">
+                                        <div class="px-6 py-3 bg-neutral-50 border-t border-neutral-200">
+                                            <div class="flex items-center gap-2">
+                                                <i data-lucide="radio" class="w-3.5 h-3.5 text-neutral-400"></i>
+                                                <span class="text-caption font-bold uppercase tracking-wider text-neutral-400">{{ t('settings.advanced.streaming') }}</span>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div class="divide-y divide-neutral-100">
-                                        {% call ui.setting_row('settings.advanced.sse_keepalive_mode', 'settings.advanced.sse_keepalive_mode_hint', gap='gap-2', input_id='settings-sse-keepalive-mode') %}
-                                            <select id="settings-sse-keepalive-mode" x-model="globalSettings.server.sse_keepalive_mode"
-                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                                <option value="chunk">{{ t('settings.advanced.sse_keepalive_mode_chunk') }}</option>
-                                                <option value="comment">{{ t('settings.advanced.sse_keepalive_mode_comment') }}</option>
-                                                <option value="off">{{ t('settings.advanced.sse_keepalive_mode_off') }}</option>
-                                            </select>
-                                        {% endcall %}
+                                        <div class="divide-y divide-neutral-100">
+                                            {% call ui.setting_row('settings.advanced.sse_keepalive_mode', 'settings.advanced.sse_keepalive_mode_hint', gap='gap-2', input_id='settings-sse-keepalive-mode') %}
+                                                <select id="settings-sse-keepalive-mode" x-model="globalSettings.server.sse_keepalive_mode"
+                                                        class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                    <option value="chunk">{{ t('settings.advanced.sse_keepalive_mode_chunk') }}</option>
+                                                    <option value="comment">{{ t('settings.advanced.sse_keepalive_mode_comment') }}</option>
+                                                    <option value="off">{{ t('settings.advanced.sse_keepalive_mode_off') }}</option>
+                                                </select>
+                                            {% endcall %}
+                                        </div>
                                     </div>
                                 </div>
                             </div>
+                        </div>
+
+                        <!-- Search Empty State -->
+                        <div x-show="globalSettingsSearchActive && globalSettingsSearchTotalMatches === 0"
+                             x-cloak
+                             class="settings-search-empty">
+                            <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
+                            <p class="text-sm font-semibold text-neutral-900">{{ t('settings.search.empty_title') }}</p>
+                            <p class="text-xs text-neutral-500"
+                               x-text="window.t('settings.search.empty_hint').replace('{query}', globalSettingsSearch.trim())"></p>
+                            <button type="button"
+                                    @click="clearGlobalSettingsSearch()"
+                                    class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
+                                {{ t('settings.search.clear') }}
+                            </button>
                         </div>
 
                         <!-- Sticky Unsaved Changes Bar -->
@@ -940,24 +1023,6 @@
                                                : (restartServer.status === 'waiting'
                                                    ? window.t('settings.server.restart_button_waiting')
                                                    : window.t('settings.server.restart_button'))"></span>
-                            </button>
-                            <button
-                                @click="saveGlobalSettings"
-                                :disabled="saving || resettingGlobalSettings"
-                                class="px-8 py-3 bg-neutral-900 text-white text-sm font-semibold
-                                       rounded-full hover:bg-neutral-800 focus:ring-2
-                                       focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
-                                       transform hover:scale-105 active:scale-95
-                                       disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
-                            >
-                                <span x-show="!saving">{{ t('settings.save.button') }}</span>
-                                <span x-show="saving" class="flex items-center">
-                                    <svg aria-hidden="true" focusable="false" class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                                    </svg>
-                                    {{ t('settings.save.saving') }}
-                                </span>
                             </button>
                         </div>
                     </div>
