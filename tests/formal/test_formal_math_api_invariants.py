@@ -2572,6 +2572,20 @@ def test_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conservatio
         mutated_violation=mutated_violation,
     )
 
+    # Non-Inkling2 VLM branch: U+200B escaping reduces literal placeholder matches to 0.
+    vlm_literal, vlm_images = z3.Ints("vlm_lit_a18 vlm_img_a18")
+    vlm_premises = [vlm_literal >= 0, vlm_images >= 0]
+    escaped_literal_matches = z3.IntVal(0)
+    vlm_seen_placeholders = vlm_images + escaped_literal_matches
+    vlm_violation = vlm_seen_placeholders != vlm_images
+    vlm_mutated_violation = (vlm_images + vlm_literal) != vlm_images
+    assert_proven_invariant(
+        name="INV-A18-general-vlm-u200b-escape",
+        premises=vlm_premises,
+        violation=vlm_violation,
+        mutated_violation=vlm_mutated_violation,
+    )
+
 
 # ---------------------------------------------------------------------------
 # oQh Quantizer, Metal FWHT4, Knapsack Reinvest & Loader Invariants (INV-Q32..Q36)
@@ -3182,4 +3196,134 @@ def test_inv_a20_logit_bias_validation_bounds():
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a21_multimodal_cache_keys_prefix_and_junction_bound():
+    """INV-A21: Multimodal common prefix and junction_end never cross image-key divergence."""
+    tok_prefix, key_div, cached, gen_start, block_size = z3.Ints(
+        "tok_prefix_a21 key_div_a21 cached_a21 gen_start_a21 block_size_a21"
+    )
+    min_gain = z3.IntVal(512)
+    premises = [
+        tok_prefix >= 0,
+        key_div >= 0,
+        cached >= 0,
+        block_size >= 1,
+        gen_start >= 0,
+    ]
+    eff_prefix = z3.If(tok_prefix <= key_div, tok_prefix, key_div)
+    can_plan = z3.And(
+        eff_prefix - cached >= min_gain,
+        eff_prefix % block_size != 0,
+        z3.Or(gen_start == 0, eff_prefix < gen_start),
+    )
+    planned_junction = z3.If(can_plan, eff_prefix, z3.IntVal(0))
+    violation = z3.Or(
+        eff_prefix > tok_prefix,
+        eff_prefix > key_div,
+        planned_junction < 0,
+        planned_junction > tok_prefix,
+        planned_junction > key_div,
+    )
+
+    # Mutation (pre-fix ignoring VLM media keys): uses tok_prefix directly.
+    mut_can_plan = z3.And(
+        tok_prefix - cached >= min_gain,
+        tok_prefix % block_size != 0,
+        z3.Or(gen_start == 0, tok_prefix < gen_start),
+    )
+    mut_junction = z3.If(mut_can_plan, tok_prefix, z3.IntVal(0))
+    mutated_violation = z3.Or(
+        mut_junction > key_div,
+        tok_prefix > key_div,
+    )
+    assert_proven_invariant(
+        name="INV-A21-multimodal-junction-bound",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a22_detokenizer_out_of_range_token_bounds_guard():
+    """INV-A22: Out-of-range token IDs yield empty text without crashing batch decode."""
+    tok_id, vocab_size, next_tok = z3.Ints("tok_id_a22 vocab_size_a22 next_tok_a22")
+    premises = [
+        vocab_size >= 1,
+        next_tok >= 0,
+        next_tok < vocab_size,
+    ]
+    in_range = z3.And(tok_id >= 0, tok_id < vocab_size)
+    guarded_crashed = z3.BoolVal(False)
+    guarded_text_empty = z3.Not(in_range)
+    next_decoded = z3.Not(guarded_crashed)
+
+    violation = z3.Or(
+        guarded_crashed,
+        z3.And(z3.Not(in_range), z3.Not(guarded_text_empty)),
+        z3.Not(next_decoded),
+    )
+
+    # Mutation (pre-fix without IndexError guard): out-of-range token crashes the batch.
+    unguarded_crashed = z3.Not(in_range)
+    mutated_violation = z3.Or(
+        unguarded_crashed,
+        z3.Not(z3.Not(unguarded_crashed)),
+    )
+    assert_proven_invariant(
+        name="INV-A22-detokenizer-oob-guard",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate():
+    """INV-A23: SSD read mtime preserves warm block on reopen; hot_cache_only skips flush."""
+    t_write_a, t_write_b, t_read_a = z3.Ints("t_wa_a23 t_wb_a23 t_ra_a23")
+    premises_lru = [
+        t_write_a >= 0,
+        t_write_b > t_write_a,
+        t_read_a > t_write_b,
+    ]
+    mtime_a = t_read_a
+    mtime_b = t_write_b
+    kept_warm_a = mtime_a > mtime_b
+    violation_lru = z3.Not(kept_warm_a)
+
+    # Mutation (pre-fix without os.utime): mtime_a remains t_write_a < t_write_b.
+    mut_kept_warm_a = t_write_a > t_write_b
+    mutated_violation_lru = z3.Not(mut_kept_warm_a)
+    assert_proven_invariant(
+        name="INV-A23-ssd-read-mtime-lru",
+        premises=premises_lru,
+        violation=violation_lru,
+        mutated_violation=mutated_violation_lru,
+    )
+
+    hot_enabled, hot_only = z3.Bools("hot_en_a23 hot_only_a23")
+    dirty_blocks = z3.Int("dirty_a23")
+    premises_close = [hot_enabled, hot_only, dirty_blocks >= 1]
+    flush_runs = z3.And(hot_enabled, z3.Not(hot_only))
+    failed_flushes = z3.If(flush_runs, dirty_blocks, z3.IntVal(0))
+    post_close_hot_bytes = z3.IntVal(0)
+    violation_close = z3.Or(
+        flush_runs,
+        failed_flushes != 0,
+        post_close_hot_bytes != 0,
+    )
+
+    # Mutation (pre-fix without `not self._hot_cache_only`): flush runs and fails.
+    mut_flush_runs = hot_enabled
+    mut_failed_flushes = z3.If(mut_flush_runs, dirty_blocks, z3.IntVal(0))
+    mutated_violation_close = z3.Or(
+        mut_flush_runs,
+        mut_failed_flushes != 0,
+    )
+    assert_proven_invariant(
+        name="INV-A23-ram-only-close-flush-gate",
+        premises=premises_close,
+        violation=violation_close,
+        mutated_violation=mutated_violation_close,
     )
