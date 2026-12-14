@@ -4983,14 +4983,21 @@ def _resolve_stream_terminal_tool_calls(
     start_in_thinking: bool,
 ) -> tuple[str, list | None, dict | None, tuple, str, str]:
     finish_reason = last_output.finish_reason if last_output else "stop"
-    if last_output and last_output.tool_calls:
-        return "", _convert_parser_tool_calls(last_output.tool_calls), None, (), "", ""
     thinking_content, regular_content = extract_thinking(
         accumulated_text,
         leading_only=leading_only,
         start_in_thinking=start_in_thinking,
         truncated=last_output is not None and last_output.finish_reason == "length",
     )
+    if last_output and last_output.tool_calls:
+        return (
+            clean_special_tokens(regular_content) if regular_content else "",
+            _convert_parser_tool_calls(last_output.tool_calls),
+            None,
+            (),
+            sanitize_tool_call_markup(thinking_content, engine.tokenizer),
+            regular_content,
+        )
     extraction = extract_tool_calls_with_thinking(
         thinking_content,
         regular_content,
@@ -9540,7 +9547,7 @@ async def stream_responses_api(
             tool_filter=tool_filter,
             thinking_filter=thinking_filter,
         )
-        if has_tools and not terminal_tool_calls_authoritative:
+        if has_tools:
             if not stream_content:
                 for ev in _emit_reasoning_delta((cleaned_thinking_val or "").strip()):
                     yield ev
@@ -9549,10 +9556,10 @@ async def stream_responses_api(
                         status="completed" if cleaned_text else terminal_item_status
                     ):
                         yield ev
-            if not stream_content and cleaned_text:
-                for ev in _emit_message_delta(cleaned_text):
-                    yield ev
-        elif not terminal_tool_calls_authoritative and not has_tools:
+                if cleaned_text:
+                    for ev in _emit_message_delta(cleaned_text):
+                        yield ev
+        elif not terminal_tool_calls_authoritative:
             # No tools — use raw accumulated text minus thinking.
             _, regular_content = extract_thinking(
                 accumulated_text,
