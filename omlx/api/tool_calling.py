@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -29,6 +30,7 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..exceptions import InvalidRequestError
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
@@ -4303,6 +4305,39 @@ def _extract_json_span(text: str) -> Optional[Tuple[Any, str]]:
     return None
 
 
+def _normalize_response_format(
+    response_format: ResponseFormat | Mapping[str, Any],
+) -> Mapping[str, Any]:
+    if isinstance(response_format, ResponseFormat):
+        rf_dict: dict[str, Any] = {"type": response_format.type, "json_schema": None}
+        if response_format.json_schema:
+            rf_dict["json_schema"] = {
+                "name": response_format.json_schema.name,
+                "description": response_format.json_schema.description,
+                "schema": response_format.json_schema.schema_,
+                "strict": response_format.json_schema.strict,
+            }
+        return rf_dict
+    if not isinstance(response_format, Mapping):
+        raise InvalidRequestError(
+            "response_format must be an object",
+            field="response_format",
+        )
+    return response_format
+
+
+def _extract_json_schema_spec(rf_dict: Mapping[str, Any]) -> Mapping[str, Any]:
+    json_schema_spec = rf_dict.get("json_schema")
+    if json_schema_spec is None:
+        return {}
+    if not isinstance(json_schema_spec, Mapping):
+        raise InvalidRequestError(
+            "response_format.json_schema must be an object",
+            field="response_format",
+        )
+    return json_schema_spec
+
+
 def parse_json_output(
     text: str, response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None
 ) -> Tuple[str, Optional[Dict[str, Any]], bool, Optional[str]]:
@@ -4327,18 +4362,7 @@ def parse_json_output(
     if response_format is None:
         return text, None, True, None
 
-    # Normalize response_format to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -4360,7 +4384,7 @@ def parse_json_output(
 
     # json_schema - validate against schema
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
 
         if schema:
@@ -4396,18 +4420,7 @@ def build_json_system_prompt(
     if response_format is None:
         return None
 
-    # Normalize to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -4427,7 +4440,7 @@ def build_json_system_prompt(
         )
 
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")

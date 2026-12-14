@@ -280,9 +280,9 @@ class ToolDefinition(BaseModel):
 class ResponseFormatJsonSchema(BaseModel):
     """JSON Schema definition for structured output."""
 
-    name: str
+    name: str = "response"
     description: Optional[str] = None
-    schema_: dict = Field(alias="schema")  # JSON Schema specification
+    schema_: dict = Field(default_factory=dict, alias="schema")
     strict: Optional[bool] = False
 
     model_config = ConfigDict(populate_by_name=True)
@@ -387,7 +387,7 @@ class ChatCompletionRequest(BaseModel):
     tools: Optional[List[ToolDefinition]] = None
     tool_choice: Optional[Union[str, dict]] = None  # "auto", "none", or specific tool
     # Structured output
-    response_format: Optional[Union[ResponseFormat, dict]] = None
+    response_format: ResponseFormat | None = None
     # vLLM-compatible structured output (grammar, regex, choice, json)
     structured_outputs: StructuredOutputOptions | None = None
     # vLLM/OpenAI-compatible grammar alias, normalized to structured_outputs

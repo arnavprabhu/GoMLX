@@ -544,6 +544,21 @@ class TestBuildJsonSystemPrompt:
         assert result is not None
         assert "output" in result
 
+    @pytest.mark.parametrize("bad_schema", ["not-a-dict", 123, ["a"], ""])
+    def test_non_mapping_json_schema_raises_invalid_request_error(self, bad_schema):
+        """Direct callers passing non-mapping json_schema get InvalidRequestError."""
+        from omlx.exceptions import InvalidRequestError
+
+        rf = {"type": "json_schema", "json_schema": bad_schema}
+
+        with pytest.raises(InvalidRequestError) as parse_exc:
+            parse_json_output('{"a": 1}', rf)
+        assert parse_exc.value.field == "response_format"
+
+        with pytest.raises(InvalidRequestError) as prompt_exc:
+            build_json_system_prompt(rf)
+        assert prompt_exc.value.field == "response_format"
+
 
 class TestConvertToolsForTemplate:
     """Tests for convert_tools_for_template function."""
