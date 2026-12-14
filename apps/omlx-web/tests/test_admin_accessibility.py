@@ -1830,3 +1830,58 @@ def test_no_orphaned_labels_in_remediated_templates():
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+
+
+def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+
+    mobile_api_switch = re.search(
+        r"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*\{\{\s*t\('settings\.models\.table\.visible'\)\s*\}\}\s*</button>",
+        models,
+        re.DOTALL,
+    )
+    assert mobile_api_switch is not None
+    assert (
+        ":aria-label=\"window.t('settings.models.table.visible') + ': ' + (!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'\""
+        in mobile_api_switch.group(0)
+    )
+
+    loaded_btn = re.search(
+        r"<button[^>]*unloadModel\(model\.name\)[^>]*>.*?</button>",
+        models,
+        re.DOTALL,
+    )
+    assert loaded_btn is not None
+    loaded_markup = loaded_btn.group(0)
+    assert '@click.stop="hover = false; unloadModel(model.name)"' in loaded_markup
+    assert '@focus="hover = true"' in loaded_markup
+    assert '@blur="hover = false"' in loaded_markup
+    assert "settings.models.table.status_loaded" in loaded_markup
+    assert "settings.models.table.status_unload" in loaded_markup
+    aria_label_match = re.search(r':aria-label="([^"]+)"', loaded_markup)
+    assert aria_label_match is not None
+    aria_label_expr = aria_label_match.group(1)
+    assert "settings.models.table.status_loaded" in aria_label_expr
+    assert "settings.models.table.status_unload" in aria_label_expr
+    assert "model.name" in aria_label_expr
+
+    badge_expressions = (
+        "window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label)",
+        "window.t('settings.models.table.helper_tooltip')",
+        "window.t('settings.models.table.hidden_tooltip')",
+        "profileTooltip(profile)",
+    )
+    for expr in badge_expressions:
+        badge = re.search(
+            rf'<span\b[^>]*@mouseenter="showTip\(\$event\.currentTarget, {re.escape(expr)}\)"[^>]*>',
+            models,
+            re.DOTALL,
+        )
+        assert badge is not None, f"Missing badge for tooltip expression: {expr}"
+        tag = badge.group(0)
+        assert 'tabindex="0"' in tag
+        assert f'@focus="showTip($event.currentTarget, {expr})"' in tag
+        assert '@blur="hideTip(true)"' in tag
+        assert f':title="{expr}"' in tag
