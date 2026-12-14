@@ -43,6 +43,7 @@ import numpy as np
 
 from omlx.patches._shared_metal import (
     MPP_HEADER,
+    RMS_INV_HEADER,
     gpu_arch_generation,
     nax_available,
     read_quantized_primitives,
@@ -1073,29 +1074,19 @@ _HC_MIX1_SOURCE = r"""
 
   threadgroup float local_inv_mean[1];
   threadgroup float local_sums[32];
+  float acc[4];
   for (int v = 0; v < 4; v++) {
     const uint vt = uint(v) * 256 + lid;
-    float acc = 0;
+    acc[v] = 0;
     for (uint r = 0; r < uint(KSZ); r += 1024 * 4) {
       for (int i = 0; i < 4; i++) {
         float xi = static_cast<float>(xr[r + vt * 4 + i]);
-        acc += xi * xi;
+        acc[v] += xi * xi;
       }
     }
-    acc = simd_sum(acc);
-    if (simd_lid == 0) {
-      local_sums[v * 8 + int(simd_gid)] = acc;
-    }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_gid == 0) {
-    float acc = simd_sum(local_sums[simd_lid]);
-    if (simd_lid == 0) {
-      local_inv_mean[0] = metal::precise::rsqrt(acc / KSZ + eps[0]);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = local_inv_mean[0];
+  const float inv = omlx_rms_inv<4, false>(
+      acc, 8, local_sums, local_inv_mean, simd_lid, simd_gid, float(KSZ), eps[0]);
 
   threadgroup float partial[8];
   const int sgN = int(simd_gid);
@@ -1139,6 +1130,7 @@ def _hc_mix1_kernel():
         name="glm5_hc_mix_rms_gemv_row",
         input_names=["x", "fn", "eps"],
         output_names=["mixes"],
+        header=RMS_INV_HEADER,
         source=_HC_MIX1_SOURCE,
     )
 
@@ -3017,23 +3009,8 @@ _HC_PRE_SOURCE = r"""
       acc += xi * xi;
     }
   }
-  acc = simd_sum(acc);
-  if (simd_gid == 0) {
-    local_sums[simd_lid] = 0;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_lid == 0) {
-    local_sums[simd_gid] = acc;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_gid == 0) {
-    acc = simd_sum(local_sums[simd_lid]);
-    if (simd_lid == 0) {
-      local_inv_mean[0] = metal::precise::rsqrt(acc / KSZ + eps[0]);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = local_inv_mean[0];
+  const float inv = omlx_rms_inv(
+      acc, local_sums, local_inv_mean, simd_lid, simd_gid, float(KSZ), eps[0]);
 
   // --- hc_mix gemv: 8 simdgroups per row, 4 rows per threadgroup ---
   const int slot = int(simd_gid) / 8;
@@ -3264,7 +3241,7 @@ def _hc_pre_fused_kernel(deferred: bool):
         name="glm5_hc_pre_fused" + ("_deferred" if deferred else ""),
         input_names=inputs,
         output_names=outputs,
-        header=_HC_PRE_HEADER,
+        header=_HC_PRE_HEADER + RMS_INV_HEADER,
         source=_source(_HC_PRE_SOURCE, DEFERRED=int(deferred)),
     )
 
