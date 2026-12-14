@@ -1600,3 +1600,78 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
         '#panel-status [role="status"][aria-live="polite"].sr-only'
     ).inner_text()
     assert "Prefill Tokens" in live_text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("viewport", "expected_scroll_margin"),
+    [
+        ({"width": 1440, "height": 800}, "104px"),
+        ({"width": 390, "height": 844}, "144px"),
+    ],
+)
+def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
+    keyboard_page, viewport, expected_scroll_margin
+):
+    page, expect = keyboard_page
+    page.set_viewport_size(viewport)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'settings';
+        app.activeTab = 'global';
+        app.globalSettingsLoaded = true;
+        app.globalSettingsSnapshot = JSON.stringify(app.globalSettings);
+    }""")
+    expect(page.locator("#panel-settings")).to_be_visible()
+    expect(page.locator(".settings-layout")).to_be_visible()
+
+    first_input = page.locator("#settings-auth input, #settings-server input").first
+    first_input.focus()
+    first_input.fill("dirty-settings-check")
+
+    sticky_bar = page.locator(".settings-sticky-bar")
+    expect(sticky_bar).to_be_visible()
+
+    checked_controls = 0
+    for _ in range(45):
+        page.keyboard.press("Tab")
+        state = page.evaluate("""() => {
+            const el = document.activeElement;
+            const bar = document.querySelector('.settings-sticky-bar');
+            if (!el || !bar) return null;
+            const inBar = bar.contains(el);
+            const inLayout = !!el.closest('.settings-layout');
+            const rect = el.getBoundingClientRect();
+            const barRect = bar.getBoundingClientRect();
+            return {
+                inBar,
+                inLayout,
+                id: el.id || el.tagName,
+                top: rect.top,
+                bottom: rect.bottom,
+                barTop: barRect.top,
+                barBottom: barRect.bottom,
+                scrollMarginBottom: getComputedStyle(el).scrollMarginBottom,
+            };
+        }""")
+        assert state is not None
+        if state["inBar"]:
+            break
+        if not state["inLayout"]:
+            continue
+        checked_controls += 1
+        assert state["scrollMarginBottom"] == expected_scroll_margin
+        assert state["bottom"] <= state["barTop"], (
+            f"Focused control {state['id']} (bottom={state['bottom']}) "
+            f"obscured by .settings-sticky-bar (top={state['barTop']}) "
+            f"at viewport {viewport}"
+        )
+
+    assert checked_controls >= 15
+
+    sticky_button = sticky_bar.locator("button").first
+    sticky_button.focus()
+    assert (
+        sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
+        == "16px"
+    )
