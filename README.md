@@ -34,7 +34,13 @@
 
 | Model | Best For | Size | Speed (64 GB M5 Pro) |
 |---|---|---:|---|
-| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) | Heavy coding, vision & 128K context | **35.1 GB** | 32K prompt in **8.9 s**, up to **149 tok/s** decode |
+| [**`Qwen4-35B-A3B-GoMLX-V4-4bpw`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-V4-4bpw) | Recommended 4-bpw MoE (beats `oQ4h` & Unsloth, VLM+MTP) | **35.16 GB** | **2,146 tok/s** read (`1.72×` vs GGUF), **58.7 tok/s** decode |
+| [**`Qwen4-35B-A3B-GoMLX-V4-2bpw`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-V4-2bpw) | Compact 2-bpw MoE (36 GB+ Mac, VLM) | **27.49 GB** | **2,298 tok/s** read (`2.34×` vs GGUF), **64.4 tok/s** decode |
+| [**`Qwen4-35B-A3B-GoMLX-V4-8bpw`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-V4-8bpw) | Near-lossless 8-bpw MoE (96 GB+ Mac, VLM+MTP) | **59.95 GB** | **1,767 tok/s** read (`1.42×` vs GGUF), **47.1 tok/s** decode |
+| [**`Qwen3.8-27B-GoMLX-V4-4bpw`**](https://huggingface.co/arnavprabhu/Qwen3.8-27B-GoMLX-V4-4bpw) | Recommended 4-bpw Dense (`-38%` KLD vs `oQ4e`, VLM+MTP) | **17.58 GB** | **511 tok/s** read (`1.48×` vs GGUF), **14.8 tok/s** decode |
+| [**`Qwen3.8-27B-GoMLX-V4-2bpw`**](https://huggingface.co/arnavprabhu/Qwen3.8-27B-GoMLX-V4-2bpw) | Ultra-compact 2-bpw Dense (`5×` lower KLD vs `oQ2`, VLM) | **10.08 GB** | **535 tok/s** read (`1.41×` vs GGUF), **18.6 tok/s** decode |
+| [**`Qwen3.8-27B-GoMLX-V4-8bpw`**](https://huggingface.co/arnavprabhu/Qwen3.8-27B-GoMLX-V4-8bpw) | Near-lossless 8-bpw Dense (`99.55%` top-1, VLM+MTP) | **28.39 GB** | **708 tok/s** read (`1.78×` vs GGUF), **9.8 tok/s** decode |
+| [**`Qwen4-35B-A3B-GoMLX-W8S-Q4`**](https://huggingface.co/arnavprabhu/Qwen4-35B-A3B-GoMLX-W8S-Q4) | Legacy hybrid W8S/Q4 + DFlash2 | **35.1 GB** | 32K prompt in **8.9 s**, up to **149 tok/s** decode |
 | [**`LFM3-1.7B-GoMLX-W6S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W6S) | Everyday small model (beats FP8) | **1.65 GB** | **8,727 tok/s** read, **129 tok/s** decode |
 | [**`LFM3-1.7B-GoMLX-W8S`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-W8S) | Near-uncompressed accuracy (`99.3%`) | **2.01 GB** | **9,570 tok/s** read, **112 tok/s** decode |
 | [**`LFM3-1.7B-GoMLX-Hybrid-W6-W4`**](https://huggingface.co/arnavprabhu/LFM3-1.7B-GoMLX-Hybrid-W6-W4) | Smallest footprint & fastest typing | **1.39 GB** | **9,079 tok/s** read, **146 tok/s** decode |
@@ -111,7 +117,16 @@ Build the GoMLX macOS menu-bar app directly from source with `make app`, or chec
 ## Benchmarks (Apple M5 Pro, 64 GB)
 
 <p align="center">
-  <img src="docs/images/pareto_benchmarks.svg" alt="GoMLX Pareto Frontier on Apple M5 Pro" width="100%">
+  <img src="docs/images/pareto_qwen4_35b_a3b_size.png" alt="Qwen4-35B-A3B Quality vs Size Pareto Frontier" width="100%">
+</p>
+<p align="center">
+  <img src="docs/images/pareto_qwen4_35b_a3b_speed.png" alt="Qwen4-35B-A3B Quality vs Prompt Speed Pareto Frontier" width="100%">
+</p>
+<p align="center">
+  <img src="docs/images/pareto_qwen38_27b_size.png" alt="Qwen3.8-27B Quality vs Size Pareto Frontier" width="100%">
+</p>
+<p align="center">
+  <img src="docs/images/pareto_qwen38_27b_speed.png" alt="Qwen3.8-27B Quality vs Prompt Speed Pareto Frontier" width="100%">
 </p>
 
 <details>

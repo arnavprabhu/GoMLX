@@ -162,6 +162,11 @@ omlx serve --model-dir /path/to/models
 
 ### `Qwen4-35B-A3B` (MoE + 128-shard PLE, 2,040 strictly non-repeated held-out tokens, BF16 PPL = `6.677`)
 
+<p align="center">
+  <img src="images/pareto_qwen4_35b_a3b_size.png" alt="Qwen4-35B-A3B Quality vs Size" width="49%">
+  <img src="images/pareto_qwen4_35b_a3b_speed.png" alt="Qwen4-35B-A3B Quality vs Speed" width="49%">
+</p>
+
 | Tier | Model | Size ↓ | Mean KL ↓ | P99 KL ↓ | Top-1% ↑ | Prefill ↑ | Decode ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 2-bpw | **GoMLX `V4-2bpw`** (`W3V4`+`W5N`/`W6S`/`W8S`, VLM) | **27.49 GB** | **0.1013** *(A16: 0.0997)* | **0.747** | 87.0% *(A16: 87.2%)* | **2,298 tok/s** | **64.4 tok/s** |
@@ -178,6 +183,11 @@ omlx serve --model-dir /path/to/models
 | 8-bpw | Unsloth `Q8_0` (GGUF, text-only) | 59.99 GB | 0.0246 | 0.233 | 94.0% | 1,247 tok/s | 52.6 tok/s |
 
 ### `Qwen3.8-27B` (Dense 64-layer, 2,040 held-out tokens, BF16 PPL = `3.701`)
+
+<p align="center">
+  <img src="images/pareto_qwen38_27b_size.png" alt="Qwen3.8-27B Quality vs Size" width="49%">
+  <img src="images/pareto_qwen38_27b_speed.png" alt="Qwen3.8-27B Quality vs Speed" width="49%">
+</p>
 
 | Tier | Model | Size ↓ | Clean KL ↓ | P99 KL ↓ | Top-1% ↑ | Prefill ↑ | Decode ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|
