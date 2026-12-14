@@ -178,6 +178,7 @@ from .auth import (
     set_session_cookie,
     validate_api_key,
     verify_api_key,
+    verify_same_origin_request,
     verify_session,
     web_ui_enabled,
 )
@@ -2499,8 +2500,10 @@ async def login(request: LoginRequest, response: Response, http_request: Request
 
     Raises:
         HTTPException: 400 if no API key configured, 401 if invalid,
-            429 while the client is locked out.
+            403 if cross-origin, 429 while the client is locked out.
     """
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     server_api_key = global_settings.auth.api_key if global_settings else None
 
@@ -2555,6 +2558,8 @@ async def setup_api_key(
     """
     from ..server import _server_state
 
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2602,6 +2607,7 @@ async def setup_api_key(
 @router.post("/api/setup-keyless-local")
 async def setup_keyless_local(http_request: Request):
     """Enable loopback-only keyless access during initial setup."""
+    verify_same_origin_request(http_request)
     global_settings = _get_global_settings() if _get_global_settings else None
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2654,6 +2660,7 @@ async def logout(response: Response, http_request: Request):
     Returns:
         JSON response with success status.
     """
+    verify_same_origin_request(http_request)
     clear_session_cookie(response, http_request)
     return {"success": True}
 

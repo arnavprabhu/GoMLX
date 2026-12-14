@@ -517,6 +517,120 @@ def _bearer_token(request: Request) -> Optional[str]:
     return token.strip()
 
 
+_UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ALLOWED_FETCH_SITES = frozenset({"same-origin", "none"})
+_DEFAULT_ORIGIN_PORTS = {"http": 80, "https": 443}
+
+
+def _get_header(headers: object, name: str) -> str | None:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        value = headers.get(name)
+        if isinstance(value, str):
+            return value
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == name and isinstance(value, str):
+                return value
+    return None
+
+
+def _normalize_origin(
+    raw: str, *, allow_path: bool = False
+) -> tuple[str, str, int | None] | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in _DEFAULT_ORIGIN_PORTS:
+        return None
+    hostname = parsed.hostname
+    if not hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    if not allow_path and (parsed.path or parsed.query or parsed.fragment):
+        return None
+    effective_port = _DEFAULT_ORIGIN_PORTS[scheme] if port is None else port
+    return (scheme, hostname.lower(), effective_port)
+
+
+def _request_origin(request: HTTPConnection) -> tuple[str, str, int | None] | None:
+    url = getattr(request, "url", None)
+    raw_scheme = getattr(url, "scheme", "")
+    if is_https_request(request):
+        scheme = "https"
+    elif isinstance(raw_scheme, str) and raw_scheme:
+        scheme = raw_scheme.lower()
+    else:
+        scheme = "http"
+
+    headers = getattr(request, "headers", None)
+    host_header = _get_header(headers, "host")
+    netloc = host_header.strip() if host_header and host_header.strip() else ""
+    if not netloc:
+        raw_netloc = getattr(url, "netloc", "")
+        netloc = raw_netloc.strip() if isinstance(raw_netloc, str) else ""
+    if not netloc:
+        return None
+    return _normalize_origin(f"{scheme}://{netloc}")
+
+
+def verify_same_origin_request(request: Request) -> None:
+    """Reject cross-origin unsafe HTTP requests using Fetch Metadata and Origin/Referer.
+
+    Enforces same-origin checks on state-changing HTTP methods (POST, PUT,
+    PATCH, DELETE). Non-browser clients that omit Sec-Fetch-Site, Origin,
+    and Referer headers are permitted.
+
+    Args:
+        request: The incoming FastAPI request object.
+
+    Raises:
+        HTTPException: 403 Forbidden if Fetch Metadata, Origin, or Referer
+            indicates a cross-origin or same-site cross-port request.
+    """
+    method = getattr(request, "method", None)
+    if not isinstance(method, str) or method.upper() not in _UNSAFE_HTTP_METHODS:
+        return
+
+    headers = getattr(request, "headers", None)
+    fetch_site = _get_header(headers, "sec-fetch-site")
+    if (
+        fetch_site is not None
+        and fetch_site.strip().lower() not in _ALLOWED_FETCH_SITES
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Cross-origin request blocked",
+        )
+
+    origin = _get_header(headers, "origin")
+    if origin is not None:
+        expected = _request_origin(request)
+        parsed_origin = _normalize_origin(origin)
+        if expected is None or parsed_origin is None or parsed_origin != expected:
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-origin request blocked",
+            )
+        return
+
+    referer = _get_header(headers, "referer")
+    if referer is not None:
+        expected = _request_origin(request)
+        parsed_referer = _normalize_origin(referer, allow_path=True)
+        if expected is None or parsed_referer is None or parsed_referer != expected:
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-origin request blocked",
+            )
+
+
 def is_local_origin(conn: HTTPConnection) -> bool:
     """Return whether a request names this server and no other site sent it."""
     url = conn.url
@@ -540,7 +654,8 @@ async def require_admin(request: Request) -> bool:
         True if authentication is successful.
 
     Raises:
-        HTTPException: 401 Unauthorized if not authenticated.
+        HTTPException: 401 Unauthorized if not authenticated, or 403 Forbidden
+            for cross-origin cookie-authenticated state-changing requests.
 
     Example:
         >>> from fastapi import Depends
@@ -562,6 +677,7 @@ async def require_admin(request: Request) -> bool:
                 return True
 
     if verify_session(request):
+        verify_same_origin_request(request)
         return True
 
     token = _bearer_token(request)
