@@ -1796,4 +1796,3 @@ class TestOQPathConfinement:
         )
         await manager._active_tasks[custom_task.task_id]
         assert custom_task.imatrix_cache_path == str(custom_cache.resolve())
-

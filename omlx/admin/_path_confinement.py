@@ -86,4 +86,3 @@ def resolve_confined_imatrix_cache_path(
         )
 
     return resolved
-
