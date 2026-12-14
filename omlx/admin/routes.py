@@ -34,7 +34,7 @@ from typing import Any, Literal, Optional
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
     BaseModel,
@@ -2177,6 +2177,8 @@ _hf_downloader = None
 _ms_downloader = None
 _oq_manager = None
 _hf_uploader = None
+_chat_store = None
+_chat_store_lock = threading.Lock()
 
 # One save at a time: _save_data writes through a pid-named temp file.
 _settings_save_lock = asyncio.Lock()
@@ -2261,6 +2263,47 @@ def set_hf_uploader(uploader):
     """
     global _hf_uploader
     _hf_uploader = uploader
+
+
+def set_chat_store(store):
+    """Set or reset the ChatStore instance used by admin chat routes."""
+    global _chat_store
+    with _chat_store_lock:
+        _chat_store = store
+
+
+def _get_chat_store():
+    """Return the lazily initialized ChatStore backed by the server base path."""
+    global _chat_store
+    with _chat_store_lock:
+        if _chat_store is None:
+            from ..chat_store import ChatStore
+            from ..settings import resolve_default_base_path
+
+            global_settings = _get_global_settings() if _get_global_settings else None
+            base_path = (
+                global_settings.base_path
+                if global_settings is not None
+                and getattr(global_settings, "base_path", None)
+                else resolve_default_base_path()
+            )
+            _chat_store = ChatStore(base_path)
+        return _chat_store
+
+
+def _chat_attachment_limits() -> tuple[int, int, int]:
+    """Return ``(max_image_bytes, max_document_bytes, max_documents_per_message)``."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is not None:
+        max_image_bytes = global_settings.server.max_image_upload_bytes()
+        max_doc_bytes = (
+            int(global_settings.integrations.markitdown_max_file_size_mb) * 1024 * 1024
+        )
+        max_docs_per_msg = int(
+            global_settings.integrations.markitdown_max_files_per_request
+        )
+        return max_image_bytes, max_doc_bytes, max_docs_per_msg
+    return 50 * 1024 * 1024, 25 * 1024 * 1024, 5
 
 
 # =============================================================================
@@ -10704,3 +10747,293 @@ async def remove_upload_task(task_id: str, is_admin: bool = Depends(require_admi
     if not _require_uploader().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
+
+
+# =============================================================================
+# Chat History and Attachment Persistence Endpoints
+# =============================================================================
+
+
+class ChatPayloadRequest(BaseModel):
+    """Full chat payload for create/update."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: str | None = None
+    title: str = ""
+    manual_title: bool = Field(default=False, alias="manualTitle")
+    pinned: bool = False
+    model: str | None = None
+    system_prompt: str = Field(default="", alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] = Field(
+        default_factory=dict, alias="modelSettingsByModel"
+    )
+    context_tokens: int = Field(default=0, alias="contextTokens")
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatPatchRequest(BaseModel):
+    """Partial metadata update for an existing chat."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    title: str | None = None
+    manual_title: bool | None = Field(default=None, alias="manualTitle")
+    pinned: bool | None = None
+    model: str | None = None
+    system_prompt: str | None = Field(default=None, alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] | None = Field(
+        default=None, alias="modelSettingsByModel"
+    )
+    context_tokens: int | None = Field(default=None, alias="contextTokens")
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatImportRequest(BaseModel):
+    """Batch chat import or localStorage migration request."""
+
+    chats: list[dict[str, Any]]
+    only_missing: bool = False
+    skip_ids: list[str] = Field(default_factory=list)
+
+
+class ChatAttachmentUploadRequest(BaseModel):
+    """Attachment upload request carrying a base64 data URL."""
+
+    data: str
+    filename: str = ""
+    mime_type: str = ""
+    kind: Literal["image", "document", "tool_image"] = "image"
+
+
+@router.get("/api/chats")
+def list_chats(is_admin: bool = Depends(require_admin)):
+    """List persisted chat metadata without message arrays. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"chats": _get_chat_store().list_chats()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/export")
+def export_chats(
+    include_attachments: bool = True,
+    is_admin: bool = Depends(require_admin),
+):
+    """Export all persisted chats with intact attachment payloads."""
+    try:
+        chats = _get_chat_store().export_chats(include_attachments=include_attachments)
+        return JSONResponse(
+            content=chats,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-chats.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/import")
+def import_chats(
+    payload: ChatImportRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Import chats or migrate localStorage history without duplicating existing entries."""
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        store = _get_chat_store()
+        imported = store.import_chats(
+            payload.chats,
+            only_missing=payload.only_missing,
+            skip_ids=set(payload.skip_ids) if payload.skip_ids else None,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+        return {"imported": imported, "chats": store.list_chats()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/attachments")
+def upload_chat_attachment(
+    payload: ChatAttachmentUploadRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Upload a chat image, document, or tool image into content-addressed disk storage."""
+    from ..chat_store import parse_data_url
+
+    parsed = parse_data_url(payload.data)
+    if parsed is None:
+        raise HTTPException(
+            status_code=400, detail="Attachment data must be a valid base64 data URL"
+        )
+    parsed_mime, raw = parsed
+    mime_type = (
+        (payload.mime_type or parsed_mime or "application/octet-stream").strip().lower()
+    )
+    max_image_bytes, max_doc_bytes, _ = _chat_attachment_limits()
+    limit = max_doc_bytes if payload.kind == "document" else max_image_bytes
+    if len(raw) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Attachment exceeds maximum allowed size ({limit} bytes)",
+        )
+    try:
+        return _get_chat_store().save_attachment(
+            raw,
+            mime_type=mime_type,
+            filename=payload.filename,
+            kind=payload.kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/attachments/{attachment_id}")
+def get_chat_attachment(
+    attachment_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Serve a stored chat attachment with XSS-safe headers and strict path confinement."""
+    from ..chat_store import (
+        INLINE_SAFE_IMAGE_MIME_TYPES,
+        UNSAFE_ACTIVE_MIME_TYPES,
+        is_valid_attachment_id,
+    )
+
+    if not is_valid_attachment_id(attachment_id):
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    try:
+        loaded = _get_chat_store().get_attachment(attachment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    meta, path = loaded
+    raw_mime = (
+        str(meta.get("mime_type") or "application/octet-stream")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    filename = str(meta.get("filename") or attachment_id)
+
+    is_safe_inline = raw_mime in INLINE_SAFE_IMAGE_MIME_TYPES and meta.get("kind") in (
+        "image",
+        "tool_image",
+    )
+    if is_safe_inline:
+        media_type = raw_mime
+        disposition = "inline"
+    else:
+        media_type = (
+            "application/octet-stream"
+            if raw_mime in UNSAFE_ACTIVE_MIME_TYPES or not raw_mime
+            else raw_mime
+        )
+        disposition = f'attachment; filename="{filename}"'
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": disposition,
+        "Cache-Control": "private, max-age=31536000, immutable",
+    }
+    return FileResponse(path=path, media_type=media_type, headers=headers)
+
+
+@router.delete("/api/chats")
+def clear_all_chats(is_admin: bool = Depends(require_admin)):
+    """Delete all persisted chats and remove all stored attachment blobs."""
+    try:
+        deleted_attachments = _get_chat_store().clear_all_chats()
+        return {"success": True, "deleted_attachments": deleted_attachments}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str, is_admin: bool = Depends(require_admin)):
+    """Return a single persisted chat including its full messages array."""
+    try:
+        chat = _get_chat_store().get_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return chat
+
+
+@router.put("/api/chats/{chat_id}")
+def upsert_chat(
+    chat_id: str,
+    payload: ChatPayloadRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Create or update a persisted chat and reconcile its attachment references."""
+    data = payload.model_dump(by_alias=True)
+    data["id"] = chat_id
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        return _get_chat_store().upsert_chat(
+            data,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+    except ValueError as exc:
+        status = 413 if "exceeds limit" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.patch("/api/chats/{chat_id}")
+def patch_chat(
+    chat_id: str,
+    payload: ChatPatchRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Update metadata on an existing persisted chat without rewriting messages."""
+    updates = payload.model_dump(by_alias=True, exclude_unset=True)
+    try:
+        updated = _get_chat_store().patch_chat(chat_id, updates)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return updated
+
+
+@router.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str, is_admin: bool = Depends(require_admin)):
+    """Delete a persisted chat and garbage-collect unreferenced attachment blobs."""
+    try:
+        deleted, deleted_attachments = _get_chat_store().delete_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return {"success": True, "deleted_attachments": deleted_attachments}
