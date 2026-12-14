@@ -1423,13 +1423,17 @@ def test_dashboard_meters_usage_bars_and_status_indicators_markup():
         not parser.color_only_dots
     ), f"Color-only dots remain: {parser.color_only_dots}"
 
-    # Smarts and Speed meters in _recommendations.html
+    # Smarts/Speed rating meters (0-5) and memory/pressure meter bars (0-100)
     valuenow_exprs = {m.get(":aria-valuenow", "") for m in parser.meters}
     assert any("smarts_level" in expr for expr in valuenow_exprs), valuenow_exprs
     assert any("speed_level" in expr for expr in valuenow_exprs), valuenow_exprs
     for meter in parser.meters:
+        valuenow = meter.get(":aria-valuenow", "")
         assert meter.get("aria-valuemin") == "0"
-        assert meter.get("aria-valuemax") == "5"
+        if "smarts_level" in valuenow or "speed_level" in valuenow:
+            assert meter.get("aria-valuemax") == "5"
+        else:
+            assert meter.get("aria-valuemax") == "100"
         assert meter.get("aria-label") or meter.get(":aria-label")
         assert meter.get(":aria-valuetext")
 

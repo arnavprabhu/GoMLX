@@ -2567,7 +2567,7 @@ def test_staging_progress_rows_render_per_node_file_counts():
     assert "node.files_completed || 0" in template
     assert "Math.max(node.files_total || 0, 1)" in template
     # The bar is hidden for already-staged nodes (files_total === 0).
-    assert 'x-show="(node.files_total || 0) > 0"' in template
+    assert "show_expr='(node.files_total || 0) > 0'" in template
     # The activate button narrates the phase.
     assert "stagingButtonLabel()" in template
 
