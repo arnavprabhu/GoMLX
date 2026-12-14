@@ -37,6 +37,30 @@ enum AskAIStrings {
         String(localized: "askai.error.copied", defaultValue: "Copied",
                comment: "Short confirmation label shown briefly after copying an error message")
     }
+    static var modelsLoaded: String {
+        String(localized: "askai.models.section.loaded", defaultValue: "Loaded",
+               comment: "Section header in the Ask AI footer model menu for loaded models")
+    }
+    static var modelsAvailable: String {
+        String(localized: "askai.models.section.available", defaultValue: "Available",
+               comment: "Section header in the Ask AI footer model menu for unloaded available models")
+    }
+    static var resetToDefault: String {
+        String(localized: "askai.models.reset_default", defaultValue: "Reset to Default",
+               comment: "Menu item in the Ask AI footer model menu that clears the session model override")
+    }
+    static var noModelsAvailable: String {
+        String(localized: "askai.models.empty", defaultValue: "No models available",
+               comment: "Disabled placeholder in the Ask AI footer model menu when no chat models are available")
+    }
+    static var selectModel: String {
+        String(localized: "askai.models.select", defaultValue: "Select model…",
+               comment: "Label in the Ask AI footer model menu when no default or session model is selected")
+    }
+    static func switchToModel(_ name: String) -> String {
+        String(localized: "askai.notice.switch_to_model", defaultValue: "Switch to \(name)",
+               comment: "Button in the Ask AI image refusal notice that switches the session model to a vision model")
+    }
 }
 
 struct AskAIPanelView: View {
@@ -176,6 +200,16 @@ struct AskAIPanelView: View {
                 .foregroundStyle(theme.text)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
+            if let visionModel = notice.suggestedVisionModel {
+                Button {
+                    controller.switchToVisionModel(visionModel)
+                } label: {
+                    Text(AskAIStrings.switchToModel(controller.modelDisplayTitle(for: visionModel)))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+            }
             if notice.offersSettings {
                 Button(AskAIStrings.openSettings) { controller.openSettings() }
                     .buttonStyle(.omlx(.normal, size: .small))
@@ -232,6 +266,20 @@ struct AskAIPanelView: View {
 
     // MARK: Footer
 
+    private var isPresetDraft: Bool {
+        if case .preset = AskAIInput.parse(controller.draft, presets: controller.store.prefs.presets) {
+            return true
+        }
+        return false
+    }
+
+    private var isUnknownCommandDraft: Bool {
+        if case .unknownCommand = AskAIInput.parse(controller.draft, presets: controller.store.prefs.presets) {
+            return true
+        }
+        return false
+    }
+
     private var footer: some View {
         HStack(spacing: 12) {
             if let target = controller.pendingTarget {
@@ -241,11 +289,10 @@ struct AskAIPanelView: View {
                             .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
                             .foregroundStyle(theme.accent)
                     }
-                    Text(target.model)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    modelSelectorMenu(activeModelID: target.model)
                 }
+            } else if !isUnknownCommandDraft, !controller.availableModels.isEmpty {
+                modelSelectorMenu(activeModelID: nil)
             }
             Spacer(minLength: 8)
             if controller.showsCopied {
@@ -254,6 +301,8 @@ struct AskAIPanelView: View {
             }
             Text(hintText)
                 .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                .layoutPriority(1)
             Button {
                 controller.openSettings()
             } label: {
@@ -266,6 +315,80 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+    }
+
+    @ViewBuilder
+    private func modelSelectorMenu(activeModelID: String?) -> some View {
+        let labelText = activeModelID.map { controller.modelDisplayTitle(for: $0) } ?? AskAIStrings.selectModel
+        Menu {
+            modelMenuContent(activeModelID: activeModelID)
+        } label: {
+            HStack(spacing: 4) {
+                Text(labelText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .foregroundStyle(theme.textSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                theme.controlBg.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(theme.separator.opacity(0.6), lineWidth: 0.5)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .disabled(conversation.isStreaming || isPresetDraft)
+    }
+
+    @ViewBuilder
+    private func modelMenuContent(activeModelID: String?) -> some View {
+        let (loaded, available) = AskAIController.partitionModels(controller.availableModels)
+        if loaded.isEmpty && available.isEmpty {
+            Text(AskAIStrings.noModelsAvailable)
+        } else {
+            if !loaded.isEmpty {
+                Section(AskAIStrings.modelsLoaded) {
+                    ForEach(loaded) { model in
+                        modelMenuItem(model, isSelected: activeModelID == model.id)
+                    }
+                }
+            }
+            if !available.isEmpty {
+                Section(AskAIStrings.modelsAvailable) {
+                    ForEach(available) { model in
+                        modelMenuItem(model, isSelected: activeModelID == model.id)
+                    }
+                }
+            }
+        }
+        if controller.sessionModelOverride != nil {
+            Divider()
+            Button(AskAIStrings.resetToDefault) {
+                controller.resetSessionModel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func modelMenuItem(_ model: ModelDTO, isSelected: Bool) -> some View {
+        Toggle(isOn: Binding(
+            get: { isSelected },
+            set: { _ in controller.selectSessionModel(model.id) }
+        )) {
+            if model.modelType == "vlm" {
+                Label(model.displayTitle, systemImage: "eye")
+            } else {
+                Text(model.displayTitle)
+            }
+        }
     }
 
     private var hintText: String {
