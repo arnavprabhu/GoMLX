@@ -4252,6 +4252,23 @@ def test_live_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
         cache.update_and_fetch(k_extra, k_extra)
         assert cache._mtp_undo is None
         assert cache.is_trimmable() is False
+
+        # Pre-full grow_in_place branch on real RotatingKVCache keeps _mtp_undo None
+        # and grows capacity in step increments capped at max_size.
+        from mlx_lm.models.cache import RotatingKVCache
+
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        cache_rollback.apply()
+        rot = RotatingKVCache(max_size=300)
+        seed = mx.ones((1, 1, init_val, 2), dtype=mx.float32)
+        rot.update_and_fetch(seed, seed)
+        set_undo_armed(True)
+        blk = mx.ones((1, 1, 3, 2), dtype=mx.float32)
+        rot.update_and_fetch(blk, blk)
+        assert rot._mtp_undo is None
+        assert rot.offset == init_val + 3
+        assert rot.keys.shape[2] == min(init_val + RotatingKVCache.step, 300)
     finally:
         set_undo_armed(False)
 
@@ -4304,6 +4321,22 @@ def test_live_inv_spec_02_rotating_kv_trim_replay_conservation():
         assert cache_over.trim(over_val) == 0
         assert cache_over.offset == pre_offset
         assert cache_over._mtp_undo is None
+
+        # Case 4: pre-full grow_in_place trims directly without undo snapshot
+        from mlx_lm.models.cache import RotatingKVCache
+
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        cache_rollback.apply()
+        rot = RotatingKVCache(max_size=300)
+        seed = mx.ones((1, 1, init_val, 2), dtype=mx.float32)
+        rot.update_and_fetch(seed, seed)
+        rot.update_and_fetch(k_block, k_block)
+        assert rot._mtp_undo is None
+        assert rot.offset == init_val + buf_val
+        assert rot.trim(trim_val) == trim_val
+        assert rot.offset == init_val + (buf_val - trim_val)
+        assert rot._idx == rot.offset
     finally:
         set_undo_armed(False)
 
@@ -4681,3 +4714,92 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+def test_live_inv_spec_11_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
+    """INV-SPEC-11 live: BatchQSAKVCache.trim_right enforces tail bounds, common-tail subtraction, and KV/indexer width equality."""
+    import importlib
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches import qwen35_deferred_realign as deferred
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    batch_qsa_cls = qwen4_lang.BatchQSAKVCache
+
+    s = z3.Solver()
+    r0, r1, r2 = z3.Ints("r0 r1 r2")
+    s.add(r0 >= 1, r0 <= 4, r1 >= 1, r1 <= 4, r2 >= 1, r2 <= 4, r0 != r1)
+    m = assert_sat_counterexample(s, "INV-SPEC-11-live-synth")
+    rp = [eval_int(m, r0), eval_int(m, r1), eval_int(m, r2)]
+
+    cache = batch_qsa_cls([0, 2, 4])
+    kv = mx.ones((3, 2, 24, 8), dtype=mx.float32)
+    idx_k = mx.ones((3, 24, 8), dtype=mx.float32)
+    idx_p = mx.broadcast_to(mx.arange(24, dtype=mx.int32)[None, :], (3, 24))
+    cache.update_and_fetch(kv, kv)
+    cache.update_indexer(idx_k, idx_p)
+    before_tokens = [
+        int(cache._idx) - int(cache.left_padding[i].item()) for i in range(3)
+    ]
+
+    cache.trim_right(rp)
+    tails = cache.ragged_tails()
+    assert cache.index_offset == cache._idx
+    assert tails is None or (min(tails) == 0 and max(tails) <= deferred._MAX_TAIL)
+    eff_tails = tails or [0, 0, 0]
+    for i in range(3):
+        after_tokens = (
+            int(cache._idx) - int(cache.left_padding[i].item()) - eff_tails[i]
+        )
+        assert after_tokens == before_tokens[i] - rp[i]
+
+
+def test_live_inv_spec_12_unbounded_tail_mixed_batch_row_end_agreement():
+    """INV-SPEC-12 live: _ragged_trim_rows sets UNBOUNDED_TAIL on plain layers so mixed-batch row ends agree past _MAX_TAIL."""
+    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.speculative import cache_state
+
+    from omlx.patches import qwen35_deferred_realign as deferred
+    from omlx.patches.mlx_lm_mtp.fused_batch import (
+        _is_plain_batch_kv,
+        _mixed_row_ends,
+        _mixed_rows_agree,
+        _ragged_trim_rows,
+    )
+    from omlx.turboquant_kv import quantized_cache_class
+
+    deferred.apply_qwen35_deferred_realign_patch()
+    s = z3.Solver()
+    depth_z, cycles_z = z3.Ints("depth_z cycles_z")
+    s.add(depth_z == 3, cycles_z >= 3, cycles_z * depth_z > deferred._MAX_TAIL)
+    m = assert_sat_counterexample(s, "INV-SPEC-12-live-synth")
+    depth = eval_int(m, depth_z)
+    cycles = eval_int(m, cycles_z)
+
+    aff_rows = []
+    for n in (37, 30):
+        row = quantized_cache_class("affine8")(bits=8)
+        k = mx.ones((1, 2, n, 64))
+        row.update_and_fetch(k, k)
+        aff_rows.append(row)
+    aff = type(aff_rows[0]).merge(aff_rows)
+    plain = BatchKVCache([0, 7])
+    seed = mx.ones((2, 2, 37, 64))
+    plain.update_and_fetch(seed, seed)
+    plain.__dict__[deferred.MARK] = True
+    assert _is_plain_batch_kv(plain) is True
+    caches = [aff, plain]
+
+    for _ in range(cycles):
+        blk = mx.ones((2, 2, depth + 1, 64))
+        aff.update_and_fetch(blk, blk)
+        plain.update_and_fetch(blk, blk)
+        with _ragged_trim_rows(caches, [depth, 0], depth):
+            assert plain.__dict__.get(deferred.UNBOUNDED_TAIL) is True
+            cache_state._trim_append_caches(caches, [depth + 1, 1], depth + 1)
+        assert deferred.UNBOUNDED_TAIL not in plain.__dict__
+        assert _mixed_rows_agree(caches) is True
+        assert _mixed_row_ends(aff) == _mixed_row_ends(plain)
+    tails = deferred.tails(plain)
+    assert tails is not None and max(tails) > deferred._MAX_TAIL

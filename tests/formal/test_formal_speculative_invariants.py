@@ -18,21 +18,31 @@ from tests.formal._z3_helpers import (
 
 
 def test_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
-    """INV-SPEC-01: RotatingKVCache undo log chains only when armed + decode-consistent, else resets/clears."""
+    """INV-SPEC-01: RotatingKVCache undo log chains only when armed + decode-consistent, else resets/clears; pre-full grow_in_place keeps _mtp_undo None and grows in step increments capped at max_size."""
+    step = 256
     steps = z3.Int("steps")
     old_steps = z3.Int("old_steps")
     snap_old = z3.Int("snap_old")
     snap_cur = z3.Int("snap_cur")
+    offset = z3.Int("offset")
+    cap = z3.Int("cap")
+    max_size = z3.Int("max_size")
     armed = z3.Bool("armed")
     dc_armed = z3.Bool("dc_armed")
     existing_present = z3.Bool("existing_present")
     existing_dc = z3.Bool("existing_dc")
+    grow_in_place = z3.Bool("grow_in_place")
+    keys_present = z3.Bool("keys_present")
 
     base_premises = [
         steps >= 0,
         old_steps >= 0,
         snap_old >= 0,
         snap_cur >= snap_old,
+        max_size >= 1,
+        offset >= 0,
+        cap >= offset,
+        cap <= max_size,
         z3.Implies(existing_present, old_steps >= 1),
         z3.Implies(
             z3.Not(existing_present), z3.And(old_steps == 0, z3.Not(existing_dc))
@@ -41,43 +51,89 @@ def test_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
 
     decode_consistent = z3.Or(steps == 1, dc_armed)
 
-    def build_violation(require_armed_in_chain: bool, clear_when_disarmed: bool):
+    def build_violation(
+        require_armed_in_chain: bool,
+        clear_when_disarmed: bool,
+        cap_in_place_growth: bool,
+    ):
+        in_place = z3.And(
+            grow_in_place,
+            armed,
+            z3.Not(decode_consistent),
+            keys_present,
+            offset + steps < max_size,
+        )
+        needed = offset + steps
+        n_steps = z3_ceil_div(needed - cap, step)
+        add = (
+            z3_min(n_steps * step, max_size - cap)
+            if cap_in_place_growth
+            else n_steps * step
+        )
+        cap_next = z3.If(z3.And(in_place, needed > cap), cap + add, cap)
+
         chained = z3.And(
+            z3.Not(in_place),
             decode_consistent,
             armed if require_armed_in_chain else z3.BoolVal(True),
             existing_present,
             existing_dc,
         )
-        fresh = z3.And(z3.Not(chained), armed, steps >= 1)
+        fresh = z3.And(z3.Not(in_place), z3.Not(chained), armed, steps >= 1)
 
         undo_next = z3.If(
-            chained,
-            z3.BoolVal(True),
+            in_place,
+            z3.BoolVal(False),
             z3.If(
-                fresh,
+                chained,
                 z3.BoolVal(True),
-                z3.BoolVal(False) if clear_when_disarmed else existing_present,
+                z3.If(
+                    fresh,
+                    z3.BoolVal(True),
+                    z3.BoolVal(False) if clear_when_disarmed else existing_present,
+                ),
             ),
         )
         buf_steps_next = z3.If(
-            chained,
-            old_steps + steps,
+            in_place,
+            0,
             z3.If(
-                fresh,
-                steps,
-                0 if clear_when_disarmed else old_steps,
+                chained,
+                old_steps + steps,
+                z3.If(
+                    fresh,
+                    steps,
+                    0 if clear_when_disarmed else old_steps,
+                ),
             ),
         )
-        snap_next = z3.If(chained, snap_old, z3.If(fresh, snap_cur, -1))
+        snap_next = z3.If(
+            in_place, -1, z3.If(chained, snap_old, z3.If(fresh, snap_cur, -1))
+        )
         dc_next = z3.If(
-            chained,
-            z3.BoolVal(True),
-            z3.If(fresh, decode_consistent, z3.BoolVal(False)),
+            in_place,
+            z3.BoolVal(False),
+            z3.If(
+                chained,
+                z3.BoolVal(True),
+                z3.If(fresh, decode_consistent, z3.BoolVal(False)),
+            ),
         )
 
         return z3.Or(
             # Disarmed update must never retain or create _mtp_undo.
             z3.And(z3.Not(armed), undo_next),
+            # Pre-full grow_in_place branch leaves _mtp_undo None and grows in step increments capped at max_size.
+            z3.And(in_place, undo_next),
+            z3.And(in_place, cap_next < needed),
+            z3.And(in_place, cap_next > max_size),
+            z3.And(in_place, needed <= cap, cap_next != cap),
+            z3.And(
+                in_place,
+                needed > cap,
+                cap_next != max_size,
+                (cap_next - cap) % step != 0,
+            ),
             # Chained update must preserve original snapshot and accumulate steps.
             z3.And(
                 chained,
@@ -104,16 +160,20 @@ def test_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
         name="INV-SPEC-01",
         premises=base_premises,
         violation=build_violation(
-            require_armed_in_chain=True, clear_when_disarmed=True
+            require_armed_in_chain=True,
+            clear_when_disarmed=True,
+            cap_in_place_growth=True,
         ),
         mutated_violation=build_violation(
-            require_armed_in_chain=False, clear_when_disarmed=True
+            require_armed_in_chain=False,
+            clear_when_disarmed=True,
+            cap_in_place_growth=False,
         ),
     )
 
 
 def test_inv_spec_02_rotating_kv_trim_replay_conservation():
-    """INV-SPEC-02: RotatingKVCache.trim(n) replays the accepted prefix from the undo snapshot and conserves offset.
+    """INV-SPEC-02: RotatingKVCache.trim(n) replays the accepted prefix from the undo snapshot (or trims pre-full grow_in_place directly) and conserves offset.
 
     Design model of cache_rollback._wrap_rotating.trim; the live test drives
     the real wrapped cache and is the conformance layer.
@@ -126,6 +186,7 @@ def test_inv_spec_02_rotating_kv_trim_replay_conservation():
     offset_before = z3.Int("offset_before")
     n = z3.Int("n")
     decode_consistent = z3.Bool("decode_consistent")
+    grow_in_place_branch = z3.Bool("grow_in_place_branch")
 
     base_premises = [
         snap_offset >= 0,
@@ -136,21 +197,30 @@ def test_inv_spec_02_rotating_kv_trim_replay_conservation():
         keys_len <= max_steps,
         # The staged verify update appended keys_len positions to the snapshot.
         offset_before == snap_offset + keys_len,
+        z3.Implies(
+            grow_in_place_branch,
+            z3.And(offset_before < window, snap_idx == snap_offset),
+        ),
         n >= 0,
     ]
 
     def build_violation(guard_negative_k: bool):
         k = keys_len - n
-        over_trim = z3.And(guard_negative_k, k < 0)
-        # A decode-consistent verify replays k single-token updates; otherwise
-        # one k-token concat update. Both must advance the offset by k.
+        over_trim = z3.And(z3.Not(grow_in_place_branch), guard_negative_k, k < 0)
+        # Pre-full grow_in_place stays natively trimmable (stock trim decrements
+        # offset and _idx by min(offset_before, n)); rotated undo replays k steps.
+        stock_ret = z3_min(offset_before, n)
         replayed = z3.If(
             decode_consistent,
             z3.Sum([z3.If(i < k, 1, 0) for i in range(max_steps)]),
             k,
         )
-        offset_after = z3.If(over_trim, offset_before, snap_offset + replayed)
-        ret = z3.If(over_trim, 0, n)
+        offset_after = z3.If(
+            grow_in_place_branch,
+            offset_before - stock_ret,
+            z3.If(over_trim, offset_before, snap_offset + replayed),
+        )
+        ret = z3.If(grow_in_place_branch, stock_ret, z3.If(over_trim, 0, n))
         idx_replayed = (snap_idx + replayed) % window
         idx_concat = (snap_idx + k) % window
 
@@ -160,14 +230,27 @@ def test_inv_spec_02_rotating_kv_trim_replay_conservation():
             z3.And(over_trim, ret != 0),
             # A successful trim conserves the offset: before - returned.
             z3.And(z3.Not(over_trim), offset_after != offset_before - ret),
+            # Pre-full grow_in_place trims directly to snap_offset + k for n <= keys_len.
+            z3.And(
+                grow_in_place_branch, n <= keys_len, offset_after != snap_offset + k
+            ),
+            z3.And(grow_in_place_branch, offset_after < 0),
             # Replay never moves behind the snapshot and returns a bounded count.
-            offset_after < snap_offset,
+            z3.And(z3.Not(grow_in_place_branch), offset_after < snap_offset),
             ret < 0,
             ret > n,
             # Replay covers exactly the accepted prefix.
-            z3.And(z3.Not(over_trim), offset_after != snap_offset + k),
+            z3.And(
+                z3.Not(grow_in_place_branch),
+                z3.Not(over_trim),
+                offset_after != snap_offset + k,
+            ),
             # Single-step and concat replay must land on the same ring index.
-            z3.And(z3.Not(over_trim), idx_replayed != idx_concat),
+            z3.And(
+                z3.Not(grow_in_place_branch),
+                z3.Not(over_trim),
+                idx_replayed != idx_concat,
+            ),
         )
 
     assert_proven_invariant(
@@ -686,4 +769,132 @@ def test_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
         premises=base_premises,
         violation=build_violation(subtract_kickoff=True),
         mutated_violation=build_violation(subtract_kickoff=False),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Deferred Ragged Rollbacks & Mixed-Batch Tail Alignment (INV-SPEC-11 .. 12)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_spec_11_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
+    """INV-SPEC-11: BatchQSAKVCache.trim_right accumulates tails, subtracts common tail, gates realignment at _MAX_TAIL, and preserves index_offset == kv._idx."""
+    max_tail = 8
+    kv_idx = z3.Int("kv_idx")
+    index_offset = z3.Int("index_offset")
+    prior = [z3.Int(f"prior_{i}") for i in range(3)]
+    rp = [z3.Int(f"rp_{i}") for i in range(3)]
+    pad = [z3.Int(f"pad_{i}") for i in range(3)]
+
+    base_premises = [
+        kv_idx >= 0,
+        index_offset == kv_idx,
+        z3.Or(rp[0] > 0, rp[1] > 0, rp[2] > 0),
+        *[p >= 0 for p in prior],
+        *[r >= 0 for r in rp],
+        *[lp >= 0 for lp in pad],
+        *[pad[i] + prior[i] + rp[i] <= kv_idx for i in range(3)],
+    ]
+
+    def build_violation(subtract_common: bool, gate_max_tail: bool):
+        raw = [prior[i] + rp[i] for i in range(3)]
+        common = (
+            z3_min(raw[0], z3_min(raw[1], raw[2])) if subtract_common else z3.IntVal(0)
+        )
+        kv_idx_next = kv_idx - common
+        index_offset_next = index_offset - common
+        tails = [raw[i] - common for i in range(3)]
+        realign = (
+            z3_max(tails[0], z3_max(tails[1], tails[2])) > max_tail
+            if gate_max_tail
+            else z3.BoolVal(False)
+        )
+        pad_next = [z3.If(realign, pad[i] + tails[i], pad[i]) for i in range(3)]
+        tails_next = [z3.If(realign, 0, tails[i]) for i in range(3)]
+
+        return z3.Or(
+            # KV and indexer bank widths must remain equal.
+            index_offset_next != kv_idx_next,
+            # Common tail must be stripped so at least one row has tail 0.
+            z3_min(tails_next[0], z3_min(tails_next[1], tails_next[2])) != 0,
+            # Tails never exceed _MAX_TAIL after trim_right.
+            z3_max(tails_next[0], z3_max(tails_next[1], tails_next[2])) > max_tail,
+            # Every row's live token count drops by exactly right_padding[i].
+            *[
+                (kv_idx_next - pad_next[i] - tails_next[i])
+                != (kv_idx - pad[i] - prior[i]) - rp[i]
+                for i in range(3)
+            ],
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-11",
+        premises=base_premises,
+        violation=build_violation(subtract_common=True, gate_max_tail=True),
+        mutated_violation=build_violation(subtract_common=False, gate_max_tail=False),
+    )
+
+
+def test_inv_spec_12_unbounded_tail_mixed_batch_row_end_agreement():
+    """INV-SPEC-12: UNBOUNDED_TAIL preserves mixed-batch row-end agreement between ragged-trim and plain BatchKVCache layers past _MAX_TAIL."""
+    max_tail = 8
+    plain_idx = z3.Int("plain_idx")
+    plain_t0, plain_t1 = z3.Ints("plain_t0 plain_t1")
+    aff_end0, aff_end1 = z3.Ints("aff_end0 aff_end1")
+    depth = z3.Int("depth")
+    acc0, acc1 = z3.Ints("acc0 acc1")
+
+    base_premises = [
+        plain_idx >= 0,
+        plain_t0 >= 0,
+        plain_t1 >= 0,
+        plain_t0 <= plain_idx,
+        plain_t1 <= plain_idx,
+        aff_end0 == plain_idx - plain_t0,
+        aff_end1 == plain_idx - plain_t1,
+        depth >= 1,
+        acc0 >= 0,
+        acc0 <= depth,
+        acc1 >= 0,
+        acc1 <= depth,
+    ]
+
+    def build_violation(unbounded_tail: bool):
+        # Verify block appends (depth + 1) tokens to both layers, then rolls back.
+        aff_end0_next = aff_end0 + acc0 + 1
+        aff_end1_next = aff_end1 + acc1 + 1
+
+        max_acc = z3_max(acc0, acc1)
+        trim = depth - max_acc
+        rp0 = max_acc - acc0
+        rp1 = max_acc - acc1
+
+        plain_idx_after_trim = plain_idx + (depth + 1) - trim
+        raw_t0 = plain_t0 + rp0
+        raw_t1 = plain_t1 + rp1
+        eager_realign = z3.And(
+            z3_max(raw_t0, raw_t1) > max_tail,
+            z3.BoolVal(False) if unbounded_tail else z3.BoolVal(True),
+        )
+        common = z3_min(raw_t0, raw_t1)
+        plain_end0_next = z3.If(
+            eager_realign,
+            plain_idx_after_trim,
+            (plain_idx_after_trim - common) - (raw_t0 - common),
+        )
+        plain_end1_next = z3.If(
+            eager_realign,
+            plain_idx_after_trim,
+            (plain_idx_after_trim - common) - (raw_t1 - common),
+        )
+        return z3.Or(
+            plain_end0_next != aff_end0_next,
+            plain_end1_next != aff_end1_next,
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-12",
+        premises=base_premises,
+        violation=build_violation(unbounded_tail=True),
+        mutated_violation=build_violation(unbounded_tail=False),
     )
