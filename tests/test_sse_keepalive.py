@@ -530,6 +530,80 @@ class TestKeepaliveChunkFormats:
         assert items == ["data: real\n\n"]
 
 
+@pytest.mark.asyncio
+async def test_ready_stream_does_not_allocate_tasks_or_waiters_per_frame(monkeypatch):
+    """Immediately-ready frames must not create a Task or asyncio.wait call per item."""
+
+    async def gen():
+        for _ in range(100):
+            yield "data: token\n\n"
+
+    loop = asyncio.get_running_loop()
+    created_tasks = 0
+    real_create_task = loop.create_task
+
+    def counting_create_task(coro, **kwargs):
+        nonlocal created_tasks
+        created_tasks += 1
+        return real_create_task(coro, **kwargs)
+
+    wait_calls = 0
+    real_wait = asyncio.wait
+
+    async def counting_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        nonlocal wait_calls
+        wait_calls += 1
+        return await real_wait(fs, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(loop, "create_task", counting_create_task)
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+
+    items = await _collect(_with_sse_keepalive(gen(), keepalive_chunk=None))
+
+    assert items == ["data: token\n\n"] * 100
+    assert created_tasks == 0
+    assert wait_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_slow_anext_emits_keepalive_then_resumes():
+    gate = asyncio.Event()
+
+    async def gen():
+        await gate.wait()
+        yield "data: final\n\n"
+
+    stream = _with_sse_keepalive(
+        gen(),
+        interval=0.01,
+        keepalive_chunk=": keep-alive\n\n",
+    )
+    assert await anext(stream) == ": keep-alive\n\n"
+    pending = asyncio.create_task(anext(stream))
+    assert await asyncio.wait_for(pending, timeout=1.0) == ": keep-alive\n\n"
+    gate.set()
+    assert await asyncio.wait_for(_collect(stream), timeout=1.0) == ["data: final\n\n"]
+
+
+@pytest.mark.asyncio
+async def test_slow_anext_forwards_awaited_exception_to_generator():
+    started = asyncio.Event()
+    gate = asyncio.get_running_loop().create_future()
+
+    async def gen():
+        started.set()
+        try:
+            await gate
+        except ValueError:
+            yield "data: caught\n\n"
+
+    stream = _with_sse_keepalive(gen(), keepalive_chunk=None)
+    pending = asyncio.create_task(anext(stream))
+    await started.wait()
+    gate.set_exception(ValueError("await failed"))
+    assert await asyncio.wait_for(pending, timeout=1.0) == "data: caught\n\n"
+
+
 class TestCompletionKeepaliveSharesStreamId:
     def test_frame_uses_given_response_id(self):
         from omlx.server import _completion_keepalive_chunk
