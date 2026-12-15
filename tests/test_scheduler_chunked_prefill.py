@@ -2803,3 +2803,31 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
     assert forwards == [[("a", 5), ("b", 5)]]
     assert scheduler._packed_prefill_disabled is None
     assert [state.tokens_processed for state in states] == [5, 5]
+
+
+class TestChunkedPrefillPoolClear:
+    @staticmethod
+    def _scheduler(decode_fairness=True, usage=50):
+        scheduler = _make_scheduler()
+        scheduler._decode_fairness = decode_fairness
+        scheduler._memory_limit_bytes = 100
+        scheduler._current_usage_bytes = lambda: usage
+        return scheduler
+
+    def test_solo_prefill_below_soft_watermark_skips_clear(self):
+        scheduler = self._scheduler()
+        assert scheduler.running == {}
+        assert scheduler._should_clear_after_chunk() is False
+
+    def test_prefill_at_soft_watermark_clears(self):
+        scheduler = self._scheduler(usage=100)
+        assert scheduler._should_clear_after_chunk() is True
+
+    def test_prefill_without_memory_guard_clears(self):
+        scheduler = self._scheduler()
+        scheduler._memory_limit_bytes = 0
+        assert scheduler._should_clear_after_chunk() is True
+
+    def test_prefill_with_fairness_disabled_clears(self):
+        scheduler = self._scheduler(decode_fairness=False)
+        assert scheduler._should_clear_after_chunk() is True

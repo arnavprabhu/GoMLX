@@ -175,8 +175,18 @@ def quantize_paired_swiglu_activation(pair, weights, dtype, limit):
 # [B, L, ROW / D, D] output, so an act_quant group of 32 is 4 adjacent lanes. HEADS_MAJOR reads
 # x as [B, ROW / D, L, D] (the native attention output) without a transposing copy.
 _ROPE_SOURCE = r"""
+    uint N = 1;
+    for (int dim = 0; dim < x_ndim; ++dim) {
+        N *= uint(x_shape[dim]);
+    }
     const uint i = thread_position_in_grid.x * 8;
-    if (i >= uint(N)) return;
+    if (i >= N) return;
+    uint L;
+    if (HEADS_MAJOR) {
+        L = uint(x_shape[2]);
+    } else {
+        L = uint(x_shape[1]);
+    }
     uint src = i;
     if (HEADS_MAJOR) {
         const uint h = (i / D) % (ROW / D), l = (i / ROW) % L, b = i / (ROW * L);
@@ -218,8 +228,13 @@ _ROPE_SOURCE = r"""
 
 
 _ROPE_GROUPED_SOURCE = r"""
+    uint N = 1;
+    for (int dim = 0; dim < x_ndim; ++dim) {
+        N *= uint(x_shape[dim]);
+    }
     const uint i = thread_position_in_grid.x * 8;
-    if (i >= uint(N)) return;
+    if (i >= N) return;
+    const uint L = HEADS_MAJOR ? uint(x_shape[2]) : uint(x_shape[1]);
     const uint d = i % D;
     const uint g_row = (H / G) * D;
     const uint hg = (i / D) % (H / G);
@@ -289,10 +304,8 @@ def rope_activation(
             inputs=[x, cos, sin],
             template=[
                 ("T", x.dtype),
-                ("N", x.size),
                 ("D", dim),
                 ("RD", rd),
-                ("L", length),
                 ("H", heads),
                 ("G", groups),
                 ("INVERSE", bool(inverse)),
@@ -309,10 +322,8 @@ def rope_activation(
         inputs=[x, cos, sin],
         template=[
             ("T", x.dtype),
-            ("N", x.size),
             ("D", x.shape[-1]),
             ("RD", rd),
-            ("L", length),
             ("ROW", x.size // (x.shape[0] * length)),
             ("INVERSE", bool(inverse)),
             ("QUANT", bool(quantize)),

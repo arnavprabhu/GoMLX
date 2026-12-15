@@ -1333,7 +1333,8 @@ def _canonical_projection(linear, rows, dtype, in_dim):
         return (
             linear.output_dims == rows
             and linear.input_dims == in_dim
-            and linear.scales.dtype == dtype
+            and dtype in _COMPUTE_DTYPES
+            and linear.scales.dtype in _COMPUTE_DTYPES
             and "bias" not in linear
         )
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
