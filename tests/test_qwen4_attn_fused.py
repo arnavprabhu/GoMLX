@@ -145,6 +145,45 @@ def _attention(seed: int, config=_CONFIG, bits: int | None = 6):
     return attn
 
 
+def _sym_linear(linear, bits: int):
+    from omlx.sym_block_int import SymBlockLinear, pack_sym_weights
+
+    sym = SymBlockLinear(
+        linear.weight.shape[1],
+        linear.weight.shape[0],
+        bits=bits,
+        hadamard=True,
+        dtype=mx.float16,
+    )
+    sym.weight, sym.scales = pack_sym_weights(
+        linear.weight, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16
+    )
+    return sym
+
+
+def _sym_attention(seed, config=_CONFIG, bits=6):
+    from omlx.sym_block_int import SymBlockLinear
+
+    per_projection = (bits,) * 5 if isinstance(bits, int) else bits
+    attn = _attention(seed, config=config, bits=None)
+    for name, bit in zip(("q_proj", "k_proj", "v_proj", "o_proj"), per_projection[:4]):
+        setattr(attn, name, _sym_linear(getattr(attn, name), bit))
+    attn.indexer.index_qk_proj = _sym_linear(
+        attn.indexer.index_qk_proj, per_projection[4]
+    )
+    for proj in (
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.o_proj,
+        attn.indexer.index_qk_proj,
+    ):
+        assert isinstance(proj, SymBlockLinear)
+        assert proj.scales.dtype == mx.float16
+    mx.eval(attn.parameters())
+    return attn
+
+
 def _positions(start: int, length: int) -> mx.array:
     seq = mx.arange(start, start + length, dtype=mx.int32)[None]
     return mx.broadcast_to(seq[None], (3, 1, length))
@@ -245,6 +284,58 @@ def _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, seeds):
 # rows sitting right below MLX's two-pass switch at 1024 keys (a decode at
 # 1023 sees 1024 keys); 1500: two-pass rows; 2043: the last window (eight
 # rows) the indexer still leaves dense.
+@pytest.mark.parametrize("bits", [6, (6, 4, 5, 8, 4)])
+@pytest.mark.parametrize("rows", [1, 2])
+def test_fp16_scale_sym_block_dense_rows_fuse_and_match_mlx(monkeypatch, bits, rows):
+    attn = _sym_attention(seed=3, bits=bits)
+    cache_got = _prefill(attn, 100, seed=4)
+    cache_want = _prefill(attn, 100, seed=4)
+    mx.random.seed(11 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    positions = _positions(cache_got.offset, rows)
+
+    assert attn._fused_projections_ready(x, positions)
+    got = attn._fused_forward(x, cache_got, positions)
+    mx.eval(got, *[a for a in cache_got.state if a is not None])
+    monkeypatch.setattr(attn_fused, "_DISABLED", True)
+    want = attn(x, mask="causal", cache=cache_want, position_ids=positions)
+    mx.eval(want, *[a for a in cache_want.state if a is not None])
+
+    assert _bit_equal(got, want)
+    for a, b in zip(_state(cache_got), _state(cache_want)):
+        assert _bit_equal(a, b)
+
+
+@pytest.mark.parametrize("bits", [6, (6, 4, 5, 8, 4)])
+def test_fp16_scale_sym_block_fused_prologue_matches_mlx(bits):
+    from omlx.sym_block_int import sym_block_shared_call
+
+    attn = _sym_attention(seed=3, bits=bits)
+    mx.random.seed(17)
+    rows = 4
+    past = 100
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    positions = _positions(past, rows)
+
+    assert attn._fused_projections_ready(x, positions)
+    q_out, index_out, v_out, queries, keys, index_positions = attn._fused_prologue(
+        x, past, positions
+    )
+    projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.indexer.index_qk_proj)
+    q_ref, k_ref, v_ref, index_ref = sym_block_shared_call(x, projs)
+    q_rot, k_rot = attn._prep_qk(
+        q_ref.reshape(rows, -1), k_ref.reshape(rows, -1), positions
+    )
+    mx.eval(q_out, index_out, v_out, queries, keys, q_ref, k_ref, v_ref, index_ref)
+
+    assert _bit_equal(q_out, q_ref.reshape(rows, -1))
+    assert _bit_equal(index_out, index_ref)
+    assert _bit_equal(v_out, v_ref)
+    assert _bit_equal(queries, q_rot)
+    assert _bit_equal(keys, k_rot)
+    assert index_positions.shape == positions.shape
+
+
 @requires_kernels
 @pytest.mark.parametrize("context", [0, 700, 1016, 1023, 1500, 2043])
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 16])
