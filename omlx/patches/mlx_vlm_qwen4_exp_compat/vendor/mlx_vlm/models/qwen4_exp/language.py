@@ -3043,7 +3043,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return (
                 x.dtype in (mx.bfloat16, mx.float16)
                 and mx.default_device() == mx.gpu
-                and all(proj.scales.dtype == x.dtype for proj in projs)
+                and all(
+                    proj.scales.dtype in (mx.bfloat16, mx.float16)
+                    for proj in projs
+                )
             )
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
