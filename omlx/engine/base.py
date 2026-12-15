@@ -861,6 +861,7 @@ class _BatchedEngineBase(BaseEngine):
         self.specprefill_failed_draft: str | None = None
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+        self._grammar_compiler_lock = threading.Lock()
 
     def _loaded_model(self) -> Any:
         return getattr(self, "_model", None)
@@ -1168,6 +1169,13 @@ class _BatchedEngineBase(BaseEngine):
                 convert_tools_for_template(tools),
                 kwargs.get("compiled_grammar"),
             )
+
+    async def _prepare_k2_tool_grammar_off_loop(
+        self, tools: list[dict] | None, kwargs: dict
+    ) -> None:
+        if self.model_type != "k2_horizon" or not tools:
+            return
+        await asyncio.to_thread(self._prepare_k2_tool_grammar, tools, kwargs)
 
     def _build_sampling_params(
         self,

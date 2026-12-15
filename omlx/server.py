@@ -2542,6 +2542,27 @@ async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
 
+async def _compile_grammar_off_loop(
+    engine: BaseEngine,
+    structured_outputs: object | None = None,
+    response_format: object | None = None,
+    chat_template_kwargs: dict | None = None,
+    reasoning_parser: str | None = None,
+    tools: object | None = None,
+) -> object | None:
+    if _build_format_element(structured_outputs, response_format) is None:
+        return None
+    return await asyncio.to_thread(
+        _compile_grammar_for_request,
+        engine,
+        structured_outputs=structured_outputs,
+        response_format=response_format,
+        chat_template_kwargs=chat_template_kwargs,
+        reasoning_parser=reasoning_parser,
+        tools=tools,
+    )
+
+
 class _ContextLengthExceededError(HTTPException):
     # Clients compact only on overflow errors they recognize: this OpenAI code,
     # "prompt is too long: N tokens > M", or "maximum context length".
@@ -5262,7 +5283,7 @@ async def _prepare_structured_output(
     compiled_grammar = (
         None
         if native_rf is not None
-        else _compile_grammar_for_request(
+        else await _compile_grammar_off_loop(
             engine,
             structured_outputs=norm_structured,
             response_format=rf_for_grammar,
@@ -5637,7 +5658,7 @@ async def create_completion(
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
-        compiled_grammar = _compile_grammar_for_request(
+        compiled_grammar = await _compile_grammar_off_loop(
             engine,
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
