@@ -8,7 +8,7 @@ because they start the web UI server and drive a real browser.
 
 from __future__ import annotations
 
-import shutil
+import importlib.util
 import socket
 import threading
 import time
@@ -215,19 +215,13 @@ def _build_stub_app() -> FastAPI:
     return app
 
 
-def _find_chromium_executable() -> str | None:
-    for candidate in ("google-chrome", "chromium", "chromium-browser"):
-        resolved = shutil.which(candidate)
-        if resolved:
-            return resolved
-    for path in (
-        Path("/usr/bin/google-chrome"),
-        Path("/usr/bin/chromium"),
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-    ):
-        if path.is_file():
-            return str(path)
-    return None
+def _load_launch_chromium():
+    helper_path = Path(__file__).resolve().parents[1] / "playwright_helpers.py"
+    spec = importlib.util.spec_from_file_location("playwright_helpers", helper_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.launch_chromium
 
 
 @pytest.fixture(scope="module")
@@ -259,15 +253,9 @@ def webui_server_url() -> Generator[str, None, None]:
 
 @pytest.fixture(scope="module")
 def browser():
+    launch_chromium = _load_launch_chromium()
     with sync_playwright() as p:
-        launch_kwargs: dict = {"headless": True, "args": ["--no-sandbox"]}
-        executable = _find_chromium_executable()
-        if executable:
-            launch_kwargs["executable_path"] = executable
-        try:
-            b = p.chromium.launch(**launch_kwargs)
-        except Exception as exc:
-            pytest.skip(f"Chromium unavailable for Playwright UI test: {exc}")
+        b = launch_chromium(p)
         yield b
         b.close()
 

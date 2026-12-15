@@ -87,6 +87,109 @@ jobs:
         working-directory: apps/omlx-web/tests
         run: node --test
 
+  web-ui-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect web UI browser-relevant changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Unconditional run for event: $EVENT_NAME"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+            DIFF_SPEC="${BASE_REF}...HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          else
+            BASE_REF="HEAD~1"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          fi
+
+          if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" > /dev/null; then
+            echo "Base ref '$BASE_REF' not available; running web UI browser tests."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git -c core.quotepath=false diff --name-only "$DIFF_SPEC")"
+          matched=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              apps/omlx-web/*|pyproject.toml|pytest.ini|Makefile|.github/workflows/ci.yml)
+                matched=true
+                echo "Matched web UI browser-relevant path: $path"
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          if [ "$matched" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No web UI browser-relevant changes detected; skipping Playwright browser tests."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.11
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install web UI browser test dependencies
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group web-ui
+
+      - name: Resolve Playwright version
+        if: steps.changes.outputs.run == 'true'
+        id: playwright-version
+        run: |
+          echo "version=$(python -c 'from importlib.metadata import version; print(version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        if: steps.changes.outputs.run == 'true'
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium and Linux system dependencies
+        if: steps.changes.outputs.run == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium Linux system dependencies
+        if: steps.changes.outputs.run == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'
+        run: python -m playwright install-deps chromium
+
+      - name: Run web UI Playwright browser tests
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          python -m pytest -o addopts="" --noconftest -v -m integration \
+            --junitxml="$RUNNER_TEMP/web-ui-browser.xml" \
+            apps/omlx-web/tests/test_admin_a11y_changes.py \
+            apps/omlx-web/tests/test_feedback_and_chat_errors.py \
+            apps/omlx-web/tests/ui/test_target_size_and_reflow.py
+          python -c "import os, xml.etree.ElementTree as ET; root = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'web-ui-browser.xml')).getroot(); skipped = sum(int(s.attrib.get('skipped', 0)) for s in root.iter('testsuite')); tests = sum(int(s.attrib.get('tests', 0)) for s in root.iter('testsuite')); assert tests > 0 and skipped == 0, f'Expected 0 skipped browser tests, got tests={tests}, skipped={skipped}'"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
