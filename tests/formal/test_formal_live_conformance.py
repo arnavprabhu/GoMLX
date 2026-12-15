@@ -1501,7 +1501,7 @@ def test_live_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition():
 
 def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     """Live conformance for INV-CAC-03: PagedCacheManager preserves pool partition & refcount >= 0."""
-    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_cache import _TAIL_INDEX_PER_PARENT, PagedCacheManager
 
     mgr = PagedCacheManager(block_size=4, max_blocks=4, initial_blocks=4)
     total = len(mgr.blocks)
@@ -1524,6 +1524,50 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert b.ref_count == 0
     assert mgr.get_stats().free_blocks == init_free
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # release_for_eviction leaves ref_count == 0 in allocated_blocks; free_block clamps at 0.
+    b2 = mgr.allocate_block()
+    assert b2 is not None
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert b2.ref_count == 0
+    assert b2.block_id in mgr.allocated_blocks
+    assert mgr.free_block(b2.block_id) is True
+    assert b2.ref_count == 0
+    assert b2.next_free_block is not None
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # touch unlinks a free-queue block and also re-acquires a released allocated block.
+    mgr.touch([b2])
+    assert b2.ref_count == 1
+    assert b2.next_free_block is None
+    assert b2.block_id in mgr.allocated_blocks
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert b2.ref_count == 0
+    mgr.touch([b2])
+    assert b2.ref_count == 1
+    assert b2.next_free_block is None
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # evict_block_permanently rejects negative IDs and decrements total_tokens_cached.
+    b2.token_count = 4
+    mgr.stats.total_tokens_cached += 4
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert mgr.evict_block_permanently(-1) is False
+    assert mgr.evict_block_permanently(b2.block_id) is True
+    assert b2.token_count == 0
+    assert mgr.get_stats().total_tokens_cached == 0
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # register_tail_block enforces strict per-parent cap while preserving shared tails.
+    half = _TAIL_INDEX_PER_PARENT // 2
+    shared = [bytes([200 + i]) * 4 for i in range(half)]
+    for h in shared:
+        mgr.register_tail_block(None, h, 2, shared=True)
+    for i in range(_TAIL_INDEX_PER_PARENT):
+        mgr.register_tail_block(None, bytes([i]) * 4, 2, shared=False)
+    tails = mgr._tail_index[None]
+    assert len(tails) <= _TAIL_INDEX_PER_PARENT
+    assert [h for h in tails if mgr.is_shared_tail(h)] == shared
 
 
 def test_live_inv_cac_04_two_generation_tip_lineage_bound(tmp_path):

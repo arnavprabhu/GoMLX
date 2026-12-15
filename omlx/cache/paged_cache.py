@@ -689,9 +689,9 @@ class PagedCacheManager(CacheManager):
             if block.is_null:
                 return False  # Never free null block
 
-            block.ref_count -= 1
+            block.ref_count = max(0, block.ref_count - 1)
 
-            if block.ref_count <= 0:
+            if block.ref_count == 0:
                 # Remove from hash cache
                 if block.block_hash is not None:
                     self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
@@ -699,7 +699,9 @@ class PagedCacheManager(CacheManager):
 
                 # Free-queue blocks carry no hash or token count.
                 block.reset_hash()
-                self.stats.total_tokens_cached -= block.token_count
+                self.stats.total_tokens_cached = max(
+                    0, self.stats.total_tokens_cached - block.token_count
+                )
                 block.token_count = 0
 
                 # Remove from allocated
@@ -726,15 +728,11 @@ class PagedCacheManager(CacheManager):
         """
         with self._lock:
             for block in blocks:
-                if block.ref_count == 0 and not block.is_null:
-                    # Block is in free queue, remove it
-                    try:
-                        self.free_block_queue.remove(block)
-                        self.stats.free_blocks -= 1
-                        self.stats.allocated_blocks += 1
-                        self.allocated_blocks[block.block_id] = block
-                    except RuntimeError:
-                        pass  # Block not in queue
+                if not block.is_null and block.next_free_block is not None:
+                    self.free_block_queue.remove(block)
+                    self.stats.free_blocks -= 1
+                    self.stats.allocated_blocks += 1
+                    self.allocated_blocks[block.block_id] = block
 
                 block.ref_count += 1
                 block.touch()
@@ -1050,13 +1048,11 @@ class PagedCacheManager(CacheManager):
             if shared:
                 self._shared_tails.add(tail_hash)
             while len(tails) > _TAIL_INDEX_PER_PARENT:
-                shared = [h for h in tails if h in self._shared_tails]
-                if len(tails) - len(shared) > _TAIL_INDEX_PER_PARENT:
-                    victim = next(h for h in tails if h not in self._shared_tails)
-                elif len(shared) > _TAIL_INDEX_PER_PARENT // 2:
-                    victim = shared[0]
+                shared_tails = [h for h in tails if h in self._shared_tails]
+                if len(shared_tails) > _TAIL_INDEX_PER_PARENT // 2:
+                    victim = shared_tails[0]
                 else:
-                    break
+                    victim = next(h for h in tails if h not in self._shared_tails)
                 del tails[victim]
                 self._shared_tails.discard(victim)
 
@@ -1319,7 +1315,7 @@ class PagedCacheManager(CacheManager):
             True if successful, False if block not found or in use.
         """
         with self._lock:
-            block = self.blocks[block_id] if block_id < len(self.blocks) else None
+            block = self.blocks[block_id] if 0 <= block_id < len(self.blocks) else None
             if block is None:
                 logger.warning(f"Block {block_id} not found for permanent eviction")
                 return False
@@ -1341,6 +1337,9 @@ class PagedCacheManager(CacheManager):
 
             # Clear metadata
             block.reset_hash()
+            self.stats.total_tokens_cached = max(
+                0, self.stats.total_tokens_cached - block.token_count
+            )
             block.token_count = 0
 
             # Remove from allocated_blocks and add to free queue

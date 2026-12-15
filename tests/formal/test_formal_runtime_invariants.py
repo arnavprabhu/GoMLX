@@ -531,15 +531,17 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
     """INV-CAC-03: Pool partition (in_alloc xor in_free) and refcount >= 0 invariants."""
     steps = 4
 
-    def build_pool(guard_ref_ge_1: bool):
-        in_alloc = [z3.Bool(f"alloc_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        in_free = [z3.Bool(f"free_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        ref = [z3.Int(f"ref_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
+    def build_pool(clamp_free_ref: bool):
+        in_alloc = [z3.Bool(f"alloc_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        in_free = [z3.Bool(f"free_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ref = [z3.Int(f"ref_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ops = [z3.Int(f"op_{clamp_free_ref}_{t}") for t in range(steps)]
 
         premises = [z3.Not(in_alloc[0]), in_free[0], ref[0] == 0]
         for t in range(steps):
-            op = z3.Int(f"op_{guard_ref_ge_1}_{t}")
-            premises.extend([op >= 0, op <= 3])
+            op = ops[t]
+            premises.extend([op >= 0, op <= 5])
+            # op == 0: allocate_block
             c0 = z3.And(
                 op == 0,
                 in_free[t],
@@ -548,6 +550,7 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == 1,
             )
+            # op == 1: increment_ref
             c1 = z3.And(
                 op == 1,
                 in_alloc[t],
@@ -555,14 +558,18 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == ref[t] + 1,
             )
+            # op == 2: free_block
+            next_ref = (
+                z3.If(ref[t] > 0, ref[t] - 1, 0) if clamp_free_ref else (ref[t] - 1)
+            )
             c2 = z3.And(
                 op == 2,
                 in_alloc[t],
-                ref[t] >= 1 if guard_ref_ge_1 else z3.BoolVal(True),
-                ref[t + 1] == ref[t] - 1,
-                in_alloc[t + 1] == (ref[t] > 1),
-                in_free[t + 1] == (ref[t] == 1),
+                ref[t + 1] == next_ref,
+                in_alloc[t + 1] == (next_ref > 0),
+                in_free[t + 1] == (next_ref <= 0),
             )
+            # op == 3: evict_block_permanently
             c3 = z3.And(
                 op == 3,
                 in_alloc[t],
@@ -571,7 +578,22 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 in_free[t + 1],
                 ref[t + 1] == 0,
             )
-            premises.append(z3.Or(c0, c1, c2, c3))
+            # op == 4: release_for_eviction
+            c4 = z3.And(
+                op == 4,
+                in_alloc[t],
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == z3.If(ref[t] > 0, ref[t] - 1, 0),
+            )
+            # op == 5: touch
+            c5 = z3.And(
+                op == 5,
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == ref[t] + 1,
+            )
+            premises.append(z3.Or(c0, c1, c2, c3, c4, c5))
 
         bad = []
         for t in range(steps + 1):
@@ -582,23 +604,14 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Implies(in_free[t], ref[t] == 0),
             )
             bad.append(z3.Not(inv))
-        return premises, z3.Or(*bad)
+        return premises, z3.Or(*bad), ops
 
-    premises, violation = build_pool(guard_ref_ge_1=True)
-    # Mutation: allow free_block when in_free (double-free without ref >= 1 guard)
-    in_alloc_m = [z3.Bool(f"alloc_m_{t}") for t in range(steps + 1)]
-    in_free_m = [z3.Bool(f"free_m_{t}") for t in range(steps + 1)]
-    ref_m = [z3.Int(f"ref_m_{t}") for t in range(steps + 1)]
-    mut_premises = [z3.Not(in_alloc_m[0]), in_free_m[0], ref_m[0] == 0]
-    for t in range(steps):
-        mut_premises.append(
-            z3.And(
-                in_alloc_m[t + 1] == in_alloc_m[t],
-                in_free_m[t + 1] == in_free_m[t],
-                ref_m[t + 1] == ref_m[t] - 1,
-            )
-        )
-    mut_violation = z3.Or(*[ref_m[t] < 0 for t in range(steps + 1)])
+    premises, violation, ops = build_pool(clamp_free_ref=True)
+    reach = z3.Solver()
+    reach.add(*premises, z3.Or(*[ops[t] == 3 for t in range(steps)]))
+    assert reach.check() == z3.sat
+
+    mut_premises, mut_violation, _ = build_pool(clamp_free_ref=False)
     assert_proven_invariant(
         name="INV-CAC-03",
         premises=premises,
