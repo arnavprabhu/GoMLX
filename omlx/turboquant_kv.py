@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import weakref
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -19,6 +20,31 @@ if TYPE_CHECKING:
     from typing import List, Optional
 
 logger = logging.getLogger(__name__)
+
+_LEFT_PADDING_MASK_ENTRY = tuple[weakref.ReferenceType, tuple[int, ...]]
+_LEFT_PADDING_DECODE_MASKS: dict[int, _LEFT_PADDING_MASK_ENTRY] = {}
+
+
+def _tag_left_padding_decode_mask(mask: mx.array, pads: list[int]) -> None:
+    key = id(mask)
+    padded = tuple(int(p) for p in pads)
+
+    def _drop(reference, key=key):
+        entry = _LEFT_PADDING_DECODE_MASKS.get(key)
+        if entry is not None and entry[0] is reference:
+            _LEFT_PADDING_DECODE_MASKS.pop(key, None)
+
+    _LEFT_PADDING_DECODE_MASKS[key] = (weakref.ref(mask, _drop), padded)
+
+
+def _left_padding_decode_mask_pads(
+    mask: mx.array,
+) -> tuple[int, ...] | None:
+    entry = _LEFT_PADDING_DECODE_MASKS.get(id(mask))
+    if entry is None or entry[0]() is not mask:
+        return None
+    return entry[1]
+
 
 _DEPS_LOADED = False
 _LAZY_EXPORTS = frozenset(
@@ -485,9 +511,7 @@ def _build_batch_class(tq_base):
             super().__init__(bits=bits, seed=seed)
             self.group_size = 0
             lp_host = [int(l) for l in left_padding]
-            self._set_left_padding(
-                mx.array(lp_host), lp_host, left_padded=None
-            )
+            self._set_left_padding(mx.array(lp_host), lp_host, left_padded=any(lp_host))
             self._batch_size = len(lp_host)
             if self._batch_size > 1:
                 self._set_offset(mx.array([-l for l in lp_host]), [-l for l in lp_host])
@@ -611,7 +635,7 @@ def _build_batch_class(tq_base):
             self._set_offset(self._offset + n_new, new_host)
             self._set_ends([end + n_new for end in ends])
             if n_new > 16:
-                mx.eval(self.keys, self.values)
+                mx.async_eval(self.keys, self.values)
             ks, vs = self.state
             return (
                 _QuantizedStateProxy(ks, self._phys_end, keys.shape[1]),
@@ -636,7 +660,7 @@ def _build_batch_class(tq_base):
                 ]
                 _shift_state_rows(self.keys, moves, end)
                 _shift_state_rows(self.values, moves, end)
-                mx.eval(self.keys, self.values)
+                mx.async_eval(self.keys, self.values)
             new_lp_host = [s + sh for s, sh in zip(starts, shifts)]
             self._set_left_padding(
                 self._left_padding + mx.array(shifts),
@@ -719,9 +743,18 @@ def _build_batch_class(tq_base):
                 )
                 return create_attention_mask(N, off_val, return_array, window_size)
             phys = self._phys_end
-            return create_causal_mask(
+            mask = globals()["create_causal_mask"](
                 N, offset=phys, window_size=window_size, left_padding=self._left_padding
             )
+            if (
+                N == 1
+                and window_size is None
+                and self._left_padding_host is not None
+                and isinstance(mask, mx.array)
+                and mask.dtype == mx.bool_
+            ):
+                _tag_left_padding_decode_mask(mask, self._left_padding_host)
+            return mask
 
         # ---- batch operations ----------------------------------------------
 
@@ -780,7 +813,7 @@ def _build_batch_class(tq_base):
                 shifts = padding[:, None]
                 self.keys = _roll_state(self.keys, shifts, axis=2)
                 self.values = _roll_state(self.values, shifts, axis=2)
-                mx.eval(self.keys, self.values)
+                mx.async_eval(self.keys, self.values)
             if isinstance(self._offset, mx.array):
                 new_off_host = (
                     [a - b for a, b in zip(self._offset_host, rp_host)]
@@ -807,37 +840,37 @@ def _build_batch_class(tq_base):
 
         def filter(self, batch_indices):
             self._ensure_array_offset()
+            if isinstance(batch_indices, slice):
+                if self._row_ends is not None:
+                    n = len(self._row_ends)
+                elif self._left_padding_host is not None:
+                    n = len(self._left_padding_host)
+                elif self._offset_host is not None:
+                    n = len(self._offset_host)
+                else:
+                    n = int(self._offset.shape[0])
+                idx_list = list(range(*batch_indices.indices(n)))
+            elif isinstance(batch_indices, mx.array):
+                idx_list = [int(i) for i in batch_indices.tolist()]
+            else:
+                idx_list = [int(i) for i in batch_indices]
             ends = None
             if self._row_ends is not None:
-                ends = mx.array(self._row_ends)[batch_indices].reshape(-1).tolist()
+                ends = [self._row_ends[i] for i in idx_list]
             if self.keys is not None:
                 self.keys = _filter_state(self.keys, batch_indices)
                 self.values = _filter_state(self.values, batch_indices)
 
-            idx_list = None
-            if self._left_padding_host is not None or self._offset_host is not None:
-                if isinstance(batch_indices, slice):
-                    n = len(
-                        self._left_padding_host
-                        if self._left_padding_host is not None
-                        else self._offset_host
-                    )
-                    idx_list = list(range(*batch_indices.indices(n)))
-                elif isinstance(batch_indices, mx.array):
-                    idx_list = [int(i) for i in batch_indices.tolist()]
-                else:
-                    idx_list = [int(i) for i in batch_indices]
-
             new_off_host = (
                 [self._offset_host[i] for i in idx_list]
-                if self._offset_host is not None and idx_list is not None
+                if self._offset_host is not None
                 else None
             )
             self._set_offset(self._offset[batch_indices], new_off_host)
 
             new_lp_host = (
                 [self._left_padding_host[i] for i in idx_list]
-                if self._left_padding_host is not None and idx_list is not None
+                if self._left_padding_host is not None
                 else None
             )
             new_lp_arr = self._left_padding[batch_indices]
@@ -1050,7 +1083,7 @@ def _build_batch_class(tq_base):
                 batch.values = _place_states(
                     reference_value_state, value_states, rows, capacity
                 )
-                mx.eval(batch.keys, batch.values)
+                mx.async_eval(batch.keys, batch.values)
 
             if isinstance(batch._offset, mx.array):
                 batch._set_offset(

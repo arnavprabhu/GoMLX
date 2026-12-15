@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import types
 
+import numpy as np
 import pytest
 
 import omlx.custom_kernels.quant_matmul.ane as ane
@@ -273,3 +274,41 @@ def test_inkling2_verify_attention_uses_gpu_arch_class(monkeypatch):
     assert verify_attention._blocks(16384, 8) == 256
     monkeypatch.setattr(verify_attention, "gpu_arch_class", lambda: "d")
     assert verify_attention._blocks(16384, 2) == 256
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="needs M5 (NAX) GPU")
+def test_nax_tile_mma_tall_a_tile_covers_both_row_fragments():
+    import mlx.core as mx
+
+    from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+
+    source = r"""
+using namespace omlx_nax;
+NAXTile<bfloat16_t, 2, 1> A;
+NAXTile<bfloat16_t, 1, 1> B;
+NAXTile<float, 2, 1> C;
+A.load(a, 16);
+B.load(b, 16);
+C.clear();
+tile_matmad_nax(C, A, metal::bool_constant<false>{}, B, metal::bool_constant<false>{});
+C.store(c, 16);
+"""
+    kernel = mx.fast.metal_kernel(
+        name="omlx_nax_tile_mma_32x16",
+        input_names=["a", "b"],
+        output_names=["c"],
+        header=NAX_TILE_HEADER,
+        source=source,
+    )
+    rng = np.random.default_rng(0)
+    a = mx.array(rng.standard_normal((32, 16)).astype(np.float32), mx.bfloat16)
+    b = mx.array(rng.standard_normal((16, 16)).astype(np.float32), mx.bfloat16)
+    ref = a.astype(mx.float32) @ b.astype(mx.float32)
+    (got,) = kernel(
+        inputs=[a, b],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(32, 16)],
+        output_dtypes=[mx.float32],
+    )
+    np.testing.assert_allclose(np.array(got), np.array(ref), atol=1e-4, rtol=1e-4)
