@@ -4681,3 +4681,303 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+def _cpu_select_kernel_stub(
+    *,
+    inputs,
+    template,
+    grid,
+    threadgroup,
+    output_shapes,
+    output_dtypes,
+):
+    """Pure-MLX reference matching _SELECT_SOURCE when Metal is unavailable."""
+    del template, grid, threadgroup, output_shapes, output_dtypes
+    import math
+
+    import mlx.core as mx
+
+    cand, unary, proj, anchors, pcb, scb, params, _uniforms = inputs
+    batch, length, top_k = cand.shape
+    tokens_out = []
+    logq_out = []
+    for b in range(batch):
+        pred = int(anchors[b].item())
+        temp = float(params[b, 0].item())
+        cap = float(params[b, 4].item())
+        row_tokens = []
+        row_logq = []
+        for p in range(length):
+            cids = cand[b, p].tolist()
+            u_vals = unary[b, p].astype(mx.float32).tolist()
+            scores = []
+            for c_idx in range(top_k):
+                cid = int(cids[c_idx])
+                u_score = float(u_vals[c_idx])
+                if cid < 0 or not math.isfinite(u_score):
+                    scores.append(-float("inf"))
+                else:
+                    edge = float(
+                        mx.sum(
+                            pcb[pred].astype(mx.float32)
+                            * proj[b, p].astype(mx.float32)
+                            * scb[cid].astype(mx.float32)
+                        ).item()
+                    )
+                    score = u_score + edge
+                    if cap > 0.0:
+                        score = cap * math.tanh(score / cap)
+                    scores.append(score)
+            score_arr = mx.array(scores, dtype=mx.float32)
+            if temp <= 0.0:
+                pick = int(mx.argmax(score_arr).item())
+                q_arr = mx.full((top_k,), -float("inf"), dtype=mx.float32)
+            else:
+                scaled = score_arr / temp
+                q_arr = scaled - mx.logsumexp(scaled, axis=-1)
+                pick = int(mx.argmax(q_arr).item())
+            tok = int(cids[pick])
+            row_tokens.append(tok)
+            row_logq.append(q_arr)
+            pred = tok
+        tokens_out.append(row_tokens)
+        logq_out.append(mx.stack(row_logq, axis=0))
+    return (
+        mx.array(tokens_out, dtype=mx.int32),
+        mx.stack(logq_out, axis=0).astype(mx.float32),
+    )
+
+
+def test_live_inv_spec_11_dflash_padded_selection_uniqueness():
+    """INV-SPEC-11 live: DraftVocabulary._make pads Selection.ids with -1 and never aliases token 0."""
+    import mlx.nn as nn
+
+    from omlx.speculative.dflash import vocabulary
+
+    s = z3.Solver()
+    extra_tail = z3.Int("extra_tail")
+    s.add(extra_tail >= 16, extra_tail <= 128)
+    m = assert_sat_counterexample(s, "INV-SPEC-11-live-synth")
+    tail_val = eval_int(m, extra_tail)
+
+    latin_len = 8192
+    cjk_len = 8192
+    scripts = ["latin"] * latin_len + ["cjk"] * cjk_len + [None] * tail_val
+    first_added = latin_len + cjk_len
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=4)
+    vocab = vocabulary.DraftVocabulary(head, segments, segment_of, always)
+
+    sel = vocab._make(tuple(always))
+    assert sel is not None
+    assert sel.pad > 0
+    assert (sel.rows + sel.pad) % vocabulary._LOGIT_WIDTH_STEP == 0
+    ids_list = sel.ids.tolist()
+    assert len(ids_list) == sel.rows + sel.pad
+    valid_ids = ids_list[: sel.rows]
+    pad_ids = ids_list[sel.rows :]
+    assert len(set(valid_ids)) == sel.rows
+    assert valid_ids[0] == 0
+    assert all(tok == -1 for tok in pad_ids)
+    assert ids_list.count(0) == 1
+
+
+def test_live_inv_spec_12_dflash_select_fused_valid_vocab_masking(monkeypatch):
+    """INV-SPEC-12 live: select_fused masks invalid token IDs in pruned space without dropping valid columns."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from omlx.speculative.dflash import selection, vocabulary
+
+    s = z3.Solver()
+    oob_tok, valid_cap = z3.Ints("oob_tok valid_cap")
+    s.add(valid_cap == 32720, oob_tok >= valid_cap, oob_tok < 32768)
+    m = assert_sat_counterexample(s, "INV-SPEC-12-live-synth")
+    oob_val = eval_int(m, oob_tok)
+    cap_val = eval_int(m, valid_cap)
+
+    if not mx.metal.is_available():
+        monkeypatch.setattr(selection, "select_kernel", lambda: _cpu_select_kernel_stub)
+        monkeypatch.setattr(
+            selection,
+            "top_k_indices",
+            lambda values, k: mx.argsort(-values, axis=-1)[..., :k].astype(mx.uint32),
+        )
+
+    vocab_size = 32768
+    rank = 32
+    hidden = 16
+    selector = SimpleNamespace(
+        top_k=16,
+        hidden_projection=lambda h: mx.zeros(
+            (h.shape[0], h.shape[1], rank), dtype=mx.float32
+        ),
+        predecessor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+        successor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+    )
+    states = mx.zeros((1, 2, hidden), dtype=mx.float32)
+    anchors = mx.array([0], dtype=mx.int32)
+
+    # Case 1: valid_vocab_size=32720 with an out-of-range tail token at column < 32720.
+    ids1 = np.concatenate(
+        [
+            np.arange(0, 8192, dtype=np.int32),
+            np.arange(32704, vocab_size, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows1 = vocabulary.Selection(
+        operands=[], ids=mx.array(ids1), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits1 = mx.full((1, 2, len(ids1)), -10.0, dtype=mx.float32)
+    oob_col = int(np.flatnonzero(ids1 == oob_val)[0])
+    logits1[:, :, oob_col] = 50.0
+    logits1[:, :, 5] = 10.0
+    ((tokens1, _),) = selection.select_fused(
+        selector,
+        states,
+        logits1,
+        anchors,
+        [None],
+        valid_vocab_size=cap_val,
+        rows=rows1,
+    )
+    assert all(0 <= int(t) < cap_val for t in tokens1.reshape(-1).tolist())
+
+    # Case 2: valid_vocab_size=8200 with a valid token placed at column 8210 (> 8200).
+    ids2 = np.concatenate(
+        [
+            np.arange(0, 8192, dtype=np.int32),
+            np.arange(8192, 8256, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows2 = vocabulary.Selection(
+        operands=[], ids=mx.array(ids2), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits2 = mx.full((1, 2, len(ids2)), -10.0, dtype=mx.float32)
+    logits2[:, :, 8199] = 40.0
+    ((tokens2, _),) = selection.select_fused(
+        selector,
+        states,
+        logits2,
+        anchors,
+        [None],
+        valid_vocab_size=8200,
+        rows=rows2,
+    )
+    assert tokens2.reshape(-1).tolist() == [8199, 8199]
+
+
+def test_live_inv_spec_13_sparse_verify_detailed_balance():
+    """INV-SPEC-13 live: SparseDraftQ and _verify_on_support ignore -1 sentinels and sum duplicates in prob space."""
+    import math
+
+    import mlx.core as mx
+
+    from omlx.patches.mlx_lm_mtp.batch_generator import SparseDraftQ, _verify_on_support
+
+    s = z3.Solver()
+    tok_id = z3.Int("tok_id")
+    s.add(tok_id >= 0, tok_id <= 31)
+    m = assert_sat_counterexample(s, "INV-SPEC-13-live-synth")
+    tok_val = eval_int(m, tok_id)
+
+    vocab = 64
+    q_ids = mx.array([[tok_val, tok_val, -1, 32]], dtype=mx.int32)
+    q_logq = mx.array([[-1.2, -float("inf"), -0.5, -0.35]], dtype=mx.float32)
+    sparse = SparseDraftQ(q_ids, q_logq, vocab)
+
+    dense_row = sparse[0]
+    assert math.isclose(float(dense_row[tok_val].item()), -1.2, abs_tol=1e-5)
+    assert math.isclose(float(dense_row[32].item()), -0.35, abs_tol=1e-5)
+    assert float(dense_row[vocab - 1].item()) == -float("inf")
+
+    # Duplicate finite entries aggregate via logsumexp.
+    dup_sparse = SparseDraftQ(
+        mx.array([[tok_val, tok_val, -1]], dtype=mx.int32),
+        mx.array([[-1.0, -2.0, 0.0]], dtype=mx.float32),
+        vocab,
+    )
+    expected_lse = math.log(math.exp(-1.0) + math.exp(-2.0))
+    assert math.isclose(
+        float(dup_sparse[0][tok_val].item()), expected_lse, abs_tol=1e-5
+    )
+
+    # _verify_on_support with p_at = -10.0, q_at = -1.2 -> acceptance ratio exp(-8.8) ~= 0.000151.
+    ids = mx.array([[tok_val, 32], [tok_val, 32]], dtype=mx.int32)
+    logp = mx.array([[-10.0, -0.0000454], [-1.0, -0.458675]], dtype=mx.float32)
+    drafts = mx.array([tok_val], dtype=mx.int32)
+    mx.random.seed(123)
+    accepted = 0
+    trials = 200
+    for _ in range(trials):
+        out = _verify_on_support(ids, logp, drafts, sparse)
+        accepted += int(out[0].item())
+    # Pre-fix bug produced 200/200 (100% bogus acceptance); true prob is ~0.000151.
+    assert accepted <= 3
+
+
+def test_live_inv_spec_14_dflash_bound_pending_conservation():
+    """INV-SPEC-14 live: DFlashDrafter._bound_pending enforces ring_slots cap and conserves fed + buffered tokens."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from omlx.speculative.dflash import drafter as drafter_mod
+
+    s = z3.Solver()
+    ring_slots, fed0, rest_len, p1, p2 = z3.Ints("ring_slots fed0 rest_len p1 p2")
+    s.add(
+        ring_slots >= 4,
+        ring_slots <= 16,
+        fed0 >= 0,
+        fed0 <= 10,
+        rest_len >= 1,
+        rest_len <= 12,
+        p1 >= 1,
+        p1 <= 12,
+        p2 >= 1,
+        p2 <= 12,
+        rest_len + p1 + p2 > ring_slots,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-14-live-synth")
+    ring_v = eval_int(m, ring_slots)
+    fed_v = eval_int(m, fed0)
+    rest_v = eval_int(m, rest_len)
+    p1_v = eval_int(m, p1)
+    p2_v = eval_int(m, p2)
+
+    drafter = SimpleNamespace(ring_slots=ring_v)
+    row = drafter_mod._RowContext(
+        fed=fed_v,
+        restored=mx.arange(rest_v, dtype=mx.float32).reshape(1, rest_v, 1),
+        pending=[
+            mx.arange(rest_v, rest_v + p1_v, dtype=mx.float32).reshape(1, p1_v, 1),
+            mx.arange(rest_v + p1_v, rest_v + p1_v + p2_v, dtype=mx.float32).reshape(
+                1, p2_v, 1
+            ),
+        ],
+        pending_len=p1_v + p2_v,
+    )
+    total_before = fed_v + rest_v + p1_v + p2_v
+
+    drafter_mod.DFlashDrafter._bound_pending(drafter, row)
+
+    rest_after = 0 if row.restored is None else int(row.restored.shape[1])
+    assert rest_after + row.pending_len == ring_v
+    assert sum(int(c.shape[1]) for c in row.pending) == row.pending_len
+    assert row.fed + rest_after + row.pending_len == total_before
+    # Kept tokens must be the newest ring_v tokens in order.
+    kept_parts = ([row.restored] if row.restored is not None else []) + list(
+        row.pending
+    )
+    kept_vals = mx.concatenate(kept_parts, axis=1).reshape(-1).tolist()
+    expected_start = (rest_v + p1_v + p2_v) - ring_v
+    assert kept_vals == [float(i) for i in range(expected_start, rest_v + p1_v + p2_v)]
