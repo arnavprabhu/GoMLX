@@ -892,6 +892,19 @@ def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
             assert float(mx.max(sc).item()) == 0.0
             assert int(mx.max(mx.abs(codes)).item()) == 0
 
+    # Masked 4-bit lane isolation: out-of-range codes in lane 0 cannot corrupt neighbors.
+    from omlx.sym_block_int import _pack_sym_uint_indices
+
+    base_u4 = np.arange(128, dtype=np.int32) % 16
+    p_clean = _pack_sym_uint_indices(mx.array(base_u4[None, :]), 4)
+    c_clean = np.array(_unpack_sym_codes(p_clean, 4))[0]
+    for bad_code in (-1, 16, 255):
+        dirty_u4 = base_u4.copy()
+        dirty_u4[0] = bad_code
+        p_dirty = _pack_sym_uint_indices(mx.array(dirty_u4[None, :]), 4)
+        c_dirty = np.array(_unpack_sym_codes(p_dirty, 4))[0]
+        np.testing.assert_array_equal(c_dirty[1:], c_clean[1:])
+
 
 def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
     """Live conformance for Hessian rollback, knapsack 4->8 + switch layers, and _sym_stacked_weights."""
@@ -1073,7 +1086,37 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
             "l0": 25
         }
 
-    # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
+    # (a5) Two-phase knapsack equal-width tier upgrades (4->14, 2->22, 3->23) at
+    # minimum budget incur zero extra half-bit cost and select lower-error tiers.
+    for tiers, min_bpw, expected_b in (
+        ((4, 14, 6, 8), 4.125, 14),
+        ((2, 22, 3, 6), 2.125, 22),
+        ((3, 23, 14, 6), 3.125, 23),
+    ):
+        errs_eq = {b: 1.0 - 0.1 * idx for idx, b in enumerate(tiers)}
+        assert _solve_bit_knapsack(
+            {"l0": (errs_eq, 128)}, target_bpw=min_bpw, tiers=tiers
+        ) == {"l0": expected_b}
+
+    # (a6) _hessian_refine_full_gpu clips adversarial out-of-range mock codes to [qmin, qmax].
+    for bad_u in (-5.0, 25.0):
+        u3_oob = mx.full((1, 4, 128), bad_u, dtype=mx.float32)
+        with patch.object(oq, "_refine_code_block", return_value=(u3_oob, 10.0, 1.0)):
+            q_clipped, _ = _hessian_refine_full_gpu(
+                wf,
+                scales_f,
+                q_init,
+                h_eye,
+                bits=4,
+                scale_dtype=mx.float16,
+                rounds=1,
+                refit_scales=False,
+            )
+            mx.eval(q_clipped)
+            q_np = np.array(q_clipped)
+            assert int(q_np.min()) >= -8 and int(q_np.max()) <= 7
+
+    # Float16 scale refit clamps large candidates to 65504.0 while rejecting NaN candidates.
     wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
     scales_small = mx.ones((2, 1), dtype=mx.float32)
     q_ones = mx.ones((2, 1, 128), dtype=mx.int32)
@@ -1091,7 +1134,24 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
         )
         mx.eval(s_refit)
         assert bool(mx.all(mx.isfinite(s_refit)).item())
-        np.testing.assert_array_equal(np.array(s_refit), np.array(scales_small))
+        np.testing.assert_array_equal(
+            np.array(s_refit), np.full((2, 1), 65504.0, dtype=np.float32)
+        )
+
+    wf_nan = mx.full((2, 1, 128), float("nan"), dtype=mx.float32)
+    with patch.object(oq, "_refine_code_block", return_value=(u3_ident, 1.0, 1.0)):
+        _, s_refit_nan = _hessian_refine_full_gpu(
+            wf_nan,
+            scales_small,
+            q_ones,
+            h_eye,
+            bits=4,
+            scale_dtype=mx.float16,
+            rounds=1,
+            refit_scales=True,
+        )
+        mx.eval(s_refit_nan)
+        np.testing.assert_array_equal(np.array(s_refit_nan), np.array(scales_small))
 
     # (b) plan_sym_bits_by_sensitivity includes switch layers and performs direct 4->8 upgrades.
     class SwitchLinear(nn.Module):
@@ -2349,6 +2409,26 @@ def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
     mx.eval(pw_v, sc_v)
     assert float(mx.min(sc_v)) > 0.0
 
+    # Large-magnitude FWHT-128 weights with float16 scales clamp to 65504.0 with zero NaNs.
+    from omlx.sym_block_int import _unpack_sym_codes
+
+    w_large = mx.full((4, 128), 45000.0, dtype=mx.bfloat16)
+    for b in (2, 3, 4, 5, 14, 22):
+        pw_l, sc_l = pack_sym_weights(
+            w_large, bits=b, hadamard=True, scale_dtype=mx.float16
+        )
+        mx.eval(pw_l, sc_l)
+        assert sc_l.dtype == mx.float16
+        assert bool(mx.all(mx.isfinite(sc_l)).item())
+        assert float(mx.min(sc_l).item()) >= 0.0
+        assert float(mx.max(sc_l).item()) <= 65504.0
+        if b == 4:
+            dq_l = _unpack_sym_codes(pw_l, 4).astype(mx.float32) * mx.repeat(
+                sc_l.astype(mx.float32), 128, axis=-1
+            )
+            mx.eval(dq_l)
+            assert bool(mx.all(mx.isfinite(dq_l)).item())
+
 
 def test_live_inv_q3_fwht_128_involution_and_orthogonality():
     """Live conformance for INV-Q3: FWHT-128 butterfly is an involution and isometry."""
@@ -2786,9 +2866,56 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
     from omlx.sym_block_int import (
         SymBlockLinear,
         SymSwitchLinear,
+        _pack_sym_uint_indices,
         _shrink_sym_gram,
+        _sym_lut_array,
+        compute_block_hessian,
         pack_sym_weights,
     )
+    from tests.property.test_prop_quantization_and_kernels import (
+        _unpack_nonuniform_indices_cpu,
+    )
+
+    # CPU-runnable lane isolation for 2-bit and 14-bit packers under out-of-range codes.
+    for iso_bits, bad_vals in ((2, (-1, 4, 16)), (14, (-1, 16, 255))):
+        n_lev = 4 if iso_bits == 2 else 16
+        base_u = np.arange(128, dtype=np.int32) % n_lev
+        p_clean = _pack_sym_uint_indices(mx.array(base_u[None, :]), iso_bits)
+        u_clean = _unpack_nonuniform_indices_cpu(p_clean, iso_bits)[0]
+        for bv in bad_vals:
+            dirty_u = base_u.copy()
+            dirty_u[0] = bv
+            p_dirty = _pack_sym_uint_indices(mx.array(dirty_u[None, :]), iso_bits)
+            u_dirty = _unpack_nonuniform_indices_cpu(p_dirty, iso_bits)[0]
+            np.testing.assert_array_equal(u_dirty[1:], u_clean[1:])
+
+    # CPU-runnable block-diagonal (G, 128, 128) Hessian refinement on non-uniform tiers.
+    mx.random.seed(2029)
+    w_nu = mx.random.normal((8, 256), dtype=mx.float32).astype(mx.bfloat16) * 0.2
+    x_nu = mx.random.normal((32, 256), dtype=mx.float32)
+    x_nu_rot = mx.hadamard_transform(x_nu.reshape(32, 2, 128)).reshape(32, 256)
+    h_blk = compute_block_hessian(x_nu_rot, hadamard=False)
+    w_nu_rot = mx.hadamard_transform(w_nu.astype(mx.float32).reshape(8, 2, 128))
+    for nu_bits in (2, 3, 5, 14):
+        lut = _sym_lut_array(nu_bits)
+        pw0, sc0 = pack_sym_weights(w_nu, nu_bits, hadamard=True, mse_clip=False)
+        pw1, sc1 = pack_sym_weights(
+            w_nu, nu_bits, hadamard=True, mse_clip=False, hessian=h_blk
+        )
+        mx.eval(pw0, sc0, pw1, sc1)
+        idx0 = mx.array(_unpack_nonuniform_indices_cpu(pw0, nu_bits).reshape(8, 2, 128))
+        idx1 = mx.array(_unpack_nonuniform_indices_cpu(pw1, nu_bits).reshape(8, 2, 128))
+        e0 = (w_nu_rot - lut[idx0] * sc0.astype(mx.float32)[..., None]).transpose(
+            1, 0, 2
+        )
+        e1 = (w_nu_rot - lut[idx1] * sc1.astype(mx.float32)[..., None]).transpose(
+            1, 0, 2
+        )
+        obj0 = float(mx.sum(mx.matmul(e0, h_blk) * e0).item())
+        obj1 = float(mx.sum(mx.matmul(e1, h_blk) * e1).item())
+        assert (
+            obj1 <= obj0 + 1e-4
+        ), f"bits={nu_bits}: block CD increased objective {obj1} > {obj0}"
 
     if not fast.sym_int_available():
         pytest.skip("sym_int native kernels unavailable")
