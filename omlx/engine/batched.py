@@ -368,6 +368,10 @@ class BatchedEngine(_BatchedEngineBase):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         self._wire_scheduler_offload_and_tq(scheduler, offload_rest)
         scheduler.refresh_ssd_layer_signature()

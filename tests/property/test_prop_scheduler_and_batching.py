@@ -690,3 +690,33 @@ class RequestLifecycleStateMachine(RuleBasedStateMachine):
 
 
 TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase
+
+
+@given(
+    seq_len=st.integers(min_value=1, max_value=64).map(lambda k: k * 64),
+    active=st.booleans(),
+    wrap_mode=st.sampled_from(
+        ["direct", "_vlm_model", "_language_model", "language_model"]
+    ),
+)
+def test_qwen35_ane_causal_prefill_floor_and_block_alignment(
+    seq_len: int,
+    active: bool,
+    wrap_mode: str,
+) -> None:
+    """Active causal 2-chunk ANE pipeline sets floor to 2 * sequence_length across LLM and VLM wrappers."""
+    from omlx.scheduler import Scheduler
+
+    pipeline = SimpleNamespace(active=active, sequence_length=seq_len)
+    inner = SimpleNamespace(_omlx_ane_causal_pipeline_config=pipeline)
+    model = inner if wrap_mode == "direct" else SimpleNamespace(**{wrap_mode: inner})
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = model
+    causal_floor = sched._detect_qwen35_ane_causal_prefill_floor()
+    if active:
+        assert causal_floor == 2 * seq_len
+        assert sched._detect_qwen35_prefill_floor() == 2 * seq_len
+        assert sched._qwen35_ane_pipeline is pipeline
+    else:
+        assert causal_floor == 0

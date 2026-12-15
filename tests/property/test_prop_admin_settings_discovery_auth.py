@@ -1131,3 +1131,50 @@ def test_admin_settings_budget_fields_and_recommended_max_memory(
             assert rec_max == int(total_ram * 0.75)
         else:
             assert rec_max == 16 * gib
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    causal_pipeline=st.booleans(),
+    fused_down=st.booleans(),
+    cpu_enabled=st.booleans(),
+    dual_ane=st.booleans(),
+    gdn=st.booleans(),
+    fraction=st.sampled_from([0.25, 0.50, 0.85, 1.0]),
+)
+def test_ane_causal_pipeline_mutual_exclusion_invariants(
+    causal_pipeline: bool,
+    fused_down: bool,
+    cpu_enabled: bool,
+    dual_ane: bool,
+    gdn: bool,
+    fraction: float,
+) -> None:
+    """validate_ane_prefill and _ane_prefill_budget_error enforce causal pipeline fraction and mutual exclusion."""
+    from omlx.model_settings import validate_ane_prefill
+
+    settings_dict: dict[str, object] = {
+        "qwen35_ane_prefill_enabled": True,
+        "qwen35_ane_prefill_causal_pipeline": causal_pipeline,
+        "qwen35_ane_prefill_fused_down": fused_down,
+        "qwen35_ane_prefill_cpu_enabled": cpu_enabled,
+        "qwen35_ane_prefill_dual_ane": dual_ane,
+        "qwen35_ane_prefill_gdn": gdn,
+        "qwen35_ane_prefill_fraction": fraction,
+        "qwen35_ane_prefill_cpu_fraction": 0.10,
+        "qwen35_ane_prefill_gdn_fraction": 0.50,
+        "qwen35_ane_prefill_cpu_gdn_fraction": 0.0,
+    }
+    route_err = admin_routes._ane_prefill_budget_error(settings_dict, "qwen3_5")
+    if (not causal_pipeline) and fraction > 0.90:
+        with pytest.raises(ValueError, match="MLP ANE fraction"):
+            validate_ane_prefill(settings_dict, "qwen3_5")
+    else:
+        validate_ane_prefill(settings_dict, "qwen3_5")
+
+    if causal_pipeline:
+        must_reject = fused_down or cpu_enabled or (not dual_ane) or (not gdn)
+        if must_reject:
+            assert route_err is not None
+        else:
+            assert route_err is None

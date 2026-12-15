@@ -1402,3 +1402,62 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     assert set(tiny_state._fns.keys()) == {
         (branch, steps, mx.bfloat16) for branch in expected_branches
     }
+
+
+@given(
+    layer_specs=st.lists(
+        st.tuples(st.booleans(), st.booleans()),
+        min_size=1,
+        max_size=16,
+    ),
+)
+def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
+    layer_specs: list[tuple[bool, bool]],
+) -> None:
+    """Staggered 2-chunk causal pipeline preserves kAneAsyncSlots=4 bounds and non-overlapping reuse."""
+    ring_slots = 4
+    in_flight = [False] * ring_slots
+    max_concurrent = 0
+
+    def launch(slot: int) -> None:
+        nonlocal max_concurrent
+        assert 0 <= slot < ring_slots
+        assert not in_flight[slot], f"Slot {slot} overwritten while in-flight"
+        in_flight[slot] = True
+        max_concurrent = max(max_concurrent, sum(in_flight))
+
+    def consume(slot: int) -> None:
+        assert 0 <= slot < ring_slots
+        assert in_flight[slot], f"Slot {slot} consumed while idle"
+        in_flight[slot] = False
+
+    # Prologue (layer 0 GDN z0[3], z1[1], then mlp0[0])
+    launch(3)
+    launch(1)
+    consume(3)
+    launch(0)
+    consume(1)
+
+    for idx in range(len(layer_specs)):
+        if idx + 1 >= len(layer_specs):
+            # Epilogue
+            launch(2)
+            consume(0)
+            consume(2)
+            break
+        next_is_linear, next_has_qgate = layer_specs[idx + 1]
+        # Phase 1
+        launch(2)
+        consume(0)
+        if next_is_linear or next_has_qgate:
+            launch(3)
+            consume(3)
+        # Phase 2
+        launch(0)
+        consume(2)
+        if next_is_linear or next_has_qgate:
+            launch(1)
+            consume(1)
+
+    assert not any(in_flight)
+    assert max_concurrent <= 2

@@ -1636,6 +1636,13 @@ class _BatchedEngineBase(BaseEngine):
             "cpu_shared_resource": getattr(
                 s, "qwen35_ane_prefill_cpu_shared_resource", True
             ),
+            "causal_pipeline": bool(
+                getattr(s, "qwen35_ane_prefill_causal_pipeline", False)
+            ),
+            "attn_mlp_fraction": getattr(
+                s, "qwen35_ane_prefill_attn_mlp_fraction", None
+            ),
+            "attn_q_gate": bool(getattr(s, "qwen35_ane_prefill_attn_q_gate", False)),
         }
         if not install_dispatch:
             kwargs["install_dispatch"] = False
