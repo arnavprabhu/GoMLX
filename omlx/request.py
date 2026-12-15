@@ -335,6 +335,11 @@ class Request:
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
+    bypass_prefix_cache: bool = False
+
+    def __post_init__(self) -> None:
+        if self.bypass_prefix_cache:
+            self.skip_cache_store = True
 
     @property
     def num_output_tokens(self) -> int:

@@ -2310,3 +2310,44 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
         violation=violation,
         mutated_premises=mutated_premises,
     )
+
+
+def test_inv_sch_10_prefix_cache_bypass_isolation():
+    """INV-SCH-10: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, and 0 requeue store."""
+    bypass, req_skip, has_cache, has_vlm_keys = z3.Bools(
+        "bypass req_skip has_cache has_vlm_keys"
+    )
+    stored_tokens = z3.Int("stored_tokens")
+
+    eff_skip = z3.Or(bypass, req_skip)
+    eff_cache = z3.And(z3.Not(bypass), has_cache)
+    can_reuse_drafter = z3.And(z3.Not(bypass), z3.Not(has_vlm_keys))
+    requeue_stored = z3.If(bypass, 0, stored_tokens)
+
+    premises = [stored_tokens >= 0]
+    violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    # Mutation: forget to force skip_cache_store when bypass_prefix_cache is set.
+    mut_eff_skip = req_skip
+    mutated_violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(mut_eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-10-prefix-cache-bypass-isolation",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )

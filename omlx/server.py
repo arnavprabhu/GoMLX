@@ -1379,6 +1379,9 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or scope["path"].startswith(
+                ("/admin/", scope.get("root_path", "") + "/admin/")
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -2195,15 +2198,15 @@ def _specprefill_kwargs(
     }
 
 
-# `off` keeps a one-shot request out of the prefix cache; lookups still run.
-_CACHE_STORE_HEADER = "X-oMLX-Cache-Store"
-
-
-def _cache_store_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     if http_request is None:
         return {}
-    value = http_request.headers.get(_CACHE_STORE_HEADER, "").strip().lower()
-    return {"skip_cache_store": True} if value == "off" else {}
+    headers = http_request.headers
+    if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
+        return {"bypass_prefix_cache": True}
+    if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+        return {"skip_cache_store": True}
+    return {}
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -4786,7 +4789,7 @@ def _build_sampling_generation_kwargs(
     req_max_tokens: int | None = None,
     thinking_budget: int | None = None,
     include_seed: bool = False,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
 ) -> tuple[dict, float, float, int]:
     (
         temperature,
@@ -4831,9 +4834,9 @@ def _build_sampling_generation_kwargs(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     gen_kwargs.update(_parse_logit_bias(request, engine))
     if http_request is not None:
-        gen_kwargs.update(_cache_store_kwargs(http_request))
-    elif skip_cache_store:
-        gen_kwargs["skip_cache_store"] = True
+        gen_kwargs.update(_cache_kwargs(http_request))
+    elif cache_kwargs:
+        gen_kwargs.update(cache_kwargs)
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
@@ -5657,7 +5660,7 @@ async def create_completion(
                     resolved_model=resolved_model,
                     response_id=response_id,
                     inference_request_id=inference_request_id,
-                    skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                    cache_kwargs=_cache_kwargs(http_request),
                     compiled_grammar=compiled_grammar,
                 ),
                 http_request,
@@ -6877,7 +6880,7 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar: object | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
@@ -6898,7 +6901,7 @@ async def stream_completion(
         engine,
         resolved_model,
         req_max_tokens=request.max_tokens,
-        skip_cache_store=skip_cache_store,
+        cache_kwargs=cache_kwargs,
     )
     _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
     thinking_budget = _resolve_thinking_budget(request, request.model)

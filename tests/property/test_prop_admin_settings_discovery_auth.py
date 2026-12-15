@@ -1131,3 +1131,114 @@ def test_admin_settings_budget_fields_and_recommended_max_memory(
             assert rec_max == int(total_ram * 0.75)
         else:
             assert rec_max == 16 * gib
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    root_segment=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=0,
+        max_size=12,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/-_"
+        ),
+        min_size=0,
+        max_size=24,
+    ),
+    secret=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=6,
+        max_size=20,
+    ),
+)
+def test_debug_request_logging_excludes_admin_and_root_path_admin(
+    root_segment: str, suffix: str, secret: str
+) -> None:
+    """Trace-level POST logging never buffers or records /admin/ or root_path+/admin/ bodies."""
+    import asyncio
+    import logging
+
+    from omlx.server import DebugRequestLoggingMiddleware
+
+    root_path = f"/{root_segment}" if root_segment else ""
+    path = f"{root_path}/admin/{suffix.lstrip('/')}"
+    body = f'{{"secret":"{secret}"}}'.encode()
+
+    server_logger = logging.getLogger("omlx.server")
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    handler = _ListHandler()
+    prev_level = server_logger.level
+    server_logger.setLevel(5)
+    server_logger.addHandler(handler)
+    try:
+        received: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            msg = await receive()
+            received.append(msg["body"])
+
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def noop_send(msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": root_path,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        asyncio.run(DebugRequestLoggingMiddleware(inner_app)(scope, receive, noop_send))
+        assert received == [body]
+        assert all(secret not in line for line in captured)
+    finally:
+        server_logger.removeHandler(handler)
+        server_logger.setLevel(prev_level)
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    cache_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+    store_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+)
+def test_cache_kwargs_header_precedence_and_case_insensitivity(
+    cache_val: str | None, store_val: str | None
+) -> None:
+    """X-oMLX-Cache: off takes strict precedence over X-oMLX-Cache-Store: off."""
+    from starlette.requests import Request as StarletteRequest
+
+    from omlx.server import _cache_kwargs
+
+    raw_headers: list[tuple[bytes, bytes]] = []
+    if cache_val is not None:
+        raw_headers.append((b"x-omlx-cache", cache_val.encode()))
+    if store_val is not None:
+        raw_headers.append((b"x-omlx-cache-store", store_val.encode()))
+    req = StarletteRequest({"type": "http", "headers": raw_headers})
+    result = _cache_kwargs(req)
+
+    cache_is_off = cache_val is not None and cache_val.strip().lower() == "off"
+    store_is_off = store_val is not None and store_val.strip().lower() == "off"
+    if cache_is_off:
+        assert result == {"bypass_prefix_cache": True}
+    elif store_is_off:
+        assert result == {"skip_cache_store": True}
+    else:
+        assert result == {}

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import hashlib
 import json
 import logging
+import subprocess
 import sys
 import types
 from unittest.mock import MagicMock
@@ -11,7 +13,14 @@ import mlx.core as mx
 import mlx_lm.utils as mlx_lm_utils
 import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from mlx_vlm.models.base import install_auto_processor_patch
+from tokenizers import Tokenizer, models
+from transformers import AutoProcessor, AutoTokenizer
 
+from omlx.patches.trusted_remote_code import (
+    TRUSTED_REMOTE_CODE,
+    apply_trusted_remote_code_patch,
+)
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
     dflash_draft_for,
@@ -117,6 +126,101 @@ class TestRemoteCodePreflight:
         model_load.assert_not_called()
         tokenizer_load.assert_called_once()
         assert tokenizer_load.call_args.args[1]["trust_remote_code"] is False
+
+    def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
+        apply_trusted_remote_code_patch()
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class T(PreTrainedTokenizerFast): ...\n"
+        )
+        (tmp_path / "tokenization_x.py").write_bytes(code)
+        (tmp_path / "helper.py").write_bytes(b"import os\n" + code)
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        config = tmp_path / "tokenizer_config.json"
+        tokenizer_config = (
+            '{"tokenizer_class": "T", "auto_map": {"AutoTokenizer": [null, "%s"]}}'
+        )
+        config.write_text(tokenizer_config % "tokenization_x.T")
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        from_pretrained = vars(AutoProcessor)["from_pretrained"]
+        install_auto_processor_patch("unused", object)
+        try:
+            processor = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+        finally:
+            AutoProcessor.from_pretrained = from_pretrained
+        assert type(processor).__name__ == "T"
+
+        for ref in ("org/repo--tokenization_x.T", "helper.T"):
+            config.write_text(tokenizer_config % ref)
+            with pytest.raises(ValueError, match="oMLX has not pinned"):
+                AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+
+    @pytest.mark.parametrize(
+        "module_name",
+        ["omlx.utils.model_loading", "omlx.patches.trusted_remote_code"],
+    )
+    def test_cold_import_does_not_load_transformers(self, module_name):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys, {module_name}; assert 'transformers' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_ernie55_loads_pinned_and_rejects_unpinned_before_shards(
+        self, tmp_path, monkeypatch
+    ):
+        from omlx.patches.ernie5_5 import loading as ernie_loading
+
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class ErnieTestTok(PreTrainedTokenizerFast): ...\n"
+        )
+        (tmp_path / "tokenization_ernie_test.py").write_bytes(code)
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization": {"group_size": 32, "bits": 4},
+                }
+            )
+        )
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "tokenizer_class": "ErnieTestTok",
+                    "auto_map": {
+                        "AutoTokenizer": [None, "tokenization_ernie_test.ErnieTestTok"]
+                    },
+                }
+            )
+        )
+
+        sentinel = RuntimeError("reached model construction")
+        monkeypatch.setattr(
+            ernie_loading.ModelConfig,
+            "from_dict",
+            classmethod(lambda cls, raw: (_ for _ in ()).throw(sentinel)),
+        )
+
+        with pytest.raises(ValueError, match="trust_remote_code|oMLX has not pinned"):
+            ernie_loading.load(tmp_path, trust_remote_code=False, processor=True)
+
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        with pytest.raises(RuntimeError, match="reached model construction"):
+            ernie_loading.load(tmp_path, trust_remote_code=False, processor=True)
 
     def test_safe_metadata_does_not_load_the_tokenizer_twice(
         self, tmp_path, monkeypatch

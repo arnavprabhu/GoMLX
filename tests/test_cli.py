@@ -20,9 +20,15 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import uvicorn
 
 from omlx._version import __version__
-from omlx.cli import _migrate_saved_network_auth, serve_command
+from omlx.cli import (
+    _bind_socket,
+    _is_local_address,
+    _migrate_saved_network_auth,
+    serve_command,
+)
 from omlx.settings import GlobalSettings
 from tests.test_settings import _write_tls_pair
 
@@ -1870,10 +1876,48 @@ class TestServeCommandFunctions:
                 sys.modules["omlx.server"] = previous_server
 
     def test_offline_secondary_bind_address_is_detected(self):
-        from omlx.cli import _is_local_address
-
         assert _is_local_address("127.0.0.1")
         assert not _is_local_address("192.0.2.1")
+
+    def test_scoped_link_local_bind_address_keeps_its_zone(self):
+        if sys.platform == "darwin":
+            iface = "lo0"
+            host = "fe80::1%lo0"
+        else:
+            iface, host = "", ""
+            for _idx, name in socket.if_nameindex():
+                try:
+                    for _fam, _ty, _pr, _cn, _sockaddr in socket.getaddrinfo(
+                        f"fe80::1%{name}", 0, socket.AF_INET6
+                    ):
+                        if _is_local_address(f"fe80::1%{name}"):
+                            iface = name
+                            host = f"fe80::1%{name}"
+                            break
+                except OSError:
+                    continue
+                if host:
+                    break
+            if not host:
+                import psutil
+
+                for name, addrs in psutil.net_if_addrs().items():
+                    for addr in addrs:
+                        if addr.family == socket.AF_INET6 and addr.address.startswith(
+                            "fe80:"
+                        ):
+                            base = addr.address.split("%", 1)[0]
+                            iface = name
+                            host = f"{base}%{name}"
+                            break
+                    if host:
+                        break
+            if not host:
+                pytest.skip("No local link-local IPv6 interface available")
+        assert _is_local_address(host)
+        config = uvicorn.Config("omlx.server:app", host=host, port=0)
+        with _bind_socket(config) as sock:
+            assert sock.getsockname()[3] == socket.if_nametoindex(iface)
 
     @pytest.mark.parametrize("headless", [False, True])
     def test_serve_hands_prebound_socket_to_uvicorn(
