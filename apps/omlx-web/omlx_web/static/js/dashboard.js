@@ -259,6 +259,25 @@
             _tabDropdownCloseTimer: null,
 
             // Global settings
+            mcpStatus: {
+                configured: false,
+                config_path: null,
+                active_config_path: null,
+                env_override: null,
+                expose_tools: true,
+                connected_count: 0,
+                total_count: 0,
+                tools_count: 0,
+                last_error: null,
+                servers: [],
+                tools: [],
+            },
+            mcpLoading: false,
+            mcpReloading: false,
+            mcpRefreshingTools: false,
+            mcpReconnecting: {},
+            mcpExpandedServers: {},
+            mcpError: '',
             globalSettings: {
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
@@ -1989,6 +2008,7 @@
                             this.globalSettings.system.total_memory_bytes
                         );
                         this.snapshotGlobalSettings();
+                        this.loadMcpStatus();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     }
@@ -1998,6 +2018,146 @@
                 } finally {
                     this.loadingGlobalSettings = false;
                 }
+            },
+
+            async loadMcpStatus() {
+                this.mcpLoading = true;
+                try {
+                    const res = await this._apiJson('/admin/api/mcp/status');
+                    if (res.ok && res.data) {
+                        this.mcpStatus = {
+                            configured: Boolean(res.data.configured),
+                            config_path: res.data.config_path ?? null,
+                            active_config_path: res.data.active_config_path ?? null,
+                            env_override: res.data.env_override ?? null,
+                            expose_tools: res.data.expose_tools !== false,
+                            connected_count: Number(res.data.connected_count || 0),
+                            total_count: Number(res.data.total_count || 0),
+                            tools_count: Number(res.data.tools_count || 0),
+                            last_error: res.data.last_error || null,
+                            servers: Array.isArray(res.data.servers) ? res.data.servers : [],
+                            tools: Array.isArray(res.data.tools) ? res.data.tools : [],
+                        };
+                        this.mcpError = this.mcpStatus.last_error || '';
+                    }
+                } finally {
+                    this.mcpLoading = false;
+                }
+            },
+
+            async reloadMcp() {
+                if (this.mcpReloading) return;
+                this.mcpReloading = true;
+                this.mcpError = '';
+                try {
+                    const response = await fetch('/admin/api/mcp/reload', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({}),
+                    });
+                    if (response.ok) {
+                        const data = await response.json();
+                        this.mcpStatus = {
+                            ...this.mcpStatus,
+                            ...data,
+                            servers: Array.isArray(data.servers) ? data.servers : [],
+                            tools: Array.isArray(data.tools) ? data.tools : [],
+                        };
+                        this.mcpError = data.last_error || '';
+                        window.omlxToast?.('success', window.t('settings.mcp.reload_success'));
+                    } else if (response.status === 401) {
+                        window.location.href = '/admin';
+                    } else {
+                        const data = await response.json().catch(() => ({}));
+                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.reload_failed');
+                    }
+                } catch (err) {
+                    console.error('Failed to reload MCP:', err);
+                    this.mcpError = window.t('settings.mcp.reload_failed');
+                } finally {
+                    this.mcpReloading = false;
+                }
+            },
+
+            async reconnectMcpServer(serverName) {
+                if (!serverName || this.mcpReconnecting[serverName]) return;
+                this.mcpReconnecting = { ...this.mcpReconnecting, [serverName]: true };
+                this.mcpError = '';
+                try {
+                    const response = await fetch('/admin/api/mcp/reconnect', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ server: serverName }),
+                    });
+                    if (response.ok) {
+                        const data = await response.json();
+                        this.mcpStatus = {
+                            ...this.mcpStatus,
+                            ...data,
+                            servers: Array.isArray(data.servers) ? data.servers : [],
+                            tools: Array.isArray(data.tools) ? data.tools : [],
+                        };
+                        this.mcpError = data.last_error || '';
+                    } else if (response.status === 401) {
+                        window.location.href = '/admin';
+                    } else {
+                        const data = await response.json().catch(() => ({}));
+                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.reconnect_failed');
+                    }
+                } catch (err) {
+                    console.error('Failed to reconnect MCP server:', err);
+                    this.mcpError = window.t('settings.mcp.reconnect_failed');
+                } finally {
+                    const next = { ...this.mcpReconnecting };
+                    delete next[serverName];
+                    this.mcpReconnecting = next;
+                }
+            },
+
+            async refreshMcpTools() {
+                if (this.mcpRefreshingTools) return;
+                this.mcpRefreshingTools = true;
+                this.mcpError = '';
+                try {
+                    const response = await fetch('/admin/api/mcp/refresh-tools', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                    if (response.ok) {
+                        const data = await response.json();
+                        this.mcpStatus = {
+                            ...this.mcpStatus,
+                            ...data,
+                            servers: Array.isArray(data.servers) ? data.servers : [],
+                            tools: Array.isArray(data.tools) ? data.tools : [],
+                        };
+                        this.mcpError = data.last_error || '';
+                    } else if (response.status === 401) {
+                        window.location.href = '/admin';
+                    } else {
+                        const data = await response.json().catch(() => ({}));
+                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.refresh_tools_failed');
+                    }
+                } catch (err) {
+                    console.error('Failed to refresh MCP tools:', err);
+                    this.mcpError = window.t('settings.mcp.refresh_tools_failed');
+                } finally {
+                    this.mcpRefreshingTools = false;
+                }
+            },
+
+            toggleMcpServerTools(serverName) {
+                this.mcpExpandedServers = {
+                    ...this.mcpExpandedServers,
+                    [serverName]: !this.mcpExpandedServers[serverName],
+                };
+            },
+
+            mcpStateLabel(state) {
+                if (state === 'connected') return window.t('settings.mcp.state_connected');
+                if (state === 'connecting') return window.t('settings.mcp.state_connecting');
+                if (state === 'error') return window.t('settings.mcp.state_error');
+                return window.t('settings.mcp.state_disconnected');
             },
 
             async toggleUnauthenticatedInference() {

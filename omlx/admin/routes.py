@@ -30,7 +30,7 @@ from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -5785,7 +5785,6 @@ _GLOBAL_SIMPLE_FIELDS: tuple[tuple[str, str, str, str | None, Any], ...] = (
     ),
     ("model_fallback", "model", "model_fallback", "model_fallback", None),
     ("hide_helper_models", "model", "hide_helper_models", "hide_helper_models", None),
-    ("mcp_config", "mcp", "config_path", None, lambda v: v or None),
     ("mcp_expose_tools", "mcp", "expose_tools", "mcp_expose_tools", None),
     ("ui_language", "ui", "language", "ui_language", None),
     (
@@ -5952,6 +5951,7 @@ _GLOBAL_INTEGRATION_TRANSFORMS: tuple[tuple[str, Any], ...] = (
 
 
 @router.post("/api/global-settings")
+@router.put("/api/global-settings")
 async def update_global_settings(
     request: GlobalSettingsRequest,
     response: Response,
@@ -6050,6 +6050,30 @@ async def update_global_settings(
             )
             if runtime_name:
                 runtime_applied.append(runtime_name)
+
+    previous_mcp_config = global_settings.mcp.config_path
+    mcp_config_updated = False
+    if request.mcp_config is not None:
+        normalized_mcp_config = request.mcp_config.strip() or None
+        should_reload_mcp = normalized_mcp_config != previous_mcp_config or (
+            normalized_mcp_config is not None and _server_state.mcp_manager is None
+        )
+        if should_reload_mcp:
+            from ..server import reload_mcp
+
+            try:
+                await reload_mcp(normalized_mcp_config)
+            except (FileNotFoundError, ValueError, OSError, ImportError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid MCP config: {exc}"
+                ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Failed to load MCP config: {exc}"
+                ) from exc
+            global_settings.mcp.config_path = normalized_mcp_config
+            mcp_config_updated = True
+            runtime_applied.append("mcp_config")
 
     if request.single_model_mode is not None:
         global_settings.model.single_model_mode = request.single_model_mode
@@ -6640,6 +6664,8 @@ async def update_global_settings(
             global_settings.auth.api_key = previous_api_key
             _server_state.api_key = previous_server_api_key
             global_settings.auth.secret_key = previous_secret_key
+        if mcp_config_updated:
+            global_settings.mcp.config_path = previous_mcp_config
 
     errors = global_settings.validate()
     if errors:
@@ -10704,3 +10730,164 @@ async def remove_upload_task(task_id: str, is_admin: bool = Depends(require_admi
     if not _require_uploader().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
+
+
+class MCPReloadRequest(BaseModel):
+    """Optional request body for POST /admin/api/mcp/reload."""
+
+    config_path: str | None = None
+
+
+class MCPReconnectRequest(BaseModel):
+    """Optional request body for POST /admin/api/mcp/reconnect."""
+
+    server: str | None = None
+
+
+def _build_mcp_status_payload() -> dict[str, Any]:
+    from ..server import _server_state, get_mcp_manager
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    env_override = (os.environ.get("OMLX_MCP_CONFIG") or "").strip() or None
+    settings_path = (
+        getattr(global_settings.mcp, "config_path", None)
+        if global_settings is not None
+        else None
+    )
+    expose_tools = (
+        bool(getattr(global_settings.mcp, "expose_tools", True))
+        if global_settings is not None
+        else True
+    )
+    manager = get_mcp_manager()
+    active_config_path = _server_state.mcp_config_path or env_override or settings_path
+
+    all_tools_payload: list[dict[str, Any]] = []
+    tools_by_server: dict[str, list[dict[str, Any]]] = {}
+    servers_payload: list[dict[str, Any]] = []
+
+    if manager is not None:
+        for tool in manager.get_all_tools():
+            item = {
+                "name": tool.full_name,
+                "tool_name": tool.name,
+                "description": tool.description,
+                "server": tool.server_name,
+            }
+            all_tools_payload.append(item)
+            tools_by_server.setdefault(tool.server_name, []).append(item)
+
+        for status in manager.get_server_status():
+            server_tools = tools_by_server.get(status.name, [])
+            servers_payload.append(
+                {
+                    "name": status.name,
+                    "state": status.state.value,
+                    "transport": status.transport.value,
+                    "tools_count": status.tools_count,
+                    "error": status.error,
+                    "last_connected": status.last_connected,
+                    "tools": server_tools,
+                }
+            )
+
+    connected_count = sum(1 for srv in servers_payload if srv["state"] == "connected")
+    return {
+        "configured": bool(manager is not None or active_config_path),
+        "config_path": settings_path,
+        "active_config_path": active_config_path,
+        "env_override": env_override,
+        "expose_tools": expose_tools,
+        "connected_count": connected_count,
+        "total_count": len(servers_payload),
+        "tools_count": len(all_tools_payload),
+        "last_error": _server_state.mcp_last_error,
+        "servers": servers_payload,
+        "tools": all_tools_payload,
+    }
+
+
+@router.get("/api/mcp/status")
+async def get_mcp_status(is_admin: Annotated[bool, Depends(require_admin)]):
+    """Return live MCP server states, connection errors, and discovered tools."""
+    return _build_mcp_status_payload()
+
+
+@router.post("/api/mcp/reload")
+async def reload_mcp_config(
+    is_admin: Annotated[bool, Depends(require_admin)],
+    request: MCPReloadRequest | None = None,
+):
+    """Reload the active MCP config file in place without restarting the server."""
+    from ..server import _server_state, reload_mcp
+
+    global_settings = (
+        _get_global_settings() if _get_global_settings is not None else None
+    )
+    if request is not None and request.config_path is not None:
+        target_path: str | None = request.config_path
+    else:
+        settings_path = (
+            getattr(global_settings.mcp, "config_path", None)
+            if global_settings is not None
+            else None
+        )
+        target_path = (
+            _server_state.mcp_config_path
+            or (os.environ.get("OMLX_MCP_CONFIG") or "").strip()
+            or settings_path
+            or None
+        )
+
+    try:
+        await reload_mcp(target_path)
+    except (FileNotFoundError, ValueError, OSError, ImportError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid MCP config: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Failed to reload MCP config: {exc}"
+        ) from exc
+
+    return _build_mcp_status_payload()
+
+
+@router.post("/api/mcp/reconnect")
+async def reconnect_mcp_servers(
+    is_admin: Annotated[bool, Depends(require_admin)],
+    request: MCPReconnectRequest | None = None,
+):
+    """Reconnect a single MCP server or all configured MCP servers."""
+    from ..server import get_mcp_manager
+
+    manager = get_mcp_manager()
+    if manager is None:
+        raise HTTPException(status_code=400, detail="MCP is not configured")
+
+    server_name = (request.server or "").strip() if request is not None else ""
+    if server_name:
+        if manager.get_client(server_name) is None:
+            raise HTTPException(
+                status_code=404, detail=f"MCP server '{server_name}' not found"
+            )
+        await manager.reconnect(server_name)
+    else:
+        await manager.reconnect()
+
+    return _build_mcp_status_payload()
+
+
+@router.post("/api/mcp/refresh-tools")
+async def refresh_mcp_tools(is_admin: Annotated[bool, Depends(require_admin)]):
+    """Refresh discovered tools from all connected MCP servers."""
+    from ..server import get_mcp_manager
+
+    manager = get_mcp_manager()
+    if manager is None:
+        raise HTTPException(status_code=400, detail="MCP is not configured")
+
+    await manager.refresh_tools()
+    return _build_mcp_status_payload()

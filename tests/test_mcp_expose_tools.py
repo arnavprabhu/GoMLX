@@ -119,3 +119,296 @@ class TestAdminApiExposeTools:
         assert result["success"] is True
         assert gs.mcp.expose_tools is True
         assert "mcp_expose_tools" not in result["runtime_applied"]
+
+
+class TestMcpHotReloadAndAdminRoutes:
+    """Runtime MCP hot-reload, locking, rollback, teardown, and admin MCP routes."""
+
+    def test_reload_mcp_concurrent_calls_are_serialized(self, tmp_path, monkeypatch):
+        import asyncio
+        import json
+
+        from omlx.mcp.types import MCPServerState, MCPServerStatus, MCPTransport
+
+        cfg_a = tmp_path / "a.json"
+        cfg_b = tmp_path / "b.json"
+        cfg_a.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+        cfg_b.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+
+        active_starts = 0
+        max_concurrent_starts = 0
+        stopped_ids: list[int] = []
+        created_counter = 0
+
+        class FakeManager:
+            def __init__(self, config):
+                nonlocal created_counter
+                created_counter += 1
+                self.instance_id = created_counter
+                self.config = config
+
+            async def start(self):
+                nonlocal active_starts, max_concurrent_starts
+                active_starts += 1
+                max_concurrent_starts = max(max_concurrent_starts, active_starts)
+                await asyncio.sleep(0.03)
+                active_starts -= 1
+
+            async def stop(self):
+                stopped_ids.append(self.instance_id)
+
+            def get_all_tools(self):
+                return []
+
+            def get_server_status(self):
+                return [
+                    MCPServerStatus(
+                        name="demo",
+                        state=MCPServerState.CONNECTED,
+                        transport=MCPTransport.STDIO,
+                        tools_count=0,
+                    )
+                ]
+
+        import omlx.mcp as mcp_pkg
+
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", FakeManager)
+        monkeypatch.setattr(server._server_state, "mcp_manager", None)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", None)
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+
+        async def _run():
+            await asyncio.gather(
+                server.reload_mcp(str(cfg_a)),
+                server.reload_mcp(str(cfg_b)),
+            )
+
+        asyncio.run(_run())
+        assert max_concurrent_starts == 1
+        assert len(stopped_ids) == 1
+        assert server._server_state.mcp_manager is not None
+        assert server._server_state.mcp_last_error is None
+
+    def test_put_global_settings_hot_reloads_and_clears_mcp(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import omlx.mcp as mcp_pkg
+        from omlx.admin import routes as admin_routes
+
+        cfg = tmp_path / "mcp.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "fs": {"command": "echo", "args": ["ok"]},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        created_managers: list[MagicMock] = []
+
+        def fake_manager_factory(config):
+            mgr = MagicMock()
+            mgr.config = config
+            mgr.start = AsyncMock()
+            mgr.stop = AsyncMock()
+            mgr.get_all_tools.return_value = []
+            mgr.get_server_status.return_value = []
+            created_managers.append(mgr)
+            return mgr
+
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", fake_manager_factory)
+        monkeypatch.setattr(server._server_state, "mcp_manager", None)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", None)
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        # 1. Load valid config via PUT /admin/api/global-settings
+        res = client.put(
+            "/admin/api/global-settings",
+            json={"mcp_config": str(cfg)},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["success"] is True
+        assert "mcp_config" in body["runtime_applied"]
+        assert len(created_managers) == 1
+        first_mgr = created_managers[0]
+        first_mgr.start.assert_awaited_once()
+        assert server._server_state.mcp_manager is first_mgr
+        assert gs.mcp.config_path == str(cfg)
+
+        # 2. Invalid path returns 400 and preserves previous running manager
+        bad_res = client.put(
+            "/admin/api/global-settings",
+            json={"mcp_config": str(tmp_path / "missing.json")},
+        )
+        assert bad_res.status_code == 400
+        assert server._server_state.mcp_manager is first_mgr
+        assert gs.mcp.config_path == str(cfg)
+        assert server._server_state.mcp_last_error is not None
+        first_mgr.stop.assert_not_awaited()
+
+        # 3. Malformed JSON returns 400 and preserves previous running manager
+        malformed = tmp_path / "malformed.json"
+        malformed.write_text("{not-json", encoding="utf-8")
+        mal_res = client.put(
+            "/admin/api/global-settings",
+            json={"mcp_config": str(malformed)},
+        )
+        assert mal_res.status_code == 400
+        assert server._server_state.mcp_manager is first_mgr
+        first_mgr.stop.assert_not_awaited()
+
+        # 4. Clearing mcp_config disconnects cleanly and clears mcp_manager
+        clear_res = client.put(
+            "/admin/api/global-settings",
+            json={"mcp_config": ""},
+        )
+        assert clear_res.status_code == 200
+        assert "mcp_config" in clear_res.json()["runtime_applied"]
+        first_mgr.stop.assert_awaited_once()
+        assert server._server_state.mcp_manager is None
+        assert gs.mcp.config_path is None
+
+    def test_admin_mcp_status_reload_reconnect_and_refresh_tools(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import omlx.mcp as mcp_pkg
+        from omlx.admin import routes as admin_routes
+        from omlx.mcp.types import (
+            MCPServerState,
+            MCPServerStatus,
+            MCPTool,
+            MCPTransport,
+        )
+
+        cfg = tmp_path / "mcp.json"
+        cfg.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+
+        tool_read = MCPTool(
+            server_name="fs",
+            name="read_file",
+            description="Read a file",
+            input_schema={"type": "object"},
+        )
+        mgr = MagicMock()
+        mgr.start = AsyncMock()
+        mgr.stop = AsyncMock()
+        mgr.reconnect = AsyncMock()
+        mgr.refresh_tools = AsyncMock()
+        mgr.get_client.side_effect = lambda name: object() if name == "fs" else None
+        mgr.get_all_tools.return_value = [tool_read]
+        mgr.get_server_status.return_value = [
+            MCPServerStatus(
+                name="fs",
+                state=MCPServerState.CONNECTED,
+                transport=MCPTransport.STDIO,
+                tools_count=1,
+                error=None,
+            ),
+            MCPServerStatus(
+                name="db",
+                state=MCPServerState.ERROR,
+                transport=MCPTransport.STREAMABLE_HTTP,
+                tools_count=0,
+                error="connection refused",
+            ),
+        ]
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.mcp.config_path = str(cfg)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", lambda _cfg: mgr)
+        monkeypatch.setattr(server._server_state, "mcp_manager", mgr)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", str(cfg))
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+        monkeypatch.setenv("OMLX_MCP_CONFIG", str(cfg))
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        # GET /admin/api/mcp/status
+        status_res = client.get("/admin/api/mcp/status")
+        assert status_res.status_code == 200
+        status_body = status_res.json()
+        assert status_body["configured"] is True
+        assert status_body["connected_count"] == 1
+        assert status_body["total_count"] == 2
+        assert status_body["tools_count"] == 1
+        assert status_body["env_override"] == str(cfg)
+        assert status_body["servers"][0]["name"] == "fs"
+        assert status_body["servers"][0]["tools"][0]["name"] == "fs__read_file"
+        assert status_body["servers"][1]["error"] == "connection refused"
+
+        # POST /admin/api/mcp/reconnect (single server)
+        rec_one = client.post("/admin/api/mcp/reconnect", json={"server": "fs"})
+        assert rec_one.status_code == 200
+        mgr.reconnect.assert_awaited_once_with("fs")
+
+        # POST /admin/api/mcp/reconnect (unknown server -> 404)
+        rec_missing = client.post("/admin/api/mcp/reconnect", json={"server": "nope"})
+        assert rec_missing.status_code == 404
+
+        # POST /admin/api/mcp/reconnect (all servers)
+        mgr.reconnect.reset_mock()
+        rec_all = client.post("/admin/api/mcp/reconnect", json={})
+        assert rec_all.status_code == 200
+        mgr.reconnect.assert_awaited_once_with()
+
+        # POST /admin/api/mcp/refresh-tools
+        ref_res = client.post("/admin/api/mcp/refresh-tools")
+        assert ref_res.status_code == 200
+        mgr.refresh_tools.assert_awaited_once()
+        assert ref_res.json()["tools"][0]["name"] == "fs__read_file"
+
+        # POST /admin/api/mcp/reload
+        rel_res = client.post("/admin/api/mcp/reload", json={})
+        assert rel_res.status_code == 200
+        mgr.start.assert_awaited()
+
+        # Unconfigured reconnect/refresh-tools return 400
+        monkeypatch.setattr(server._server_state, "mcp_manager", None)
+        assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 400
+        assert client.post("/admin/api/mcp/refresh-tools").status_code == 400
+
+    def test_admin_mcp_routes_require_admin_auth(self, monkeypatch):
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+
+        from omlx.admin import routes as admin_routes
+
+        def reject_admin():
+            raise HTTPException(status_code=401, detail="Not authenticated")
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = reject_admin
+        client = TestClient(app)
+
+        assert client.get("/admin/api/mcp/status").status_code == 401
+        assert client.post("/admin/api/mcp/reload", json={}).status_code == 401
+        assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 401
+        assert client.post("/admin/api/mcp/refresh-tools").status_code == 401

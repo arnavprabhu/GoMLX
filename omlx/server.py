@@ -60,6 +60,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Optional, Union
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from .engine import BaseEngine, GenerationOutput
@@ -373,6 +374,8 @@ class ServerState:
     engine_pool: Optional[EnginePool] = None
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
+    mcp_config_path: str | None = None
+    mcp_last_error: str | None = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -879,7 +882,9 @@ async def lifespan(app: FastAPI):
         await _server_state.ms_downloader.shutdown()
         logger.info("MS Downloader stopped")
     if _server_state.mcp_manager is not None:
-        await _server_state.mcp_manager.stop()
+        stop_fn = getattr(_server_state.mcp_manager, "stop", None)
+        if inspect.iscoroutinefunction(stop_fn):
+            await stop_fn()
         logger.info("MCP manager stopped")
     if _server_state.engine_pool is not None:
         await _server_state.engine_pool.shutdown()
@@ -9824,31 +9829,90 @@ async def delete_response(
 # =============================================================================
 
 
+_mcp_reload_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_mcp_reload_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _mcp_reload_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _mcp_reload_locks[loop] = lock
+    return lock
+
+
+async def reload_mcp(config_path: str | None):
+    """Validate and hot-reload the MCP client manager in place."""
+    normalized = (config_path or "").strip() or None
+    async with _get_mcp_reload_lock():
+        if normalized is None:
+            old_manager = _server_state.mcp_manager
+            _server_state.mcp_manager = None
+            _server_state.mcp_config_path = None
+            _server_state.mcp_last_error = None
+            if old_manager is not None:
+                stop_fn = getattr(old_manager, "stop", None)
+                if inspect.iscoroutinefunction(stop_fn):
+                    try:
+                        await stop_fn()
+                    except Exception as exc:
+                        logger.warning("Failed to stop previous MCP manager: %s", exc)
+            logger.info("MCP disabled and active clients disconnected")
+            return None
+
+        try:
+            from omlx.mcp import MCPClientManager, load_mcp_config
+        except ImportError:
+            _server_state.mcp_last_error = (
+                "MCP SDK not installed. Install with: pip install mcp"
+            )
+            raise
+
+        try:
+            config = load_mcp_config(normalized)
+        except Exception as exc:
+            _server_state.mcp_last_error = str(exc)
+            raise
+
+        new_manager = MCPClientManager(config)
+        try:
+            await new_manager.start()
+        except Exception as exc:
+            with suppress(Exception):
+                await new_manager.stop()
+            _server_state.mcp_last_error = str(exc)
+            raise
+
+        old_manager = _server_state.mcp_manager
+        _server_state.mcp_manager = new_manager
+        _server_state.mcp_config_path = normalized
+        _server_state.mcp_last_error = None
+
+        if old_manager is not None and old_manager is not new_manager:
+            stop_fn = getattr(old_manager, "stop", None)
+            if inspect.iscoroutinefunction(stop_fn):
+                try:
+                    await stop_fn()
+                except Exception as exc:
+                    logger.warning("Failed to stop previous MCP manager: %s", exc)
+
+        logger.info("MCP initialized with %d tools", len(new_manager.get_all_tools()))
+        return new_manager
+
+
 async def init_mcp(config_path: str):
-    """Initialize MCP manager from config file."""
+    """Initialize MCP manager from config file at server startup."""
     try:
-        from omlx.mcp import MCPClientManager, load_mcp_config
-
-        config = load_mcp_config(config_path)
-        _server_state.mcp_manager = MCPClientManager(config)
-        await _server_state.mcp_manager.start()
-
-        logger.info(
-            f"MCP initialized with {len(_server_state.mcp_manager.get_all_tools())} tools"
-        )
-
+        await reload_mcp(config_path)
     except ImportError:
         logger.warning(
             "MCP SDK not installed. MCP features disabled. "
             "Install with: pip install mcp"
         )
-        return
-    except Exception as e:
-        logger.error(
-            f"Failed to initialize MCP: {e}. "
-            "MCP features disabled. Fix your MCP config and restart."
-        )
-        return
+    except Exception as exc:
+        logger.error("Failed to initialize MCP: %s", exc)
 
 
 # =============================================================================
