@@ -7629,17 +7629,14 @@ class Scheduler:
     def _should_clear_after_chunk(self) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.
 
-        The flush is process-global (``mx.clear_cache``), so under decode
-        contention it dumps the other engine's warm buffer pool on every
-        chunk. Skip it while contended and comfortably below the soft
-        watermark; the pool legitimately retains reusable chunk transients
-        there (set_cache_limit spans total memory). Crossing soft resumes
-        today's per-chunk clearing, so guard behavior in the caution zone
-        is unchanged.
+        The flush is process-global (``mx.clear_cache``), so it dumps the
+        warm buffer pool on every chunk. Skip it whenever the memory guard is
+        configured and usage is comfortably below the soft watermark; the
+        pool legitimately retains reusable chunk transients there
+        (set_cache_limit spans total memory). Crossing soft resumes per-chunk
+        clearing, so guard behavior in the caution zone is unchanged.
         """
         if not self._decode_fairness:
-            return True
-        if not self._decode_contention():
             return True
         if self._memory_limit_bytes <= 0:
             return True
