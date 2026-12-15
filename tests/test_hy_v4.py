@@ -1339,3 +1339,55 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_verify_sliding_append_reuses_template_across_lengths(monkeypatch):
+    from omlx.patches.hy_v4 import verify_layers
+
+    kernel = verify_layers._append_kernel()
+    templates = []
+
+    def capture(**kwargs):
+        templates.append(tuple(kwargs.get("template") or ()))
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(verify_layers, "_append_kernel", lambda: capture)
+    rng = np.random.default_rng(31)
+    old_keys = mx.array(
+        rng.standard_normal((1, 1, 512, 512)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    old_values = mx.array(
+        rng.standard_normal((1, 1, 512, 64)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    start_value = 3
+    start = mx.array([start_value], dtype=mx.uint32)
+    for rows in (1, 2, 4, 6):
+        new_keys = mx.array(
+            rng.standard_normal((1, 1, rows, 512)).astype(np.float32)
+        ).astype(mx.bfloat16)
+        new_values = mx.array(
+            rng.standard_normal((1, 1, rows, 64)).astype(np.float32)
+        ).astype(mx.bfloat16)
+        old_rows = old_keys.shape[2]
+        got_keys, got_values = verify_layers._append(
+            old_keys, old_values, new_keys, new_values, start
+        )
+        indices = mx.array((np.arange(511) + start_value) % old_rows)
+        expected_keys = mx.concatenate(
+            [mx.take(old_keys, indices, axis=2), new_keys], axis=2
+        )
+        expected_values = mx.concatenate(
+            [mx.take(old_values, indices, axis=2), new_values], axis=2
+        )
+        assert got_keys.shape == (1, 1, 511 + rows, 512)
+        assert got_values.shape == (1, 1, 511 + rows, 64)
+        assert mx.array_equal(
+            got_keys.view(mx.uint16), expected_keys.view(mx.uint16)
+        ).item()
+        assert mx.array_equal(
+            got_values.view(mx.uint16), expected_values.view(mx.uint16)
+        ).item()
+        old_keys, old_values = got_keys, got_values
+    assert templates
+    assert all(template == templates[0] for template in templates)
+    assert not templates[0]

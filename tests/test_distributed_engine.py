@@ -746,6 +746,79 @@ async def test_distributed_stream_waits_for_usage_before_final_output():
 
 
 @pytest.mark.asyncio
+async def test_distributed_streams_emit_incremental_chunks_and_join_text_once():
+    def sse(events):
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return body + "data: [DONE]\n\n"
+
+    chat_sse = sse(
+        [
+            {"choices": [{"delta": {"content": "Hel"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "lo"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "!"}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+        ]
+    )
+    generate_sse = sse(
+        [
+            {"choices": [{"text": "Hel", "finish_reason": None}]},
+            {"choices": [{"text": "lo", "finish_reason": None}]},
+            {"choices": [{"text": "!", "finish_reason": "stop"}]},
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+        ]
+    )
+
+    def handler(request):
+        content = (
+            chat_sse if request.url.path == "/v1/chat/completions" else generate_sse
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=content,
+        )
+
+    engine = _ready_engine(handler)
+    try:
+        chat_outputs = [
+            output
+            async for output in engine.stream_chat([{"role": "user", "content": "hi"}])
+        ]
+        generate_outputs = [output async for output in engine.stream_generate("hi")]
+    finally:
+        await engine._client.aclose()
+
+    assert [
+        (output.finished, output.text, output.new_text) for output in chat_outputs[:-1]
+    ] == [
+        (False, "", "Hel"),
+        (False, "", "lo"),
+        (False, "", "!"),
+    ]
+    assert chat_outputs[-1].finished is True
+    assert chat_outputs[-1].text == "Hello!"
+    assert chat_outputs[-1].new_text == ""
+
+    assert [
+        (output.finished, output.text, output.new_text)
+        for output in generate_outputs[:-1]
+    ] == [
+        (False, "", "Hel"),
+        (False, "", "lo"),
+    ]
+    assert generate_outputs[-1].finished is True
+    assert generate_outputs[-1].text == "Hello!"
+    assert generate_outputs[-1].new_text == "!"
+
+
+@pytest.mark.asyncio
 async def test_stream_records_real_prefill_and_decode_for_automatic_choice(
     monkeypatch,
     tmp_path,
