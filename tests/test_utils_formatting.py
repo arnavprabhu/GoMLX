@@ -144,3 +144,28 @@ class TestFormatBytes:
 
         assert utils_format_bytes is format_bytes
         assert hardware_format_bytes is format_bytes
+
+    def test_formatting_import_does_not_eagerly_import_hardware_or_mlx(self):
+        """Verify importing omlx.utils.formatting stays free of mlx and hardware."""
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; "
+            "from omlx.utils.formatting import format_bytes; "
+            "assert format_bytes(1024) == '1.00 KB'; "
+            "assert 'mlx' not in sys.modules; "
+            "assert 'mlx.core' not in sys.modules; "
+            "assert 'omlx.utils.hardware' not in sys.modules; "
+            "from omlx.utils import DEFAULT_MEMORY_BYTES, HardwareInfo; "
+            "assert DEFAULT_MEMORY_BYTES > 0; "
+            "assert HardwareInfo is not None; "
+            "assert 'omlx.utils.hardware' in sys.modules"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
