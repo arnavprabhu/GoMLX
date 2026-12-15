@@ -13,9 +13,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -140,12 +142,13 @@ class TestLifecycleCommand:
         values.update(overrides)
         return SimpleNamespace(**values)
 
+    @pytest.fixture
+    def sock_path(self):
+        with tempfile.TemporaryDirectory(prefix="omlx-", dir="/tmp") as tmpdir:
+            yield Path(tmpdir) / "c.sock"
+
     @staticmethod
     def _start_unix_control_server(sock_path, responder):
-        import json
-        import socket
-        import threading
-
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(sock_path))
         server.listen(8)
@@ -180,7 +183,7 @@ class TestLifecycleCommand:
                             continue
                         try:
                             conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
-                        except BrokenPipeError:
+                        except OSError:
                             continue
             finally:
                 server.close()
@@ -207,10 +210,9 @@ class TestLifecycleCommand:
         return cli, open_app
 
     def test_app_bundle_stop_without_running_app_is_success(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`omlx stop` must not launch the macOS app just to stop it."""
-        sock_path = tmp_path / "missing.sock"
         cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
 
         assert cli.lifecycle_command(self._args("stop")) == 0
@@ -218,12 +220,9 @@ class TestLifecycleCommand:
         open_app.assert_not_called()
 
     def test_app_bundle_stop_waits_for_slow_shutdown_reply(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`omlx stop` waits past the 2s connect timeout when --timeout allows."""
-        import time
-
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(cmd, _count):
             assert cmd == "stop"
@@ -240,11 +239,10 @@ class TestLifecycleCommand:
         finally:
             close()
 
-    def test_app_bundle_stop_timeout_returns_error(self, monkeypatch, capsys, tmp_path):
+    def test_app_bundle_stop_timeout_returns_error(
+        self, monkeypatch, capsys, sock_path
+    ):
         """`omlx stop` returns exit code 1 when the control socket times out."""
-        import time
-
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(_cmd, _count):
             time.sleep(1.0)
@@ -279,12 +277,9 @@ class TestLifecycleCommand:
         assert "Failed to control oMLX.app" in capsys.readouterr().out
 
     def test_app_bundle_restart_slow_handler_sends_single_request(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`omlx restart` sends one restart request even when shutdown takes >2s."""
-        import time
-
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(cmd, _count):
             if cmd == "restart":
@@ -307,12 +302,9 @@ class TestLifecycleCommand:
             close()
 
     def test_app_bundle_start_does_not_retry_after_read_timeout(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`_send_app_control_with_launch` must not retry after writing a command."""
-        import time
-
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(_cmd, _count):
             time.sleep(1.0)
@@ -328,12 +320,9 @@ class TestLifecycleCommand:
             close()
 
     def test_app_bundle_start_exits_quickly_on_failed_state_with_message(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`omlx start` exits 1 within 1s and prints the server failure reason."""
-        import time
-
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(cmd, _count):
             if cmd == "start":
@@ -364,10 +353,9 @@ class TestLifecycleCommand:
             close()
 
     def test_app_bundle_start_rejects_unresponsive_as_healthy(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, sock_path
     ):
         """`omlx start` treats `unresponsive` as unhealthy and exits 1 at timeout."""
-        sock_path = tmp_path / "ctl.sock"
 
         def responder(cmd, _count):
             if cmd == "start":
