@@ -394,7 +394,7 @@
                                         <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_oq_a8_hint') }}</p>
                                         <p x-show="selectedModel?.a8_prefill_supported !== true && modelSettings.prefill_helper_node_id" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_oq_a8_helper_only') }}</p>
                                     </div>
-                                    {{ ui.switch("modelSettings.a8_prefill_enabled", "modelSettings.a8_prefill_enabled = !modelSettings.a8_prefill_enabled", aria_labelledby="mms-a8-prefill-label", extra_cls="flex-shrink-0 mt-0.5", id_attr="ms-field-a8-prefill") }}
+                                    {{ ui.switch("modelSettings.a8_prefill_enabled", "modelSettings.a8_prefill_enabled = !modelSettings.a8_prefill_enabled", aria_labelledby="mms-a8-prefill-label", extra_cls="flex-shrink-0 mt-0.5", id_attr="ms-field-a8-prefill", invalid_expr="modelSettingsValidation.field === 'a8_prefill_enabled'", error_id="ms-error-a8-prefill") }}
                                 </div>
 
                                 <div x-show="modelSettings.a8_prefill_enabled" x-transition class="space-y-4 pt-1">
@@ -404,13 +404,13 @@
                                             <input id="ms-field-a8-prefill-min-tokens" type="number"
                                                    x-model.number="modelSettings.a8_prefill_min_tokens"
                                                    min="1" step="1" required placeholder="128"
-                                                   :aria-invalid="modelSettingsValidation.field === 'a8_prefill_min_tokens' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'a8_prefill_min_tokens'", "ms-error-a8-prefill") }}
                                                    :class="modelSettingsValidation.field === 'a8_prefill_min_tokens' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-black'"
                                                    class="w-full px-3 py-2 border rounded-lg text-sm focus:ring-2 bg-white">
                                         </div>
                                     </div>
                                 </div>
-                                {% call ui.status_banner("modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
+                                {% call ui.status_banner("modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'", kind='alert', id_attr='ms-error-a8-prefill', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             </div>
                         </template>
 
@@ -687,12 +687,12 @@
                             <div x-show="modelSettings.enableGpuPowerLimit" x-transition class="pt-1 flex items-center gap-2">
                                 <input id="ms-field-gpu-power-limit-w" type="number" x-model.number="modelSettings.gpu_power_limit_w" placeholder="2-1000" min="2" max="1000" step="1"
                                        aria-label="{{ t('modal.model_settings.gpu_power_limit') }}"
-                                       :aria-invalid="modelSettingsValidation.field === 'gpu_power_limit_w' ? 'true' : null"
+                                       {{ ui.error_attrs("modelSettingsValidation.field === 'gpu_power_limit_w'", "ms-error-gpu-power-limit") }}
                                        :class="modelSettingsValidation.field === 'gpu_power_limit_w' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                        class="w-32 px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                 <span class="text-sm text-neutral-500">W</span>
                             </div>
-                            {% call ui.status_banner("modelSettingsValidation.field === 'gpu_power_limit_w'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
+                            {% call ui.status_banner("modelSettingsValidation.field === 'gpu_power_limit_w'", kind='alert', id_attr='ms-error-gpu-power-limit', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
                             <details class="rounded-lg border border-neutral-200 bg-white px-3 py-2">
                                 <summary class="cursor-pointer select-none text-xs font-medium text-neutral-700">
                                     {{ t('modal.model_settings.gpu_power_limit_guide_title') }}
@@ -986,35 +986,35 @@
                             <div class="px-4 py-3.5 space-y-4">
                                 {{ ui.modal_switch("modal.model_settings.qwen_ane", "modal.model_settings.qwen_ane_hint", "modelSettings.qwen35_ane_prefill_enabled") }}
 
-                                {% call ui.status_banner("modelSettingsValidation.tab === 'experimental'", kind='alert', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
+                                {% call ui.status_banner("modelSettingsValidation.tab === 'experimental'", kind='alert', id_attr='ms-error-qwen35-ane', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
 
                                 <div x-show="modelSettings.qwen35_ane_prefill_enabled" x-transition class="space-y-4 pt-1">
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                                         <div>
                                             <label for="ms-field-qwen35-ane-seq-len" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_prompt_block') }}</label>
                                             <input id="ms-field-qwen35-ane-seq-len" type="number" x-model.number="modelSettings.qwen35_ane_prefill_sequence_length" min="1024" step="64" required placeholder="2048"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>
                                         <div>
                                             <label for="ms-field-qwen35-ane-tail-padding" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_tail_padding') }}</label>
                                             <input id="ms-field-qwen35-ane-tail-padding" type="number" x-model.number="modelSettings.qwen35_ane_prefill_tail_padding_min_tokens" min="0" step="1" required placeholder="0"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>
                                         <div>
                                             <label for="ms-field-qwen35-ane-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_fraction') }}</label>
                                             <input id="ms-field-qwen35-ane-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_fraction" min="0.05" max="0.90" step="0.005" required placeholder="0.53"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_fraction' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_fraction'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>
                                         <div>
                                             <label for="ms-field-qwen35-ane-max-layers" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_layers') }}</label>
                                             <input id="ms-field-qwen35-ane-max-layers" type="number" x-model.number="modelSettings.qwen35_ane_prefill_max_layers" min="1" max="256" step="1" placeholder="64"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>
@@ -1030,28 +1030,28 @@
                                             <div>
                                                 <label for="ms-field-qwen35-ane-cpu-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_fraction') }}</label>
                                                 <input id="ms-field-qwen35-ane-cpu-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_fraction" min="0" max="0.25" step="0.005" required placeholder="0.135"
-                                                       :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction' ? 'true' : null"
+                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction'", "ms-error-qwen35-ane") }}
                                                        :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                        class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                             </div>
                                             <div>
                                                 <label for="ms-field-qwen35-ane-cpu-down-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_down_fraction') }}</label>
                                                 <input id="ms-field-qwen35-ane-cpu-down-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_down_fraction" min="0" max="0.50" step="0.005" required placeholder="0"
-                                                       :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction' ? 'true' : null"
+                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction'", "ms-error-qwen35-ane") }}
                                                        :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                        class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                             </div>
                                             <div>
                                                 <label for="ms-field-qwen35-ane-cpu-gdn-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_gdn_fraction') }}</label>
                                                 <input id="ms-field-qwen35-ane-cpu-gdn-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_gdn_fraction" min="0" max="0.50" step="0.005" required placeholder="0"
-                                                       :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction' ? 'true' : null"
+                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction'", "ms-error-qwen35-ane") }}
                                                        :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                        class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                             </div>
                                             <div>
                                                 <label for="ms-field-qwen35-ane-cpu-threads" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_threads') }}</label>
                                                 <input id="ms-field-qwen35-ane-cpu-threads" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_threads" min="0" max="64" step="1" required placeholder="8"
-                                                       :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads' ? 'true' : null"
+                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads'", "ms-error-qwen35-ane") }}
                                                        :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                        class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                             </div>
@@ -1069,14 +1069,14 @@
                                         <div>
                                             <label for="ms-field-qwen35-ane-gdn-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_gdn_fraction') }}</label>
                                             <input id="ms-field-qwen35-ane-gdn-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_gdn_fraction" min="0.05" max="0.90" step="0.005" required placeholder="0.5"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>
                                         <div>
                                             <label for="ms-field-qwen35-ane-gdn-max-layers" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_gdn_layers') }}</label>
                                             <input id="ms-field-qwen35-ane-gdn-max-layers" type="number" x-model.number="modelSettings.qwen35_ane_prefill_gdn_max_layers" min="0" max="256" step="1" placeholder="48"
-                                                   :aria-invalid="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers' ? 'true' : null"
+                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers'", "ms-error-qwen35-ane") }}
                                                    :class="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
                                                    class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
                                         </div>

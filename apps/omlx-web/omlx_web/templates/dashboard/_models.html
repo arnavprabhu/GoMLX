@@ -495,6 +495,7 @@
                         ], 'downloaderSource', "setDownloaderSource('{value}')", aria_label=t('models.downloader.source_label'), size='sm', extra_cls='mb-6 w-fit') }}
 
                         {% macro hub_download_card(section_key, repo_id_attr, repo_model, repo_placeholder, submit_fn, token_id_attr, token_model, token_label_key, token_opt_key, token_ph_key, downloading_expr, error_expr, success_expr, dynamic_token_labels=false) %}
+                        {% set error_id = repo_id_attr ~ '-error' %}
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                             {{ ui.section_head('cloud-download', section_key) }}
                             <div class="px-6 py-5">
@@ -504,6 +505,7 @@
                                         <input id="{{ repo_id_attr }}" type="text" x-model="{{ repo_model }}"
                                                @keydown.enter="{{ submit_fn }}"
                                                placeholder="{{ repo_placeholder }}"
+                                               {{ ui.error_attrs(error_expr, error_id) }}
                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
                                                       focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
                                                       bg-white font-mono text-xs">
@@ -513,12 +515,16 @@
                                             <span{% if dynamic_token_labels %} x-text="window.t('{{ token_label_key }}')"{% endif %}>{{ t(token_label_key) }}</span>
                                             <span class="text-neutral-400 normal-case"{% if dynamic_token_labels %} x-text="window.t('{{ token_opt_key }}')"{% endif %}>{{ t(token_opt_key) }}</span>
                                         </label>
-                                        <input id="{{ token_id_attr }}" type="password" x-model="{{ token_model }}"
-                                               @keydown.enter="{{ submit_fn }}"
-                                               {% if dynamic_token_labels %}:placeholder="window.t('{{ token_ph_key }}')"{% else %}placeholder="{{ t(token_ph_key) }}"{% endif %}
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                      bg-white font-mono text-xs">
+                                        {{ ui.credential_input(
+                                            id=token_id_attr,
+                                            model_expr=token_model,
+                                            autocomplete='off',
+                                            placeholder='' if dynamic_token_labels else t(token_ph_key),
+                                            cls='w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white font-mono text-xs',
+                                            invalid_expr=error_expr,
+                                            error_id=error_id,
+                                            attrs='@keydown.enter="' ~ submit_fn ~ '"' ~ ((' :placeholder="window.t(\'' ~ token_ph_key ~ '\')"') if dynamic_token_labels else '')
+                                        ) }}
                                     </div>
                                     <button @click="{{ submit_fn }}"
                                             :disabled="{{ downloading_expr }} || !{{ repo_model }}.trim()"
@@ -529,7 +535,7 @@
                                         {{ t('models.downloader.download_button') }}
                                     </button>
                                 </div>
-                                {% call ui.status_banner(error_expr, kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
+                                {% call ui.status_banner(error_expr, kind='alert', id_attr=error_id, cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
                                     <span x-text="{{ error_expr }}"></span>
                                 {% endcall %}
