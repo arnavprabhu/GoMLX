@@ -4681,3 +4681,79 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+def test_live_inv_sch_10_packed_contended_finish_only_budget_conservation(monkeypatch):
+    """INV-SCH-10 live: Z3-synthesized contended packing obeys finish-only cap and head preservation."""
+    from omlx.prefill.packed import packed_contended_finish_only
+    from omlx.scheduler import Scheduler, _PrefillChunkPlan
+    from tests.test_scheduler_chunked_prefill import (
+        _make_packed_scheduler,
+        _stage_prefill,
+    )
+
+    s = z3.Solver()
+    cap, head_rem, comp_rem = z3.Ints("cap head_rem comp_rem")
+    s.add(
+        cap == 2048,
+        head_rem >= 1024,
+        head_rem <= 1536,
+        comp_rem > cap - head_rem,
+        comp_rem <= 1800,
+    )
+    m = assert_sat_counterexample(s, "INV-SCH-10-live-synth")
+    cap_val = eval_int(m, cap)
+    head_val = eval_int(m, head_rem)
+    comp_val = eval_int(m, comp_rem)
+
+    assert packed_contended_finish_only("deepseek_v41") is True
+    assert packed_contended_finish_only("qwen3_5_moe") is False
+
+    scheduler = _make_packed_scheduler(step_size=cap_val)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: cap_val)
+
+    head_req, head_state = _stage_prefill(scheduler, "h-live", head_val + 1)
+    comp_req, _ = _stage_prefill(scheduler, "c-live", comp_val + 1)
+    plans = Scheduler._plan_prefill_rows(scheduler, head_state, [comp_req])
+    assert all(isinstance(p, _PrefillChunkPlan) for p in plans)
+    assert sum(p.tokens for p in plans) <= cap_val
+    assert plans[0].state.request.request_id == head_req.request_id
+    assert plans[0].tokens == head_val
+    assert len(plans) == 1
+
+
+def test_live_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate(monkeypatch):
+    """INV-ERN-01 live: Z3-synthesized row counts and GPU generations match _use_dense_prefill."""
+    from omlx.patches.ernie5_5 import language as ernie_language
+
+    assert ernie_language._DENSE_PREFILL_ROWS == 1024
+
+    s = z3.Solver()
+    rows, gpu_gen = z3.Ints("rows gpu_gen")
+    s.add(rows >= 1024, rows <= 4096, gpu_gen >= 13, gpu_gen <= 16)
+    m = assert_sat_counterexample(s, "INV-ERN-01-live-synth")
+    rows_val = eval_int(m, rows)
+    gen_val = eval_int(m, gpu_gen)
+
+    mxfp8_mod = SimpleNamespace(mode="mxfp8")
+    affine_mod = SimpleNamespace(mode="affine")
+
+    monkeypatch.setattr(ernie_language, "get_apple_gpu_generation", lambda: gen_val)
+    assert ernie_language._use_dense_prefill(mxfp8_mod, rows_val) is True
+    assert (
+        ernie_language._use_dense_prefill(
+            mxfp8_mod, ernie_language._DENSE_PREFILL_ROWS - 1
+        )
+        is False
+    )
+    assert ernie_language._use_dense_prefill(affine_mod, rows_val) is False
+
+    for excluded_gen in (0, 12, 17):
+        monkeypatch.setattr(
+            ernie_language,
+            "get_apple_gpu_generation",
+            lambda g=excluded_gen: g,
+        )
+        assert ernie_language._use_dense_prefill(mxfp8_mod, rows_val) is False

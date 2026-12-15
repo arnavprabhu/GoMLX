@@ -1402,3 +1402,32 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     assert set(tiny_state._fns.keys()) == {
         (branch, steps, mx.bfloat16) for branch in expected_branches
     }
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    rows=st.one_of(
+        st.integers(min_value=0, max_value=1023),
+        st.just(1024),
+        st.integers(min_value=1025, max_value=8192),
+    ),
+    mode=st.sampled_from(["mxfp8", "mxfp4", "affine", None]),
+    gpu_gen=st.integers(min_value=0, max_value=24),
+)
+def test_ernie5_5_dense_mxfp8_prefill_routing_boundaries(
+    rows: int,
+    mode: str | None,
+    gpu_gen: int,
+) -> None:
+    from omlx.patches.ernie5_5 import language as ernie_language
+
+    mod = SimpleNamespace(mode=mode) if mode is not None else SimpleNamespace()
+    with patch.object(ernie_language, "get_apple_gpu_generation", return_value=gpu_gen):
+        got = ernie_language._use_dense_prefill(mod, rows)
+
+    expected = (
+        rows >= ernie_language._DENSE_PREFILL_ROWS
+        and mode == "mxfp8"
+        and 13 <= gpu_gen <= 16
+    )
+    assert got is expected
