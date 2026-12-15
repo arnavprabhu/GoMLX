@@ -1529,7 +1529,7 @@ raise SystemExit(2)
         completion_tokens = 0
         cached_tokens = 0
         finish_reason: str | None = None
-        full_text = ""
+        text_parts: list[str] = []
         first_token_at: float | None = None
         request_started_at = time.monotonic()
         reasoning_open = False
@@ -1610,18 +1610,14 @@ raise SystemExit(2)
                     now = time.monotonic()
                     if first_token_at is None:
                         first_token_at = now
-                    full_text += new_text
+                    text_parts.append(new_text)
                     completion_tokens += 1
-                    yield GenerationOutput(
-                        text=full_text,
+                    yield self._streaming_chunk_output(
                         new_text=new_text,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
-                        finish_reason=None,
-                        finished=False,
                         cached_tokens=cached_tokens,
-                        generated_at=now,
-                        generated_until=now,
+                        now=now,
                         first_token_at=first_token_at,
                     )
 
@@ -1639,7 +1635,7 @@ raise SystemExit(2)
             finished_at=finished_at,
         )
         yield GenerationOutput(
-            text=full_text,
+            text="".join(text_parts),
             new_text="",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -1739,8 +1735,8 @@ raise SystemExit(2)
         completion_tokens = 0
         cached_tokens = 0
         finish_reason: str | None = None
-        pending_final_text = ""
-        full_text = ""
+        pending_final_parts: list[str] = []
+        text_parts: list[str] = []
         first_token_at: float | None = None
         request_started_at = time.monotonic()
 
@@ -1765,28 +1761,24 @@ raise SystemExit(2)
                 reason = choice.get("finish_reason")
                 if reason is not None:
                     finish_reason = reason
-                    pending_final_text += new_text
+                    pending_final_parts.append(new_text)
                     continue
                 if new_text:
                     now = time.monotonic()
                     if first_token_at is None:
                         first_token_at = now
-                    full_text += new_text
+                    text_parts.append(new_text)
                     # MLX-LM streams one generated response at a time but
                     # sends exact usage only in its terminal SSE event.
                     # Keep oMLX's live counters advancing, then replace
                     # them with the exact backend count at completion.
                     completion_tokens += 1
-                    yield GenerationOutput(
-                        text=full_text,
+                    yield self._streaming_chunk_output(
                         new_text=new_text,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
-                        finish_reason=None,
-                        finished=False,
                         cached_tokens=cached_tokens,
-                        generated_at=now,
-                        generated_until=now,
+                        now=now,
                         first_token_at=first_token_at,
                     )
 
@@ -1799,9 +1791,9 @@ raise SystemExit(2)
             first_token_at=first_token_at,
             finished_at=finished_at,
         )
-        full_text += pending_final_text
+        pending_final_text = "".join(pending_final_parts)
         yield GenerationOutput(
-            text=full_text,
+            text="".join(text_parts) + pending_final_text,
             new_text=pending_final_text,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -1810,6 +1802,29 @@ raise SystemExit(2)
             cached_tokens=cached_tokens,
             generated_at=first_token_at,
             generated_until=finished_at,
+            first_token_at=first_token_at,
+        )
+
+    @staticmethod
+    def _streaming_chunk_output(
+        *,
+        new_text: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int,
+        now: float,
+        first_token_at: float,
+    ) -> GenerationOutput:
+        return GenerationOutput(
+            text="",
+            new_text=new_text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            finish_reason=None,
+            finished=False,
+            cached_tokens=cached_tokens,
+            generated_at=now,
+            generated_until=now,
             first_token_at=first_token_at,
         )
 

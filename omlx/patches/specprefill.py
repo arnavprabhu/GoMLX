@@ -519,13 +519,15 @@ def _lookahead_decode(model, first_logits, cache, n_steps, temp=0.6, top_p=0.95)
 
     sampler = make_sampler(temp=temp, top_p=top_p)
     y = sampler(first_logits[:, -1, :])
-    mx.eval(y)
-    generated = [y.item()]
+    mx.async_eval(y)
+    generated = []
     for _ in range(n_steps):
         logits = model(y.reshape(1, -1), cache=cache)
-        y = sampler(logits[:, -1, :])
-        mx.eval(y)
+        next_y = sampler(logits[:, -1, :])
         generated.append(y.item())
+        mx.async_eval(next_y)
+        y = next_y
+    generated.append(y.item())
     return generated
 
 
@@ -552,7 +554,8 @@ def _compute_importance(
       4. mean across lookahead tokens
     """
     heads_per_group = n_attn_heads // n_kv_heads
-    all_scores = []
+    pool_scores = bool(pool_kernel and pool_kernel > 1)
+    running_max = None
 
     for layer_i, captures in enumerate(query_buffer):
         if not captures:
@@ -564,23 +567,30 @@ def _compute_importance(
             continue
         head_dim = prompt_keys.shape[-1]
         q_stack = mx.concatenate(captures, axis=2)
-        if heads_per_group > 1:
-            expanded_keys = mx.repeat(prompt_keys, heads_per_group, axis=1)
-        else:
-            expanded_keys = prompt_keys
         scale = head_dim**-0.5
-        scores = (q_stack @ expanded_keys.transpose(0, 1, 3, 2)) * scale
-        weights = mx.softmax(scores.astype(mx.float32), axis=-1)
-        all_scores.append(weights.squeeze(0))
+        if heads_per_group > 1:
+            batch, _, n_lookahead, _ = q_stack.shape
+            q_grouped = q_stack.reshape(
+                batch, n_kv_heads, heads_per_group, n_lookahead, head_dim
+            )
+            keys = prompt_keys[:, :, None, :, :]
+            scores = (q_grouped @ keys.transpose(0, 1, 2, 4, 3)) * scale
+            scores = scores.reshape(batch, n_attn_heads, n_lookahead, n_prompt)
+        else:
+            scores = (q_stack @ prompt_keys.transpose(0, 1, 3, 2)) * scale
+        weights = mx.softmax(scores.astype(mx.float32), axis=-1).squeeze(0)
+        if pool_scores:
+            weights = _avg_pool1d(weights, pool_kernel)
+        layer_max = mx.max(weights, axis=0)
+        if running_max is None:
+            running_max = layer_max
+        else:
+            running_max = mx.maximum(running_max, layer_max)
 
-    if not all_scores:
+    if running_max is None:
         raise RuntimeError("No attention scores captured — check model/patching")
 
-    combined = mx.concatenate(all_scores, axis=0)
-    if pool_kernel and pool_kernel > 1:
-        combined = _avg_pool1d(combined, pool_kernel)
-    max_scores = mx.max(combined, axis=0)
-    importance = mx.mean(max_scores, axis=0)
+    importance = mx.mean(running_max, axis=0)
     return importance
 
 
@@ -773,11 +783,21 @@ def select_chunks(
     )
     ranked_end = n_chunks - n_tail_chunks
 
-    chunk_scores = []
-    for i in range(ranked_end):
-        start = i * chunk_size
-        end = min(start + chunk_size, M)
-        chunk_scores.append(mx.mean(importance[start:end]).item())
+    if ranked_end > 0:
+        full_chunks = min(ranked_end, M // chunk_size)
+        if full_chunks > 0:
+            chunk_means = mx.mean(
+                importance[: full_chunks * chunk_size].reshape(full_chunks, chunk_size),
+                axis=-1,
+            )
+            if ranked_end > full_chunks:
+                tail_mean = mx.mean(importance[full_chunks * chunk_size : M]).reshape(1)
+                chunk_means = mx.concatenate([chunk_means, tail_mean])
+        else:
+            chunk_means = mx.mean(importance[:M]).reshape(1)
+        chunk_scores = chunk_means.tolist()
+    else:
+        chunk_scores = []
 
     budget = max(0, keep_n - n_tail_chunks)
     top_chunks = sorted(range(ranked_end), key=lambda i: chunk_scores[i], reverse=True)[
