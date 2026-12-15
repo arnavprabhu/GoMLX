@@ -309,6 +309,97 @@ def test_batch_tq_filter():
     assert batch.keys.norms.shape[0] == 2
 
 
+def test_batch_tq_init_left_padding_skips_device_read(monkeypatch):
+    reads = []
+    real_any = mx.any
+    monkeypatch.setattr(
+        mx, "any", lambda *args, **kwargs: reads.append(1) or real_any(*args, **kwargs)
+    )
+    unpadded = BatchTurboQuantKVCache([0, 0], bits=4.0)
+    assert not unpadded._has_left_padding()
+    padded = BatchTurboQuantKVCache([3, 0], bits=4.0)
+    assert padded._has_left_padding()
+    assert reads == []
+
+
+def test_batch_tq_ragged_filter_uses_host_row_ends(monkeypatch):
+    batch = BatchTurboQuantKVCache([0, 0, 0], bits=4.0)
+    batch.update_and_fetch(
+        mx.random.normal((3, 2, 8, 32)).astype(mx.float16),
+        mx.random.normal((3, 2, 8, 32)).astype(mx.float16),
+    )
+    batch.update_and_fetch(
+        mx.random.normal((3, 2, 3, 32)).astype(mx.float16),
+        mx.random.normal((3, 2, 3, 32)).astype(mx.float16),
+    )
+    batch.trim_rows([0, 2, 1])
+    assert batch._row_ends == [11, 9, 10]
+    keep = mx.array([2, 0])
+    real_array = mx.array
+
+    class _ArrayMeta(type):
+        def __instancecheck__(cls, obj):
+            return isinstance(obj, real_array)
+
+        def __call__(cls, *args, **kwargs):
+            if args and isinstance(args[0], list):
+                raise AssertionError("filter built a device array from host row ends")
+            return real_array(*args, **kwargs)
+
+    class _RecordingArray(metaclass=_ArrayMeta):
+        pass
+
+    monkeypatch.setattr(mx, "array", _RecordingArray)
+    batch.filter(keep)
+    assert batch._row_ends == [10, 11]
+    assert batch._phys_end == 11
+
+
+def test_batch_tq_ragged_ops_queue_instead_of_blocking_eval(monkeypatch):
+    ragged = BatchTurboQuantKVCache([0, 0], bits=4.0)
+    for length in (4, 3):
+        ragged.update_and_fetch(
+            mx.random.normal((2, 2, length, 32)).astype(mx.float16),
+            mx.random.normal((2, 2, length, 32)).astype(mx.float16),
+        )
+    ragged.trim_rows([0, 2])
+    assert ragged._row_ends is not None
+
+    finalizing = BatchTurboQuantKVCache([0, 0], bits=4.0)
+    finalizing.update_and_fetch(
+        mx.random.normal((2, 2, 4, 32)).astype(mx.float16),
+        mx.random.normal((2, 2, 4, 32)).astype(mx.float16),
+    )
+    finalizing.update_and_fetch(
+        mx.random.normal((2, 2, 3, 32)).astype(mx.float16),
+        mx.random.normal((2, 2, 3, 32)).astype(mx.float16),
+    )
+    finalizing.trim_rows([0, 1])
+    finalizing.prepare(right_padding=[1, 3])
+
+    singles = []
+    for length in (4, 2):
+        cache = TurboQuantKVCache(bits=4.0)
+        cache.update_and_fetch(
+            mx.random.normal((1, 2, length, 32)).astype(mx.float16),
+            mx.random.normal((1, 2, length, 32)).astype(mx.float16),
+        )
+        singles.append(cache)
+    new_keys = mx.random.normal((2, 2, 20, 32)).astype(mx.float16)
+    new_values = mx.random.normal((2, 2, 20, 32)).astype(mx.float16)
+    mx.synchronize()
+
+    def fail_eval(*args, **kwargs):
+        raise AssertionError("blocking mx.eval in a batched cache lifecycle op")
+
+    monkeypatch.setattr(mx, "eval", fail_eval)
+    ragged.update_and_fetch(new_keys, new_values)
+    finalizing.finalize()
+    merged = BatchTurboQuantKVCache.merge(singles)
+    assert merged.keys is not None
+    assert merged.keys.norms.shape[0] == 2
+
+
 def test_batch_tq_extend():
     b1 = BatchTurboQuantKVCache([0], bits=4.0)
     b1.update_and_fetch(
@@ -759,11 +850,16 @@ def test_fused_multirow_kernel_handles_mixed_bit_codecs(bits, D):
     assert mx.abs(fused.astype(mx.float32) - ref).max().item() < 5e-3
 
 
-def _causal_reference(queries, dk, dv, scale):
+def _causal_reference(queries, dk, dv, scale, sinks=None):
     T, q_len = dk.shape[-2], queries.shape[-2]
     causal = mx.arange(T)[None, :] <= mx.arange(T - q_len, T)[:, None]
     return mx.fast.scaled_dot_product_attention(
-        queries.astype(mx.float32), dk, dv, scale=scale, mask=causal
+        queries.astype(mx.float32),
+        dk,
+        dv,
+        scale=scale,
+        mask=causal,
+        sinks=None if sinks is None else sinks.astype(mx.float32),
     )
 
 
@@ -790,12 +886,12 @@ def _left_padded_tq_batch(pads, prompt, q_len, bits=4.0, n_q=12, n_kv=2, D=128):
     return batch, queries, ks, vs, mask
 
 
-def _assert_rows_match(out, batch, queries, ks, vs, pads, tol):
+def _assert_rows_match(out, batch, queries, ks, vs, pads, tol, sinks=None):
     dk, dv = batch.dequantize(keys_state=ks, values_state=vs)
     scale = queries.shape[-1] ** -0.5
     for b, start in enumerate(pads):
         row_k, row_v = dk[b : b + 1, :, start:], dv[b : b + 1, :, start:]
-        ref = _causal_reference(queries[b : b + 1], row_k, row_v, scale)
+        ref = _causal_reference(queries[b : b + 1], row_k, row_v, scale, sinks=sinks)
         err = mx.abs(out[b : b + 1].astype(mx.float32) - ref).max().item()
         assert err < tol, f"row {b} (left padding {start}) max err {err:.4f}"
 
@@ -978,9 +1074,92 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
     _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3)
 
 
+@pytest.mark.parametrize("with_sinks", [False, True])
+def test_attention_patch_routes_batch_left_padding_decode_to_mma(
+    monkeypatch, with_sinks
+):
+    from mlx_lm.models import base as mlx_base
+
+    from omlx.patches import turboquant_attention as tq_attention
+
+    tq_attention.apply_turboquant_attention_patch()
+    pads = [0, 250, 590]
+    batch, queries, ks, vs, mask = _left_padded_tq_batch(pads, 600, 1)
+    sinks = (
+        mx.linspace(2, 7, queries.shape[1]).astype(mx.float16) if with_sinks else None
+    )
+    calls = []
+    original = tq_attention._mma_mse_attention
+
+    def spy(real_cache, q, k, v, scale, starts=None, sinks=None):
+        calls.append((starts is batch.left_padding, sinks is sink_arg))
+        return original(real_cache, q, k, v, scale, starts=starts, sinks=sinks)
+
+    sink_arg = sinks
+    monkeypatch.setattr(tq_attention, "_mma_mse_attention", spy)
+    out = mlx_base.scaled_dot_product_attention(
+        queries,
+        ks,
+        vs,
+        batch,
+        scale=128**-0.5,
+        mask=mask,
+        sinks=sinks,
+    )
+    mx.eval(out)
+    assert calls == [(True, True)]
+    _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3, sinks=sinks)
+
+
+@pytest.mark.parametrize("with_sinks", [False, True])
+def test_attention_patch_keeps_custom_batch_mask_off_mma(monkeypatch, with_sinks):
+    from mlx_lm.models import base as mlx_base
+
+    from omlx.patches import turboquant_attention as tq_attention
+
+    tq_attention.apply_turboquant_attention_patch()
+    pads = [0, 250, 590]
+    batch, queries, ks, vs, mask = _left_padded_tq_batch(pads, 600, 1)
+    columns = mx.arange(mask.shape[-1])[None, None, None, :]
+    custom = mask & (columns >= mask.shape[-1] - 64)
+    sinks = (
+        mx.linspace(2, 7, queries.shape[1]).astype(mx.float16) if with_sinks else None
+    )
+    original = tq_attention._mma_mse_attention
+    calls = []
+
+    def fail_mma(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tq_attention, "_mma_mse_attention", fail_mma)
+    out = mlx_base.scaled_dot_product_attention(
+        queries,
+        ks,
+        vs,
+        batch,
+        scale=128**-0.5,
+        mask=custom,
+        sinks=sinks,
+    )
+    mx.eval(out)
+    assert calls == []
+    dk, dv = batch.dequantize(keys_state=ks, values_state=vs)
+    ref = mx.fast.scaled_dot_product_attention(
+        queries.astype(mx.float32),
+        dk,
+        dv,
+        scale=128**-0.5,
+        mask=custom,
+        sinks=None if sinks is None else sinks.astype(mx.float32),
+    )
+    err = mx.abs(out.astype(mx.float32) - ref).max().item()
+    assert err < 5e-3
+
+
 def test_attention_patch_routes_single_token_decode_to_mma(monkeypatch):
-    """Unmasked one-sequence decode takes the MMA kernel; masked (batched)
-    decode keeps decode_attention."""
+    """Unmasked one-sequence decode takes the MMA kernel; masked shapes
+    outside pure left padding keep decode_attention."""
     from mlx_lm.models import base as mlx_base
 
     from omlx.patches import turboquant_attention as tq_attention
