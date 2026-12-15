@@ -4268,4 +4268,3 @@ class TestVLMEngineStartupOffload:
         assert len(lags) >= 3, f"Expected heartbeat ticks during core init, got {lags}"
         peak_lag = max(lags)
         assert peak_lag < 50.0, f"VLM startup stalled event loop by {peak_lag:.1f}ms"
-
