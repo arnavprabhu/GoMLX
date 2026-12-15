@@ -1075,6 +1075,329 @@ def test_inv_cac_10_batched_ssd_flush_and_reverse_rollback():
     )
 
 
+def test_inv_cac_11_boundary_snapshot_cancellation_drain_bmc():
+    """INV-CAC-11: _cancelled_requests drains to zero across save, cleanup_request, _write_inline, _process_write_item, and cleanup_all."""
+    steps = 6
+
+    def build_cancellation_bmc(dec_on_owned_inline_cancel: bool):
+        tag = "fix" if dec_on_owned_inline_cancel else "bug"
+        pending_q = [z3.Int(f"pq_{tag}_{t}") for t in range(steps + 1)]
+        pending_inl = [z3.Int(f"pi_{tag}_{t}") for t in range(steps + 1)]
+        inflight_q = [z3.Int(f"iq_{tag}_{t}") for t in range(steps + 1)]
+        # Inline writes split into pre-check (before L914) and post-check with owns_pending=True (between L918 and L927).
+        inflight_inl_pre = [z3.Int(f"ipre_{tag}_{t}") for t in range(steps + 1)]
+        inflight_inl_owned = [z3.Int(f"iown_{tag}_{t}") for t in range(steps + 1)]
+        cancelled = [z3.Int(f"can_{tag}_{t}") for t in range(steps + 1)]
+        # Actions:
+        # 0 = save_queued
+        # 1 = save_inline
+        # 2 = write_inline_check_owns (L914-L918: transitions one pending inline write to owns_pending=True)
+        # 3 = cleanup_request (removes all pending entries and adds count to _cancelled_requests)
+        # 4 = process_write_item (drains one queued write, decrements cancelled if > 0)
+        # 5 = write_inline_finish_pre (owns_pending=False path L919-L926)
+        # 6 = write_inline_finish_owned (owns_pending=True path L927-L928)
+        # 7 = cleanup_all (drains queue, acquires _writer_busy, clears all)
+        act = [z3.Int(f"act_{tag}_{t}") for t in range(steps)]
+
+        premises = [
+            pending_q[0] == 0,
+            pending_inl[0] == 0,
+            inflight_q[0] == 0,
+            inflight_inl_pre[0] == 0,
+            inflight_inl_owned[0] == 0,
+            cancelled[0] == 0,
+        ]
+        for t in range(steps):
+            a = act[t]
+            premises.append(z3.And(a >= 0, a <= 7))
+
+            pq, pi = pending_q[t], pending_inl[t]
+            iq, ipre, iown = inflight_q[t], inflight_inl_pre[t], inflight_inl_owned[t]
+            c = cancelled[t]
+            pq1, pi1 = pending_q[t + 1], pending_inl[t + 1]
+            iq1, ipre1, iown1 = (
+                inflight_q[t + 1],
+                inflight_inl_pre[t + 1],
+                inflight_inl_owned[t + 1],
+            )
+            c1 = cancelled[t + 1]
+
+            t_save_q = z3.And(
+                a == 0,
+                pq1 == pq + 1,
+                pi1 == pi,
+                iq1 == iq + 1,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == c,
+            )
+            t_save_i = z3.And(
+                a == 1,
+                pq1 == pq,
+                pi1 == pi + 1,
+                iq1 == iq,
+                ipre1 == ipre + 1,
+                iown1 == iown,
+                c1 == c,
+            )
+            t_inl_check = z3.And(
+                a == 2,
+                ipre > 0,
+                pi > iown,
+                pq1 == pq,
+                pi1 == pi,
+                iq1 == iq,
+                ipre1 == ipre - 1,
+                iown1 == iown + 1,
+                c1 == c,
+            )
+            t_cleanup_req = z3.And(
+                a == 3,
+                pq1 == 0,
+                pi1 == 0,
+                iq1 == iq,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == c + pq + pi,
+            )
+            t_proc_q = z3.And(
+                a == 4,
+                iq > 0,
+                iq1 == iq - 1,
+                pq1 == z3.If(pq > 0, pq - 1, 0),
+                pi1 == pi,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == z3.If(c > 0, c - 1, 0),
+            )
+            t_inl_fin_pre = z3.And(
+                a == 5,
+                ipre > 0,
+                pi == 0,
+                pq1 == pq,
+                pi1 == pi,
+                iq1 == iq,
+                ipre1 == ipre - 1,
+                iown1 == iown,
+                c1 == z3.If(c > 0, c - 1, 0),
+            )
+            c_after_owned = z3.If(c > 0, c - 1, 0) if dec_on_owned_inline_cancel else c
+            t_inl_fin_owned = z3.And(
+                a == 6,
+                iown > 0,
+                pq1 == pq,
+                pi1 == z3.If(pi > 0, pi - 1, 0),
+                iq1 == iq,
+                ipre1 == ipre,
+                iown1 == iown - 1,
+                c1 == c_after_owned,
+            )
+            t_cleanup_all = z3.And(
+                a == 7,
+                pq1 == 0,
+                pi1 == 0,
+                iq1 == 0,
+                ipre1 == 0,
+                iown1 == 0,
+                c1 == 0,
+            )
+            premises.append(
+                z3.Or(
+                    t_save_q,
+                    t_save_i,
+                    t_inl_check,
+                    t_cleanup_req,
+                    t_proc_q,
+                    t_inl_fin_pre,
+                    t_inl_fin_owned,
+                    t_cleanup_all,
+                )
+            )
+
+        bad = []
+        for t in range(steps + 1):
+            total_inflight = inflight_q[t] + inflight_inl_pre[t] + inflight_inl_owned[t]
+            inv = z3.And(
+                cancelled[t] >= 0,
+                cancelled[t] <= total_inflight,
+                z3.Implies(total_inflight == 0, cancelled[t] == 0),
+            )
+            bad.append(z3.Not(inv))
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_cancellation_bmc(dec_on_owned_inline_cancel=True)
+    mut_premises, mut_violation = build_cancellation_bmc(
+        dec_on_owned_inline_cancel=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-11",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_12_boundary_snapshot_pending_bytes_accounting():
+    """INV-CAC-12: _pending_bytes stays non-negative, releases each reservation at most once, and excludes inline writes."""
+    steps = 5
+
+    def build_reservation_bmc(guard_single_release: bool):
+        tag = "fix" if guard_single_release else "bug"
+        sz0, sz1, sz_inl = z3.Ints(f"sz0_{tag} sz1_{tag} sz_inl_{tag}")
+        pending_bytes = [z3.Int(f"pb_{tag}_{t}") for t in range(steps + 1)]
+        res0 = [z3.Bool(f"res0_{tag}_{t}") for t in range(steps + 1)]
+        rel0 = [z3.Bool(f"rel0_{tag}_{t}") for t in range(steps + 1)]
+        cnt0 = [z3.Int(f"cnt0_{tag}_{t}") for t in range(steps + 1)]
+        res1 = [z3.Bool(f"res1_{tag}_{t}") for t in range(steps + 1)]
+        rel1 = [z3.Bool(f"rel1_{tag}_{t}") for t in range(steps + 1)]
+        cnt1 = [z3.Int(f"cnt1_{tag}_{t}") for t in range(steps + 1)]
+        inl_active = [z3.Bool(f"inl_{tag}_{t}") for t in range(steps + 1)]
+        inl_rel = [z3.Bool(f"inl_rel_{tag}_{t}") for t in range(steps + 1)]
+        # Actions:
+        # 0 = reserve queued slot 0 (+sz0)
+        # 1 = reserve queued slot 1 (+sz1)
+        # 2 = reserve inline slot (+0, raw_size=0)
+        # 3 = release queued slot 0 (may be called repeatedly)
+        # 4 = release queued slot 1 (may be called repeatedly)
+        # 5 = release inline slot (subtracts 0)
+        act = [z3.Int(f"act_r_{tag}_{t}") for t in range(steps)]
+
+        premises = [
+            sz0 > 0,
+            sz1 > 0,
+            sz_inl > 0,
+            pending_bytes[0] == 0,
+            z3.Not(res0[0]),
+            z3.Not(rel0[0]),
+            cnt0[0] == 0,
+            z3.Not(res1[0]),
+            z3.Not(rel1[0]),
+            cnt1[0] == 0,
+            z3.Not(inl_active[0]),
+            z3.Not(inl_rel[0]),
+        ]
+
+        for t in range(steps):
+            a = act[t]
+            premises.append(z3.And(a >= 0, a <= 5))
+            pb, pb1 = pending_bytes[t], pending_bytes[t + 1]
+
+            # Slot 0 release transition
+            do_rel0 = z3.Not(rel0[t]) if guard_single_release else z3.BoolVal(True)
+            pb_after_rel0 = z3.If(do_rel0, z3_max(0, pb - sz0), pb)
+            cnt0_after_rel0 = z3.If(do_rel0, cnt0[t] + 1, cnt0[t])
+
+            # Slot 1 release transition
+            do_rel1 = z3.Not(rel1[t]) if guard_single_release else z3.BoolVal(True)
+            pb_after_rel1 = z3.If(do_rel1, z3_max(0, pb - sz1), pb)
+            cnt1_after_rel1 = z3.If(do_rel1, cnt1[t] + 1, cnt1[t])
+
+            t_res0 = z3.And(
+                a == 0,
+                z3.Not(res0[t]),
+                pb1 == pb + sz0,
+                res0[t + 1],
+                z3.Not(rel0[t + 1]),
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_res1 = z3.And(
+                a == 1,
+                z3.Not(res1[t]),
+                pb1 == pb + sz1,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1],
+                z3.Not(rel1[t + 1]),
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_res_inl = z3.And(
+                a == 2,
+                z3.Not(inl_active[t]),
+                pb1 == pb,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1],
+                z3.Not(inl_rel[t + 1]),
+            )
+            t_rel0 = z3.And(
+                a == 3,
+                res0[t],
+                pb1 == pb_after_rel0,
+                res0[t + 1] == res0[t],
+                rel0[t + 1],
+                cnt0[t + 1] == cnt0_after_rel0,
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_rel1 = z3.And(
+                a == 4,
+                res1[t],
+                pb1 == pb_after_rel1,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1],
+                cnt1[t + 1] == cnt1_after_rel1,
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_rel_inl = z3.And(
+                a == 5,
+                inl_active[t],
+                pb1 == pb,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1],
+            )
+            premises.append(z3.Or(t_res0, t_res1, t_res_inl, t_rel0, t_rel1, t_rel_inl))
+
+        bad = []
+        for t in range(steps + 1):
+            expected = z3.If(z3.And(res0[t], z3.Not(rel0[t])), sz0, 0) + z3.If(
+                z3.And(res1[t], z3.Not(rel1[t])), sz1, 0
+            )
+            inv = z3.And(
+                pending_bytes[t] >= 0,
+                pending_bytes[t] == expected,
+                cnt0[t] <= 1,
+                cnt1[t] <= 1,
+            )
+            bad.append(z3.Not(inv))
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_reservation_bmc(guard_single_release=True)
+    mut_premises, mut_violation = build_reservation_bmc(guard_single_release=False)
+    assert_proven_invariant(
+        name="INV-CAC-12",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. Memory Monitor & Process Memory Enforcer (INV-MEM-01 .. INV-MEM-09)
 # ---------------------------------------------------------------------------

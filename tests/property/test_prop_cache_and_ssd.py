@@ -404,6 +404,413 @@ def test_boundary_snapshot_store_roundtrip_and_pending_drain(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+class BoundarySnapshotSSDStoreStateMachine(RuleBasedStateMachine):
+    """Stateful model check for BoundarySnapshotSSDStore lifecycle and inline backpressure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_bss_sm_"))
+        self.store = BoundarySnapshotSSDStore(self.tmp_dir, pending_max_bytes=128)
+        self.expected: dict[tuple[str, int], list[float]] = {}
+
+    def teardown(self) -> None:
+        try:
+            self.store.shutdown()
+        finally:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _extract_kv(
+        snap: list[tuple[mx.array, mx.array]],
+    ) -> tuple[list[dict], list[str]]:
+        return (
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (snap[0][0], snap[0][1]),
+                }
+            ],
+            ["KVCache"],
+        )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_snapshot(self, req_id: str, token_count: int, vals: list[float]) -> None:
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        existed = self.store.has(req_id, token_count)
+        ok = self.store.save(
+            req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+        )
+        assert ok is True
+        if not existed or key not in self.expected:
+            self.expected[key] = list(vals)
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([64, 80]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_inline_under_backpressure(
+        self, req_id: str, token_count: int, vals: list[float]
+    ) -> None:
+        """Force the byte-reservation timeout path into _write_inline without blocking."""
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        if self.store.has(req_id, token_count):
+            return
+        sentinel_key = ("__bp_hold__", 0)
+        sentinel_pending = {"raw_size": 256, "reservation_released": False}
+        with self.store._pending_cond:
+            self.store._pending_writes[sentinel_key] = sentinel_pending
+            self.store._pending_bytes += 256
+        try:
+            with patch(
+                "omlx.cache.boundary_snapshot_store._PENDING_RESERVATION_TIMEOUT_S",
+                0.001,
+            ):
+                ok = self.store.save(
+                    req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+                )
+            assert ok is True
+            self.expected[key] = list(vals)
+        finally:
+            with self.store._pending_cond:
+                self.store._remove_pending_if_current_locked(
+                    sentinel_key, sentinel_pending, release_reservation=True
+                )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def load_and_verify(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        present = self.store.has(req_id, token_count)
+        assert present == (key in self.expected)
+        loaded = self.store.load(req_id, token_count)
+        if key not in self.expected:
+            assert loaded is None
+        else:
+            assert loaded is not None and len(loaded) == 1
+            lk, lv = loaded[0]["state"]
+            mx.eval(lk, lv)
+            expected_k = mx.array(self.expected[key], dtype=mx.float32).reshape(
+                1, 1, 2, 4
+            )
+            expected_v = mx.array(
+                [x * 0.5 for x in self.expected[key]], dtype=mx.float32
+            ).reshape(1, 1, 2, 4)
+            assert mx.array_equal(lk, expected_k).item()
+            assert mx.array_equal(lv, expected_v).item()
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def take_staged(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        staged = self.store.take_staged_file(req_id, token_count, timeout_s=5.0)
+        if key not in self.expected:
+            assert staged is None
+        else:
+            assert staged is not None and staged.is_file()
+            try:
+                loaded = self.store.load_file(staged)
+                assert loaded is not None and len(loaded) == 1
+            finally:
+                staged.unlink(missing_ok=True)
+            self.expected.pop(key, None)
+            assert self.store.has(req_id, token_count) is False
+
+    @rule(req_id=st.sampled_from(["req-a", "req-b", "req-c"]))
+    def cleanup_req(self, req_id: str) -> None:
+        self.store.cleanup_request(req_id)
+        for k in [k for k in self.expected if k[0] == req_id]:
+            self.expected.pop(k, None)
+            assert self.store.has(k[0], k[1]) is False
+            assert self.store.load(k[0], k[1]) is None
+
+    @rule()
+    def cleanup_all(self) -> None:
+        self.store.cleanup_all()
+        self.expected.clear()
+        with self.store._cancelled_lock:
+            assert self.store._cancelled_requests == {}
+
+    @invariant()
+    def check_store_invariants(self) -> None:
+        assert self.store.pending_bytes >= 0
+        for req_id, token_count in self.expected:
+            assert self.store.has(req_id, token_count) is True
+        with self.store._cancelled_lock:
+            assert all(v > 0 for v in self.store._cancelled_requests.values())
+
+
+TestBoundarySnapshotSSDStoreStateMachine = BoundarySnapshotSSDStoreStateMachine.TestCase
+
+
+@given(
+    state_dtype=st.sampled_from(["fp32", "bf16", "int8", "rht_int8", "rht_int16"]),
+    dim=st.sampled_from([8, 16]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_gdn_sidecar_all_dtypes_roundtrip_and_error_bounds(
+    state_dtype: str,
+    dim: int,
+    seed: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_codec_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            mx.random.seed(seed)
+            conv_state = mx.random.normal((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.random.normal((1, 2, dim), dtype=mx.float32)
+            mx.eval(conv_state, rec_state)
+
+            ok = store.save(
+                "req-gdn-rt",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            deadline = time.monotonic() + 5.0
+            while store.pending_bytes > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            loaded = store.load("req-gdn-rt", 16)
+            assert loaded is not None and len(loaded) == 1
+            l_conv, l_rec = loaded[0]["state"]
+            mx.eval(l_conv, l_rec)
+            assert l_conv.shape == conv_state.shape
+            assert l_rec.shape == rec_state.shape
+            assert l_rec.dtype == mx.float32
+            assert bool(mx.all(mx.isfinite(l_rec)).item())
+            assert mx.array_equal(l_conv, conv_state).item()
+
+            max_err = float(mx.max(mx.abs(l_rec - rec_state)).item())
+            max_mag = max(float(mx.max(mx.abs(rec_state)).item()), 1e-6)
+            rel_err = max_err / max_mag
+            if state_dtype == "fp32":
+                assert max_err == 0.0
+            elif state_dtype == "bf16":
+                assert rel_err <= 0.02
+            elif state_dtype == "rht_int16":
+                assert rel_err <= 0.005
+            else:
+                assert rel_err <= 0.08
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["rht_int8", "rht_int16"]),
+    dim=st.sampled_from([3, 5, 6, 7, 9, 10, 12]),
+)
+def test_gdn_rht_non_power_of_two_falls_back_to_fp32(
+    state_dtype: str,
+    dim: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_fb_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            conv_state = mx.ones((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.arange(2 * dim, dtype=mx.float32).reshape(1, 2, dim)
+            mx.eval(conv_state, rec_state)
+            assert store._rht_supports(rec_state) is False
+            assert store.gdn_capability_fallbacks >= 1
+
+            ok = store.save(
+                "req-gdn-fb",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            loaded = store.load("req-gdn-fb", 16)
+            assert loaded is not None
+            _, l_rec = loaded[0]["state"]
+            mx.eval(l_rec)
+            assert mx.array_equal(l_rec, rec_state).item()
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["bf16", "int8", "rht_int8", "rht_int16"]),
+    bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+    bad_idx=st.integers(min_value=0, max_value=7),
+)
+def test_gdn_verify_encode_checks_rejects_non_finite(
+    state_dtype: str,
+    bad_val: float,
+    bad_idx: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_nan_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            row = [0.25] * 8
+            row[bad_idx] = bad_val
+            tensor = mx.array([[row]], dtype=mx.float32)
+            mx.eval(tensor)
+            checks: list[tuple[str, tuple[int, ...], object]] = []
+            store._encode_gdn_state(tensor, checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(checks)
+            assert store.gdn_encode_failures == 1
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    tamper_kind=st.sampled_from(
+        [
+            "bad_orig_dtype",
+            "stray_rht_meta",
+            "bad_rht_seed",
+            "bad_rht_dim",
+            "missing_scale",
+            "zero_scale",
+            "nan_scale",
+            "wrong_scale_dtype",
+            "wrong_scale_shape",
+        ]
+    ),
+)
+def test_gdn_decode_state_rejects_metadata_and_scale_tampering(
+    tamper_kind: str,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_tamper_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype="rht_int8")
+        try:
+            tensor_q = mx.zeros((1, 2, 8), dtype=mx.int8)
+            scale_ok = mx.ones((1, 2, 1), dtype=mx.float32)
+            mx.eval(tensor_q, scale_ok)
+            scale_key = "layer_0_state_1__scale"
+
+            if tamper_kind == "bad_orig_dtype":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float16",
+                }
+            elif tamper_kind == "stray_rht_meta":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                }
+            elif tamper_kind == "bad_rht_seed":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "7",
+                    "state_1_rht_dim": "8",
+                }
+            elif tamper_kind == "bad_rht_dim":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "4",
+                }
+            elif tamper_kind == "missing_scale":
+                source = {}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "zero_scale":
+                source = {scale_key: mx.zeros((1, 2, 1), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "nan_scale":
+                source = {scale_key: mx.full((1, 2, 1), float("nan"), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "wrong_scale_dtype":
+                source = {scale_key: mx.ones((1, 2, 1), dtype=mx.float16)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            else:  # wrong_scale_shape
+                source = {scale_key: mx.ones((1, 2, 2), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+
+            with pytest.raises(ValueError):
+                store._decode_gdn_state(source, info, 0, 1, tensor_q, from_raw=False)
+            assert store.gdn_decode_failures == 1
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Family 2.4: TurboQuant/Affine Quantized KV Cache Trim, Rollback & Padding
 # ---------------------------------------------------------------------------
