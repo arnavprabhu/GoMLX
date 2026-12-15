@@ -14,9 +14,9 @@ Optional route (``_IMPL = "chunked"``): the FLA chunked WY-representation
 kernels — accuracy-validated but slower than the stock kernel E2E; kept for
 future iteration.
 
-This rebinds ``gated_delta_update`` in ``mlx_vlm.models.qwen3_5.language`` for
-scalar-gated prefill with T >= ``_MIN_T``. Decode (T==1) and
-masked/vectorized paths keep the original kernel.
+This rebinds ``gated_delta_update`` in ``mlx_vlm.models.qwen3_5.language`` and
+``mlx_lm.models.qwen3_5`` for scalar-gated prefill with T >= ``_MIN_T``.
+Decode (T==1) and masked/vectorized paths keep the original kernel.
 """
 
 import logging
@@ -32,35 +32,9 @@ _IMPL = "pipelined"
 _MIN_T = 64
 
 
-def apply_qwen35_gdn_prefill_patch() -> bool:
-    global _PATCHED
-    if _PATCHED:
-        return True
-    if not mx.metal.is_available():
-        return False
-
-    try:
-        from mlx_vlm.models.qwen3_5 import gated_delta as gd
-        from mlx_vlm.models.qwen3_5 import language as lang
-    except ImportError:
-        logger.debug("mlx_vlm qwen3_5 not importable; GDN prefill patch skipped")
-        return False
-
-    original = gd.gated_delta_update
-
-    from omlx.custom_kernels.attention.gated_delta import (
-        gated_delta_blocked_seq,
-        gated_delta_chunked_metal,
-        gated_delta_pipelined,
-    )
-
-    kernels = {
-        "pipelined": gated_delta_pipelined,
-        "chunked": gated_delta_chunked_metal,
-        "blocked_seq": gated_delta_blocked_seq,
-    }
-    fast_prefill = kernels[_IMPL]
-
+def _make_gated_delta_update_metal(
+    original, compute_g_beta, fast_prefill, *, has_cache_kwargs: bool
+):
     def gated_delta_update_metal(
         q,
         k,
@@ -77,20 +51,24 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
         cache_index=1,
     ):
         if cache is not None or state_steps is not None:
+            if has_cache_kwargs:
+                return original(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    state,
+                    mask,
+                    use_kernel=use_kernel,
+                    state_steps=state_steps,
+                    cache=cache,
+                    cache_index=cache_index,
+                )
             return original(
-                q,
-                k,
-                v,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                state,
-                mask,
-                use_kernel=use_kernel,
-                state_steps=state_steps,
-                cache=cache,
-                cache_index=cache_index,
+                q, k, v, a, b, A_log, dt_bias, state, mask, use_kernel=use_kernel
             )
         if (
             use_kernel
@@ -106,14 +84,74 @@ def apply_qwen35_gdn_prefill_patch() -> bool:
             and v.shape[-1] == 128
             and a.ndim == 3  # scalar per-head gating
         ):
-            g, beta = gd._compute_g_beta(A_log, a, b, dt_bias)
+            g, beta = compute_g_beta(A_log, a, b, dt_bias)
             return fast_prefill(q, k, v, g, beta, state)
         return original(
             q, k, v, a, b, A_log, dt_bias, state, mask, use_kernel=use_kernel
         )
 
-    lang.gated_delta_update = gated_delta_update_metal
-    gd.gated_delta_update = gated_delta_update_metal
+    return gated_delta_update_metal
+
+
+def apply_qwen35_gdn_prefill_patch() -> bool:
+    global _PATCHED
+    if _PATCHED:
+        return True
+    if not mx.metal.is_available():
+        return False
+
+    from omlx.custom_kernels.attention.gated_delta import (
+        gated_delta_blocked_seq,
+        gated_delta_chunked_metal,
+        gated_delta_pipelined,
+    )
+
+    kernels = {
+        "pipelined": gated_delta_pipelined,
+        "chunked": gated_delta_chunked_metal,
+        "blocked_seq": gated_delta_blocked_seq,
+    }
+    fast_prefill = kernels[_IMPL]
+
+    patched = False
+    try:
+        from mlx_vlm.models.qwen3_5 import gated_delta as vlm_gd
+        from mlx_vlm.models.qwen3_5 import language as vlm_lang
+    except ImportError:
+        logger.debug("mlx_vlm qwen3_5 not importable; GDN prefill patch skipped")
+    else:
+        vlm_wrapper = _make_gated_delta_update_metal(
+            vlm_gd.gated_delta_update,
+            vlm_gd._compute_g_beta,
+            fast_prefill,
+            has_cache_kwargs=True,
+        )
+        vlm_lang.gated_delta_update = vlm_wrapper
+        vlm_gd.gated_delta_update = vlm_wrapper
+        patched = True
+
+    try:
+        from mlx_lm.models import gated_delta as lm_gd
+        from mlx_lm.models import qwen3_5 as lm_lang
+    except ImportError:
+        logger.debug("mlx_lm qwen3_5 not importable; GDN prefill patch skipped")
+    else:
+        if callable(getattr(lm_lang, "gated_delta_update", None)):
+
+            def lm_compute_g_beta(A_log, a, b, dt_bias):
+                return lm_gd.compute_g(A_log, a, dt_bias), mx.sigmoid(b)
+
+            lm_wrapper = _make_gated_delta_update_metal(
+                lm_lang.gated_delta_update,
+                lm_compute_g_beta,
+                fast_prefill,
+                has_cache_kwargs=False,
+            )
+            lm_lang.gated_delta_update = lm_wrapper
+            patched = True
+
+    if not patched:
+        return False
     _PATCHED = True
     logger.info(
         "Qwen3.5/3.6 GDN prefill kernel patch applied (Metal, impl=%s, min_t=%d)",
