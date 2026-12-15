@@ -88,3 +88,59 @@ class TestFormatBytes:
         assert format_bytes(64 * 1024**3) == "64.00 GB"  # M1 Ultra
         assert format_bytes(128 * 1024**3) == "128.00 GB"  # M2 Ultra
         assert format_bytes(192 * 1024**3) == "192.00 GB"  # M4 Ultra max
+
+    def test_one_decimal_profile(self):
+        """Test 1-decimal profile used by quant_preflight and oq."""
+        assert format_bytes(0, decimals=1) == "0 B"
+        assert format_bytes(1023, decimals=1) == "1023 B"
+        assert format_bytes(1024, decimals=1) == "1.0 KB"
+        assert format_bytes(int(1.5 * 1024**2), decimals=1) == "1.5 MB"
+        assert format_bytes(5 * 1024**3, decimals=1) == "5.0 GB"
+        assert format_bytes(1024**4, decimals=1) == "1024.0 GB"
+
+    def test_min_unit_kb_profile(self):
+        """Test min_unit='KB' profile used by hf_uploader and hf_downloader."""
+        assert format_bytes(0, decimals=1, min_unit="KB") == "0.0 KB"
+        assert format_bytes(512, decimals=1, min_unit="KB") == "0.5 KB"
+        assert format_bytes(512 * 1024, decimals=1, min_unit="KB") == "512.0 KB"
+        assert format_bytes(100 * 1024**2, decimals=1, min_unit="KB") == "100.0 MB"
+        assert format_bytes(5 * 1024**3, decimals=1, min_unit="KB") == "5.0 GB"
+
+    def test_admin_routes_mixed_precision_profile(self):
+        """Test TB-ceiling mixed-precision profile used by admin routes."""
+        opts = {"max_unit": "TB", "unit_decimals": {"KB": 1, "MB": 1}}
+        assert format_bytes(512, **opts) == "512 B"
+        assert format_bytes(1024, **opts) == "1.0 KB"
+        assert format_bytes(1024**2, **opts) == "1.0 MB"
+        assert format_bytes(1024**3, **opts) == "1.00 GB"
+        assert format_bytes(1024**4, **opts) == "1.00 TB"
+        assert format_bytes(2 * 1024**5, **opts) == "2048.00 TB"
+
+    def test_compact_pb_profile(self):
+        """Test no-space PB-ceiling profile used by model_discovery and cli_models."""
+        opts = {"max_unit": "PB", "space": False, "unit_decimals": {"B": 2}}
+        assert format_bytes(0, **opts) == "0.00B"
+        assert format_bytes(500, **opts) == "500.00B"
+        assert format_bytes(1024, **opts) == "1.00KB"
+        assert format_bytes(1024**2, **opts) == "1.00MB"
+        assert format_bytes(1024**3, **opts) == "1.00GB"
+        assert format_bytes(1024**4, **opts) == "1.00TB"
+        assert format_bytes(1024**5, **opts) == "1.00PB"
+        assert format_bytes(-2048, **opts) == "-2.00KB"
+
+    def test_invalid_unit_bounds_raise(self):
+        """Test invalid or inverted min_unit/max_unit values raise ValueError."""
+        with pytest.raises(ValueError):
+            format_bytes(1024, min_unit="GB", max_unit="MB")
+        with pytest.raises(ValueError):
+            format_bytes(1024, min_unit="XB")
+        with pytest.raises(ValueError):
+            format_bytes(1024, max_unit="XB")
+
+    def test_public_reexports_share_canonical_function(self):
+        """Verify omlx.utils and omlx.utils.hardware re-export format_bytes."""
+        from omlx.utils import format_bytes as utils_format_bytes
+        from omlx.utils.hardware import format_bytes as hardware_format_bytes
+
+        assert utils_format_bytes is format_bytes
+        assert hardware_format_bytes is format_bytes

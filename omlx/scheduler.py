@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+from .utils.formatting import format_bytes
+
 # Lazy-loaded upstream mlx-lm / mlx-vlm bindings (populated on first Scheduler /
 # batching use or when those modules are imported externally).
 _mlx_lm_lock = threading.RLock()
@@ -97,7 +99,6 @@ from .utils.fatal import (
     is_command_buffer_error,
 )
 from .utils.generation_config import load_generation_config_token_ids
-from .utils.hardware import format_bytes
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
@@ -18021,14 +18022,14 @@ class Scheduler:
             if self.config.hot_cache_only:
                 logger.info(
                     f"hot-cache-only mode enabled: "
-                    f"hot_cache_max={self._format_bytes(self.config.hot_cache_max_size)}, "
+                    f"hot_cache_max={format_bytes(self.config.hot_cache_max_size)}, "
                     f"block_size={self.config.paged_cache_block_size} tokens"
                 )
             else:
                 logger.info(
                     f"paged SSD cache enabled: "
                     f"cache_dir={self.config.paged_ssd_cache_dir}, "
-                    f"max_size={self._format_bytes(self.paged_ssd_cache_manager.max_size)}, "
+                    f"max_size={format_bytes(self.paged_ssd_cache_manager.max_size)}, "
                     f"block_size={self.config.paged_cache_block_size} tokens"
                 )
             return True
@@ -18201,15 +18202,3 @@ class Scheduler:
 
     # Alias for backwards compatibility
     get_tiered_cache_stats = get_ssd_cache_stats
-
-    @staticmethod
-    def _format_bytes(bytes_value: int) -> str:
-        """Format bytes as human-readable string."""
-        if bytes_value >= 1024**3:
-            return f"{bytes_value / 1024**3:.2f} GB"
-        elif bytes_value >= 1024**2:
-            return f"{bytes_value / 1024**2:.2f} MB"
-        elif bytes_value >= 1024:
-            return f"{bytes_value / 1024:.2f} KB"
-        else:
-            return f"{bytes_value} B"

@@ -24,6 +24,7 @@ from tabulate import tabulate
 
 from .integrations.base import bracket_host
 from .settings import GlobalSettings
+from .utils.formatting import format_bytes
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8000
@@ -88,15 +89,6 @@ def _format_usage_stats(usage: dict, elapsed: float) -> str:
         lines.append(f"completion tokens: {completion_tokens}{suffix}")
 
     return "\n".join(lines)
-
-
-def _format_bytes(size_bytes: int | float) -> str:
-    size = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(size) < 1024.0:
-            return f"{size:.2f}{unit}"
-        size /= 1024.0
-    return f"{size:.2f}PB"
 
 
 def _parse_env_port() -> int | None:
@@ -213,10 +205,14 @@ def _format_sse_error(err: object) -> str:
     mem_parts: list[str] = []
     estimated_bytes = err.get("estimated_bytes")
     if _is_non_negative_number(estimated_bytes):
-        mem_parts.append(f"estimated {_format_bytes(estimated_bytes)}")
+        mem_parts.append(
+            f"estimated {format_bytes(estimated_bytes, max_unit='PB', space=False, unit_decimals={'B': 2})}"
+        )
     limit_bytes = err.get("limit_bytes")
     if _is_non_negative_number(limit_bytes):
-        mem_parts.append(f"limit {_format_bytes(limit_bytes)}")
+        mem_parts.append(
+            f"limit {format_bytes(limit_bytes, max_unit='PB', space=False, unit_decimals={'B': 2})}"
+        )
 
     details: list[str] = []
     if code and code not in base:
@@ -481,7 +477,7 @@ def _model_size_label(model: dict) -> str:
         return str(est_fmt)
     est = model.get("estimated_size")
     if isinstance(est, (int, float)) and est > 0:
-        return _format_bytes(est)
+        return format_bytes(est, max_unit="PB", space=False, unit_decimals={"B": 2})
     return "-"
 
 
@@ -610,10 +606,14 @@ def _ps_impl(args) -> int:
     total_active = active.get("total_active_requests", 0) or 0
     total_waiting = active.get("total_waiting_requests", 0) or 0
     if mem_used or mem_max or total_active or total_waiting:
+        mem_used_fmt = format_bytes(
+            mem_used, max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
         mem_part = (
-            f"{_format_bytes(mem_used)} / {_format_bytes(mem_max)}"
+            f"{mem_used_fmt} / "
+            f"{format_bytes(mem_max, max_unit='PB', space=False, unit_decimals={'B': 2})}"
             if mem_max
-            else _format_bytes(mem_used)
+            else mem_used_fmt
         )
         print(
             f"\nMemory: {mem_part} | Active requests: {total_active} | Waiting: {total_waiting}"

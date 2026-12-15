@@ -59,7 +59,6 @@ from omlx.oq import (
     _DiscoveredPlan,
     _extract_layer_index,
     _find_model_layers,
-    _format_size,
     _forward_layer,
     _forward_layer_result,
     _get_predicate_bits,
@@ -1657,9 +1656,11 @@ class TestStreamingHelpers:
         assert plan.boost_map
 
     def test_format_size(self):
-        assert "GB" in _format_size(5 * 1024**3)
-        assert "MB" in _format_size(500 * 1024**2)
-        assert "KB" in _format_size(500 * 1024)
+        from omlx.utils.formatting import format_bytes
+
+        assert "GB" in format_bytes(5 * 1024**3, decimals=1)
+        assert "MB" in format_bytes(500 * 1024**2, decimals=1)
+        assert "KB" in format_bytes(500 * 1024, decimals=1)
 
 
 # =============================================================================
