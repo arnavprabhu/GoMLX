@@ -71,10 +71,24 @@ struct MSA_DivOp {
 
     return mx.fast.metal_kernel(
         name="minimax_m3_msa_csr_k1_steel_mma",
-        input_names=["q", "k", "v", "row_ptr", "qsplit", "group_ptr", "scale"],
+        input_names=[
+            "q",
+            "k",
+            "v",
+            "row_ptr",
+            "qsplit",
+            "group_ptr",
+            "scale",
+            "params",
+        ],
         output_names=["o_partial", "lse_partial"],
         header=header,
         source=r"""
+            const int TOTAL_Q = params[0];
+            const int TOTAL_K = params[1];
+            const int NNZ_CAP = params[2];
+            const int TOTAL_ROWS = params[3];
+            const int Q_START = params[4];
             constexpr short BQ = M_BLOCK_SIZE;
             constexpr short BK = 128;
             constexpr short BD = 128;
@@ -410,9 +424,10 @@ def _build_grouped_msa_topk_native(
 
 _MSA_CSR_K2 = mx.fast.metal_kernel(
     name="minimax_m3_msa_csr_k2_combine",
-    input_names=["o_partial", "lse_partial", "split_counts"],
+    input_names=["o_partial", "lse_partial", "split_counts", "params"],
     output_names=["out"],
     source=r"""
+        const int TOTAL_Q = params[0];
         uint elem = thread_position_in_grid.x;
         uint total = TOTAL_Q * H_Q * D;
         if (elem >= total) {
@@ -736,20 +751,34 @@ def msa_sparse_attention_b1(
 
     total_rows = (int(total_k) + int(block_size) - 1) // int(block_size)
     threadgroup_size = (q_tokens_per_group * qhead_per_kv // 8) * 32
+    k1_params = mx.array(
+        [
+            total_q,
+            total_k,
+            total_q * topk,
+            total_rows,
+            int(q_start),
+        ],
+        dtype=mx.int32,
+    )
     o_partial, lse_partial = _MSA_CSR_K1_STEEL_MMA(
-        inputs=[q, k, v, row_ptr, qsplit, group_ptr, float(scale)],
+        inputs=[
+            q,
+            k,
+            v,
+            row_ptr,
+            qsplit,
+            group_ptr,
+            float(scale),
+            k1_params,
+        ],
         template=[
             ("T", q.dtype),
-            ("TOTAL_Q", total_q),
-            ("TOTAL_K", total_k),
             ("H_Q", h_q),
             ("H_KV", h_kv),
             ("D", dim),
             ("TOPK", topk),
-            ("NNZ_CAP", total_q * topk),
-            ("TOTAL_ROWS", total_rows),
             ("BLOCK_SIZE", int(block_size)),
-            ("Q_START", int(q_start)),
             ("QHEAD_PER_KV", qhead_per_kv),
             ("THREADGROUP_SIZE", threadgroup_size),
             ("Q_TOKENS_PER_GROUP", q_tokens_per_group),
@@ -762,10 +791,14 @@ def msa_sparse_attention_b1(
     )
 
     return _MSA_CSR_K2(
-        inputs=[o_partial, lse_partial, split_counts_for_k2],
+        inputs=[
+            o_partial,
+            lse_partial,
+            split_counts_for_k2,
+            mx.array([total_q], dtype=mx.int32),
+        ],
         template=[
             ("T", q.dtype),
-            ("TOTAL_Q", total_q),
             ("H_Q", h_q),
             ("H_KV", h_kv),
             ("D", dim),
@@ -887,39 +920,204 @@ SMALL_L_BLOCK_SCORES_MAX_QUERIES = 16
 # of the negated scores (a smaller score, or an equal one at a lower index).
 # The first TOPK ranks are the blocks, in order, that
 # mx.argpartition(kth=TOPK - 1)[..., :TOPK] returns: MLX sorts stably there.
-# One simdgroup per (row, block): its lanes count the blocks ahead over
-# interleaved slices of the row and simd_sum adds the counts, which is exact
-# in any order.
+# One threadgroup per row runs a 4-bit radix select over each score's ordered
+# uint key in O(NB), then stably 4-bit radix sorts the selected blocks into
+# ascending key order.
+_SELECT_MAX_BLOCKS = 4096
 _MSA_SMALL_L_SELECT = mx.fast.metal_kernel(
     name="minimax_m3_msa_small_l_select",
-    input_names=["scores"],
+    input_names=["scores", "params"],
     output_names=["out"],
     source=r"""
-        uint row = threadgroup_position_in_grid.y;
-        uint t = thread_index_in_threadgroup;
-        uint lane = t % 32;
-        threadgroup float s[NB];
-        for (int j = int(t); j < NB; j += TG) {
-            s[j] = scores[size_t(row) * NB + j];
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = tid % 32;
+        const uint sg = tid / 32;
+        const int row = int(threadgroup_position_in_grid.y);
+        const int NB = int(params[0]);
+        const int TOPK = int(params[1]);
+        const size_t row_base = size_t(row) * size_t(NB);
+        threadgroup uint part[8][16];
+        threadgroup uint bcast[2];
+
+        uint prefix = 0u;
+        uint need = uint(TOPK);
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            uint cnt[16];
+            for (int b = 0; b < 16; ++b) {
+                cnt[b] = 0u;
+            }
+            const uint hi_mask = shift == 28 ? 0u : (~0u << uint(shift + 4));
+            for (int i = int(tid); i < NB; i += 256) {
+                uint bits = as_type<uint>(scores[row_base + size_t(i)]);
+                if ((bits & 0x7FFFFFFFu) == 0u) {
+                    bits = 0u;
+                }
+                const uint key = (bits & 0x80000000u)
+                    ? ~bits
+                    : (bits | 0x80000000u);
+                if ((key & hi_mask) == prefix) {
+                    cnt[(key >> uint(shift)) & 15u] += 1u;
+                }
+            }
+            for (int b = 0; b < 16; ++b) {
+                const uint c = simd_sum(cnt[b]);
+                if (lane == uint(b)) {
+                    part[sg][b] = c;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                const uint total = lane < 16
+                    ? part[0][lane] + part[1][lane] + part[2][lane]
+                        + part[3][lane] + part[4][lane] + part[5][lane]
+                        + part[6][lane] + part[7][lane]
+                    : 0u;
+                const uint incl = simd_prefix_inclusive_sum(total);
+                const uint r = simd_min(
+                    lane < 16 && incl >= need ? lane : 31u);
+                const uint above = simd_shuffle(incl - total, ushort(r));
+                if (lane == 0) {
+                    bcast[0] = r;
+                    bcast[1] = need - above;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix |= bcast[0] << uint(shift);
+            need = bcast[1];
+        }
+        const uint threshold = prefix;
+        const uint n_less = uint(TOPK) - need;
+
+        threadgroup uint part_lt[8];
+        threadgroup uint part_eq[8];
+        const int seg = (NB + 255) / 256;
+        const int s0 = int(tid) * seg;
+        const int s1 = min(s0 + seg, NB);
+        uint local_lt = 0u;
+        uint local_eq = 0u;
+        for (int i = s0; i < s1; ++i) {
+            uint bits = as_type<uint>(scores[row_base + size_t(i)]);
+            if ((bits & 0x7FFFFFFFu) == 0u) {
+                bits = 0u;
+            }
+            const uint key = (bits & 0x80000000u)
+                ? ~bits
+                : (bits | 0x80000000u);
+            local_lt += key < threshold ? 1u : 0u;
+            local_eq += key == threshold ? 1u : 0u;
+        }
+        const uint pre_lt = simd_prefix_exclusive_sum(local_lt);
+        const uint pre_eq = simd_prefix_exclusive_sum(local_eq);
+        if (lane == 31) {
+            part_lt[sg] = pre_lt + local_lt;
+            part_eq[sg] = pre_eq + local_eq;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int j = int(threadgroup_position_in_grid.x) * (TG / 32) + int(t / 32);
-        if (j < NB) {
-            float v = s[j];
-            int ahead = 0;
-            for (int i = int(lane); i < NB; i += 32) {
-                float u = s[i];
-                ahead += (u < v || (u == v && i < j)) ? 1 : 0;
-            }
-            int rank = simd_sum(ahead);
-            if (lane == 0 && rank < TOPK) {
-                out[size_t(row) * TOPK + rank] = j;
+        if (sg == 0) {
+            const uint vlt = lane < 8 ? part_lt[lane] : 0u;
+            const uint veq = lane < 8 ? part_eq[lane] : 0u;
+            const uint elt = simd_prefix_exclusive_sum(vlt);
+            const uint eeq = simd_prefix_exclusive_sum(veq);
+            if (lane < 8) {
+                part_lt[lane] = elt;
+                part_eq[lane] = eeq;
             }
         }
-    """,
-)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint pos_lt = part_lt[sg] + pre_lt;
+        uint pos_eq = part_eq[sg] + pre_eq;
+        device int* out_row = out + size_t(row) * size_t(TOPK);
+        for (int i = s0; i < s1; ++i) {
+            uint bits = as_type<uint>(scores[row_base + size_t(i)]);
+            if ((bits & 0x7FFFFFFFu) == 0u) {
+                bits = 0u;
+            }
+            const uint key = (bits & 0x80000000u)
+                ? ~bits
+                : (bits | 0x80000000u);
+            if (key < threshold) {
+                out_row[pos_lt++] = i;
+            } else if (key == threshold && pos_eq < need) {
+                out_row[n_less + pos_eq++] = i;
+            }
+        }
+        threadgroup_barrier(
+            mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-_SELECT_MAX_BLOCKS = 4096
+        threadgroup int buf[__SELECT_MAX_BLOCKS__];
+        threadgroup uint warp_hist[8][16];
+        threadgroup uint warp_off[8][16];
+        threadgroup uint digit_base[16];
+        const int kseg = (TOPK + 255) / 256;
+        const int ks0 = int(tid) * kseg;
+        const int ks1 = min(ks0 + kseg, TOPK);
+        for (int pass = 0; pass < 8; ++pass) {
+            const int shift = pass * 4;
+            const bool from_out = (pass & 1) == 0;
+            uint cnt[16];
+            uint pre[16];
+            for (int b = 0; b < 16; ++b) {
+                cnt[b] = 0u;
+            }
+            for (int i = ks0; i < ks1; ++i) {
+                const int j = from_out ? out_row[i] : buf[i];
+                uint bits = as_type<uint>(scores[row_base + size_t(j)]);
+                if ((bits & 0x7FFFFFFFu) == 0u) {
+                    bits = 0u;
+                }
+                const uint key = (bits & 0x80000000u)
+                    ? ~bits
+                    : (bits | 0x80000000u);
+                cnt[(key >> uint(shift)) & 15u] += 1u;
+            }
+            for (int b = 0; b < 16; ++b) {
+                const uint c = simd_sum(cnt[b]);
+                pre[b] = simd_prefix_exclusive_sum(cnt[b]);
+                if (lane == 31) {
+                    warp_hist[sg][b] = c;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                uint tot = 0u;
+                if (lane < 16) {
+                    uint running = 0u;
+                    for (int s = 0; s < 8; ++s) {
+                        warp_off[s][lane] = running;
+                        running += warp_hist[s][lane];
+                    }
+                    tot = running;
+                }
+                const uint excl = simd_prefix_exclusive_sum(tot);
+                if (lane < 16) {
+                    digit_base[lane] = excl;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int b = 0; b < 16; ++b) {
+                pre[b] += digit_base[b] + warp_off[sg][b];
+            }
+            for (int i = ks0; i < ks1; ++i) {
+                const int j = from_out ? out_row[i] : buf[i];
+                uint bits = as_type<uint>(scores[row_base + size_t(j)]);
+                if ((bits & 0x7FFFFFFFu) == 0u) {
+                    bits = 0u;
+                }
+                const uint key = (bits & 0x80000000u)
+                    ? ~bits
+                    : (bits | 0x80000000u);
+                const uint pos = pre[(key >> uint(shift)) & 15u]++;
+                if (from_out) {
+                    buf[pos] = j;
+                } else {
+                    out_row[pos] = j;
+                }
+            }
+            threadgroup_barrier(
+                mem_flags::mem_threadgroup | mem_flags::mem_device);
+        }
+    """.replace("__SELECT_MAX_BLOCKS__", str(_SELECT_MAX_BLOCKS)),
+)
 
 
 def small_l_select_blocks(negated: mx.array, k: int) -> mx.array | None:
@@ -933,13 +1131,11 @@ def small_l_select_blocks(negated: mx.array, k: int) -> mx.array | None:
     ):
         return None
     rows = negated.size // num_blocks
-    threads = min(1024, 32 * num_blocks)
-    groups = -(-num_blocks // (threads // 32))
     return _MSA_SMALL_L_SELECT(
-        inputs=[negated],
-        template=[("NB", num_blocks), ("TOPK", k), ("TG", threads)],
-        grid=(groups * threads, rows, 1),
-        threadgroup=(threads, 1, 1),
+        inputs=[negated, mx.array([num_blocks, k], dtype=mx.int32)],
+        template=[],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(*negated.shape[:-1], k)],
         output_dtypes=[mx.int32],
     )[0]

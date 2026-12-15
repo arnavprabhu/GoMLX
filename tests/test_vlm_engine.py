@@ -4268,3 +4268,165 @@ class TestVLMEngineStartupOffload:
         assert len(lags) >= 3, f"Expected heartbeat ticks during core init, got {lags}"
         peak_lag = max(lags)
         assert peak_lag < 50.0, f"VLM startup stalled event loop by {peak_lag:.1f}ms"
+
+
+# ---------------------------------------------------------------------------
+# CPU prompt preprocessing offload
+# ---------------------------------------------------------------------------
+
+
+def _busy_mlx_executor():
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blocked-mlx")
+    started = threading.Event()
+    release = threading.Event()
+
+    def _occupy():
+        started.set()
+        release.wait(timeout=10)
+
+    executor.submit(_occupy)
+    assert started.wait(timeout=5)
+    return executor, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_text_only_chat_prep_skips_blocked_mlx_executor():
+    executor, release = _busy_mlx_executor()
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<formatted>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+    try:
+        with (
+            patch(
+                "mlx_vlm.utils.prepare_inputs",
+                return_value={
+                    "input_ids": mx.array([[7, 8, 9]]),
+                    "attention_mask": mx.array([[1, 1, 1]]),
+                },
+            ),
+            patch.object(vlm_module.mx, "synchronize") as sync,
+            patch.object(vlm_module.mx, "clear_cache") as clear,
+        ):
+            result = await asyncio.wait_for(
+                engine._prepare_vlm_chat_inputs(
+                    [{"role": "user", "content": "Hello"}], None, {}
+                ),
+                timeout=1.0,
+            )
+            sync.assert_not_called()
+            clear.assert_not_called()
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert result[0] == [7, 8, 9]
+    assert result[1] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_text_only_tokenize_chat_skips_blocked_mlx_executor():
+    executor, release = _busy_mlx_executor()
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<formatted>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+    try:
+        with patch(
+            "mlx_vlm.utils.prepare_inputs",
+            return_value={
+                "input_ids": mx.array([[7, 8, 9]]),
+                "attention_mask": mx.array([[1, 1, 1]]),
+            },
+        ):
+            token_ids = await asyncio.wait_for(
+                engine.tokenize_chat([{"role": "user", "content": "Hello"}]),
+                timeout=1.0,
+            )
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert token_ids == [7, 8, 9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_media_cpu_preprocessing_runs_off_mlx_executor():
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vlm-mlx")
+    mlx_thread = executor.submit(threading.get_ident).result()
+    prepare_threads = []
+    embed_threads = []
+    sync_threads = []
+
+    def fake_prepare(processor, images=None, prompts=None, **kwargs):
+        prepare_threads.append(threading.get_ident())
+        return {
+            "input_ids": mx.array([[1, 5, 5, 2]]),
+            "attention_mask": mx.ones((1, 4), dtype=mx.int32),
+            "pixel_values": mx.zeros((4, 3, 8, 8)),
+        }
+
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<|image_pad|>Describe"
+    processor.image_token = "<|image_pad|>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._vlm_model.language_model = None
+    engine._vlm_model.config.image_token_id = 5
+    embeds = []
+
+    def fake_get_input_embeddings(input_ids=None, pixel_values=None, **kwargs):
+        embed_threads.append(threading.get_ident())
+        inputs_embeds = mx.zeros((1, 4, 6))
+        embeds.append(inputs_embeds)
+        return SimpleNamespace(
+            inputs_embeds=inputs_embeds,
+            to_dict=lambda: {"inputs_embeds": inputs_embeds},
+        )
+
+    engine._vlm_model.get_input_embeddings = fake_get_input_embeddings
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+
+    def fake_sync():
+        sync_threads.append(threading.get_ident())
+
+    try:
+        with (
+            patch("mlx_vlm.utils.prepare_inputs", side_effect=fake_prepare),
+            patch.object(
+                vlm_module.VLMBatchedEngine,
+                "_format_messages_for_vlm_template",
+                side_effect=lambda msgs, **kwargs: (msgs, [(0, 1)]),
+            ),
+            patch.object(vlm_module.mx, "synchronize", side_effect=fake_sync),
+            patch.object(vlm_module.mx, "clear_cache"),
+        ):
+            token_ids, vlm_embeds, *_ = await engine._prepare_vlm_chat_inputs(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            _image_part(16, 16),
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    }
+                ],
+                None,
+                {},
+            )
+    finally:
+        executor.shutdown(wait=True)
+
+    assert token_ids == [1, 5, 5, 2]
+    assert vlm_embeds is embeds[0]
+    assert prepare_threads and prepare_threads[0] != mlx_thread
+    assert embed_threads == [mlx_thread]
+    assert sync_threads == [mlx_thread]
