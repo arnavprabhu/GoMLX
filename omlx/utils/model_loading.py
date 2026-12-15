@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import json
 import logging
 import sys
+from collections.abc import Sequence
 from contextvars import ContextVar
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import mlx.core as mx
@@ -101,10 +106,61 @@ def _patch_mlx_vlm_model_file_trust() -> None:
     mlx_vlm_utils.get_model_and_args = checked_get_model_and_args
     mlx_vlm_utils.load_model = load_model_with_trust
     _MLX_VLM_MODEL_FILE_TRUST_PATCHED = True
+    if _mlx_vlm_trust_import_hook is not None:
+        _mlx_vlm_trust_import_hook.drop()
 
+
+class _MlxVlmTrustImportHook(importlib.abc.MetaPathFinder):
+    def __init__(self) -> None:
+        self._in_flight = False
+
+    def drop(self) -> None:
+        if self in sys.meta_path:
+            sys.meta_path.remove(self)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != "mlx_vlm.utils" or self._in_flight:
+            return None
+        self._in_flight = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._in_flight = False
+        if spec is None or spec.loader is None:
+            return None
+        orig_loader = spec.loader
+        finder = self
+
+        class _HookedLoader(importlib.abc.Loader):
+            def create_module(self, s: ModuleSpec) -> ModuleType | None:
+                return orig_loader.create_module(s)
+
+            def exec_module(self, module: ModuleType) -> None:
+                try:
+                    orig_loader.exec_module(module)
+                finally:
+                    finder.drop()
+                _patch_mlx_vlm_model_file_trust()
+
+            def __getattr__(self, attr: str) -> object:
+                return getattr(orig_loader, attr)
+
+        spec.loader = _HookedLoader()
+        return spec
+
+
+_mlx_vlm_trust_import_hook: _MlxVlmTrustImportHook | None = None
 
 if "mlx_vlm.utils" in sys.modules:
     _patch_mlx_vlm_model_file_trust()
+else:
+    _mlx_vlm_trust_import_hook = _MlxVlmTrustImportHook()
+    sys.meta_path.insert(0, _mlx_vlm_trust_import_hook)
 
 
 def preflight_text_remote_code(

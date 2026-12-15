@@ -176,6 +176,35 @@ class TestRemoteCodePreflight:
         )
         assert result.returncode == 0, result.stderr
 
+    def test_late_mlx_vlm_import_still_blocks_untrusted_model_file(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        script = (
+            "import pathlib, sys\n"
+            "import omlx.utils.model_loading as ml\n"
+            "assert 'mlx_vlm.utils' not in sys.modules\n"
+            "import mlx_vlm.utils as vlm_utils\n"
+            "try:\n"
+            "    vlm_utils.load_model(pathlib.Path(sys.argv[1]), trust_remote_code=False)\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('Expected ValueError for untrusted model_file')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert not (tmp_path / "ran").exists()
+
     def test_ernie55_loads_pinned_and_rejects_unpinned_before_shards(
         self, tmp_path, monkeypatch
     ):
