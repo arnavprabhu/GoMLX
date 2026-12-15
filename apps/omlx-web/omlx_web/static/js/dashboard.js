@@ -203,6 +203,33 @@
         let dashObserver = null;
         let dashRefitFrame = null;
         let dashRefitTimer = null;
+        // Cached id->model index stays outside Alpine state while storing reactive elements.
+        let cachedModelsRef = null;
+        let cachedModelsLen = -1;
+        let cachedModelsMap = new Map();
+        const getModelsById = (models) => {
+            if (!Array.isArray(models) || models.length === 0) {
+                if (cachedModelsRef !== models || cachedModelsLen !== 0) {
+                    cachedModelsRef = models;
+                    cachedModelsLen = 0;
+                    cachedModelsMap = new Map();
+                }
+                return cachedModelsMap;
+            }
+            if (models !== cachedModelsRef || models.length !== cachedModelsLen) {
+                const map = new Map();
+                for (let i = 0; i < models.length; i += 1) {
+                    const m = models[i];
+                    if (m && m.id && !map.has(m.id)) {
+                        map.set(m.id, m);
+                    }
+                }
+                cachedModelsRef = models;
+                cachedModelsLen = models.length;
+                cachedModelsMap = map;
+            }
+            return cachedModelsMap;
+        };
         return {
             // Theme
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
@@ -8323,10 +8350,7 @@
             // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
             // (runtime state, settings, virtual models) into a single list.
             get unifiedManagerModels() {
-                const modelsById = new Map();
-                for (const m of this.models || []) {
-                    if (m && m.id) modelsById.set(m.id, m);
-                }
+                const modelsById = getModelsById(this.models);
                 const seen = new Set();
                 const merged = [];
                 for (const hf of this.hfModels || []) {
@@ -8391,7 +8415,7 @@
             },
 
             managerModelInfo(name) {
-                return this.models.find(m => m.id === name);
+                return getModelsById(this.models).get(name);
             },
 
             filterModelsByName(list, query) {
@@ -8399,64 +8423,73 @@
                 if (!q) return list;
                 return list.filter(m => {
                     const id = (m.id || m.name || '').toLowerCase();
+                    if (id.includes(q)) return true;
                     const display = (m.display_name || '').toLowerCase();
-                    const alias = (
-                        (m.settings && m.settings.model_alias)
-                        || (this.managerModelInfo(m.name) && this.managerModelInfo(m.name).settings
-                            && this.managerModelInfo(m.name).settings.model_alias)
-                        || ''
-                    ).toLowerCase();
-                    return id.includes(q) || display.includes(q) || alias.includes(q);
+                    if (display.includes(q)) return true;
+                    let rawAlias = m.settings && m.settings.model_alias;
+                    if (!rawAlias) {
+                        const info = this.managerModelInfo(m.name);
+                        rawAlias = info && info.settings && info.settings.model_alias;
+                    }
+                    const alias = (rawAlias || '').toLowerCase();
+                    return alias.includes(q);
                 });
             },
 
             get sortedManagerModels() {
                 const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
-                return [...list].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
-                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
-                    if (aFav !== bFav) return bFav - aFav;
-
-                    let aVal, bVal;
-                    switch (this.managerSortBy) {
+                const sortBy = this.managerSortBy;
+                const dir = this.managerSortOrder === 'asc' ? 1 : -1;
+                const statusRank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
+                const knownSort = (
+                    sortBy === 'name'
+                    || sortBy === 'type'
+                    || sortBy === 'size'
+                    || sortBy === 'status'
+                    || sortBy === 'pinned'
+                    || sortBy === 'is_hidden'
+                    || sortBy === 'is_default'
+                );
+                const decorated = list.map(item => {
+                    const info = this.managerModelInfo(item.name);
+                    const fav = (item.is_favorite || info?.is_favorite) ? 1 : 0;
+                    let key = 0;
+                    switch (sortBy) {
                         case 'name':
-                            aVal = (a.display_name || a.name || '').toLowerCase();
-                            bVal = (b.display_name || b.name || '').toLowerCase();
+                            key = (item.display_name || item.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
-                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
+                            key = (item.model_format === 'lora' ? 'lora' : (item.model_type || info?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || a.estimated_size || 0;
-                            bVal = b.size || b.estimated_size || 0;
+                            key = item.size || item.estimated_size || 0;
                             break;
-                        case 'status': {
-                            const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
-                            aVal = rank(this.managerModelStatus(a.name));
-                            bVal = rank(this.managerModelStatus(b.name));
+                        case 'status':
+                            key = statusRank(this.managerModelStatus(item.name));
                             break;
-                        }
                         case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
+                            key = item.pinned ? 1 : 0;
                             break;
                         case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
+                            key = item.is_hidden ? 1 : 0;
                             break;
                         case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
+                            key = item.is_default ? 1 : 0;
                             break;
                         default:
-                            return 0;
+                            break;
                     }
-                    if (aVal < bVal) return this.managerSortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.managerSortOrder === 'asc' ? 1 : -1;
+                    return { item, fav, key };
+                });
+                decorated.sort((a, b) => {
+                    // Favorites always sort first, regardless of the active column.
+                    if (a.fav !== b.fav) return b.fav - a.fav;
+                    if (!knownSort) return 0;
+                    if (a.key < b.key) return -dir;
+                    if (a.key > b.key) return dir;
                     return 0;
                 });
+                return decorated.map(entry => entry.item);
             },
 
             toggleManagerSort(column) {
