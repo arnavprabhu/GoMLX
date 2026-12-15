@@ -3,12 +3,15 @@
 Base engine interface for oMLX inference.
 """
 
+from __future__ import annotations
+
 import asyncio
 import functools
 import hashlib
 import logging
 import threading
 import time
+import typing
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -18,6 +21,9 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import mlx.core as mx
 
 from omlx.request import TokenLogprob
+
+if typing.TYPE_CHECKING:
+    from omlx.engine_core import AsyncEngineCore
 
 logger = logging.getLogger(__name__)
 _preflight_logger = logging.getLogger("omlx.engine.preflight")
@@ -854,7 +860,7 @@ class _BatchedEngineBase(BaseEngine):
         self._prefill_eviction_callback = prefill_eviction_callback
         self._tokenizer = None
         self._prefix_tokens = None
-        self._engine = None
+        self._engine: AsyncEngineCore | None = None
         self._loaded = False
         self._dflash_drafter: Any | None = None
         self.specprefill_draft_path: str | None = None

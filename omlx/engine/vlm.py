@@ -2313,12 +2313,15 @@ class VLMBatchedEngine(_BatchedEngineBase):
             prefill_eviction_callback=self._prefill_eviction_callback,
         )
 
-        # Create engine with adapter as the "model"
-        # The adapter exposes .layers, .make_cache() for cache infrastructure
-        self._engine = AsyncEngineCore(
-            model=self._adapter,
-            tokenizer=self._tokenizer,
-            config=engine_config,
+        # Create engine with adapter as the "model" off the event loop.
+        # The adapter exposes .layers, .make_cache() for cache infrastructure.
+        self._engine = await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: AsyncEngineCore(
+                model=self._adapter,
+                tokenizer=self._tokenizer,
+                config=engine_config,
+            ),
         )
 
         await self._engine.engine.start()

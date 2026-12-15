@@ -10,10 +10,13 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
 import importlib
 import io
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -4159,3 +4162,110 @@ class TestInkling2LiteralImageTokenGuardEngine:
         assert image_cache_key_start == 4
         assert len(image_cache_key_ranges) == 1
         assert image_cache_key_ranges[0][0] == 4
+
+
+class TestVLMEngineStartupOffload:
+    @pytest.mark.asyncio
+    async def test_vlm_start_offloads_async_engine_core_off_event_loop(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import mlx_vlm.utils as vlm_utils
+
+        from omlx.model_settings import ModelSettings
+        from omlx.utils import model_loading
+
+        model_dir = tmp_path / "vlm-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen2_vl"}))
+
+        event_loop_thread = threading.get_ident()
+        observed: dict[str, int] = {}
+        in_core_init = threading.Event()
+
+        class SlowVLMCore:
+            def __init__(self, model, tokenizer, config):
+                observed["init_thread"] = threading.get_ident()
+                in_core_init.set()
+                try:
+                    time.sleep(0.12)
+                finally:
+                    in_core_init.clear()
+                self.engine = SimpleNamespace(
+                    start=self._start_async,
+                    scheduler=SimpleNamespace(
+                        refresh_ssd_layer_signature=lambda: None,
+                        attach_prefill_helper=lambda *a, **kw: None,
+                        _base_prefill_step_size=lambda *a, **kw: 256,
+                    ),
+                )
+
+            async def _start_async(self) -> None:
+                observed["start_thread"] = threading.get_ident()
+
+        fake_tok = SimpleNamespace(encode=lambda text, **kw: [1, 2])
+        fake_proc = SimpleNamespace(tokenizer=fake_tok)
+        fake_model = SimpleNamespace(
+            language_model=SimpleNamespace(layers=[]),
+            named_modules=lambda: [],
+        )
+
+        monkeypatch.setattr(vlm_utils, "load", lambda *a, **kw: (fake_model, fake_proc))
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            model_loading, "maybe_load_custom_quantization", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(vlm_module, "stage_adapter_for", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            vlm_module, "wire_moe_offload_slot_hooks", lambda *a, **kw: None
+        )
+
+        engine = vlm_module.VLMBatchedEngine(
+            model_name=str(model_dir), model_settings=ModelSettings()
+        )
+        lags: list[float] = []
+        done = False
+
+        async def tick_monitor() -> None:
+            while not done:
+                active_before = in_core_init.is_set()
+                before = time.perf_counter()
+                await asyncio.sleep(0.01)
+                if active_before or in_core_init.is_set():
+                    lags.append((time.perf_counter() - before - 0.01) * 1000.0)
+
+        monitor = asyncio.create_task(tick_monitor())
+        try:
+            with (
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_moe_expert_offload",
+                    new=AsyncMock(return_value=(False, None, None)),
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_post_offload_weight_transforms",
+                    new=AsyncMock(),
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_common_attention_and_moe_patches",
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_wire_scheduler_offload_and_tq",
+                ),
+                patch("omlx.engine_core.AsyncEngineCore", SlowVLMCore),
+            ):
+                await engine.start()
+        finally:
+            done = True
+            await monitor
+
+        assert observed["init_thread"] != event_loop_thread
+        assert observed["start_thread"] == event_loop_thread
+        assert len(lags) >= 3, f"Expected heartbeat ticks during core init, got {lags}"
+        peak_lag = max(lags)
+        assert peak_lag < 50.0, f"VLM startup stalled event loop by {peak_lag:.1f}ms"
+
