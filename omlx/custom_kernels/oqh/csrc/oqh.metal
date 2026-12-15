@@ -21,9 +21,9 @@
 // The per-group bias term of affine qmv becomes one -center * sum(x) per row.
 // PAIR reads two matrices of N rows (gate and up) into one [.., 2N] output; a
 // simdgroup's 4 rows never straddle them because N % 8 == 0.
-// R x rows share each threadgroup, so a weight block comes from DRAM once for
-// all of them (batched decode, MTP verify). Every x row keeps the one-row
-// arithmetic and order, so its result does not depend on R.
+// R x rows share each threadgroup and are processed in pairs, decoding each
+// weight block once for both rows (batched decode, MTP verify). Every x row
+// keeps the one-row arithmetic and order, so its result does not depend on R.
 // ---------------------------------------------------------------------------
 
 template <typename T, int bits, bool gather, bool shared_x, bool pair, int R>
@@ -51,7 +51,6 @@ METAL_FUNC void oqh_qmv_impl(
   constexpr float center = 0.5f * float((1 << bits) - 1);
   typedef float U;
 
-  thread U x_thread[values_per_thread];
   thread U result[R][results_per_simdgroup];
   thread U xsum[R];
   for (int r = 0; r < R; r++) {
@@ -88,27 +87,171 @@ METAL_FUNC void oqh_qmv_impl(
   y += size_t(yrow) * y_cols + out_row;
 
   const int aligned_end = (in_vec_size / block_size) * block_size;
-  for (int k = 0; k < aligned_end; k += block_size) {
-    for (int r = 0; r < R && r < nr; r++) {
-      U sum = load_vector<T, U, values_per_thread, bits>(x + r * in_vec_size, x_thread);
-      xsum[r] += sum;
+  if constexpr (R == 1) {
+    thread U x_thread[values_per_thread];
+    for (int k = 0; k < aligned_end; k += block_size) {
+      U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
+      xsum[0] += sum;
       for (int row = 0; row < results_per_simdgroup; row++) {
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        result[r][row] += qdot<U, values_per_thread, bits>(wl, x_thread, U(1), U(0), sum);
+        result[0][row] += qdot<U, values_per_thread, bits>(wl, x_thread, U(1), U(0), sum);
+      }
+      ws += block_size * bytes_per_pack / pack_factor;
+      x += block_size;
+    }
+    // Tail for widths that are a multiple of values_per_thread but not of block_size.
+    if (aligned_end < in_vec_size &&
+        aligned_end + int(simd_lid) * values_per_thread < in_vec_size) {
+      U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
+      xsum[0] += sum;
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        result[0][row] += qdot<U, values_per_thread, bits>(wl, x_thread, U(1), U(0), sum);
       }
     }
-    ws += block_size * bytes_per_pack / pack_factor;
-    x += block_size;
-  }
-  // Tail for widths that are a multiple of values_per_thread but not of block_size.
-  if (aligned_end < in_vec_size &&
-      aligned_end + int(simd_lid) * values_per_thread < in_vec_size) {
-    for (int r = 0; r < R && r < nr; r++) {
-      U sum = load_vector<T, U, values_per_thread, bits>(x + r * in_vec_size, x_thread);
-      xsum[r] += sum;
-      for (int row = 0; row < results_per_simdgroup; row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        result[r][row] += qdot<U, values_per_thread, bits>(wl, x_thread, U(1), U(0), sum);
+  } else {
+    thread U x0[values_per_thread];
+    thread U x1[values_per_thread];
+    const int num_iters = aligned_end / block_size;
+    const bool tail_step = aligned_end < in_vec_size;
+    const int nsteps = num_iters + (tail_step ? 1 : 0);
+    const device T* x_base = x;
+    const device uint8_t* ws_base = ws;
+    for (int step = 0; step < nsteps; ++step) {
+      const int k = step < num_iters ? step * block_size : aligned_end;
+      const device T* xk = x_base + k;
+      const device uint8_t* wsk =
+          ws_base + size_t(k) * bytes_per_pack / pack_factor;
+      const bool active = step < num_iters ||
+          (aligned_end + int(simd_lid) * values_per_thread < in_vec_size);
+      if (!active) {
+        continue;
+      }
+      int g = 0;
+      for (; g + 1 < R && g + 1 < nr; g += 2) {
+        xsum[g] += load_vector<T, U, values_per_thread, bits>(
+            xk + g * in_vec_size, x0);
+        xsum[g + 1] += load_vector<T, U, values_per_thread, bits>(
+            xk + (g + 1) * in_vec_size, x1);
+        for (int row = 0; row < results_per_simdgroup; ++row) {
+          const device uint8_t* wl = wsk + row * in_vec_size_w;
+          U acc0 = U(0);
+          U acc1 = U(0);
+          if (bits == 2) {
+            const device uint8_t* wi = wl;
+            for (int i = 0; i < (values_per_thread / 4); ++i) {
+              const uint32_t wb = wi[i];
+              const int o = 4 * i;
+              acc0 += (x0[o] * (wb & 0x03) + x0[o + 1] * (wb & 0x0c) +
+                       x0[o + 2] * (wb & 0x30) + x0[o + 3] * (wb & 0xc0));
+              acc1 += (x1[o] * (wb & 0x03) + x1[o + 1] * (wb & 0x0c) +
+                       x1[o + 2] * (wb & 0x30) + x1[o + 3] * (wb & 0xc0));
+            }
+          } else if (bits == 3) {
+            const device uint8_t* wi = wl;
+            for (int i = 0; i < values_per_thread / 8; ++i) {
+              const uint32_t w0 = wi[3 * i], w1 = wi[3 * i + 1], w2 = wi[3 * i + 2];
+              const int o = 8 * i;
+              acc0 += (w0 & 0x07) * x0[o];
+              acc1 += (w0 & 0x07) * x1[o];
+              acc0 += (w0 & 0x38) * x0[o + 1];
+              acc1 += (w0 & 0x38) * x1[o + 1];
+              acc0 += (w0 & 0xc0) * x0[o + 2];
+              acc1 += (w0 & 0xc0) * x1[o + 2];
+              acc0 += (w1 & 0x01) * (x0[o + 2] * 256.0f);
+              acc1 += (w1 & 0x01) * (x1[o + 2] * 256.0f);
+              acc0 += (w1 & 0x0e) * x0[o + 3];
+              acc1 += (w1 & 0x0e) * x1[o + 3];
+              acc0 += (w1 & 0x70) * x0[o + 4];
+              acc1 += (w1 & 0x70) * x1[o + 4];
+              acc0 += (w1 & 0x80) * x0[o + 5];
+              acc1 += (w1 & 0x80) * x1[o + 5];
+              acc0 += (w2 & 0x03) * (x0[o + 5] * 256.0f);
+              acc1 += (w2 & 0x03) * (x1[o + 5] * 256.0f);
+              acc0 += (w2 & 0x1c) * x0[o + 6];
+              acc1 += (w2 & 0x1c) * x1[o + 6];
+              acc0 += (w2 & 0xe0) * x0[o + 7];
+              acc1 += (w2 & 0xe0) * x1[o + 7];
+            }
+          } else if (bits == 4) {
+            const device uint16_t* wi = (const device uint16_t*)wl;
+            for (int i = 0; i < (values_per_thread / 4); ++i) {
+              const uint32_t wb = wi[i];
+              const int o = 4 * i;
+              acc0 += (x0[o] * (wb & 0x000f) + x0[o + 1] * (wb & 0x00f0) +
+                       x0[o + 2] * (wb & 0x0f00) + x0[o + 3] * (wb & 0xf000));
+              acc1 += (x1[o] * (wb & 0x000f) + x1[o + 1] * (wb & 0x00f0) +
+                       x1[o + 2] * (wb & 0x0f00) + x1[o + 3] * (wb & 0xf000));
+            }
+          } else if (bits == 5) {
+            const device uint8_t* wi = wl;
+            for (int i = 0; i < values_per_thread / 8; ++i) {
+              const uint32_t w0 = wi[5 * i], w1 = wi[5 * i + 1], w2 = wi[5 * i + 2],
+                             w3 = wi[5 * i + 3], w4 = wi[5 * i + 4];
+              const int o = 8 * i;
+              acc0 += (w0 & 0x1f) * x0[o];
+              acc1 += (w0 & 0x1f) * x1[o];
+              acc0 += (w0 & 0xe0) * x0[o + 1];
+              acc1 += (w0 & 0xe0) * x1[o + 1];
+              acc0 += (w1 & 0x3) * (x0[o + 1] * 256.0f);
+              acc1 += (w1 & 0x3) * (x1[o + 1] * 256.0f);
+              acc0 += (w1 & 0x7c) * x0[o + 2];
+              acc1 += (w1 & 0x7c) * x1[o + 2];
+              acc0 += (w1 & 0x80) * x0[o + 3];
+              acc1 += (w1 & 0x80) * x1[o + 3];
+              acc0 += (w2 & 0xf) * (x0[o + 3] * 256.0f);
+              acc1 += (w2 & 0xf) * (x1[o + 3] * 256.0f);
+              acc0 += (w2 & 0xf0) * x0[o + 4];
+              acc1 += (w2 & 0xf0) * x1[o + 4];
+              acc0 += (w3 & 0x1) * (x0[o + 4] * 256.0f);
+              acc1 += (w3 & 0x1) * (x1[o + 4] * 256.0f);
+              acc0 += (w3 & 0x3e) * x0[o + 5];
+              acc1 += (w3 & 0x3e) * x1[o + 5];
+              acc0 += (w3 & 0xc0) * x0[o + 6];
+              acc1 += (w3 & 0xc0) * x1[o + 6];
+              acc0 += (w4 & 0x7) * (x0[o + 6] * 256.0f);
+              acc1 += (w4 & 0x7) * (x1[o + 6] * 256.0f);
+              acc0 += (w4 & 0xf8) * x0[o + 7];
+              acc1 += (w4 & 0xf8) * x1[o + 7];
+            }
+          } else if (bits == 6) {
+            const device uint8_t* wi = wl;
+            for (int i = 0; i < values_per_thread / 4; ++i) {
+              const uint32_t w0 = wi[3 * i], w1 = wi[3 * i + 1], w2 = wi[3 * i + 2];
+              const int o = 4 * i;
+              acc0 += (w0 & 0x3f) * x0[o];
+              acc1 += (w0 & 0x3f) * x1[o];
+              acc0 += (w0 & 0xc0) * x0[o + 1];
+              acc1 += (w0 & 0xc0) * x1[o + 1];
+              acc0 += (w1 & 0x0f) * (x0[o + 1] * 256.0f);
+              acc1 += (w1 & 0x0f) * (x1[o + 1] * 256.0f);
+              acc0 += (w1 & 0xf0) * x0[o + 2];
+              acc1 += (w1 & 0xf0) * x1[o + 2];
+              acc0 += (w2 & 0x03) * (x0[o + 2] * 256.0f);
+              acc1 += (w2 & 0x03) * (x1[o + 2] * 256.0f);
+              acc0 += (w2 & 0xfc) * x0[o + 3];
+              acc1 += (w2 & 0xfc) * x1[o + 3];
+            }
+          } else if (bits == 8) {
+            for (int i = 0; i < values_per_thread; ++i) {
+              const uint8_t wb = wl[i];
+              acc0 += x0[i] * wb;
+              acc1 += x1[i] * wb;
+            }
+          }
+          result[g][row] += acc0;
+          result[g + 1][row] += acc1;
+        }
+      }
+      for (; g < nr; ++g) {
+        U sum = load_vector<T, U, values_per_thread, bits>(
+            xk + g * in_vec_size, x0);
+        xsum[g] += sum;
+        for (int row = 0; row < results_per_simdgroup; ++row) {
+          const device uint8_t* wl = wsk + row * in_vec_size_w;
+          result[g][row] += qdot<U, values_per_thread, bits>(
+              wl, x0, U(1), U(0), sum);
+        }
       }
     }
   }
@@ -139,8 +282,8 @@ template <typename T, int bits, bool pair, int R>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   oqh_qmv_impl<T, bits, false, false, pair, R>(
-      w, rscale, w_b, rscale_b, x, y, nullptr, in_vec_size, out_vec_size, n_rows, tid,
-      simd_gid, simd_lid);
+      w, rscale, w_b, rscale_b, x, y, nullptr, in_vec_size, out_vec_size, n_rows,
+      tid, simd_gid, simd_lid);
 }
 
 template <typename T, int bits, bool shared_x, bool pair>
@@ -158,8 +301,8 @@ template <typename T, int bits, bool shared_x, bool pair>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   oqh_qmv_impl<T, bits, true, shared_x, pair, 1>(
-      w, rscale, w_b, rscale_b, x, y, indices, in_vec_size, out_vec_size, 1, tid, simd_gid,
-      simd_lid);
+      w, rscale, w_b, rscale_b, x, y, indices, in_vec_size, out_vec_size, 1,
+      tid, simd_gid, simd_lid);
 }
 
 #define oqh_instantiate_qmv_rows(type, bits, pair, sfx)                                            \

@@ -5488,7 +5488,7 @@ def test_bounded_path_inactive(tmp_path, monkeypatch, flush_bytes, min_tokens):
     drops = _spy_drops(monkeypatch)
     settle = MagicMock()
     monkeypatch.setattr(
-        BlockAwarePrefixCache, "_settle_restored_layer", settle, raising=False
+        BlockAwarePrefixCache, "_settle_restored_layers", settle, raising=False
     )
 
     restored, _ = _restore(cache, total, "inactive")
@@ -5500,6 +5500,77 @@ def test_bounded_path_inactive(tmp_path, monkeypatch, flush_bytes, min_tokens):
     # Lazy path leaves the KV concat unevaluated, as before the change.
     assert restored[1].keys.shape[2] == total
     ssd.close()
+
+
+def test_bounded_restore_batches_layer_evals(tmp_path, monkeypatch):
+    """Bounded restore evaluates rebuilt layers in batches, not per layer."""
+    num_layers = 16
+    block_size = 4
+    total = block_size * 2
+    types = ["KVCache"] * num_layers
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_batch",
+        max_size_bytes=128 << 20,
+        hot_cache_max_bytes=128 << 20,
+        hot_cache_only=True,
+        expected_model_name="test-model",
+        expected_num_layers=num_layers,
+        expected_block_size=block_size,
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=64,
+        model_name="test-model",
+        initial_blocks=64,
+    )
+    paged.set_paged_ssd_cache_manager(ssd)
+    cache = BlockAwarePrefixCache(
+        model=MockModel(num_layers=num_layers),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    keys = mx.arange(1 * 1 * total * 8, dtype=mx.float32).reshape(1, 1, total, 8)
+    values = keys + 10.0
+    mx.eval(keys, values)
+    cache_data = [
+        {
+            "state": (keys, values),
+            "meta_state": (total,),
+            "class_name": "KVCache",
+            "cache_type": "KVCache",
+        }
+        for _ in range(num_layers)
+    ]
+    table = cache.store_cache(
+        "store-batch",
+        list(range(total)),
+        cache_data,
+        model_cache_config=ModelCacheConfig.from_type_list(
+            types, model_name="test-model"
+        ),
+    )
+    assert table is not None and table.num_tokens == total
+    _set_flush(monkeypatch, 1 << 40)
+
+    eval_calls = 0
+    real_eval = mx.eval
+
+    def spy_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return real_eval(*args, **kwargs)
+
+    try:
+        with patch.object(mx, "eval", spy_eval):
+            restored = cache.reconstruct_cache(table)
+        assert restored is not None
+        assert eval_calls == 2
+        restored_keys = restored[0].keys
+        mx.eval(restored_keys)
+        assert restored_keys.shape == keys.shape
+        assert mx.array_equal(restored_keys, keys).item()
+    finally:
+        ssd.close()
 
 
 def test_restore_pool_flush_raises_failed_command_buffer(monkeypatch):
