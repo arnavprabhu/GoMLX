@@ -1265,6 +1265,41 @@ def _real_qwen4_decode_module(
     return module
 
 
+def _sym_projection(input_dims, output_dims, bits, seed, scale_dtype=mx.float16):
+    from omlx.sym_block_int import SymBlockLinear, pack_sym_weights
+
+    mx.random.seed(seed)
+    linear = SymBlockLinear(
+        input_dims, output_dims, bits=bits, hadamard=True, dtype=scale_dtype
+    )
+    weight = (mx.random.normal((output_dims, input_dims)) * 0.04).astype(mx.bfloat16)
+    linear.weight, linear.scales = pack_sym_weights(
+        weight, bits, hadamard=True, mse_clip=True, scale_dtype=scale_dtype
+    )
+    mx.eval(linear.weight, linear.scales)
+    return linear
+
+
+def _real_qwen4_v4_decode_module(bits, seed, hidden=2560, value_heads=HV):
+    module = _real_qwen4_decode_module(None, seed, mx.bfloat16, hidden, value_heads)
+    value_dim = value_heads * DV
+    for offset, (name, rows) in enumerate(
+        zip(
+            ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),
+            (module.conv_dim, value_dim, value_heads, value_heads),
+        )
+    ):
+        setattr(
+            module,
+            name,
+            _sym_projection(hidden, rows, bits[offset], seed + offset),
+        )
+    module.out_proj = _sym_projection(value_dim, hidden, bits[0], seed + 5)
+    module.eval()
+    mx.eval(module.parameters())
+    return module
+
+
 def _decode_steps(module, inputs, conv_state, recurrent_state):
     from mlx_vlm.models.cache import ArraysCache
 
@@ -1890,6 +1925,82 @@ def test_build_qwen4_verify_plan_returns_14_tuple_for_all_backends(backend):
     if backend == "symblock":
         assert in_batch is in_rows
         assert out_batch is out_rows
+
+
+@pytest.mark.parametrize("bits", [(4, 4, 4, 4), (6, 8, 4, 5)])
+def test_qwen4_v4_fp16_scale_sym_block_plans_engage(bits):
+    from omlx.sym_block_int import SymBlockLinear
+
+    module = _real_qwen4_v4_decode_module(bits, 19)
+    assert module.conv1d.weight.dtype == mx.bfloat16
+    for name in (
+        "in_proj_qkv",
+        "in_proj_z",
+        "in_proj_b",
+        "in_proj_a",
+        "out_proj",
+    ):
+        linear = getattr(module, name)
+        assert isinstance(linear, SymBlockLinear)
+        assert linear.scales.dtype == mx.float16
+
+    assert prework_mod._qwen4_decode_static_eligible(module)
+    assert prework_mod._build_qwen4_decode_plan(module) is not None
+    assert prework_mod._build_qwen4_verify_plan(module) is not None
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_v4_fp16_scale_sym_block_decode_uses_planned_step(
+    monkeypatch, patched_decode
+):
+    module = _real_qwen4_v4_decode_module((4, 4, 4, 4), 31)
+    launches = []
+    step = prework_mod.qwen4_decode_step_fused
+
+    def counted(*args):
+        launches.append(args[0].shape)
+        return step(*args)
+
+    monkeypatch.setattr(prework_mod, "qwen4_decode_step_fused", counted)
+    mx.random.seed(37)
+    inputs = [
+        (mx.random.normal((1, 1, 2560)) * 0.5).astype(mx.bfloat16) for _ in range(2)
+    ]
+    conv_state = (mx.random.normal((1, 3, C)) * 0.5).astype(mx.bfloat16)
+    recurrent_state = mx.random.normal((1, HV, DV, DK)) * 0.01
+
+    outputs, state = _decode_steps(module, inputs, conv_state, recurrent_state)
+    assert len(launches) == 2
+    for out in outputs:
+        assert out.dtype == mx.bfloat16
+        assert out.shape == (1, 1, 2560)
+    assert state[0].dtype == mx.bfloat16
+    assert state[1].dtype == mx.float32
+    _assert_planned_decode_matches_per_call_path(monkeypatch, module, 2, 37)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_v4_fp16_scale_sym_block_fused_verify_matches_per_op(
+    monkeypatch, qwen4_verify
+):
+    module = _real_qwen4_v4_decode_module((4, 4, 4, 4), 41)
+    rows = 3
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 41)
+
+    monkeypatch.setattr(prework_mod, "_QWEN4_VERIFY_FUSED", False)
+    expected, expected_cache, expected_tx = _verify_block(
+        module, inputs, conv_state, recurrent_state
+    )
+    assert qwen4_verify == []
+
+    monkeypatch.setattr(prework_mod, "_QWEN4_VERIFY_FUSED", True)
+    got, cache, transaction = _verify_block(module, inputs, conv_state, recurrent_state)
+    assert qwen4_verify == [rows]
+    assert _same(expected, got)
+    assert _same(expected_cache[0], cache[0])
+    assert _same(expected_cache[1], cache[1])
+    expected_tx.abort()
+    transaction.abort()
 
 
 def test_ultra_without_nax_delegates_to_verify_qmm_nax_available(monkeypatch):
