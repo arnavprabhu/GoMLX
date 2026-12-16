@@ -6233,6 +6233,7 @@ async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(
     assert reasoning == "Need the lookup tool."
 
 
+@pytest.mark.asyncio
 async def test_responses_stream_reports_resolved_sampling():
     from omlx.api.responses_models import ResponsesRequest
     from omlx.server import stream_responses_api
@@ -6249,3 +6250,58 @@ async def test_responses_stream_reports_resolved_sampling():
     for name in ("response.created", "response.completed"):
         response = next(e["response"] for e in events if e["type"] == name)
         assert (response["temperature"], response["top_p"]) == (0.2, 0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "raw,expected_text,expected_calls",
+    [
+        (
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            0,
+        ),
+        (
+            "Use <function=example> in prose before calling: "
+            "<function=write><parameter=content>ok</parameter></function>",
+            "Use <function=example> in prose before calling: ",
+            1,
+        ),
+    ],
+)
+async def test_e2e_quoted_tags_stream_as_prose(
+    api, chunk_size, raw, expected_text, expected_calls
+):
+    events = await _recovery_stream(raw, api, chunk_size=chunk_size, qwen_parser=False)
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == expected_text
+    assert len(_recovery_calls(events, api)) == expected_calls
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Saving now.\nfunction=write><parameter=content>ok</parameter></function>",
+        "Saving now.\n<tool_call>\n<function=write\n<parameter=content>ok</parameter>\n</function>\n</tool_call>",
+        'Saving now.\n<function_calls><invoke name="write"><parameter name="content">ok</parameter></invoke></function_calls>',
+        "Saving now.\n<function_calls><write><content>ok</content></write></function_calls>",
+    ],
+)
+def test_e2e_nonstream_qwen4_drifted_shapes_recover(monkeypatch, raw):
+    client = _nonstream_tool_call_client(monkeypatch, raw, qwen_parser=False)
+    response = client.post(
+        "/v1/chat/completions",
+        json=_NONSTREAM_RECOVERY_REQUESTS["/v1/chat/completions"],
+    )
+    client.close()
+
+    assert response.status_code == 200, response.text
+    msg = response.json()["choices"][0]["message"]
+    assert msg["content"] == "Saving now."
+    assert len(msg["tool_calls"]) == 1
+    assert msg["tool_calls"][0]["function"]["name"] == "write"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {
+        "content": "ok"
+    }

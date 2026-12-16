@@ -6570,28 +6570,34 @@ def test_stream_filter_registers_xml_function_for_qwen_parser_or_template():
 
 
 @pytest.mark.parametrize(
-    "tools,text,is_payload",
+    "tools,text,is_payload,passes_through",
     [
-        (None, "<function=example> is how Qwen calls a tool.", False),
-        (["write"], "<function=example> is how Qwen calls a tool.", False),
-        (["write"], "<function=write> is how Qwen writes a file.", False),
-        (["write"], "<function=unknown><parameter=x>1", False),
-        (["write"], "<function=example", False),
-        (None, "<function= is a prefix in prose", False),
-        (["write"], "<function=write>", True),
-        (["write"], "<function=write>\n", True),
-        (["write"], "<function=wri", True),
-        (["write"], "<function=write><parameter=content>cut", True),
-        (["write"], "<function=write>\n<param", True),
-        (None, "<function=write>", True),
+        (None, "<function=example> is how Qwen calls a tool.", False, True),
+        (["write"], "<function=example> is how Qwen calls a tool.", False, True),
+        (["write"], "<function=write> is how Qwen writes a file.", False, True),
+        (["write"], "<function=unknown><parameter=x>1", False, False),
+        (["write"], "<function=example", False, False),
+        (None, "<function= is a prefix in prose", False, True),
+        (["write"], "<function=write>", True, False),
+        (["write"], "<function=write>\n", True, False),
+        (["write"], "<function=wri", True, False),
+        (["write"], "<function=write><parameter=content>cut", True, False),
+        (["write"], "<function=write>\n<param", True, False),
+        (None, "<function=write>", True, False),
     ],
 )
-def test_stream_filter_xml_function_payload_validation(tools, text, is_payload):
+def test_stream_filter_xml_function_payload_validation(
+    tools, text, is_payload, passes_through
+):
     f = ToolCallStreamFilter(_make_tokenizer("<tool_call>"), tools=tools)
-    f.feed(text)
-    f.finish()
+    assert f._opens_payload_at(text, 0) is is_payload
+    visible = f.feed(text) + f.finish()
     assert f.recovery_candidate_is_payload() is is_payload
-    assert f.take_recovery_candidate() == text
+    if passes_through:
+        assert visible == text
+        assert f.take_recovery_candidate() == ""
+    else:
+        assert f.take_recovery_candidate() == text
 
 
 def test_stream_filter_eof_unwind_attr_function_cdata_and_start_marker_update():
@@ -6766,3 +6772,230 @@ def test_tokenizer_supports_xml_function_capability_matrix():
             _tokenizer_supports_xml_function(_make_tokenizer_with_end(start, end))
             is False
         )
+
+
+_QWEN4_DRIFT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "count": {"type": "integer"},
+                },
+                "required": ["content"],
+            },
+        },
+    }
+]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 7, 4096])
+@pytest.mark.parametrize(
+    "raw,expected_visible,expected_calls",
+    [
+        (
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            0,
+        ),
+        (
+            "Use <function=example> in Qwen XML format to call tools.",
+            "Use <function=example> in Qwen XML format to call tools.",
+            0,
+        ),
+        (
+            'The tag <tool_call> is prose. Now: <tool_call>{"name":"write","arguments":{"content":"ok"}}</tool_call>',
+            "The tag <tool_call> is prose. Now: ",
+            1,
+        ),
+        (
+            "The tag <tool_call> is prose. Now: <function=write><parameter=content>ok</parameter></function>",
+            "The tag <tool_call> is prose. Now: ",
+            1,
+        ),
+        (
+            "Use <function=write> in prose, then <function=write><parameter=content>ok</parameter></function>",
+            "Use <function=write> in prose, then ",
+            1,
+        ),
+        (
+            '<function=foo><tool_call>{"name":"write","arguments":{"content":"ok"}}</tool_call>',
+            "<function=foo>",
+            1,
+        ),
+    ],
+)
+def test_quoted_tool_call_and_function_tags_stream_and_parse_as_prose(
+    chunk_size, raw, expected_visible, expected_calls
+):
+    tok = _make_tokenizer_with_end("<tool_call>", "</tool_call>")
+    flt = ToolCallStreamFilter(tok, tools=_QWEN4_DRIFT_TOOLS)
+    visible = (
+        "".join(
+            flt.feed(raw[i : i + chunk_size]) for i in range(0, len(raw), chunk_size)
+        )
+        + flt.finish()
+    )
+    assert visible == expected_visible
+    assert flt.take_recovery_candidate() == ""
+
+    cleaned, calls, errors = parse_qwen_tool_calls(raw, tok, _QWEN4_DRIFT_TOOLS, "stop")
+    assert errors == ()
+    assert cleaned == expected_visible.strip()
+    assert len(calls or []) == expected_calls
+
+
+@pytest.mark.parametrize(
+    "raw,expected_prose,expected_args",
+    [
+        (
+            "Saving now.\nfunction=write><parameter=content>hello</parameter></function>",
+            "Saving now.",
+            {"content": "hello"},
+        ),
+        (
+            "Saving now.\ntool_call>\n<function=write><parameter=content>hello</parameter></function>\n</tool_call>",
+            "Saving now.",
+            {"content": "hello"},
+        ),
+        (
+            "Saving now.\n<tool_call>\n<function=write\n<parameter=content>hello</parameter>\n</function>\n</tool_call>",
+            "Saving now.",
+            {"content": "hello"},
+        ),
+        (
+            "Saving now.\n<function=write\n<parameter=content>hello</parameter>\n</function>",
+            "Saving now.",
+            {"content": "hello"},
+        ),
+        (
+            'Saving now.\n<function_calls><invoke name="write"><parameter name="content">hello</parameter><parameter name="count">3</parameter></invoke></function_calls>',
+            "Saving now.",
+            {"content": "hello", "count": 3},
+        ),
+        (
+            'Saving now.\nfunction_calls><invoke name="write"><param name="content">hello</param></invoke></function_calls>',
+            "Saving now.",
+            {"content": "hello"},
+        ),
+        (
+            "Saving now.\n<function_calls><write><content>hello</content><count>2</count></write></function_calls>",
+            "Saving now.",
+            {"content": "hello", "count": 2},
+        ),
+        (
+            'Saving now.\nfunction_calls><write><parameter name="content">hello</parameter></write></function_calls>',
+            "Saving now.",
+            {"content": "hello"},
+        ),
+    ],
+)
+def test_parse_qwen_tool_calls_recovers_four_drifted_shapes(
+    raw, expected_prose, expected_args
+):
+    tok = _make_tokenizer("<tool_call>")
+    cleaned, calls, errors = parse_qwen_tool_calls(raw, tok, _QWEN4_DRIFT_TOOLS, "stop")
+    assert errors == ()
+    assert cleaned == expected_prose
+    assert calls is not None and len(calls) == 1
+    assert calls[0].function.name == "write"
+    assert json.loads(calls[0].function.arguments) == expected_args
+
+    extracted = extract_tool_calls_with_thinking(
+        "", raw, tok, _QWEN4_DRIFT_TOOLS, finish_reason="stop"
+    )
+    assert extracted.parse_errors == ()
+    assert extracted.tool_calls is not None and len(extracted.tool_calls) == 1
+    assert json.loads(extracted.tool_calls[0].function.arguments) == expected_args
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Example:\n```xml\nfunction=write><parameter=content>hi</parameter></function>\n```",
+        'Example:\n~~~xml\n<function_calls><invoke name="write"><parameter name="content">hi</parameter></invoke></function_calls>\n~~~',
+        "Example:\n    function=write><parameter=content>hi</parameter></function>",
+        "Example:\n\t<function_calls><write><content>hi</content></write></function_calls>",
+    ],
+)
+def test_parse_qwen_tool_calls_rejects_drifted_in_code_examples(raw):
+    tok = _make_tokenizer("<tool_call>")
+    cleaned, calls, errors = parse_qwen_tool_calls(raw, tok, _QWEN4_DRIFT_TOOLS, "stop")
+    assert calls is None
+    assert errors == ()
+    assert cleaned == raw
+
+
+def test_parse_qwen_tool_calls_recovers_drifted_after_closed_code_fence():
+    tok = _make_tokenizer("<tool_call>")
+    raw = (
+        "```xml\n<function=example>\n```\n"
+        'Now calling:\n<function_calls><invoke name="write">'
+        '<parameter name="content">ok</parameter></invoke></function_calls>'
+    )
+    cleaned, calls, errors = parse_qwen_tool_calls(raw, tok, _QWEN4_DRIFT_TOOLS, "stop")
+    assert errors == ()
+    assert calls is not None and len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {"content": "ok"}
+    assert "```xml" in cleaned
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "function=write><parameter=content>hi</parameter><parameter=count>not_an_int</parameter></function>",
+        "function=write><parameter=content>hi</parameter><parameter=count>true</parameter></function>",
+        "function=write><parameter=path>a.txt</parameter></function>",
+        'function_calls><invoke name="unknown"><parameter name="content">hi</parameter></invoke></function_calls>',
+        "<tool_call>\n<function=write\n<parameter=content>hi</parameter><parameter=count>bad</parameter>\n</function>\n</tool_call>",
+    ],
+)
+def test_parse_qwen_tool_calls_drifted_schema_validation_errors(raw):
+    tok = _make_tokenizer("<tool_call>")
+    _cleaned, calls, errors = parse_qwen_tool_calls(
+        raw, tok, _QWEN4_DRIFT_TOOLS, "stop"
+    )
+    assert calls is None
+    assert errors == ("malformed",)
+
+
+def test_quoted_stretch_linear_time_stress():
+    from omlx.api.tool_calling import _quoted_tool_call_stretch, _QuotedStretchCursor
+
+    tok = _make_tokenizer("<tool_call>")
+    payloads = [
+        "<tool_call> prose " + ("x" * 32768),
+        "<tool_call> prose <function=" + ("a" * 32768),
+        "<function=" + ("b" * 32768),
+    ]
+    start = time.monotonic()
+    for payload in payloads:
+        flt = ToolCallStreamFilter(tok, tools=_QWEN4_DRIFT_TOOLS)
+        max_buf = 0
+        for i in range(0, len(payload), 64):
+            flt.feed(payload[i : i + 64])
+            max_buf = max(max_buf, len(flt._buffer))
+        flt.finish()
+        assert max_buf <= 64
+        assert flt.take_recovery_candidate() == payload
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0
+
+    # Persistent cursor scans each character once across incremental chunks.
+    cursor = _QuotedStretchCursor()
+    prefix = "<tool_call> prose <function="
+    buf = prefix
+    for _ in range(128):
+        buf += "a" * 64
+        status, end_idx = _quoted_tool_call_stretch(buf, 0, cursor)
+        assert status == "pending"
+        assert end_idx is None
+        assert cursor.fn_cursor == len(buf)
+    buf += "><parameter=content>ok</parameter></function>"
+    status, end_idx = _quoted_tool_call_stretch(buf, 0, cursor)
+    assert status == "closed"
+    assert end_idx == len("<tool_call> prose ")
