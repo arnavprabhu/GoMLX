@@ -1037,7 +1037,19 @@ class ProcessMemoryEnforcer:
             mlx_bytes = active + mx.get_cache_memory()
             fresh = True
         own = max(active, phys - unreleased_graphics_bytes(mlx_bytes, fresh=fresh))
-        return own + self._external_process_bytes()
+        usage = own + self._external_process_bytes()
+        reserved = self._reserved_load_bytes()
+        if reserved > 0:
+            committed = getattr(self._engine_pool, "current_model_memory", 0)
+            committed_bytes = (
+                committed if isinstance(committed, int) and committed > 0 else 0
+            )
+            usage = max(usage, committed_bytes + reserved)
+        return usage
+
+    def _reserved_load_bytes(self) -> int:
+        value = getattr(self._engine_pool, "reserved_load_memory", 0)
+        return value if isinstance(value, int) and value > 0 else 0
 
     def _external_process_bytes(self) -> int:
         """Memory of models served from their own processes (Splash)."""
@@ -1897,164 +1909,178 @@ class ProcessMemoryEnforcer:
         # at the boundary.
         target = soft
 
-        async with self._engine_pool._lock:
-            while self._current_usage_bytes() > target:
+        while self._current_usage_bytes() > target:
+            pending_target: str | None = None
+            victim_target: str | None = None
+            victim_entry = None
+            busy_target: str | None = None
+            busy_entry = None
+            done_loop = False
+
+            async with self._engine_pool._lock:
                 pending = self._engine_pool._find_pending_unload_ready_locked()
                 if pending is not None:
-                    await self._engine_pool._unload_pending_if_idle_locked(pending)
-                    continue
-
-                victim = self._engine_pool._find_lru_victim()
-                if victim is not None:
-                    loaded_non_pinned = [
-                        mid
-                        for mid, e in self._engine_pool._entries.items()
-                        if e.engine is not None and not e.effective_is_pinned
-                    ]
-                    if new_level == "hard" or len(loaded_non_pinned) > 1:
-                        # Evict idle LRU victims cleanly. At hard pressure even
-                        # the last idle non-pinned model should be unloaded; it
-                        # has no active KV to preserve and keeping it resident
-                        # does not reduce pressure.
-                        entry = self._engine_pool._entries.get(victim)
-                        if (
-                            entry
-                            and entry.engine is not None
-                            and hasattr(entry.engine, "abort_all_requests")
-                        ):
-                            result = await entry.engine.abort_all_requests()
-                            aborted = max(0, int(result or 0))
-                            if aborted > 0:
-                                logger.warning(
-                                    f"Aborted {aborted} requests on "
-                                    f"'{victim}' before eviction"
-                                )
-                        logger.warning(
-                            f"Evicting model '{victim}' (pressure={new_level})"
-                        )
-                        await self._engine_pool._unload_engine(victim)
-                        continue
-
-                    # soft: leave in-flight alone — admission pause already
-                    # signaled, eviction can't help further without aborts.
-                    break
-
-                # No non-pinned victim. Loaded models are pinned or no loaded
-                # engines exist at all.
-                if new_level == "hard":
-                    busy_victim = self._find_lru_busy_non_pinned_victim_locked()
-                    if busy_victim is not None:
-                        entry = self._engine_pool._entries.get(busy_victim)
-                        if not emergency and entry is not None:
-                            requeued = self._request_memory_requeue(entry)
-                            if requeued > 0:
-                                logger.warning(
-                                    "Hard memory pressure: storing and requeueing "
-                                    "%d request(s) on '%s' instead of aborting",
-                                    requeued,
-                                    busy_victim,
-                                )
-                                break
-                        aborted = 0
-                        if (
-                            entry
-                            and entry.engine is not None
-                            and hasattr(entry.engine, "abort_all_requests")
-                        ):
-                            aborted = await entry.engine.abort_all_requests()
-                        if not emergency:
-                            logger.warning(
-                                "Hard memory pressure: aborted %d request(s) on "
-                                "'%s' and kept model loaded",
-                                aborted,
-                                busy_victim,
-                            )
-                            break
-                        if entry is not None:
-                            self._engine_pool._mark_pending_unload_locked(
-                                busy_victim,
-                                "hard memory pressure",
-                                abort_requested=True,
-                            )
-                            unloaded = (
-                                await self._engine_pool._unload_pending_if_idle_locked(
-                                    busy_victim
-                                )
-                            )
-                            if not unloaded:
-                                # Not drained yet: schedule the poller, mirroring
-                                # request_unload's own fallback, or the latch never clears.
-                                self._engine_pool._schedule_pending_unload_locked(
-                                    busy_victim
-                                )
-                        logger.warning(
-                            "Hard memory pressure: requested abort/unload for "
-                            "'%s' (aborted=%d)",
-                            busy_victim,
-                            aborted,
-                        )
-                        break
-
-                    # Hard only: abort any in-progress model loads.
-                    aborted_any = False
-                    for entry in self._engine_pool._entries.values():
-                        if entry.is_loading and not entry.abort_loading:
-                            logger.warning(
-                                f"Aborting in-progress load of "
-                                f"'{entry.model_id}' (hard memory pressure)"
-                            )
-                            entry.abort_loading = True
-                            aborted_any = True
-                    if not aborted_any:
-                        has_loaded = any(
-                            e.engine is not None
-                            for e in self._engine_pool._entries.values()
-                        )
-                        if has_loaded:
-                            if emergency:
-                                emergency_current = self._current_usage_bytes()
-                            else:
-                                emergency_current = 0
-                            if emergency and emergency_current >= emergency_limit:
-                                aborted = await (
-                                    self._abort_loaded_requests_for_memory_emergency()
-                                )
-                                if aborted > 0:
-                                    logger.warning(
-                                        "Emergency memory pressure: aborted "
-                                        "%d in-flight request(s) "
-                                        "(current=%s, ceiling=%s); models "
-                                        "kept loaded.",
-                                        aborted,
-                                        _format_gb(emergency_current),
-                                        _format_gb(ceiling),
-                                    )
-                                    break
-
-                            # Nothing to evict (all pinned) and no load to
-                            # abort — but the resident footprint may still hold
-                            # reclaimable Metal transients from a finished turn.
-                            # Ask each loaded scheduler to trim them between
-                            # turns. This only sets a flag; the actual reclaim
-                            # runs on the inference thread when it is idle, so
-                            # we never touch Metal from the enforcer thread.
-                            requested = 0
-                            for entry in self._engine_pool._entries.values():
-                                sched = self._resolve_scheduler(entry)
-                                if sched is not None and hasattr(
-                                    sched, "request_idle_reclaim"
-                                ):
-                                    sched.request_idle_reclaim()
-                                    requested += 1
-                            logger.warning(
-                                "Hard memory pressure, no evictable models "
-                                "and no loads in progress: requested "
-                                "idle reclaim on %d scheduler(s).",
-                                requested,
-                            )
+                    pending_target = pending
+                else:
+                    victim = self._engine_pool._find_lru_victim()
+                    if victim is not None:
+                        loaded_non_pinned = [
+                            mid
+                            for mid, e in self._engine_pool._entries.items()
+                            if e.engine is not None and not e.effective_is_pinned
+                        ]
+                        if new_level == "hard" or len(loaded_non_pinned) > 1:
+                            victim_target = victim
+                            victim_entry = self._engine_pool._entries.get(victim)
                         else:
-                            logger.warning("Hard memory pressure but no models loaded.")
-                # soft + all pinned: nothing to do beyond admission pause.
+                            # soft: leave in-flight alone -- admission pause already
+                            # signaled, eviction can't help further without aborts.
+                            done_loop = True
+                    elif new_level == "hard":
+                        busy_victim = self._find_lru_busy_non_pinned_victim_locked()
+                        if busy_victim is not None:
+                            entry = self._engine_pool._entries.get(busy_victim)
+                            if not emergency and entry is not None:
+                                requeued = self._request_memory_requeue(entry)
+                                if requeued > 0:
+                                    logger.warning(
+                                        "Hard memory pressure: storing and requeueing "
+                                        "%d request(s) on '%s' instead of aborting",
+                                        requeued,
+                                        busy_victim,
+                                    )
+                                    done_loop = True
+                            if not done_loop:
+                                busy_target = busy_victim
+                                busy_entry = entry
+                        else:
+                            # Hard only: abort any in-progress model loads.
+                            aborted_any = False
+                            for entry in self._engine_pool._entries.values():
+                                if entry.is_loading and not entry.abort_loading:
+                                    logger.warning(
+                                        f"Aborting in-progress load of "
+                                        f"'{entry.model_id}' (hard memory pressure)"
+                                    )
+                                    entry.abort_loading = True
+                                    aborted_any = True
+                            if not aborted_any:
+                                has_loaded = any(
+                                    e.engine is not None
+                                    for e in self._engine_pool._entries.values()
+                                )
+                                if has_loaded:
+                                    if emergency:
+                                        emergency_current = self._current_usage_bytes()
+                                    else:
+                                        emergency_current = 0
+                                    if (
+                                        emergency
+                                        and emergency_current >= emergency_limit
+                                    ):
+                                        aborted = await (
+                                            self._abort_loaded_requests_for_memory_emergency()
+                                        )
+                                        if aborted > 0:
+                                            logger.warning(
+                                                "Emergency memory pressure: aborted "
+                                                "%d in-flight request(s) "
+                                                "(current=%s, ceiling=%s); models "
+                                                "kept loaded.",
+                                                aborted,
+                                                _format_gb(emergency_current),
+                                                _format_gb(ceiling),
+                                            )
+                                            done_loop = True
+                                    if not done_loop:
+                                        requested = 0
+                                        for (
+                                            entry
+                                        ) in self._engine_pool._entries.values():
+                                            sched = self._resolve_scheduler(entry)
+                                            if sched is not None and hasattr(
+                                                sched, "request_idle_reclaim"
+                                            ):
+                                                sched.request_idle_reclaim()
+                                                requested += 1
+                                        logger.warning(
+                                            "Hard memory pressure, no evictable models "
+                                            "and no loads in progress: requested "
+                                            "idle reclaim on %d scheduler(s).",
+                                            requested,
+                                        )
+                                else:
+                                    logger.warning(
+                                        "Hard memory pressure but no models loaded."
+                                    )
+                            done_loop = True
+                    else:
+                        # soft + all pinned: nothing to do beyond admission pause.
+                        done_loop = True
+
+            if done_loop:
+                break
+
+            if pending_target is not None:
+                await self._engine_pool._unload_pending_if_idle_locked(pending_target)
+                continue
+
+            if victim_target is not None:
+                if (
+                    victim_entry
+                    and victim_entry.engine is not None
+                    and hasattr(victim_entry.engine, "abort_all_requests")
+                ):
+                    result = await victim_entry.engine.abort_all_requests()
+                    aborted = max(0, int(result or 0))
+                    if aborted > 0:
+                        logger.warning(
+                            f"Aborted {aborted} requests on "
+                            f"'{victim_target}' before eviction"
+                        )
+                logger.warning(
+                    f"Evicting model '{victim_target}' (pressure={new_level})"
+                )
+                await self._engine_pool._unload_engine(victim_target)
+                continue
+
+            if busy_target is not None:
+                aborted = 0
+                if (
+                    busy_entry
+                    and busy_entry.engine is not None
+                    and hasattr(busy_entry.engine, "abort_all_requests")
+                ):
+                    aborted = await busy_entry.engine.abort_all_requests()
+                if not emergency:
+                    logger.warning(
+                        "Hard memory pressure: aborted %d request(s) on "
+                        "'%s' and kept model loaded",
+                        aborted,
+                        busy_target,
+                    )
+                    break
+                if busy_entry is not None:
+                    async with self._engine_pool._lock:
+                        self._engine_pool._mark_pending_unload_locked(
+                            busy_target,
+                            "hard memory pressure",
+                            abort_requested=True,
+                        )
+                    unloaded = await self._engine_pool._unload_pending_if_idle_locked(
+                        busy_target
+                    )
+                    if not unloaded:
+                        async with self._engine_pool._lock:
+                            self._engine_pool._schedule_pending_unload_locked(
+                                busy_target
+                            )
+                logger.warning(
+                    "Hard memory pressure: requested abort/unload for "
+                    "'%s' (aborted=%d)",
+                    busy_target,
+                    aborted,
+                )
                 break
 
         # Re-evaluate level after eviction completes so admission state

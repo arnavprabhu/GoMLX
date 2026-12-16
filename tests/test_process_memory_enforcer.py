@@ -3562,3 +3562,74 @@ async def test_check_and_enforce_resamples_metal_cap_off_event_loop(mock_engine_
     assert ticks >= 5
     assert max_gap_ms < 25.0
 
+
+@pytest.mark.asyncio
+async def test_enforcer_aborts_real_pool_load_mid_flight_under_hard_pressure(tmp_path):
+    """Enforcer acquires pool._lock mid-load, sets abort_loading, and stops uncommitted engine."""
+    from omlx.engine_pool import EngineEntry, EnginePool, ModelLoadingError
+
+    gb = 1024**3
+    model_dir = tmp_path / "model-a"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "qwen2"}')
+
+    pool = EnginePool()
+    pool._entries["model-a"] = EngineEntry(
+        model_id="model-a",
+        model_path=str(model_dir),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=9 * gb,
+    )
+
+    enforcer = _make_enforcer(
+        pool,
+        ceiling=10 * gb,
+        soft_threshold=0.70,
+        hard_threshold=0.85,
+    )
+
+    load_started = asyncio.Event()
+    release_load = asyncio.Event()
+
+    async def blocked_start():
+        load_started.set()
+        await release_load.wait()
+
+    loading_engine = MagicMock(
+        spec=["start", "stop", "has_active_requests", "specprefill_draft_path"]
+    )
+    loading_engine.start = AsyncMock(side_effect=blocked_start)
+    loading_engine.stop = AsyncMock()
+    loading_engine.has_active_requests = MagicMock(return_value=False)
+    loading_engine.specprefill_draft_path = None
+
+    with (
+        patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine),
+        patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        patch("omlx.engine_pool.mx.synchronize"),
+        patch("omlx.engine_pool.mx.clear_cache"),
+        patch("omlx.process_memory_enforcer.mx.get_active_memory", return_value=0),
+        patch("omlx.process_memory_enforcer.mx.get_cache_memory", return_value=0),
+        patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+    ):
+        load_task = asyncio.create_task(pool.get_engine("model-a"))
+        await asyncio.wait_for(load_started.wait(), timeout=2.0)
+
+        # Reserved 9GB alone exceeds the 8.5GB hard threshold even before weights allocate.
+        assert enforcer._current_usage_bytes() == 9 * gb
+        await asyncio.wait_for(enforcer._check_and_enforce(), timeout=1.0)
+        assert pool._entries["model-a"].abort_loading is True
+
+        release_load.set()
+        with pytest.raises(ModelLoadingError, match="aborted"):
+            await asyncio.wait_for(load_task, timeout=2.0)
+
+    loading_engine.stop.assert_awaited_once()
+    assert pool._entries["model-a"].engine is None
+    assert pool._entries["model-a"].is_loading is False
+    assert pool.reserved_load_memory == 0
+    assert pool.current_model_memory == 0
+    assert not pool._lock.locked()
+    assert not pool._load_gate.locked()
