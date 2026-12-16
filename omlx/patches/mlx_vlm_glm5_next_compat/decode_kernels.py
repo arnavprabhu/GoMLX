@@ -1542,8 +1542,10 @@ _POOL_COMPRESS_SOURCE = r"""
   if (d >= HD) {
     return;
   }
-  const int b = w / NWIN;
-  const size_t base = (size_t(b) * ROWS + size_t(w - b * NWIN) * KP) * HD + d;
+  const int rows = int(keys_shape[1]);
+  const int nwin = rows / KP;
+  const int b = w / nwin;
+  const size_t base = (size_t(b) * rows + size_t(w - b * nwin) * KP) * HD + d;
   T logits[KP];
   for (int j = 0; j < KP; j++) {
     logits[j] = static_cast<T>(
@@ -1602,7 +1604,7 @@ def pool_compress(keys: mx.array, gate: mx.array, ape: mx.array) -> mx.array | N
     STATS["pool_compress"] += 1
     return _pool_compress_kernel()(
         inputs=[keys, gate, ape],
-        template=[("T", keys.dtype), ("KP", kp), ("HD", hd), ("NWIN", n), ("ROWS", s)],
+        template=[("T", keys.dtype), ("KP", kp), ("HD", hd)],
         grid=(hd, b * n, 1),
         threadgroup=(hd, 1, 1),
         output_shapes=[(b, n, hd)],

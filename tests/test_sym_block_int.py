@@ -115,6 +115,52 @@ def test_sym_block_shared_call_mixed_bits_matches_individual():
 
 
 @requires_sym_kernels
+@pytest.mark.parametrize("bits_list", [(4, 4), (8, 4), (6, 5)])
+@pytest.mark.parametrize("seq_len", [1, 32])
+def test_fp16_scales_with_bf16_activations_for_shared_stacked(bits_list, seq_len):
+    from omlx.sym_block_int import pack_sym_weights
+
+    rng = np.random.default_rng(300 + bits_list[0] * 17 + bits_list[1] + seq_len)
+    linears = []
+    for bits, output_dims in zip(bits_list, (128, 64)):
+        lin = SymBlockLinear(
+            256, output_dims, bits=bits, hadamard=True, dtype=mx.float16
+        )
+        weight = mx.array(
+            (rng.standard_normal((output_dims, 256)) * 0.05).astype(np.float32),
+            mx.bfloat16,
+        )
+        lin.weight, lin.scales = pack_sym_weights(
+            weight, bits, hadamard=True, mse_clip=True, scale_dtype=mx.float16
+        )
+        mx.eval(lin.weight, lin.scales)
+        assert lin.scales.dtype == mx.float16
+        linears.append(lin)
+
+    x = mx.array(
+        (rng.standard_normal((1, seq_len, 256)) * 0.5).astype(np.float32),
+        mx.bfloat16,
+    )
+    individual = tuple(linear(x) for linear in linears)
+    shared = sym_block_shared_call(x, tuple(linears))
+    stacked = sym_block_stacked_call(x, tuple(linears))
+    mx.eval(*individual, *shared)
+    for expected, observed in zip(individual, shared):
+        assert expected.dtype == mx.bfloat16
+        assert observed.dtype == mx.bfloat16
+        assert mx.array_equal(expected, observed).item()
+    if bits_list[0] == bits_list[1]:
+        assert stacked is not None
+        cat_out, splits = stacked
+        mx.eval(cat_out)
+        assert cat_out.dtype == mx.bfloat16
+        assert splits == [128]
+        assert mx.array_equal(cat_out, mx.concatenate(individual, axis=-1)).item()
+    else:
+        assert stacked is None
+
+
+@requires_sym_kernels
 def test_convert_and_checkpoint_roundtrip(tmp_path):
     class TinyBlock(nn.Module):
         def __init__(self):
@@ -2429,3 +2475,29 @@ def test_streaming_cross_shard_deferred_scales_first_and_multishard_output(tmp_p
         reloaded.update(mx.load(str(out_multi / shard_name)))
     for k, expected in single_weights.items():
         assert bool(mx.array_equal(reloaded[k], expected).item())
+
+
+@requires_sym_kernels
+@pytest.mark.parametrize("bits", [6, 8])
+def test_sym_qmm_t_nax_prefill_dispatch_matches_dequant(bits):
+    if not fast.sym_int_nax_available():
+        pytest.skip("NAX kernels unavailable")
+    rng = np.random.default_rng(700 + bits)
+    weight = mx.array(
+        (rng.standard_normal((4096, 256)) * 0.05).astype(np.float32), mx.bfloat16
+    )
+    packed, scales = pack_sym_weights(weight, bits, hadamard=False)
+    x = mx.array(
+        (rng.standard_normal((256, 256)) * 0.5).astype(np.float32), mx.bfloat16
+    )
+    qa, sa = fast.sym_a8_stage_a(x, hadamard=False)
+    out = fast.sym_qmm_t_nax(qa, sa, packed, scales, bits)
+    ref = (
+        x.astype(mx.float32)
+        @ fast.sym_dequant(packed, scales, bits).astype(mx.float32).T
+    )
+    mx.eval(out, ref)
+    rmse = float(
+        mx.sqrt(mx.mean((out.astype(mx.float32) - ref) ** 2)) / mx.sqrt(mx.mean(ref**2))
+    )
+    assert rmse < 0.02
