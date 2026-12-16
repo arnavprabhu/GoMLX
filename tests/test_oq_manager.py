@@ -1395,6 +1395,77 @@ class TestQuantOptionDefaults:
         assert res_explicit["task"]["hadamard"] is True
         assert [call["hadamard"] for call in calls] == [False, True]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_kwargs, expected_msg",
+        [
+            ({"imatrix_num_samples": 0}, "imatrix_num_samples"),
+            ({"imatrix_num_samples": 4097}, "imatrix_num_samples"),
+            ({"imatrix_seq_length": 63}, "imatrix_seq_length"),
+            ({"imatrix_seq_length": 8193}, "imatrix_seq_length"),
+        ],
+    )
+    async def test_hadamard_enforces_imatrix_bounds(
+        self, fp_model_dir, monkeypatch, bad_kwargs, expected_msg
+    ):
+        source = fp_model_dir / "Llama-3B"
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        with pytest.raises(ValueError, match=expected_msg):
+            await manager.start_quantization(
+                str(source), 4, enhanced=False, hadamard=True, **bad_kwargs
+            )
+
+        client = TestOQPathConfinement._make_client()
+        resp = client.post(
+            "/admin/api/oq/start",
+            json={
+                "model_path": str(source),
+                "oq_level": 4,
+                "enhanced": False,
+                "hadamard": True,
+                **bad_kwargs,
+            },
+        )
+        assert resp.status_code == 400
+        assert expected_msg in resp.json()["detail"]
+        assert manager.get_tasks() == []
+
+    def test_estimate_oq_forwards_group_size(self, fp_model_dir, monkeypatch):
+        from omlx.admin.oq_manager import QUANT_DEFAULTS
+
+        source = fp_model_dir / "Llama-3B"
+        seen_group_sizes: list[int] = []
+
+        def _fake_estimate(model_path, oq_level, group_size=64, **kwargs):
+            seen_group_sizes.append(group_size)
+            return {
+                "group_size": group_size,
+                "output_size_bytes": 1024,
+                "memory_streaming_bytes": 1024,
+            }
+
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        monkeypatch.setattr("omlx.oq.estimate_bpw_and_size", _fake_estimate)
+        client = TestOQPathConfinement._make_client()
+
+        resp_default = client.get(
+            "/admin/api/oq/estimate",
+            params={"model_path": str(source), "oq_level": 4},
+        )
+        assert resp_default.status_code == 200
+        assert resp_default.json()["group_size"] == QUANT_DEFAULTS.group_size
+
+        resp_override = client.get(
+            "/admin/api/oq/estimate",
+            params={"model_path": str(source), "oq_level": 4, "group_size": 128},
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["group_size"] == 128
+        assert seen_group_sizes == [QUANT_DEFAULTS.group_size, 128]
+
 
 class TestSymPresetManifest:
     """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
@@ -1432,6 +1503,24 @@ class TestSymPresetManifest:
                 "hessian_refine": False,
                 "include_quantized": is_dense_only,
             }
+
+    def test_manifest_defaults_track_quant_defaults(self, monkeypatch):
+        from omlx.admin.oq_manager import QuantOptionDefaults
+
+        custom_defaults = QuantOptionDefaults(
+            sym_hadamard=False,
+            sym_mse_clip=False,
+            sym_hessian_refine=True,
+        )
+        monkeypatch.setattr(admin_routes, "QUANT_DEFAULTS", custom_defaults)
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert manifest
+        for entry in manifest:
+            defaults = entry["defaults"]
+            assert defaults["hadamard"] is False
+            assert defaults["mse_clip"] is False
+            assert defaults["hessian_refine"] is True
 
     @pytest.mark.asyncio
     async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
