@@ -30,12 +30,14 @@ from omlx.api.audio_routes import _realtime_api_key, realtime_router
 from omlx.engine import lfm3_realtime
 from omlx.engine.qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from omlx.engine.realtime_voice import (
+    MAX_INPUT_SECONDS,
+    SAMPLE_RATE,
     FunctionCall,
     RealtimeVoiceError,
     RealtimeVoiceSession,
+    ToolOutput,
     VoiceBackend,
     VoiceStep,
-    ToolOutput,
     VoiceTurn,
     turn_messages,
 )
@@ -1428,6 +1430,111 @@ class TestRealtimeVoiceWebSocket:
                 headers={"Authorization": "Bearer inert-configured-key"},
             ) as ws:
                 assert ws.receive_json()["type"] == "session.created"
+
+    def test_cumulative_pending_audio_cap_unit(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        ten_seconds = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+        half_cap = MAX_INPUT_SECONDS // 2
+
+        for _ in range(2):
+            for _ in range(half_cap // 10):
+                session.append(ten_seconds)
+            session.commit()
+        assert session._pending is not None
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.append(ten_seconds)
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == 0
+
+        # If staged bytes somehow exceed the remaining budget, commit leaves _pending intact.
+        session._buffer.extend(ten_seconds)
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.commit()
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == len(ten_seconds)
+
+        # Clearing staged audio leaves already-committed audio intact.
+        session.clear()
+        assert len(session._buffer) == 0
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_clear_preserves_remaining_budget_for_later_commits(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        chunk = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+
+        for _ in range(10):
+            session.append(chunk)
+        session.commit()
+        assert session._pending is not None
+        assert session._pending.size == SAMPLE_RATE * 100
+
+        session.append(chunk)
+        session.clear()
+        session.append(chunk)
+        session.append(chunk)
+        session.commit()
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_cumulative_pending_audio_cap_websocket(self):
+        backend = _StubVoiceBackend()
+        engine = _voice_engine(backend, self.executor)
+        session = engine.create_realtime_session.return_value
+        (p1, p2, p3), _, client = _voice_client(engine)
+        chunk_b64 = _pcm(10)
+
+        with p1, p2, p3, client, client.websocket_connect(VOICE_PATH) as ws:
+            ws.receive_json()
+
+            # Two 60 s commits fill MAX_INPUT_SECONDS (120 s) cleanly.
+            committed_ids = []
+            for _ in range(2):
+                for _ in range(6):
+                    ws.send_json(
+                        {"type": "input_audio_buffer.append", "audio": chunk_b64}
+                    )
+                ws.send_json({"type": "input_audio_buffer.commit"})
+                msg = ws.receive_json()
+                assert msg["type"] == "input_audio_buffer.committed"
+                expected_prev = committed_ids[-1] if committed_ids else None
+                assert msg["previous_item_id"] == expected_prev
+                committed_ids.append(msg["item_id"])
+
+            assert session._pending is not None
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # A third 60 s batch overflows the cumulative turn cap.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": chunk_b64})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["error"]["code"] == "input_audio_buffer_too_large"
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # Client can still clear staged buffer and create a response on committed audio.
+            ws.send_json({"type": "input_audio_buffer.clear"})
+            assert ws.receive_json()["type"] == "input_audio_buffer.cleared"
+            ws.send_json({"type": "response.create"})
+            done = _until(ws, "response.done")[-1]
+            assert done["response"]["status"] == "completed"
+            assert session._pending is None
+
+            # After start_response consumes _pending, a fresh turn succeeds.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": _pcm(0.2)})
+            ws.send_json({"type": "input_audio_buffer.commit"})
+            next_commit = ws.receive_json()
+            assert next_commit["type"] == "input_audio_buffer.committed"
+            assert (
+                next_commit["previous_item_id"] == done["response"]["output"][0]["id"]
+            )
+
+        assert backend.turns == [
+            (MAX_INPUT_SECONDS * SAMPLE_RATE, "Speak briefly.", "chelsie")
+        ]
 
 
 # ---------------------------------------------------------------------------
