@@ -54,6 +54,7 @@ Every change in GoMLX should advance four core engineering priorities:
 - To intentionally refresh `Package.resolved` within the version ranges in `apps/omlx-mac/oMLX.xcodeproj/project.pbxproj`, run `apps/omlx-mac/Scripts/build.sh --refresh-spm` (or remove `Package.resolved` and run `xcodebuild -resolvePackageDependencies -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages`), review the diff in `Package.resolved`, and commit the updated lockfile.
 - `docker buildx build --platform linux/amd64 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=2 -t omlx-cuda-helper apps/omlx-cuda-helper` builds the CUDA helper container locally (use `--platform linux/arm64` on arm64 hosts such as Apple silicon or DGX Spark).
 - `python scripts/check_packaging_parity.py` verifies that wheel and macOS packaging pins stay derived from `pyproject.toml` and that `packaging/build.py` renders `_venvstacks_resolved.toml` cleanly (enforced in CI on pull requests).
+- `python packaging/build.py --verify-bundle apps/omlx-mac/build/Stage/oMLX.app` verifies that a locally staged `oMLX.app` bundle (or `site-packages` directory) contains non-empty post-export packages (`mlx_audio`, `paroquant`, `xgrammar`, `tvm_ffi`, `en_core_web_sm`), the matching `xgrammar` sentinel, and zero surviving `torch` artifacts.
 
 ## Layout
 

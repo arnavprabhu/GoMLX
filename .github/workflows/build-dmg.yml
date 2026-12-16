@@ -47,6 +47,7 @@ jobs:
           test -f "$APP_PATH/Contents/Resources/omlx_web/templates/dashboard.html"
           find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.so" | grep -q . || { echo "No custom kernel .so files in app bundle" >&2; exit 1; }
           find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.metallib" | grep -q . || { echo "No custom kernel .metallib files in app bundle" >&2; exit 1; }
+          python packaging/build.py --verify-bundle "$APP_PATH"
           codesign --verify --strict "$APP_PATH"
 
       - name: Optional Developer ID signing
