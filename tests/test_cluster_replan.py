@@ -27,6 +27,15 @@ from omlx.cluster.replan import (
 GIB = 1024**3
 
 
+@pytest.fixture(autouse=True)
+def _configure_test_model_dirs(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path]),
+    )
+
+
 def _client() -> TestClient:
     app = FastAPI()
     app.include_router(routes.router)

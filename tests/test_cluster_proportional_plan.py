@@ -201,6 +201,18 @@ def test_proportional_plan_single_node_holds_everything():
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _configure_test_model_dirs(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [Path("/models")]),
+    )
+
+
 def test_plan_runs_proportional_allocator(monkeypatch):
     monkeypatch.setattr(
         routes,

@@ -634,8 +634,15 @@ async def test_autoconfigure_keeps_event_loop_responsive_during_staging(
 def test_staging_timeout_is_a_fail_soft_result(tmp_path, monkeypatch):
     from omlx.cluster import routes
 
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path]),
+    )
     request = routes.ClusterAutoconfigureRequest(
-        model_path=str(tmp_path),
+        model_path=str(model_dir),
         nodes=[
             {
                 "node_id": "local",

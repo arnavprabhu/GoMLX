@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for authenticated cluster admin route handlers."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,17 @@ from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
 from omlx.exceptions import ModelBusyError
+
+
+@pytest.fixture(autouse=True)
+def _configure_test_model_dirs(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(
+            get_effective_model_dirs=lambda: [tmp_path, Path("/models")]
+        ),
+    )
 
 
 def _client() -> TestClient:
@@ -495,6 +507,11 @@ def test_cluster_plan_validates_and_signs_a_tensor_split(monkeypatch):
         supports_tensor_parallel=True,
         tensor_parallel_split_units=(8, 36),
         tensor_parallel_split_bytes=(4 * gib, 56 * gib),
+    )
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [Path("/")]),
     )
     monkeypatch.setattr(routes, "inspect_safetensors_layout", lambda path: layout)
     nodes = [
@@ -1881,3 +1898,353 @@ def test_autoconfigure_batched_reachability_isolates_unreachable_peer_link(monke
     assert fabric_hosts["broken.local"]["ips"] == []
 
 
+def _setup_confinement_dirs(tmp_path, monkeypatch):
+    """Create configured models_dir, a valid model, an outside canary, and a symlink escape."""
+    models_dir = tmp_path / "models"
+    valid_model = models_dir / "valid-model"
+    valid_model.mkdir(parents=True)
+    outside_canary = tmp_path / "outside-canary"
+    outside_canary.mkdir(parents=True)
+    symlink_escape = models_dir / "escape-link"
+    symlink_escape.symlink_to(outside_canary)
+
+    monkeypatch.setattr(
+        routes,
+        "_get_global_settings",
+        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [models_dir]),
+    )
+    monkeypatch.setattr(routes, "_get_settings_manager", None)
+    return models_dir, valid_model, outside_canary, symlink_escape
+
+
+def _stub_cluster_layout(path: str):
+    from omlx.cluster.planner import ModelLayout
+
+    return ModelLayout(
+        source=path,
+        fixed_weight_bytes=1,
+        layer_weight_bytes=(10, 10),
+        supports_pipeline=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["outside", "traversal", "symlink", "root"],
+)
+def test_autoconfigure_rejects_unconfined_local_model_path(tmp_path, monkeypatch, case):
+    models_dir, _valid, outside_canary, symlink_escape = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    inspected: list[str] = []
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: inspected.append(path) or _stub_cluster_layout(path),
+    )
+
+    candidate = {
+        "outside": str(outside_canary),
+        "traversal": str(models_dir / "sub" / ".." / ".." / "outside-canary"),
+        "symlink": str(symlink_escape),
+        "root": str(models_dir),
+    }[case]
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_path": candidate,
+            "nodes": [{"node_id": "node-0", "capacity_bytes": 64 * 1024**3}],
+            "hosts": [],
+            "detect_transports": False,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 400
+    assert inspected == []
+    if case == "symlink":
+        assert str(outside_canary) not in response.json()["detail"]
+
+
+def test_autoconfigure_rejects_unconfined_local_path_map(tmp_path, monkeypatch):
+    _models_dir, valid_model, outside_canary, _symlink = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    inspected: list[str] = []
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: inspected.append(path) or _stub_cluster_layout(path),
+    )
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_path": str(valid_model),
+            "nodes": [
+                {"node_id": "local", "capacity_bytes": 64 * 1024**3},
+                {"node_id": "peer", "capacity_bytes": 64 * 1024**3},
+            ],
+            "hosts": [
+                {"node_id": "local", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+                {"node_id": "peer", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+            ],
+            "path_map": {
+                "local": str(outside_canary),
+                "peer": "/Volumes/RemoteSSD/models/qwen",
+            },
+            "detect_transports": False,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 400
+    assert inspected == []
+
+
+def test_cluster_endpoints_fail_closed_when_model_dirs_unavailable(
+    tmp_path, monkeypatch
+):
+    valid_model = tmp_path / "models" / "valid-model"
+    valid_model.mkdir(parents=True)
+    monkeypatch.setattr(routes, "_get_global_settings", None)
+    monkeypatch.setattr(routes, "_get_settings_manager", None)
+
+    response = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_path": str(valid_model),
+            "nodes": [{"node_id": "node-0", "capacity_bytes": 64 * 1024**3}],
+            "hosts": [],
+            "detect_transports": False,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_cluster_endpoints_accept_valid_local_and_remote_peer_paths(
+    tmp_path, monkeypatch
+):
+    _models_dir, valid_model, _outside, _symlink = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(routes, "inspect_safetensors_layout", _stub_cluster_layout)
+    monkeypatch.setattr(routes, "_staging_for", lambda *_args: {"ready": True})
+
+    # Local model inside configured model_dirs with remote peer path_map entry.
+    local_resp = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_path": str(valid_model),
+            "nodes": [
+                {"node_id": "local", "capacity_bytes": 64 * 1024**3},
+                {"node_id": "peer", "capacity_bytes": 64 * 1024**3},
+            ],
+            "hosts": [
+                {"node_id": "local", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+                {"node_id": "peer", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+            ],
+            "path_map": {
+                "local": str(valid_model),
+                "peer": "/Volumes/RemoteSSD/models/qwen",
+            },
+            "detect_transports": False,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+    assert local_resp.status_code == 200, local_resp.text
+
+    # Remote model_source outside coordinator model_dirs continues to work.
+    remote_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        routes,
+        "remote_model_layout",
+        lambda ssh, path, **_kw: remote_calls.append((ssh, path))
+        or _stub_cluster_layout(path),
+    )
+    remote_resp = _client().post(
+        "/admin/api/cluster/autoconfigure",
+        json={
+            "model_path": "/Volumes/RemoteSSD/models/qwen",
+            "model_source": "studio.local",
+            "nodes": [
+                {"node_id": "local", "capacity_bytes": 64 * 1024**3},
+                {"node_id": "peer", "capacity_bytes": 64 * 1024**3},
+            ],
+            "hosts": [
+                {"node_id": "local", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+                {"node_id": "peer", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+            ],
+            "path_map": {"peer": "/Volumes/RemoteSSD/models/qwen"},
+            "detect_transports": False,
+            "preflight": False,
+            "auto_tune": False,
+        },
+    )
+    assert remote_resp.status_code == 200, remote_resp.text
+    assert remote_calls == [("studio.local", "/Volumes/RemoteSSD/models/qwen")]
+
+
+@pytest.mark.parametrize(
+    "endpoint,extra",
+    [
+        ("/admin/api/cluster/deployments", {"approved_placement": "0" * 16}),
+        ("/admin/api/cluster/replan", {}),
+        ("/admin/api/cluster/replan", {"approved_placement": "0" * 16}),
+        ("/admin/api/cluster/stage", {"_wrap_stage": True}),
+    ],
+)
+@pytest.mark.parametrize(
+    "attack",
+    ["outside", "traversal", "symlink", "local_path_map"],
+)
+def test_deployment_replan_and_stage_reject_unconfined_paths_before_planning(
+    tmp_path, monkeypatch, endpoint, extra, attack
+):
+    from omlx.cluster.registry import configure_cluster_registry
+
+    models_dir, valid_model, outside_canary, symlink_escape = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    configure_cluster_registry(tmp_path / "registry.json")
+    inspected: list[str] = []
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: inspected.append(path) or _stub_cluster_layout(path),
+    )
+
+    model_path = {
+        "outside": str(outside_canary),
+        "traversal": str(models_dir / "sub" / ".." / ".." / "outside-canary"),
+        "symlink": str(symlink_escape),
+        "local_path_map": str(valid_model),
+    }[attack]
+    path_map = {"local": str(outside_canary)} if attack == "local_path_map" else None
+
+    body = {
+        "model_path": model_path,
+        "backend": "ring",
+        "auto_tune": False,
+        "nodes": [
+            {"node_id": "local", "capacity_bytes": 100, "reserve_bytes": 10},
+            {"node_id": "peer", "capacity_bytes": 100, "reserve_bytes": 10},
+        ],
+        "hosts": [
+            {"node_id": "local", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+            {"node_id": "peer", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+        ],
+    }
+    if path_map is not None:
+        body["path_map"] = path_map
+
+    if extra.get("_wrap_stage"):
+        payload = {"activation": body | {"approved_placement": "0" * 16}}
+    else:
+        payload = body | extra
+
+    response = _client().post(endpoint, json=payload)
+
+    assert response.status_code == 400, response.text
+    assert inspected == []
+
+
+def test_staging_for_and_run_staging_job_reject_unconfined_paths(tmp_path, monkeypatch):
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+
+    _models_dir, valid_model, outside_canary, _symlink = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    stage_calls: list[str] = []
+    monkeypatch.setattr(
+        routes,
+        "stage_manifest",
+        lambda *args, **kwargs: stage_calls.append("called") or {"ready": True},
+    )
+
+    choice = SimpleNamespace(plan=SimpleNamespace(assignments=()))
+    bad_source_req = routes.ClusterAutoconfigureRequest(
+        model_path=str(outside_canary),
+        nodes=[{"node_id": "local", "capacity_bytes": 64 * 1024**3}],
+    )
+    res1 = routes._staging_for(bad_source_req, choice)
+    assert res1 is not None and res1["ready"] is False
+    assert stage_calls == []
+
+    bad_map_req = routes.ClusterAutoconfigureRequest(
+        model_path=str(valid_model),
+        nodes=[{"node_id": "local", "capacity_bytes": 64 * 1024**3}],
+        hosts=[{"node_id": "local", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]}],
+        path_map={"local": str(outside_canary)},
+    )
+    res2 = routes._staging_for(bad_map_req, choice)
+    assert res2 is not None and res2["ready"] is False
+    assert stage_calls == []
+
+    # _run_staging_job must fail before reading an unconfined local destination.
+    monkeypatch.setattr(
+        routes,
+        "model_staging_inventory",
+        lambda _path: {"sidecars": {}},
+    )
+    monkeypatch.setattr(routes, "index_shards", lambda _path: ())
+    job_id = "a" * 24
+    routes._record_staging_job(
+        {
+            "job_id": job_id,
+            "status": "queued",
+            "ready": False,
+            "model_path": str(valid_model),
+            "created_at": 0.0,
+            "updated_at": 0.0,
+            "error": "",
+            "nodes": {"local": {"node_id": "local", "status": "queued"}},
+        }
+    )
+    deployment = ClusterDeployment(
+        deployment_id="dep-test",
+        model=str(valid_model),
+        backend="ring",
+        hosts=(
+            ClusterHost(node_id="local", ssh="127.0.0.1", ips=("10.0.0.1",)),
+            ClusterHost(node_id="peer", ssh="studio.local", ips=("10.0.0.2",)),
+        ),
+        assignments=(
+            PipelineAssignment(
+                rank=0,
+                node_id="local",
+                start_layer=0,
+                end_layer=1,
+                layer_weight_bytes=10,
+                fixed_weight_bytes=1,
+                reserve_bytes=10,
+                capacity_bytes=100,
+            ),
+            PipelineAssignment(
+                rank=1,
+                node_id="peer",
+                start_layer=1,
+                end_layer=2,
+                layer_weight_bytes=10,
+                fixed_weight_bytes=0,
+                reserve_bytes=10,
+                capacity_bytes=100,
+            ),
+        ),
+        plan_hash="0" * 64,
+        path_map={"local": str(outside_canary)},
+    )
+    routes._run_staging_job(job_id, deployment, source_host="127.0.0.1", parallel=1)
+    snapshot = routes._staging_job_snapshot(job_id)
+    assert snapshot is not None
+    assert snapshot["status"] == "failed"
+    assert snapshot["ready"] is False
+    assert "not found within configured model directories" in snapshot["error"]
