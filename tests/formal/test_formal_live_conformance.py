@@ -1453,6 +1453,240 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     assert sched._failed_memory_requeue_ids == set()
 
 
+def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
+    """Live conformance for INV-SCH-10: zero-copy live-prefix deferral and gated async publication."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(num_tokens=8)
+    sched._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    sched._store_cache_gate = sched_mod._StoreCacheGate(cap=1)
+    try:
+        shared = list(range(10, 18))
+        producer = Request(
+            request_id="p1",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_match = Request(
+            request_id="w1",
+            prompt=shared + [2],
+            prompt_token_ids=shared + [2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_vlm_mismatch = Request(
+            request_id="w2",
+            prompt=shared + [3],
+            prompt_token_ids=shared + [3],
+            sampling_params=SamplingParams(max_tokens=4),
+            vlm_image_hash="img-other",
+            vlm_cache_key_start=0,
+        )
+        assert sched._live_prefix_len(waiter_match, producer) == 8
+        assert sched._live_prefix_len(waiter_vlm_mismatch, producer) == 0
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=4, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is True
+        assert sched._should_defer_for_live_prefix(waiter_vlm_mismatch) is False
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=8, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is False
+
+        with patch.object(
+            sched,
+            "_prepare_live_cache_store",
+            return_value=(shared, [{"state": ()}], None, None),
+        ):
+            assert sched._publish_live_prefix(waiter_match) is True
+        assert waiter_match.request_id in sched._cache_freshness_waits
+        wait = sched._cache_freshness_waits[waiter_match.request_id]
+        wait.future.result(timeout=10)
+        sched._drain_pending_async_removes()
+        assert producer.prefix_published_tokens == 8
+        assert sched._store_cache_gate.in_flight == 0
+    finally:
+        sched.shutdown()
+
+
+def test_live_inv_sch_11_pre_restore_memory_pricing_ordering():
+    """Live conformance for INV-SCH-11: pre-restore memory pricing blocks reconstruct_cache on rejection/eviction."""
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    fake_table = SimpleNamespace(num_tokens=8, block_ids=[1, 2])
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.fetch_cache.return_value = (fake_table, [9, 10])
+
+    req = Request(
+        request_id="r-evict",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    assert sched._preflight_memory_check(req) is None
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            side_effect=sched_mod._PrefillEvictionNeeded(
+                SimpleNamespace(reason="memory pressure")
+            ),
+        ),
+        pytest.raises(sched_mod._PrefillEvictionNeeded),
+    ):
+        sched._prepare_prefix_cache_for_request(req, admitted=1)
+    assert req.block_table is fake_table
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+    req_reject = Request(
+        request_id="r-reject",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            return_value=sched_mod._PreflightRejection(
+                message="over limit", estimated_bytes=2048, limit_bytes=1024
+            ),
+        ),
+        pytest.raises(sched_mod.PrefillMemoryExceededError),
+    ):
+        sched._prepare_prefix_cache_for_request(req_reject, admitted=1)
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+
+def test_live_inv_sch_12_queued_only_retention_under_hard_pressure():
+    """Live conformance for INV-SCH-12: queued-only requests are kept even without requeue storage."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    reqs = [
+        Request(
+            request_id=f"q-{i}",
+            prompt=[1, 2, 3],
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        for i in range(3)
+    ]
+    for r in reqs:
+        sched.requests[r.request_id] = r
+        sched.waiting.append(r)
+
+    assert sched.request_memory_requeue() == 3
+
+    # Once a request leaves waiting (e.g. being admitted), queued-only retention
+    # no longer applies and storage-not-ready returns 0 so enforcer can abort.
+    sched.waiting.popleft()
+    assert sched.request_memory_requeue() == 0
+
+
+def test_live_inv_sch_13_abortable_requeue_store_isolation():
+    """Live conformance for INV-SCH-13: per-request abort stops only the aborted request while keeping non-aborted stores."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_ssd_cache_manager = SimpleNamespace(
+        bounded_pending_writes=lambda _n: nullcontext()
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(
+        num_tokens=4, block_ids=[1]
+    )
+
+    req_a = Request(
+        request_id="req-a",
+        prompt=[1, 2, 3, 4],
+        prompt_token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_b = Request(
+        request_id="req-b",
+        prompt=[5, 6, 7, 8],
+        prompt_token_ids=[5, 6, 7, 8],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_a.arrival_time = 1.0
+    req_b.arrival_time = 2.0
+    sched.running = {"req-a": req_a, "req-b": req_b}
+    sched.request_id_to_uid = {"req-a": 1, "req-b": 2}
+    sched.batch_generator = SimpleNamespace(name="bg")
+
+    # Verify _store_live_cache forwards should_stop to store_cache
+    def stop_fn() -> bool:
+        return True
+
+    assert (
+        sched._store_live_cache(
+            req_a,
+            "req-a#requeue0",
+            ([1, 2, 3, 4], [], None, None),
+            hot_cache_write_back=False,
+            should_stop=stop_fn,
+        )
+        == 4
+    )
+    assert (
+        sched.block_aware_cache.store_cache.call_args.kwargs["should_stop"] is stop_fn
+    )
+
+    # Aborting req-a before its store skips req-a, stores req-b, and detaches cleanly
+    sched._pending_abort_ids.add("req-a")
+    stored_for: list[str] = []
+    detached_for: list[str] = []
+
+    with (
+        patch.object(sched, "_memory_requeue_storage_ready", return_value=True),
+        patch.object(sched, "_memory_requeue_blocker", return_value=None),
+        patch.object(sched, "_memory_requeue_row", return_value=("row", 0)),
+        patch.object(sched, "_save_requeue_row_state"),
+        patch.object(
+            sched,
+            "_store_for_memory_requeue",
+            side_effect=lambda r: (stored_for.append(r.request_id) or 4),
+        ),
+        patch.object(
+            sched,
+            "_detach_for_memory_requeue",
+            side_effect=lambda r: detached_for.append(r.request_id),
+        ),
+    ):
+        sched._pending_memory_requeue = True
+        sched._process_pending_memory_requeue()
+
+    assert stored_for == ["req-b"]
+    assert detached_for == ["req-a", "req-b"]
+
+
 # ---------------------------------------------------------------------------
 # Runtime Live Conformance: Cache (INV-CAC-01..05, 07..09)
 # ---------------------------------------------------------------------------

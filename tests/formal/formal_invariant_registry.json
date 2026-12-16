@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 41,
+    "total_runtime_invariants": 45,
     "total_math_api_invariants": 57,
     "total_quantization_invariants": 37,
     "total_api_invariants": 20,
-    "total_invariants": 108,
+    "total_invariants": 112,
     "total_speculative_invariants": 10
   },
   "invariants": {
@@ -110,6 +110,54 @@
         "_memory_requeue_storage_ready",
         "_memory_requeue_blocker",
         "_process_pending_memory_requeue"
+      ]
+    },
+    "INV-SCH-10": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_10_live_prefix_deferral_and_async_publish",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_10_live_prefix_deferral_and_async_publish",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_live_prefix_len",
+        "_should_defer_for_live_prefix",
+        "_publish_live_prefix"
+      ]
+    },
+    "INV-SCH-11": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_11_pre_restore_memory_pricing_ordering",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_11_pre_restore_memory_pricing_ordering",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_prepare_prefix_cache_for_request",
+        "_preflight_memory_check"
+      ]
+    },
+    "INV-SCH-12": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_12_queued_only_retention_under_hard_pressure",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_12_queued_only_retention_under_hard_pressure",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "request_memory_requeue"
+      ]
+    },
+    "INV-SCH-13": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_13_abortable_requeue_store_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_13_abortable_requeue_store_isolation",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_process_pending_memory_requeue",
+        "_store_live_cache"
       ]
     },
     "INV-CAC-01": {
