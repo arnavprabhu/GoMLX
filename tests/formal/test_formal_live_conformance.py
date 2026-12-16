@@ -4681,3 +4681,155 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1 CED, SSD v5 Replay & Batched DSpark (INV-DS41-01 .. INV-DS41-03)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_ds41_01_ced_tail_window_reach_coverage():
+    """INV-DS41-01 live: ModelConfig.ced_tail() covers full decoder SWA reach."""
+    from omlx.patches.deepseek_v41.config import ModelConfig
+
+    s = z3.Solver()
+    n_layers, window_size = z3.Ints("n_layers window_size")
+    dec_layers = n_layers - n_layers / 2
+    s.add(
+        n_layers >= 4,
+        n_layers <= 16,
+        n_layers % 2 == 0,
+        window_size >= 2,
+        window_size <= 8,
+        window_size < dec_layers * (window_size - 1) + 1,
+    )
+    m = assert_sat_counterexample(s, "INV-DS41-01-live-synth")
+    nl = eval_int(m, n_layers)
+    ws = eval_int(m, window_size)
+    mid = nl // 2
+    cfg = ModelConfig(
+        n_layers=nl,
+        window_size=ws,
+        compress_ratios=(0,) * mid + (1,) * (nl - mid),
+        kv_source_layers=(mid,),
+        index_source_layers=(mid,),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+        ced_prefill=True,
+    )
+    tail = cfg.ced_tail()
+    assert tail == (nl - mid) * (ws - 1) + 1
+    assert tail > ws
+
+
+def test_live_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
+    """INV-DS41-02 live: compact_snapshot -> prepare_replay -> restore_chain v5 roundtrip."""
+    from omlx.cache.deepseek_v41_delta import (
+        compact_snapshot,
+        prepare_replay,
+        restore_chain,
+    )
+    from omlx.patches.deepseek_v41.config import ModelConfig
+
+    s = z3.Solver()
+    step, mult = z3.Ints("step mult")
+    s.add(step >= 10, step <= 16, mult >= 1, mult <= 3)
+    m = assert_sat_counterexample(s, "INV-DS41-02-live-synth")
+    step_v = eval_int(m, step)
+    block_size = step_v * eval_int(m, mult)
+    cfg = ModelConfig(
+        n_layers=6,
+        window_size=4,
+        compress_ratios=(0, 2, 2, 1, 1, 1),
+        kv_source_layers=(1, 3),
+        index_source_layers=(1, 3),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+        ced_prefill=True,
+    )
+    assert step_v >= cfg.ced_tail()
+
+    def _layer_state(end: int, ratio: int, slots: int) -> tuple[mx.array, ...]:
+        rows = end // ratio if ratio else 0
+        base = (
+            mx.array([end], mx.int32),
+            mx.zeros((1, 4, 8), mx.uint8),
+            mx.zeros((1, rows, 8), mx.uint8),
+            mx.zeros((1, rows, 4), mx.uint8),
+            mx.zeros((1, 0, 8), mx.bfloat16),
+            mx.zeros((1, 0, 8), mx.float32),
+            mx.zeros((1, 0), mx.int64),
+        )
+        if slots == 11:
+            return base + (
+                mx.zeros((1, step_v, 4, 8)),
+                mx.zeros((1, step_v, 4)),
+                mx.zeros((1, step_v, 2), mx.int32),
+                mx.zeros((1, 0, 0), mx.int32),
+            )
+        return base
+
+    mid = cfg.n_layers // 2
+    extracted = []
+    for i in range(cfg.n_layers):
+        ratio = cfg.compress_ratios[i] if i in cfg.kv_source_layers else 0
+        is_mid = i == mid
+        extracted.append(
+            {
+                "class_name": "DeepseekV41Cache",
+                "state": _layer_state(block_size, ratio, 11 if is_mid else 7),
+                "meta_state": (
+                    "deepseek_v41",
+                    "4" if is_mid else "3",
+                    str(ratio),
+                ),
+                "replay_span": (0, block_size, step_v) if is_mid else (0, 0, 0),
+            }
+        )
+    compacted = compact_snapshot(extracted, block_size, block_size)
+    # Midpoint v4 11-slot snapshot stripped to 7 slots + 1 delta record = 8 entries with v5 meta.
+    assert len(compacted[mid]["state"]) == 8
+    assert compacted[mid]["meta_state"] == ("deepseek_v41", "5", "1", str(step_v))
+
+    block = [("__nstate__", "DeepseekV41Delta", layer["state"]) for layer in compacted]
+    metas = [layer["meta_state"] for layer in compacted]
+    tokens = list(range(block_size + 4))
+    replay = prepare_replay([block], metas, block_size, block_size, tokens, cfg, None)
+    assert replay is not None
+    assert replay.step == step_v
+    assert replay.tokens == tokens[:block_size]
+    restored = restore_chain([block[mid]], [metas[mid]], block_size, replay=replay)
+    assert restored.deferred is replay
+    assert restored.meta_state == ("deepseek_v41", "5", "1", str(step_v))
+
+
+def test_live_inv_ds41_03_dspark_batch_offset_alignment():
+    """INV-DS41-03 live: take_primed accepts exact per-row target_offset and rejects mismatched max."""
+    from omlx.patches.mlx_lm_mtp.deepseek_v4_dspark import (
+        _PRIME_CTX_ATTR,
+        DSparkContextCache,
+        _DSparkPrimeContext,
+        take_primed,
+    )
+
+    s = z3.Solver()
+    off_a, off_b = z3.Ints("off_a off_b")
+    s.add(off_a >= 2, off_a <= 32, off_b >= 2, off_b <= 32, off_a < off_b)
+    m = assert_sat_counterexample(s, "INV-DS41-03-live-synth")
+    a_val = eval_int(m, off_a)
+    b_val = eval_int(m, off_b)
+
+    # Row A with its own post-activation offset (a_val + 1) succeeds.
+    host_ok = SimpleNamespace()
+    ctx_a = DSparkContextCache(max_size=64)
+    ctx_a.offset = a_val
+    setattr(host_ok, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_a], a_val))
+    primed = take_primed(host_ok, None, mx.array([1]), target_offset=a_val + 1)
+    assert primed is not None
+    assert primed[1] == a_val
+
+    # Row A given the merged batch max offset (b_val + 1 != a_val + 1) is rejected.
+    host_bad = SimpleNamespace()
+    setattr(host_bad, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_a], a_val))
+    rejected = take_primed(host_bad, None, mx.array([1]), target_offset=b_val + 1)
+    assert rejected is None

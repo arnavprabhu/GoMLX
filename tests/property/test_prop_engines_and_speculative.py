@@ -1229,3 +1229,57 @@ def test_prop_splash_nvfp4_kv_bytes_ordering_and_gating(
     assert target.kv_format_for("nvfp4") == expected
     assert target.kv_format_for("int8") == "int8"
     assert target.kv_format_for("bf16") == "bf16"
+
+
+@profile_settings(ci_max_examples=30)
+@given(
+    offsets=st.lists(
+        st.integers(min_value=2, max_value=64), min_size=2, max_size=6, unique=True
+    ),
+)
+def test_deepseek_v41_dspark_batched_offset_forwarding_invariants(
+    offsets: list[int],
+) -> None:
+    """Property: batched DSpark activation forwards each row's own cache_offset to take_primed."""
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+    from omlx.patches.mlx_lm_mtp.deepseek_v4_dspark import (
+        _PRIME_CTX_ATTR,
+        DSparkContextCache,
+        _DSparkPrimeContext,
+        take_primed,
+    )
+
+    for row_idx, off in enumerate(offsets):
+        ctx_cache = DSparkContextCache(max_size=64)
+        ctx_cache.offset = off
+
+        class _Host:
+            def mtp_take_primed(
+                self,
+                cache: object,
+                main_token: object,
+                cache_offset: int | None = None,
+            ) -> tuple[list[DSparkContextCache], int] | None:
+                return take_primed(self, None, main_token, target_offset=cache_offset)
+
+        host = _Host()
+        setattr(host, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_cache], off))
+        primed = prompt_priming._take_primed(
+            host,
+            [],
+            mx.array([row_idx + 1]),
+            cache_offset=off + 1,
+        )
+        assert primed is not None
+        assert primed[1] == off
+
+        # A foreign row's post-activation offset must be rejected.
+        other = offsets[(row_idx + 1) % len(offsets)]
+        setattr(host, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_cache], off))
+        rejected = prompt_priming._take_primed(
+            host,
+            [],
+            mx.array([row_idx + 1]),
+            cache_offset=other + 1,
+        )
+        assert rejected is None

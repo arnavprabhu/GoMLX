@@ -27,8 +27,10 @@ except ImportError:
     HAS_MLX = False
 
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
+from .deepseek_v41_delta import ReplayBlock as V41ReplayBlock
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -4167,6 +4169,7 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         last_block_meta_states: Any,
         valid_token_count: int,
+        replay: V41ReplayBlock | None = None,
     ) -> Any | None:
         last_block_layer_data = all_block_data[-1][layer_idx]
         if (
@@ -4213,6 +4216,7 @@ class BlockAwarePrefixCache(CacheManager):
                 [block[layer_idx] for block in all_block_data],
                 [metas[layer_idx] for metas in all_block_meta_states],
                 valid_token_count,
+                replay=replay,
             )
 
         if (
@@ -4303,6 +4307,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -4393,6 +4400,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
 
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    last_block_meta_states,
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
+
             reconstructed_caches: list[Any] = []
             healed_tq_layers = 0
             pending_settle: list[tuple[int, list[Any]]] = []
@@ -4453,6 +4476,7 @@ class BlockAwarePrefixCache(CacheManager):
                         first_block_meta_states,
                         last_block_meta_states,
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
 
                 if cache is None:

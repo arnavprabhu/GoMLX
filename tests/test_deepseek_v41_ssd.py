@@ -10,7 +10,12 @@ import pytest
 from test_deepseek_v41 import tiny, tiny_ced
 
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.deepseek_v41_delta import compact_state, restore_chain
+from omlx.cache.deepseek_v41_delta import (
+    ReplayBlock,
+    compact_snapshot,
+    compact_state,
+    restore_chain,
+)
 from omlx.cache.paged_cache import BlockTable, PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -237,6 +242,139 @@ def test_real_ssd_reopen_full_and_partial_prefix(
     finally:
         store.shutdown()
         ssd.close()
+
+
+def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch):
+    apply_patch()
+    mx.random.seed(18)
+    model = LanguageModel(tiny_ced())
+    paged = PagedCacheManager(block_size=24, max_blocks=64, initial_blocks=64)
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path, max_size_bytes=1024**2, hot_cache_max_bytes=0
+    )
+    prefix = BlockAwarePrefixCache(model, paged, paged_ssd_cache_manager=ssd)
+    tokens = [3 + i % 40 for i in range(72)]
+    cache = model.make_cache()
+    scheduler = Scheduler.__new__(Scheduler)
+    snapshots = {}
+
+    def advance(state, start):
+        model._omlx_prefill(
+            mx.array([tokens[start : start + 12]]), cache=state, next_prefill_tokens=12
+        )
+
+    try:
+        for start in range(0, 72, 12):
+            advance(cache, start)
+            if (start + 12) % 24 == 0:
+                raw, cfg = scheduler._extract_snapshot_cache_states(cache)
+                snapshots[start + 12] = compact_snapshot(raw, start + 12, 24)
+        assert cache[3].has_pending()
+        assert len(snapshots[48][3]["state"]) == 8
+        prefix.store_cache(
+            "source",
+            tokens,
+            snapshots[72],
+            model_cache_config=cfg,
+            boundary_snapshots=snapshots,
+            hot_cache_write_back=False,
+        )
+        _wait_empty(lambda: ssd._pending_write_hashes)
+        calls = []
+        forward = LanguageModel._forward
+
+        def observe(self, ids, *args, **kwargs):
+            calls.append(ids.shape[1])
+            return forward(self, ids, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "_forward", observe)
+        for n in (24, 48, 72):
+            for length in (0, 5, 10):
+                ids = tokens[:n] + [6] * length + [41]
+                table, _ = prefix.fetch_cache(f"{n}-{length}", ids)
+                budget = []
+                restored = prefix.reconstruct_cache(
+                    table,
+                    prompt_tokens=ids,
+                    replay_guard=lambda step, offset, target=budget: target.append(
+                        (step, offset)
+                    ),
+                )
+                fresh = model.make_cache()
+                for start in range(0, n, 12):
+                    advance(fresh, start)
+
+                def finish(state, prefix_len=n, suffix_len=length, prompt_ids=ids):
+                    if suffix_len:
+                        model._omlx_prefill(
+                            mx.array([prompt_ids[prefix_len:-1]]), cache=state
+                        )
+                    return model(mx.array([[prompt_ids[-1]]]), cache=state)
+
+                expected = finish(fresh)
+                calls.clear()
+                np.testing.assert_array_equal(finish(restored), expected)
+                expected_calls = [(12, n - 24), (12, n - 12)] if length < 10 else []
+                assert budget == expected_calls
+                assert calls.count(12) == len(expected_calls)
+    finally:
+        ssd.close()
+
+
+def test_restore_pending_sync_policy(monkeypatch):
+    """Single-chunk cold restores use zero synchronous mx.eval calls; multi-chunk
+    replays use lagged backpressure waits."""
+    model = LanguageModel(tiny_ced())
+    mid = model._config.n_layers // 2
+    sync_calls = []
+    async_calls = []
+    real_eval = mx.eval
+    real_async_eval = mx.async_eval
+
+    def count_eval(*args, **kwargs):
+        sync_calls.append(len(args))
+        return real_eval(*args, **kwargs)
+
+    def count_async_eval(*args, **kwargs):
+        async_calls.append(len(args))
+        return real_async_eval(*args, **kwargs)
+
+    def fake_forward(self, ids, *, cache, **_kwargs):
+        cache[mid].set_pending(
+            (
+                mx.zeros((1, ids.shape[1], 4, 8)),
+                mx.zeros((1, ids.shape[1], 4)),
+                mx.zeros((1, ids.shape[1], 2), mx.int32),
+                mx.zeros((1, 0, 0), mx.int32),
+            )
+        )
+        return mx.zeros((1, ids.shape[1], 8))
+
+    monkeypatch.setattr(mx, "eval", count_eval)
+    monkeypatch.setattr(mx, "async_eval", count_async_eval)
+    monkeypatch.setattr(LanguageModel, "_forward", fake_forward)
+
+    # Single-chunk restore: 0 synchronous mx.eval calls.
+    rc_single = model.make_cache()
+    rc_single[mid].cache[0] = mx.array([12], mx.int32)
+    rc_single[mid].deferred = ReplayBlock(list(range(12)), 12, [], None)
+    model._restore_pending(rc_single, mid, 4, None)
+    assert len(sync_calls) == 0
+    assert len(async_calls) >= 1
+    assert rc_single[mid].deferred is None
+    assert rc_single[mid].pending() is not None
+
+    # Multi-chunk restore (3 chunks): lagged backpressure calls mx.eval twice (chunks 1 and 2).
+    sync_calls.clear()
+    async_calls.clear()
+    rc_multi = model.make_cache()
+    rc_multi[mid].cache[0] = mx.array([36], mx.int32)
+    rc_multi[mid].deferred = ReplayBlock(list(range(36)), 12, [], None)
+    model._restore_pending(rc_multi, mid, 4, None)
+    assert len(sync_calls) == 2
+    assert len(async_calls) >= 3
+    assert rc_multi[mid].deferred is None
+    assert rc_multi[mid].pending() is not None
 
 
 def test_in_memory_boundary_compacts_and_rejects_corrupt_record():
