@@ -348,6 +348,7 @@ def _ws_client(engine):
 
     pool = MagicMock()
     pool.get_engine = AsyncMock(return_value=engine)
+    pool.release_engine = AsyncMock()
     return (
         patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
         patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
@@ -482,6 +483,7 @@ class TestRealtimeWebSocket:
         pool = MagicMock()
         engine = _make_realtime_engine(_StubRealtimeSession())
         pool.get_engine = AsyncMock(return_value=engine)
+        pool.release_engine = AsyncMock()
 
         with (
             patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
@@ -530,6 +532,129 @@ class TestRealtimeWebSocket:
                     }
                 )
                 assert ws.receive_json() == {"type": "ready"}
+
+    def test_engine_lease_acquired_and_released_on_normal_and_disconnect_exits(self):
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        for send_stop in (True, False):
+            stub = _StubRealtimeSession(polls=[["hi"]], final=["!"])
+            engine = _make_realtime_engine(stub)
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(return_value=engine)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": "whisper-tiny", "api_key": "k"})
+                assert ws.receive_json() == {"type": "ready"}
+                if send_stop:
+                    assert ws.receive_json() == {
+                        "type": "transcript.delta",
+                        "delta": "hi",
+                    }
+                    ws.send_json({"type": "stop"})
+                    assert ws.receive_json() == {
+                        "type": "transcript.delta",
+                        "delta": "!",
+                    }
+                    assert ws.receive_json() == {
+                        "type": "transcript.done",
+                        "text": "hi!",
+                    }
+            pool.get_engine.assert_awaited_once_with("whisper-tiny", _lease=True)
+            pool.release_engine.assert_awaited_once_with("whisper-tiny")
+            assert stub.released
+
+    def test_engine_lease_released_on_rejection_and_session_errors(self):
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        non_stt = MagicMock()
+        non_rt = MagicMock(spec=STTEngine)
+        non_rt.supports_realtime_stt.return_value = False
+        busy = MagicMock(spec=STTEngine)
+        busy.supports_realtime_stt.return_value = True
+        busy.create_realtime_session = AsyncMock(
+            side_effect=RuntimeError("already active")
+        )
+        failing_stub = _StubRealtimeSession()
+        failing_stub.poll = AsyncMock(side_effect=RuntimeError("decode failed"))
+        failing = _make_realtime_engine(failing_stub)
+
+        for model_name, engine, expect_ready in (
+            ("llama", non_stt, False),
+            ("qwen3-asr", non_rt, False),
+            ("whisper-busy", busy, False),
+            ("whisper-fail", failing, True),
+        ):
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(return_value=engine)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": model_name, "api_key": "k"})
+                if expect_ready:
+                    assert ws.receive_json() == {"type": "ready"}
+                msg = ws.receive_json()
+                assert msg["type"] == "error"
+            pool.get_engine.assert_awaited_once_with(model_name, _lease=True)
+            pool.release_engine.assert_awaited_once_with(model_name)
+
+        assert failing_stub.released
+
+    def test_model_not_found_and_load_failure_close_codes(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        from omlx.exceptions import ModelNotFoundError
+
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        cases = (
+            (
+                "missing-model",
+                ModelNotFoundError("missing-model", available_models=["whisper"]),
+                1008,
+                "Model 'missing-model' not found",
+            ),
+            (
+                "broken-model",
+                RuntimeError("weights corrupted"),
+                1011,
+                "Failed to load model 'broken-model': weights corrupted",
+            ),
+        )
+        for model_name, error, expected_code, expected_detail in cases:
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(side_effect=error)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": model_name, "api_key": "k"})
+                assert ws.receive_json() == {
+                    "type": "error",
+                    "detail": expected_detail,
+                }
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_json()
+                assert exc_info.value.code == expected_code
+            pool.get_engine.assert_awaited_once_with(model_name, _lease=True)
+            pool.release_engine.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

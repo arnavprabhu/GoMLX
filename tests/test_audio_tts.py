@@ -768,6 +768,61 @@ class TestTTSStreaming:
         assert response.status_code == 500
         assert "audio/wav" not in response.headers.get("content-type", "")
 
+    def test_segmented_streaming_records_audio_request_metrics(self, server_tts_client):
+        """Segmented streaming records completion metrics after yielding audio."""
+        client, _ = server_tts_client
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        mock_record.assert_called_once_with("qwen3-tts")
+
+    def test_native_streaming_records_audio_request_metrics(self, server_tts_client):
+        """Native streaming records completion metrics after yielding audio."""
+        client, mock_pool = server_tts_client
+        engine = mock_pool.get_engine.return_value
+        engine.supports_native_tts_streaming.return_value = True
+
+        async def stream_synthesize_pcm(text, **kwargs):
+            yield 24000, 1, 2, b"\x00\x00" * 120
+            yield 24000, 1, 2, b"\x01\x00" * 120
+
+        engine.stream_synthesize_pcm = stream_synthesize_pcm
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        mock_record.assert_called_once_with("qwen3-tts")
+
+    def test_native_streaming_fallback_records_audio_request_metrics_once(
+        self, server_tts_client
+    ):
+        """Native streaming fallback to segmented synthesis records metrics once."""
+        client, mock_pool = server_tts_client
+        engine = mock_pool.get_engine.return_value
+        engine.supports_native_tts_streaming.return_value = True
+        engine.synthesize = AsyncMock(
+            return_value=_make_wav_bytes(0.05, sample_rate=24000)
+        )
+
+        async def stream_synthesize_pcm(text, **kwargs):
+            raise NotImplementedError("streaming is not implemented")
+            yield  # pragma: no cover
+
+        engine.stream_synthesize_pcm = stream_synthesize_pcm
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        engine.synthesize.assert_awaited_once()
+        mock_record.assert_called_once_with("qwen3-tts")
+
 
 # ---------------------------------------------------------------------------
 # LFM3-Audio / LFM3-Omni speech on the VLM engine
