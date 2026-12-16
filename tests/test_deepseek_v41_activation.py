@@ -219,3 +219,54 @@ def test_rope_kernel_matches_reference_rotation(shape, inverse):
     if len(shape) == 4:
         heads = mx.contiguous(x.transpose(0, 2, 1, 3))
         assert mx.array_equal(rope_activation(heads, cos, sin, inverse, True, heads_major=True), fused).item()
+
+
+def test_rope_kernel_reuses_template_across_lengths(monkeypatch):
+    from omlx.patches.deepseek_v41 import activation
+    from omlx.patches.deepseek_v41.language import _rope_apply
+
+    kernel = activation._rope_kernel()
+    templates = []
+
+    def capture(**kwargs):
+        templates.append(dict(kwargs["template"]))
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(activation, "_rope_kernel", lambda: capture)
+    rng = np.random.default_rng(17)
+    groups = {}
+    for heads_major in (False, True):
+        for quantize in (False, True):
+            for length in (1, 5, 33, 129):
+                shape = (1, 8, length, 128) if heads_major else (1, length, 8, 128)
+                x = mx.array(rng.normal(0, 3, shape).astype(np.float32)).astype(
+                    mx.bfloat16
+                )
+                cos = mx.array(rng.uniform(-1, 1, (length, 32)).astype(np.float32))
+                sin = mx.array(rng.uniform(-1, 1, (length, 32)).astype(np.float32))
+                actual = activation.rope_activation(
+                    x,
+                    cos,
+                    sin,
+                    inverse=False,
+                    quantize=quantize,
+                    heads_major=heads_major,
+                )
+                reference_input = x.transpose(0, 2, 1, 3) if heads_major else x
+                rotated = _rope_apply(reference_input, cos, sin, False)
+                if quantize:
+                    expected = quantize_activation(rotated)
+                    assert mx.array_equal(actual, expected).item()
+                else:
+                    diff = np.abs(
+                        np.array(actual.astype(mx.float32) - rotated.astype(mx.float32))
+                    )
+                    peak = np.abs(np.array(rotated.astype(mx.float32)))
+                    ulp = 2.0 ** (np.floor(np.log2(np.maximum(peak, 2.0**-126))) - 7)
+                    assert np.all(diff <= ulp)
+                key = (quantize, heads_major)
+                groups.setdefault(key, []).append(templates[-1])
+    for entries in groups.values():
+        assert len({repr(entry) for entry in entries}) == 1
+        assert not ({"N", "L"} & set(entries[0]))
+    assert len(templates) == 16

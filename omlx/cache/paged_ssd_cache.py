@@ -2397,12 +2397,13 @@ class PagedSSDCacheManager(CacheManager):
     ) -> bool:
         """Promote a block loaded from SSD into the hot cache.
 
-        Returns True when the entry was retained, False on failure.
+        Keeps the freshly loaded arrays instead of serializing them back to
+        bytes: mx.load already owns the tensor data, and a hot hit reads them
+        directly. Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = _extract_tensors_bytes_batch(arrays)
             entry = {
-                "tensors_raw": promoted_raw,
+                "arrays": arrays,
                 "file_metadata": (
                     file_metadata if isinstance(file_metadata, dict) else {}
                 ),
@@ -3472,6 +3473,7 @@ class PagedSSDCacheManager(CacheManager):
         entry: dict,
         *,
         source: str,
+        deferred_parent_fsyncs: dict[Path, Path] | None = None,
     ) -> bool:
         """Write one serialized block to disk from raw tensor bytes.
 
@@ -3487,11 +3489,13 @@ class PagedSSDCacheManager(CacheManager):
                     str(temp_path), entry["tensors_raw"], entry["file_metadata"]
                 )
 
+                renamed = False
                 with self._write_commit_lock:
                     if self._pending_write_buffer_get(block_hash) is not entry:
                         temp_path.unlink(missing_ok=True)
                         return True
                     os.rename(str(temp_path), str(file_path))
+                    renamed = True
                     self._index.update_file_size(block_hash, actual_size)
                     # Check if block was evicted while write was pending.
                     if not self._index.contains(block_hash):
@@ -3503,7 +3507,11 @@ class PagedSSDCacheManager(CacheManager):
                         with contextlib.suppress(Exception):
                             file_path.unlink()
                         self._directory_index.remove(block_hash)
-                _fsync_parent_dir(file_path)
+                if renamed:
+                    if deferred_parent_fsyncs is None:
+                        _fsync_parent_dir(file_path)
+                    else:
+                        deferred_parent_fsyncs.setdefault(file_path.parent, file_path)
 
                 # Count the rename even if the block was evicted meanwhile.
                 self._stats["saves_persisted"] += 1
@@ -3617,7 +3625,8 @@ class PagedSSDCacheManager(CacheManager):
         on the inference thread (Metal-safe), and this thread only performs
         standard file I/O operations.
         """
-        while True:
+        stop_after_burst = False
+        while not stop_after_burst:
             if self._writer_shutdown.is_set() and self._write_queue.empty():
                 break
             item = None
@@ -3632,14 +3641,42 @@ class PagedSSDCacheManager(CacheManager):
             if item is None:  # Sentinel for shutdown
                 break
 
-            block_hash, entry = item
+            burst = [item]
+            item = None
+            while True:
+                try:
+                    queued = self._write_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if queued is None:  # Sentinel for shutdown
+                    stop_after_burst = True
+                    break
+                burst.append(queued)
+
+            deferred_parent_fsyncs: dict[Path, Path] = {}
+            completed: list[tuple[bytes, dict, bool]] = []
+            block_hash = entry = burst_item = None
             try:
-                ok = self._write_block_file(block_hash, entry, source="background")
-                self._finish_write(block_hash, entry, ok)
+                for burst_item in burst:
+                    block_hash, entry = burst_item
+                    ok = self._write_block_file(
+                        block_hash,
+                        entry,
+                        source="background",
+                        deferred_parent_fsyncs=deferred_parent_fsyncs,
+                    )
+                    completed.append((block_hash, entry, ok))
+                burst.clear()
+                for sample_path in deferred_parent_fsyncs.values():
+                    _fsync_parent_dir(sample_path)
+                for block_hash, entry, ok in completed:
+                    self._finish_write(block_hash, entry, ok)
             finally:
                 # Avoid pinning the last raw tensor-byte batch while the
                 # writer thread blocks waiting for more work.
-                item = block_hash = entry = None
+                block_hash = entry = burst_item = None
+                burst.clear()
+                completed.clear()
 
     def _serialize_layer_cache_types(self, layer_cache_types: list[str]) -> str:
         key = tuple(layer_cache_types)

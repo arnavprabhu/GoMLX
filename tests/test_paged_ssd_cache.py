@@ -2937,6 +2937,177 @@ class TestEffectiveMaxSize:
         assert "disk nearly full" in caplog.text
 
 
+class TestColdHitHotCachePromotion:
+    """Cold SSD hits promote loaded arrays without reserializing them."""
+
+    @pytest.fixture
+    def mx(self):
+        return pytest.importorskip("mlx.core")
+
+    def test_cold_load_promotes_arrays_without_extract_or_eval(self, tmp_path, mx):
+        import omlx.cache.paged_ssd_cache as ssd_mod
+
+        block_hash = b"cold_promote_dtypes"
+        bf16 = mx.random.normal((1, 2, 4, 8)).astype(mx.bfloat16)
+        u16 = mx.arange(2 * 4 * 8, dtype=mx.uint16).reshape(1, 2, 4, 8)
+        mx.eval(bf16, u16)
+        cache_dir = tmp_path / "cold_promotion"
+        cold = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=0,
+        )
+        try:
+            assert cold.save_block(
+                block_hash=block_hash,
+                cache_data=[(bf16, bf16), (u16, u16)],
+                token_count=4,
+                model_name="test-model",
+                layer_cache_types=["KVCache", "KVCache"],
+            )
+            assert cold.wait_for_pending_writes(5)
+        finally:
+            cold.close()
+
+        manager = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=10 * 1024**2,
+        )
+        try:
+            eval_calls = []
+            real_eval = mx.eval
+
+            def spy_eval(*args, **kwargs):
+                eval_calls.append(args)
+                return real_eval(*args, **kwargs)
+
+            with (
+                patch.object(mx, "eval", spy_eval),
+                patch.object(
+                    ssd_mod,
+                    "_extract_tensors_bytes_batch",
+                    side_effect=AssertionError("promotion must not reserialize"),
+                ),
+            ):
+                loaded = manager.load_block(block_hash)
+
+            assert loaded is not None
+            assert eval_calls == []
+            entry = manager._hot_cache_get(block_hash)
+            assert entry is not None
+            assert entry["arrays"]["layer_0_state_0"].dtype == mx.bfloat16
+            assert entry["arrays"]["layer_1_state_0"].dtype == mx.uint16
+            assert entry["arrays"]["layer_1_state_0"].shape == (1, 2, 4, 8)
+            assert manager.get_stats().hot_cache_promotions == 1
+
+            again = manager.load_block(block_hash)
+            assert again is not None
+            assert mx.array_equal(again[0][0], bf16).item()
+            assert mx.array_equal(again[0][1], bf16).item()
+            assert mx.array_equal(again[1][0], u16).item()
+            assert mx.array_equal(again[1][1], u16).item()
+            assert manager.get_stats().hot_cache_hits == 1
+        finally:
+            manager.close()
+
+
+class TestWriterBurstParentFsync:
+    """Queued SSD writes coalesce parent-directory fsyncs per burst."""
+
+    @pytest.fixture
+    def mx(self):
+        return pytest.importorskip("mlx.core")
+
+    def test_burst_drain_fsyncs_each_parent_dir_once(self, tmp_path, mx):
+        import omlx.cache.paged_ssd_cache as ssd_mod
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "coalesce_fsync",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=0,
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        real_write = manager._write_block_file
+
+        def blocked_write(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return real_write(*args, **kwargs)
+
+        manager._write_block_file = blocked_write
+        calls = []
+        real_fsync_parent = ssd_mod._fsync_parent_dir
+
+        def spy_fsync_parent(path):
+            calls.append(Path(os.path.dirname(str(path)) or "."))
+            return real_fsync_parent(path)
+
+        cache_data = [(mx.zeros((1, 2, 4, 4)), mx.ones((1, 2, 4, 4)))]
+
+        def save(key):
+            return manager.save_block(
+                block_hash=key,
+                cache_data=cache_data,
+                token_count=4,
+                model_name="test-model",
+                layer_cache_types=["KVCache"],
+            )
+
+        hashes = [bytes([0, i]) for i in range(1, 12)]
+        try:
+            with patch.object(ssd_mod, "_fsync_parent_dir", spy_fsync_parent):
+                assert save(bytes([0, 0]))
+                assert entered.wait(5)
+                for key in hashes:
+                    assert save(key)
+                release.set()
+                assert manager.wait_for_pending_writes(10)
+
+            expected_dir = manager._get_file_path(bytes([0, 0])).parent
+            assert set(calls) == {expected_dir}
+            assert len(calls) == 2
+            for key in [bytes([0, 0]), *hashes]:
+                assert manager._get_file_path(key).exists()
+        finally:
+            release.set()
+            manager.close()
+
+    def test_inline_fallback_still_fsyncs_parent_dir(self, tmp_path, mx):
+        import omlx.cache.paged_ssd_cache as ssd_mod
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "inline_fsync",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=0,
+        )
+        calls = []
+        real_fsync_parent = ssd_mod._fsync_parent_dir
+
+        def spy_fsync_parent(path):
+            calls.append(path)
+            return real_fsync_parent(path)
+
+        cache_data = [(mx.zeros((1, 2, 4, 4)), mx.ones((1, 2, 4, 4)))]
+        try:
+            with (
+                patch.object(ssd_mod, "_fsync_parent_dir", spy_fsync_parent),
+                patch.object(manager._write_queue, "put", side_effect=queue.Full),
+            ):
+                assert manager.save_block(
+                    block_hash=b"inline_fsync_blk",
+                    cache_data=cache_data,
+                    token_count=4,
+                    model_name="test-model",
+                    layer_cache_types=["KVCache"],
+                )
+            assert len(calls) == 1
+        finally:
+            manager.close()
+
+
 class TestPreloadMatchedBlocks:
     """Tests for parallel block preloading into hot cache."""
 
