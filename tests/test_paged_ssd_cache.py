@@ -13,6 +13,7 @@ import logging
 import os
 import queue
 import shutil
+import struct
 import threading
 import time
 import weakref
@@ -163,6 +164,22 @@ class TestParseSize:
             parse_size("invalid")
         with pytest.raises(ValueError):
             parse_size("MB100")
+
+    def test_reexports_canonical_config_parse_size(self):
+        """Cache module exports resolve to omlx.config.parse_size."""
+        from omlx.cache import parse_size as cache_parse_size
+        from omlx.config import parse_size as config_parse_size
+
+        assert parse_size is config_parse_size
+        assert cache_parse_size is config_parse_size
+
+    @pytest.mark.parametrize(
+        "value", ["infMB", "-infMB", "nanMB", "1e999MB", "1e308TB"]
+    )
+    def test_non_finite_raises_value_error(self, value):
+        """Non-finite unit values raise ValueError rather than OverflowError."""
+        with pytest.raises(ValueError, match="Invalid size string"):
+            parse_size(value)
 
 
 class TestPagedSSDBlockMetadata:
@@ -2345,9 +2362,9 @@ class TestAsyncWriteAndTimeoutLoad:
             assert values.shape == (1, 8, 64, 64)
 
 
-# =============================================================================
+# ======================================================================
 # Async Background Write Tests
-# =============================================================================
+# ======================================================================
 
 
 @pytest.mark.skipif(not _has_mlx(), reason="MLX not available")
@@ -2876,9 +2893,7 @@ class TestEffectiveMaxSize:
         assert effective == 50 * 1024**3
         assert "Failed to check disk usage" in caplog.text
 
-    def test_hot_cache_only_missing_dir_no_warning(
-        self, tmp_path: Path, caplog
-    ):
+    def test_hot_cache_only_missing_dir_no_warning(self, tmp_path: Path, caplog):
         """Hot-cache-only mode skips directory init, so the SSD dir legitimately
         does not exist; disk-usage polling must not warn or even query it
         (regression: repeated "Failed to check disk usage" warnings for the
@@ -3262,8 +3277,7 @@ class TestPreloadMatchedBlocks:
                 manager, "_hot_cache_put", side_effect=RuntimeError("boom")
             ):
                 assert (
-                    manager._promote_pending_write_to_hot_cache(b"hash", entry)
-                    is False
+                    manager._promote_pending_write_to_hot_cache(b"hash", entry) is False
                 )
             assert manager.get_stats().hot_cache_promotion_failures == 1
         finally:
@@ -5345,9 +5359,7 @@ class TestBatchedSaveAndCachedTypeSerialization:
         finally:
             mgr.close()
 
-    def test_save_blocks_runs_one_mx_eval_per_chunk(
-        self, tmp_path: Path, monkeypatch
-    ):
+    def test_save_blocks_runs_one_mx_eval_per_chunk(self, tmp_path: Path, monkeypatch):
         import mlx.core as mx
         import omlx.cache.paged_ssd_cache as ssd_mod
 
@@ -5395,3 +5407,831 @@ class TestBatchedSaveAndCachedTypeSerialization:
         finally:
             mgr.close()
 
+    @pytest.mark.parametrize("use_metadata", [False, True])
+    def test_load_block_updates_mtime_for_reopen_lru_order(
+        self, tmp_path: Path, use_metadata: bool
+    ):
+        import mlx.core as mx
+
+        cache_dir = tmp_path / f"ssd_utime_{use_metadata}"
+        hash_a = b"a" * 32
+        hash_b = b"b" * 32
+        k = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+        v = mx.ones((1, 2, 16, 16), dtype=mx.float16)
+        mx.eval(k, v)
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            assert mgr.save_block(hash_a, [(k, v)], 16, model_name="test-model")
+            assert mgr.save_block(hash_b, [(k, v)], 16, model_name="test-model")
+        finally:
+            mgr.close()
+
+        reader = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            meta_a = reader._index.get(hash_a)
+            meta_b = reader._index.get(hash_b)
+            assert meta_a is not None
+            assert meta_b is not None
+            path_a = Path(meta_a.file_path)
+            path_b = Path(meta_b.file_path)
+            # Make A older than B on disk, then read A so os.utime refreshes A.
+            os.utime(path_a, (1_000_000_000, 1_000_000_000))
+            os.utime(path_b, (1_000_000_100, 1_000_000_100))
+
+            if use_metadata:
+                loaded, _meta = reader.load_block_with_metadata(hash_a)
+                assert loaded is not None
+            else:
+                assert reader.load_block(hash_a) is not None
+
+            assert path_a.stat().st_mtime > path_b.stat().st_mtime
+            one_block_limit = path_a.stat().st_size + 64
+        finally:
+            reader.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=one_block_limit,
+            hot_cache_max_bytes=0,
+            expected_model_name="test-model",
+        )
+        try:
+            assert reopened.has_block(hash_a)
+            assert not reopened.has_block(hash_b)
+        finally:
+            reopened.close()
+
+
+class TestFastHeaderScanAndIndexSkip:
+    def test_pure_python_header_matches_mx_load_metadata(self, tmp_path: Path):
+        mx = pytest.importorskip("mlx.core")
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _read_safetensors_metadata_no_mx,
+        )
+
+        block_hash = bytes.fromhex("ab" * 32)
+        parent_hash = bytes.fromhex("cd" * 32)
+        cache_dir = tmp_path / "ssd"
+        subdir = cache_dir / "a"
+        subdir.mkdir(parents=True)
+        file_path = subdir / f"{block_hash.hex()}.safetensors"
+
+        raw = b"\x00" * 32
+        expected_meta = {
+            "block_hash": block_hash.hex(),
+            "parent_hash": parent_hash.hex(),
+            "tail_terminal": "1",
+            "token_count": "64",
+            "num_layers": "2",
+            "model_name": "parity-model",
+            "block_size": "64",
+            "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+            "layer_cache_types": json.dumps(["KVCache", "ArraysCache"]),
+            "layer_meta_states": json.dumps([[], [1, 2]]),
+        }
+        _write_safetensors_no_mx(
+            str(file_path),
+            {
+                "layer_0_k": (raw, "F16", [1, 1, 4, 4]),
+                "layer_0_v": (raw, "F16", [1, 1, 4, 4]),
+            },
+            expected_meta,
+        )
+
+        _, mx_meta = mx.load(str(file_path), return_metadata=True)
+        parsed = _read_safetensors_metadata_no_mx(file_path)
+        assert parsed is not None
+        py_meta, py_stat = parsed
+        assert py_meta == mx_meta
+        assert py_stat.st_size == file_path.stat().st_size
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            expected_model_name="parity-model",
+            expected_num_layers=2,
+            expected_block_size=64,
+        )
+        try:
+            meta = mgr._index.get(block_hash)
+            assert meta is not None
+            assert meta.block_hash == block_hash
+            assert meta.parent_hash == parent_hash
+            assert meta.tail_terminal is True
+            assert meta.token_count == 64
+            assert meta.layer_cache_types == ["KVCache", "ArraysCache"]
+            assert meta.layer_meta_states == [(), (1, 2)]
+            assert meta.file_size == py_stat.st_size
+        finally:
+            mgr.close()
+
+    def test_read_file_metadata_rejects_corrupt_and_out_of_bounds_files(
+        self, tmp_path: Path
+    ):
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _MAX_SAFETENSORS_HEADER_BYTES,
+        )
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=64 << 20,
+            expected_model_name="test-model",
+        )
+        valid_meta = {
+            "block_hash": "11" * 32,
+            "token_count": "16",
+            "num_layers": "1",
+            "model_name": "test-model",
+            "block_size": "16",
+            "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+        }
+
+        def write_raw(name: str, payload: bytes) -> Path:
+            path = tmp_path / name
+            path.write_bytes(payload)
+            return path
+
+        def pack_header(header_obj: object, body: bytes = b"") -> bytes:
+            header_bytes = json.dumps(header_obj).encode("utf-8")
+            return struct.pack("<Q", len(header_bytes)) + header_bytes + body
+
+        try:
+            cases = [
+                write_raw("short_len.safetensors", b"\x01\x02"),
+                write_raw(
+                    "truncated_hdr.safetensors",
+                    struct.pack("<Q", 200) + b'{"__metadata__":{}}',
+                ),
+                write_raw(
+                    "oversized_hdr.safetensors",
+                    struct.pack("<Q", _MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}",
+                ),
+                write_raw("non_dict_hdr.safetensors", pack_header([1, 2, 3])),
+                write_raw("missing_meta.safetensors", pack_header({})),
+                write_raw(
+                    "non_dict_meta.safetensors", pack_header({"__metadata__": "bad"})
+                ),
+                write_raw(
+                    "non_str_meta_val.safetensors",
+                    pack_header({"__metadata__": {"block_hash": 123}}),
+                ),
+                write_raw(
+                    "bad_version.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "omlx_cache_format_version": "0",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "bad_layer_types.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "layer_cache_types": "{not-json",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "bad_layer_meta.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "layer_meta_states": "{not-json",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "oob_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [4],
+                                "data_offsets": [0, 64],
+                            },
+                        },
+                        body=b"\x00" * 8,
+                    ),
+                ),
+                write_raw(
+                    "inverted_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": "F16", "shape": [4], "data_offsets": [8, 4]},
+                        },
+                        body=b"\x00" * 16,
+                    ),
+                ),
+                write_raw(
+                    "bool_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [1],
+                                "data_offsets": [False, True],
+                            },
+                        },
+                        body=b"\x00" * 16,
+                    ),
+                ),
+            ]
+            for path in cases:
+                assert mgr._read_file_metadata(path) is None, path.name
+        finally:
+            mgr.close()
+
+    def test_warm_scan_stem_skip_avoids_file_opens_and_preserves_lru(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION
+
+        cache_dir = tmp_path / "shared_ssd"
+        hashes = [bytes([i + 1]) * 32 for i in range(3)]
+        raw = b"\x00" * 16
+        for h in hashes:
+            subdir = cache_dir / h.hex()[:1]
+            subdir.mkdir(parents=True, exist_ok=True)
+            _write_safetensors_no_mx(
+                str(subdir / f"{h.hex()}.safetensors"),
+                {"layer_0_k": (raw, "F16", [1, 1, 2, 4])},
+                {
+                    "block_hash": h.hex(),
+                    "token_count": "16",
+                    "num_layers": "1",
+                    "model_name": "shared-model",
+                    "block_size": "16",
+                    "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+                },
+            )
+
+        mgr1 = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            expected_model_name="shared-model",
+            expected_num_layers=1,
+            expected_block_size=16,
+        )
+        try:
+            # Give each block a distinct last_access order in the shared directory index.
+            for idx, h in enumerate(hashes):
+                entry = mgr1._directory_index.get(h)
+                assert entry is not None
+                entry.last_access = 1000.0 + idx * 10.0
+            mgr1._directory_index.sort_lru_by_last_access()
+            expected_total_size = mgr1._directory_index.total_size
+
+            def fail_read(self, file_path: Path):
+                raise AssertionError(f"Warm scan should not open {file_path}")
+
+            exists_checked: list[Path] = []
+            real_exists = Path.exists
+
+            def spy_exists(path_self: Path) -> bool:
+                if path_self.suffix == ".safetensors":
+                    exists_checked.append(path_self)
+                return real_exists(path_self)
+
+            monkeypatch.setattr(PagedSSDCacheManager, "_read_file_metadata", fail_read)
+            monkeypatch.setattr(Path, "exists", spy_exists)
+
+            mgr2 = PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=64 << 20,
+                expected_model_name="shared-model",
+                expected_num_layers=1,
+                expected_block_size=16,
+            )
+            try:
+                assert mgr2._index.count == 3
+                assert mgr2._index.total_size == expected_total_size
+                assert mgr2._directory_index.total_size == expected_total_size
+                assert exists_checked == []
+                lru_hashes = [
+                    m.block_hash for m in mgr2._directory_index.get_lru_entries(3)
+                ]
+                assert lru_hashes == hashes
+                for idx, h in enumerate(hashes):
+                    meta = mgr2._index.get(h)
+                    assert meta is not None
+                    assert meta.last_access == 1000.0 + idx * 10.0
+            finally:
+                mgr2.close()
+        finally:
+            mgr1.close()
+
+    def test_scan_cleans_stale_tmp_and_preserves_unreadable_orphans(
+        self, tmp_path: Path, caplog
+    ):
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _STALE_TMP_CLEANUP_SECONDS,
+        )
+
+        cache_dir = tmp_path / "orphan_ssd"
+        subdir = cache_dir / "a"
+        subdir.mkdir(parents=True)
+
+        stale_tmp = subdir / "aaaa_tmp_12345678.safetensors"
+        stale_tmp.write_bytes(b"torn")
+        old_ts = time.time() - _STALE_TMP_CLEANUP_SECONDS - 60.0
+        os.utime(stale_tmp, (old_ts, old_ts))
+
+        fresh_tmp = subdir / "bbbb_tmp_87654321.safetensors"
+        fresh_tmp.write_bytes(b"writing")
+
+        non_hex_corrupt = subdir / "not_a_hex_block.safetensors"
+        non_hex_corrupt.write_bytes(b"corrupt")
+
+        valid_hash = bytes.fromhex("aa" * 32)
+        _write_safetensors_no_mx(
+            str(subdir / f"{valid_hash.hex()}.safetensors"),
+            {"layer_0_k": (b"\x00" * 16, "F16", [1, 1, 2, 4])},
+            {
+                "block_hash": valid_hash.hex(),
+                "token_count": "16",
+                "num_layers": "1",
+                "model_name": "orphan-model",
+                "block_size": "16",
+                "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+            },
+        )
+
+        with caplog.at_level(logging.INFO, logger="omlx.cache.paged_ssd_cache"):
+            mgr = PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=64 << 20,
+                expected_model_name="orphan-model",
+                expected_num_layers=1,
+                expected_block_size=16,
+            )
+        try:
+            assert not stale_tmp.exists()
+            assert fresh_tmp.exists()
+            assert non_hex_corrupt.exists()
+            assert mgr._index.count == 1
+            assert mgr._index.get(valid_hash) is not None
+            assert "removed_torn_tmp=1" in caplog.text
+            assert "unreadable_orphans=2" in caplog.text
+        finally:
+            mgr.close()
+
+
+class TestLockReleaseBeforeDiskIO:
+    """Regression tests verifying SSD cache locks are released before disk I/O."""
+
+    @staticmethod
+    def _is_lock_free(lock) -> bool:
+        """Probe whether ``lock`` (Lock or RLock) is currently unheld by probing from another thread."""
+        result: list[bool] = []
+
+        def _probe() -> None:
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            result.append(acquired)
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=5.0)
+        return bool(result and result[0])
+
+    @staticmethod
+    def _make_disk_usage(total: int, used: int, free: int):
+        from collections import namedtuple
+
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        return DiskUsage(total=total, used=used, free=free)
+
+    def test_get_effective_max_size_releases_locks_during_disk_usage_and_stat(
+        self, tmp_path: Path
+    ):
+        """_get_effective_max_size must hold neither _lock nor _pending_write_hashes_lock during disk_usage/stat."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_lock_probe",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            block_hash = b"p" * 32
+            block_path = tmp_path / "ssd_lock_probe" / "pending.safetensors"
+            block_path.write_bytes(b"x" * 128)
+            mgr._index.add(
+                PagedSSDBlockMetadata(
+                    block_hash=block_hash,
+                    file_path=block_path,
+                    file_size=256,
+                    token_count=256,
+                    created_at=0.0,
+                    last_access=0.0,
+                    num_layers=1,
+                )
+            )
+            with mgr._pending_write_hashes_lock:
+                mgr._pending_write_hashes.add(block_hash)
+            mgr._disk_usage_cache = None
+
+            observations: dict[str, tuple[bool, bool]] = {}
+            in_disk_usage = threading.Event()
+            release_disk_usage = threading.Event()
+            real_stat = Path.stat
+
+            def spy_disk_usage(_path):
+                observations["disk_usage"] = (
+                    self._is_lock_free(mgr._lock),
+                    self._is_lock_free(mgr._pending_write_hashes_lock),
+                )
+                in_disk_usage.set()
+                release_disk_usage.wait(timeout=5.0)
+                return self._make_disk_usage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3)
+
+            def spy_stat(self_path, *args, **kwargs):
+                if self_path == block_path:
+                    observations["stat"] = (
+                        self._is_lock_free(mgr._lock),
+                        self._is_lock_free(mgr._pending_write_hashes_lock),
+                    )
+                return real_stat(self_path, *args, **kwargs)
+
+            with (
+                patch("shutil.disk_usage", side_effect=spy_disk_usage),
+                patch.object(Path, "stat", autospec=True, side_effect=spy_stat),
+            ):
+                result_holder: list[int] = []
+                t = threading.Thread(
+                    target=lambda: result_holder.append(mgr._get_effective_max_size())
+                )
+                t.start()
+                assert in_disk_usage.wait(timeout=5.0)
+                # Concurrent has_block() must complete while disk_usage() is blocked.
+                assert mgr.has_block(b"missing" * 4) is False
+                release_disk_usage.set()
+                t.join(timeout=5.0)
+
+            assert len(result_holder) == 1
+            assert observations["disk_usage"] == (True, True)
+            assert observations["stat"] == (True, True)
+        finally:
+            mgr.close()
+
+    def test_enospc_invalidation_generation_prevents_stale_commit(self, tmp_path: Path):
+        """An ENOSPC invalidation during an in-flight probe must not be overwritten by the stale probe."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_gen",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            mgr._disk_usage_cache = None
+            in_probe = threading.Event()
+            resume_probe = threading.Event()
+
+            def slow_disk_usage(_path):
+                in_probe.set()
+                resume_probe.wait(timeout=5.0)
+                return self._make_disk_usage(100 * 1024**3, 10 * 1024**3, 90 * 1024**3)
+
+            with patch("shutil.disk_usage", side_effect=slow_disk_usage):
+                t = threading.Thread(target=mgr._get_effective_max_size)
+                t.start()
+                assert in_probe.wait(timeout=5.0)
+                with mgr._lock:
+                    mgr._disk_usage_cache = None
+                    mgr._disk_usage_generation += 1
+                resume_probe.set()
+                t.join(timeout=5.0)
+
+            assert mgr._disk_usage_cache is None
+        finally:
+            mgr.close()
+
+    @pytest.mark.parametrize(
+        "method_name",
+        ["get_stats", "get_stats_for_model", "get_stats_dict"],
+    )
+    def test_stats_methods_release_lock_during_disk_usage(
+        self, tmp_path: Path, method_name: str
+    ):
+        """get_stats, get_stats_for_model, and get_stats_dict must not hold _lock during disk_usage."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / f"ssd_{method_name}",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            mgr._disk_usage_cache = None
+            lock_free_in_disk_usage: list[bool] = []
+
+            def spy_disk_usage(_path):
+                lock_free_in_disk_usage.append(self._is_lock_free(mgr._lock))
+                return self._make_disk_usage(100 * 1024**3, 20 * 1024**3, 80 * 1024**3)
+
+            with patch("shutil.disk_usage", side_effect=spy_disk_usage):
+                if method_name == "get_stats_for_model":
+                    mgr.get_stats_for_model("test-model")
+                else:
+                    getattr(mgr, method_name)()
+
+            assert lock_free_in_disk_usage == [True]
+        finally:
+            mgr.close()
+
+    def test_forget_block_releases_lock_during_stat_and_respects_concurrent_readd(
+        self, tmp_path: Path
+    ):
+        """forget_block must release _lock before stat() and not clobber concurrent re-adds."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_forget",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            block_hash = b"f" * 32
+            block_path = tmp_path / "ssd_forget" / "old.safetensors"
+            block_path.write_bytes(b"a" * 64)
+            meta = PagedSSDBlockMetadata(
+                block_hash=block_hash,
+                file_path=block_path,
+                file_size=512,
+                token_count=256,
+                created_at=0.0,
+                last_access=0.0,
+                num_layers=1,
+            )
+            mgr._index.add(meta)
+            with mgr._pending_write_hashes_lock:
+                mgr._pending_write_hashes.add(block_hash)
+                mgr._pending_write_buffers[block_hash] = {"block_metadata": meta}
+
+            lock_free_during_stat: list[bool] = []
+            real_stat = Path.stat
+
+            def spy_stat(self_path, *args, **kwargs):
+                if self_path == block_path:
+                    lock_free_during_stat.append(self._is_lock_free(mgr._lock))
+                return real_stat(self_path, *args, **kwargs)
+
+            with patch.object(Path, "stat", autospec=True, side_effect=spy_stat):
+                assert mgr.forget_block(block_hash) is True
+
+            assert lock_free_during_stat == [True]
+            re_added = mgr._directory_index.get(block_hash)
+            assert re_added is not None
+            assert re_added.file_size == 64
+
+            # Second pass: simulate concurrent re-add while stat() runs unlocked.
+            new_meta = PagedSSDBlockMetadata(
+                block_hash=block_hash,
+                file_path=block_path,
+                file_size=999,
+                token_count=256,
+                created_at=1.0,
+                last_access=1.0,
+                num_layers=1,
+            )
+            mgr._index.add(meta)
+            with mgr._pending_write_hashes_lock:
+                mgr._pending_write_hashes.add(block_hash)
+                mgr._pending_write_buffers[block_hash] = {"block_metadata": meta}
+
+            def readd_during_stat(self_path, *args, **kwargs):
+                if self_path == block_path:
+                    mgr._index.add(new_meta)
+                return real_stat(self_path, *args, **kwargs)
+
+            with patch.object(
+                Path, "stat", autospec=True, side_effect=readd_during_stat
+            ):
+                assert mgr.forget_block(block_hash) is True
+
+            current = mgr._directory_index.get(block_hash)
+            assert current is not None
+            assert current.file_size == 999
+        finally:
+            mgr.close()
+
+    def test_delete_block_and_clear_release_lock_during_exists_and_unlink(
+        self, tmp_path: Path
+    ):
+        """delete_block and clear must release _lock before exists() and unlink()."""
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_del_clear",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            hashes = [bytes([i + 1]) * 32 for i in range(3)]
+            paths: list[Path] = []
+            for idx, h in enumerate(hashes):
+                p = tmp_path / "ssd_del_clear" / f"blk_{idx}.safetensors"
+                p.write_bytes(b"data")
+                paths.append(p)
+                mgr._index.add(
+                    PagedSSDBlockMetadata(
+                        block_hash=h,
+                        file_path=p,
+                        file_size=4,
+                        token_count=256,
+                        created_at=float(idx),
+                        last_access=float(idx),
+                        num_layers=1,
+                    )
+                )
+
+            exists_lock_free: list[bool] = []
+            unlink_lock_free: list[bool] = []
+            real_exists = Path.exists
+            real_unlink = Path.unlink
+            tracked_paths = set(paths)
+
+            def spy_exists(self_path, *args, **kwargs):
+                if self_path in tracked_paths:
+                    exists_lock_free.append(self._is_lock_free(mgr._lock))
+                return real_exists(self_path, *args, **kwargs)
+
+            def spy_unlink(self_path, *args, **kwargs):
+                if self_path in tracked_paths:
+                    unlink_lock_free.append(self._is_lock_free(mgr._lock))
+                return real_unlink(self_path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "exists", autospec=True, side_effect=spy_exists),
+                patch.object(Path, "unlink", autospec=True, side_effect=spy_unlink),
+            ):
+                assert mgr.delete_block(hashes[0]) is True
+                assert mgr.clear() == 2
+
+            assert exists_lock_free and all(exists_lock_free)
+            assert unlink_lock_free and all(unlink_lock_free)
+            assert all(not p.exists() for p in paths)
+        finally:
+            mgr.close()
+
+    def test_concurrent_delete_and_resave_never_unlinks_new_file(self, tmp_path: Path):
+        """A delayed delete_block unlink must never delete a concurrently re-saved file."""
+        import mlx.core as mx
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_race",
+            max_size_bytes=10 * 1024**3,
+            hot_cache_max_bytes=0,
+            expected_model_name="race-model",
+        )
+        try:
+            block_hash = b"r" * 32
+            k1 = mx.full((1, 2, 4, 4), 1.0, dtype=mx.float16)
+            v1 = mx.full((1, 2, 4, 4), 2.0, dtype=mx.float16)
+            assert mgr.save_block(
+                block_hash,
+                [(k1, v1)],
+                token_count=4,
+                model_name="race-model",
+                layer_cache_types=["KVCache"],
+            )
+            assert mgr.wait_for_pending_writes(timeout=5.0)
+            meta = mgr._directory_index.get(block_hash)
+            assert meta is not None
+            file_path = meta.file_path
+            assert file_path.exists()
+
+            entered_unlink = threading.Event()
+            allow_unlink = threading.Event()
+            real_unlink_guarded = mgr._unlink_block_file_guarded
+
+            def delayed_unlink(h: bytes, p: Path) -> bool:
+                if h == block_hash:
+                    entered_unlink.set()
+                    allow_unlink.wait(timeout=5.0)
+                return real_unlink_guarded(h, p)
+
+            with patch.object(
+                mgr, "_unlink_block_file_guarded", side_effect=delayed_unlink
+            ):
+                t = threading.Thread(target=mgr.delete_block, args=(block_hash,))
+                t.start()
+                assert entered_unlink.wait(timeout=5.0)
+
+                # Re-save the same block hash with new tensor values and persist it.
+                k2 = mx.full((1, 2, 4, 4), 7.0, dtype=mx.float16)
+                v2 = mx.full((1, 2, 4, 4), 9.0, dtype=mx.float16)
+                assert mgr.save_block(
+                    block_hash,
+                    [(k2, v2)],
+                    token_count=4,
+                    model_name="race-model",
+                    layer_cache_types=["KVCache"],
+                )
+                assert mgr.wait_for_pending_writes(timeout=5.0)
+
+                # Now let the delayed delete_block unlink proceed.
+                allow_unlink.set()
+                t.join(timeout=5.0)
+
+            assert file_path.exists()
+            loaded = mgr.load_block(block_hash)
+            assert loaded is not None
+            loaded_k, loaded_v = loaded[0]
+            assert loaded_k[0, 0, 0, 0].item() == 7.0
+            assert loaded_v[0, 0, 0, 0].item() == 9.0
+        finally:
+            mgr.close()
+
+    def test_clear_sidecar_unlink_failure_restores_outside_lock(self, tmp_path: Path):
+        """clear() runs sidecar unlinks outside _lock and restores entries on failure unless replaced."""
+        from omlx.cache.paged_ssd_cache import GDNCheckpointMetadata
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_sidecar_clear",
+            max_size_bytes=10 * 1024**3,
+        )
+        try:
+            src_hash_a = b"a" * 32
+            src_hash_b = b"b" * 32
+            sig_digest = "0" * 32
+            meta_a = GDNCheckpointMetadata(
+                source_block_hash=src_hash_a,
+                cache_signature_digest=sig_digest,
+                file_path=tmp_path
+                / "ssd_sidecar_clear"
+                / "_gdn_sidecars"
+                / sig_digest
+                / f"{src_hash_a.hex()}.safetensors",
+                file_size=128,
+                token_count=256,
+                model_name="m",
+                block_size=256,
+                created_at=1.0,
+                last_access=1.0,
+            )
+            meta_b = GDNCheckpointMetadata(
+                source_block_hash=src_hash_b,
+                cache_signature_digest=sig_digest,
+                file_path=tmp_path
+                / "ssd_sidecar_clear"
+                / "_gdn_sidecars"
+                / sig_digest
+                / f"{src_hash_b.hex()}.safetensors",
+                file_size=128,
+                token_count=256,
+                model_name="m",
+                block_size=256,
+                created_at=2.0,
+                last_access=2.0,
+            )
+            replacement_b = GDNCheckpointMetadata(
+                source_block_hash=src_hash_b,
+                cache_signature_digest=sig_digest,
+                file_path=meta_b.file_path,
+                file_size=999,
+                token_count=256,
+                model_name="m",
+                block_size=256,
+                created_at=3.0,
+                last_access=3.0,
+            )
+            mgr._gdn_sidecar_index.add(meta_a)
+            mgr._gdn_sidecar_index.add(meta_b)
+
+            lock_free_calls: list[bool] = []
+
+            def fail_sidecar_unlink(meta: GDNCheckpointMetadata) -> bool:
+                lock_free_calls.append(self._is_lock_free(mgr._lock))
+                if meta.source_block_hash == src_hash_b:
+                    # Simulate concurrent replacement before failure restore runs.
+                    mgr._gdn_sidecar_index.add(replacement_b)
+                    raise OSError("simulated sidecar unlink error")
+                return False
+
+            with patch.object(
+                mgr, "_unlink_gdn_sidecar_file", side_effect=fail_sidecar_unlink
+            ):
+                assert mgr.clear() == 0
+
+            assert lock_free_calls == [True, True]
+            restored_a = mgr._gdn_sidecar_index.get(src_hash_a, sig_digest)
+            assert restored_a is not None
+            assert restored_a.file_size == 128
+            kept_b = mgr._gdn_sidecar_index.get(src_hash_b, sig_digest)
+            assert kept_b is not None
+            assert kept_b.file_size == 999
+        finally:
+            mgr.close()

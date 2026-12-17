@@ -135,6 +135,8 @@ class TestDisconnectGuard:
         pool = EnginePool()
         engine = MagicMock()
         engine.has_active_requests.return_value = False
+        engine.scheduler = None
+        engine._engine = None
         pool._entries["model"] = EngineEntry(
             model_id="model",
             model_path="/models/model",
@@ -158,7 +160,7 @@ class TestDisconnectGuard:
             async for _ in server._release_after_stream(blocked_stream(), lease):
                 pass
 
-        monkeypatch.setattr(pool, "_unload_pending_if_idle_locked", unload)
+        monkeypatch.setattr(pool, "_unload_engine", unload)
         await pool._lock.acquire()
         try:
             with patch.object(server, "get_engine_pool", return_value=pool):

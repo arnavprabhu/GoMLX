@@ -51,7 +51,7 @@ struct ProfileDTO: Codable, Equatable, Sendable, Identifiable {
     /// under the expose toggle — the server owns the field classification,
     /// so the client never mirrors the list.
     let hasEngineFields: Bool?
-    /// Free-form. We re-shape on apply via `applyProfile()`, not by reading
+    /// Free-form settings map applied via `applyChip()`, not by reading
     /// every setting individually.
     let settings: [String: AnyCodable]?
 
