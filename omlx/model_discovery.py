@@ -28,6 +28,7 @@ from typing import Any, Literal
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .utils.formatting import format_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ VLM_MODEL_TYPES = {
     "unlimited_ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -2400,8 +2402,4 @@ def discover_models_from_dirs(
 
 def format_size(size_bytes: int) -> str:
     """Format byte size as human-readable string."""
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if abs(size_bytes) < 1024.0:
-            return f"{size_bytes:.2f}{unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.2f}PB"
+    return format_bytes(size_bytes, max_unit="PB", space=False, unit_decimals={"B": 2})

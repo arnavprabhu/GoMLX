@@ -8,7 +8,12 @@ import logging
 import mlx.core as mx
 
 from ...utils import nax_attention
-from .._shared_metal import MPP_HEADER, get_or_compile_kernel, nax_available
+from .._shared_metal import (
+    MPP_HEADER,
+    RMS_INV_HEADER,
+    get_or_compile_kernel,
+    nax_available,
+)
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import verify_attention
 from .fused import _THREADGROUP_BYTES
@@ -161,65 +166,6 @@ def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: floa
 # The fused kernels below repeat the arithmetic of the pinned MLX's rms_norm
 # and reduce kernels, so outputs keep their bits. Rerun
 # test_inkling2_fused_layer_kernels_keep_the_mlx_bits after an MLX pin change.
-_RMS_INV_HEADER = """
-inline float omlx_inkling2_rms_inv(
-    float acc,
-    threadgroup float* local_sums,
-    threadgroup float* inv_mean,
-    uint lane,
-    uint sg,
-    float width,
-    float eps) {
-    acc = simd_sum(acc);
-    if (sg == 0) {
-        local_sums[lane] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
-        local_sums[sg] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0) {
-            inv_mean[0] = metal::precise::rsqrt(acc / width + eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return inv_mean[0];
-}
-
-template <uint KV>
-inline float omlx_inkling2_rms_inv(
-    thread float (&acc)[KV],
-    uint stride,
-    threadgroup float* local_sums,
-    threadgroup float* inv_mean,
-    uint lane,
-    uint sg,
-    float width,
-    float eps) {
-    if (sg == 0) {
-        local_sums[lane] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint k = 0; k < KV; ++k) {
-        const float s = simd_sum(acc[k]);
-        if (lane == 0) {
-            local_sums[k * stride + sg] = s;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        const float t = simd_sum(local_sums[lane]);
-        if (lane == 0) {
-            inv_mean[0] = metal::precise::rsqrt(t / width + eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return inv_mean[0];
-}
-"""
 
 
 def _rms_threads(hidden: int) -> int:
@@ -278,7 +224,7 @@ def _attn_res_fused_kernel(
                 macc[k] = metal::fma(mv[k * RV + i], mv[k * RV + i], macc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(macc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[1]);
+        const float inv = omlx_rms_inv(macc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[1]);
         for (uint k = 0; k < KV; ++k) {{
             const uint v = k * TT + tid;
             for (uint i = 0; i < RV; ++i) {{
@@ -328,7 +274,7 @@ def _attn_res_fused_kernel(
                 acc[k] = metal::fma(xv[k * RV + i], xv[k * RV + i], acc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(acc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[0]);
+        const float inv = omlx_rms_inv(acc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[0]);
         for (uint k = 0; k < KV; ++k) {{
             const uint v = k * TT + tid;
             for (uint i = 0; i < RV; ++i) {{
@@ -370,7 +316,7 @@ def _attn_res_fused_kernel(
         input_names=inputs,
         output_names=outputs,
         source=source,
-        header=_RMS_INV_HEADER,
+        header=RMS_INV_HEADER,
     )
 
 
@@ -499,7 +445,7 @@ _LOOP_IN_SOURCE = """
             acc = metal::fma(xv[e], xv[e], acc);
         }
     }
-    const float inv = omlx_inkling2_rms_inv(acc, local_sums, inv_mean, lane, sg, width, 1e-6f);
+    const float inv = omlx_rms_inv(acc, local_sums, inv_mean, lane, sg, width, 1e-6f);
     if (tid < TGR) {
         device float* dst = z + ((size_t)j * rows + row) * H;
         for (uint e = 0; e < 4; ++e) {
@@ -559,7 +505,7 @@ _LOOP_OUT_SOURCE = """
             acc = metal::fma(ov[e], ov[e], acc);
         }
     }
-    const float inv = omlx_inkling2_rms_inv(acc, local_sums, inv_mean, lane, sg, width, eps[0]);
+    const float inv = omlx_rms_inv(acc, local_sums, inv_mean, lane, sg, width, eps[0]);
     if (tid < TGR) {
         const device float* wr = norm_w + (NW > 1 ? i : 0) * H;
         for (uint e = 0; e < 4; ++e) {
@@ -723,7 +669,7 @@ def _loop_kernel(kind: str, f32: bool = False):
         input_names=names,
         output_names=outs,
         source=source,
-        header=_RMS_INV_HEADER if kind in ("in", "out") else "",
+        header=RMS_INV_HEADER if kind in ("in", "out") else "",
     )
 
 
@@ -2100,7 +2046,7 @@ _QKV_POST_SOURCE = """
             xv[i] = src[(col + i) * v_strides[2]];
             acc = metal::fma(xv[i], xv[i], acc);
         }
-        const float inv = omlx_inkling2_rms_inv(
+        const float inv = omlx_rms_inv(
             acc, local_sums, inv_mean, lane, 0, float(D), 1e-6f);
         device T* dst = vo + ((size_t)row * HKV + head) * D + lane * 4;
         for (int i = 0; i < 4; ++i) {
@@ -2167,7 +2113,7 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
         ],
         output_names=["qo", "ko", "vo", "ro"],
         source=_QKV_POST_SOURCE,
-        header=_RMS_INV_HEADER,
+        header=RMS_INV_HEADER,
         ensure_row_contiguous=False,
     )
     has_tau = tau is not None

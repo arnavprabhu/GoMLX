@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from playwright_helpers import launch_chromium
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -208,7 +209,7 @@ def keyboard_page():
     )
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -390,7 +391,7 @@ def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
         }];
         app.setSettingsTab('models');
     }""")
-    gguf_badge = page.locator("#panel-settings span.badge", has_text="GGUF").first
+    gguf_badge = page.locator("#panel-models span.badge", has_text="GGUF").first
     expect(gguf_badge).to_have_attribute("tabindex", "0")
     gguf_badge.focus()
     expect(floating_tip).to_be_visible()
@@ -488,7 +489,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         for configured in (False, True):
             login_html = _render_template("login.html", api_key_configured=configured)
@@ -672,7 +673,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
 
     nav = page.locator("nav")
     brand = nav.locator('a[href="/admin/dashboard"]', has_text="GoMLX")
-    version = nav.locator('a[href*="github.com/jundot/omlx"]')
+    version = nav.locator('a[aria-describedby="navbar-version-tooltip"]')
     brand_box = _assert_min_target_size(brand)
     version_box = _assert_min_target_size(version)
     assert version_box["x"] >= brand_box["x"] + brand_box["width"]
@@ -750,7 +751,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -760,7 +761,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
         brand = page.locator('a[href="/admin/dashboard"]', has_text=locale["chat.brand"])
-        version = page.locator('a[href*="github.com/jundot/omlx"]')
+        version = page.locator('a[aria-describedby="chat-version-tooltip"]')
         brand_box = _assert_min_target_size(brand)
         version_box = _assert_min_target_size(version)
         assert (
@@ -769,7 +770,9 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         )
 
         clear_search = page.locator('button[\\@click="chatSearchQuery = \'\'"]')
-        stop_streaming = page.locator('button[\\@click\\.stop="stopChatStreaming(chat.id)"]').first
+        stop_streaming = page.locator(
+            'button[\\@click="stopChatStreaming(chat.id)"]'
+        ).first
         playwright.expect(clear_search).to_be_visible()
         playwright.expect(stop_streaming).to_be_visible()
         _assert_min_target_size(clear_search)
@@ -833,7 +836,7 @@ def chat_page():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -937,7 +940,7 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         # 1. Setup screen validation and focus recovery
         setup_html = _render_template("login.html", api_key_configured=False)
@@ -1547,7 +1550,16 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     _assert_rendered_svgs_hidden(page)
     _assert_visible_icon_buttons_named(page)
 
+    # Block bodies are inert during edit mode so keyboard focus skips dimmed controls.
+    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
+    serving_body = serving_block.locator(".dash-block-body")
+    assert serving_body.evaluate("el => el.inert") is True
+    assert serving_body.get_attribute("inert") is not None
+
     # Remove Engine Versions block so it appears in the Available blocks tray, then add it back via keyboard.
+    live_region = page.locator(
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
+    )
     engine_block = page.locator('.dash-block[data-block="engine_versions"]')
     engine_block.locator('[data-dash-action="remove"]').click()
     tray_add = page.locator(
@@ -1555,14 +1567,13 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     )
     expect(tray_add).to_be_visible()
     expect(tray_add).to_have_attribute("aria-label", "Add Engine Versions to dashboard")
-    tray_add.focus()
     expect(tray_add).to_be_focused()
+    expect(live_region).to_have_text("Engine Versions removed from dashboard")
     page.keyboard.press("Enter")
     expect(engine_block).to_be_visible()
     expect(tray_add).not_to_be_visible()
 
     # Resize and move Serving Stats using native buttons.
-    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
     expect(serving_block.locator('[data-dash-action="wider"]')).to_be_disabled()
     narrower = serving_block.locator('[data-dash-action="narrower"]')
     narrower.focus()
@@ -1596,7 +1607,19 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     expect(
         picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
     ).to_be_focused()
-    live_text = page.locator(
-        '#panel-status [role="status"][aria-live="polite"].sr-only'
-    ).inner_text()
+    live_text = live_region.inner_text()
     assert "Prefill Tokens" in live_text
+
+    # Pressing Escape inside the tile picker closes it and returns focus to the trigger button.
+    page.keyboard.press("Escape")
+    expect(picker).to_have_count(0)
+    expect(tiles_btn).to_be_focused()
+
+    # Exiting edit mode clears inert on block bodies so normal view controls remain operable.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.cancelDashboardEdit();
+    }""")
+    expect(page.locator(".dash-tray")).not_to_be_visible()
+    assert serving_body.evaluate("el => el.inert") is False
+    assert serving_body.get_attribute("inert") is None

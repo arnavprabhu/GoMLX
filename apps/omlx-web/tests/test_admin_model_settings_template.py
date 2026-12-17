@@ -800,6 +800,7 @@ def test_dashboard_layout_template_contract():
         "status.layout.width_full",
         "status.layout.save",
         "status.layout.tiles",
+        "status.layout.announce_removed",
         "status.stat.generated_tokens",
         *[f"status.layout.block.{block_id}" for block_id in DASHBOARD_BLOCK_IDS],
     ]

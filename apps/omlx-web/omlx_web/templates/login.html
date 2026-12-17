@@ -89,6 +89,7 @@
                                 attrs='x-init="$el.focus()"'
                             ) }}
                             <button type="button" @click="showSetupKey = !showSetupKey"
+                                    :aria-pressed="showSetupKey ? 'true' : 'false'"
                                     class="px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
                                            hover:text-neutral-600 transition-colors"

@@ -141,6 +141,7 @@
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
         {% if aria_describedby %}aria-describedby="{{ aria_describedby }}"{% endif %}
         @keydown.tab="trapDialogFocus($event)"
+        @keydown.escape="if (!$event.defaultPrevented) { window.omlxMenuTooltip?.handleDocumentEscape($event); if (!$event.defaultPrevented) { $event.preventDefault(); {{ close_expr }}; } }"
         @cancel.prevent="{{ close_expr }}"
         {% if attrs %}{{ attrs | safe }}{% endif %}>
     {% if backdrop_cls or backdrop_style %}<div class="fixed inset-0{% if backdrop_cls %} {{ backdrop_cls }}{% endif %}"{% if backdrop_style %} style="{{ backdrop_style }}"{% endif %} @click="{{ close_expr }}"></div>{% endif %}

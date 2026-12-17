@@ -18,13 +18,24 @@ METHODS = [
     "discardTemporaryChat",
     "resetStreamSession",
     "createThinkingState",
+    "extractAttachmentId",
+    "blobToDataUrl",
+    "fetchAttachmentDataUrl",
+    "hydrateMessagesAttachments",
+    "buildContentForApi",
+    "uploadAttachmentDataUrl",
+    "uploadMessageAttachments",
+    "persistChatToServer",
+    "patchChatMetadataOnServer",
+    "deleteChatFromServer",
     "messageForStorage",
     "saveCurrentChat",
-    "saveChatHistory",
     "sortChatHistory",
     "cloneData",
     "downloadBlob",
     "downloadChats",
+    "getApiKey",
+    "authHeaders",
     "loadChatHistory",
 ]
 
@@ -33,7 +44,11 @@ def _sources(methods):
     source = CHAT_TEMPLATE.read_text()
     consts = [
         re.search(r"^ *const " + name + r" = [^\n]*;$", source, re.M).group()
-        for name in ("MAX_CHAT_HISTORY_SIZE", "CHAT_HISTORY_STORAGE_KEY")
+        for name in (
+            "CHAT_HISTORY_STORAGE_KEY",
+            "CHAT_ATTACHMENT_URL_PREFIX",
+            "API_KEY_STORAGE_KEY",
+        )
     ]
     method_sources = []
     for name in methods:
@@ -58,16 +73,81 @@ def _run(body: str, methods=METHODS):
 const resolveChatUntitledLabel = () => 'Untitled Chat';
 const store = new Map();
 const localStorage = {
-    quota: Infinity,
     getItem: key => (store.has(key) ? store.get(key) : null),
-    setItem(key, value) {
-        if (String(value).length > this.quota) {
-            const err = new Error('The quota has been exceeded.');
-            err.name = 'QuotaExceededError';
-            throw err;
+    setItem(key, value) { store.set(key, String(value)); },
+    removeItem(key) { store.delete(key); },
+};
+const serverChats = new Map();
+const serverAttachments = new Map();
+const fetchLog = [];
+let attCounter = 0;
+const fetch = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    fetchLog.push({method, url, headers: opts.headers || {}});
+    const okJson = (data) => ({ok: true, status: 200, json: async () => data});
+    if (url === '/admin/api/chats' && method === 'GET') {
+        const chats = [...serverChats.values()].map(({messages, ...meta}) => meta);
+        return okJson({chats});
+    }
+    if (url === '/admin/api/chats/export' && method === 'GET') {
+        return okJson([...serverChats.values()]);
+    }
+    if (url === '/admin/api/chats/import' && method === 'POST') {
+        const body = JSON.parse(opts.body || '{}');
+        let imported = 0;
+        for (const c of (body.chats || [])) {
+            if (body.only_missing && serverChats.has(c.id)) continue;
+            serverChats.set(c.id, c);
+            imported += 1;
         }
-        store.set(key, String(value));
-    },
+        const chats = [...serverChats.values()].map(({messages, ...meta}) => meta);
+        return okJson({imported, chats});
+    }
+    if (url === '/admin/api/chats/attachments' && method === 'POST') {
+        const body = JSON.parse(opts.body || '{}');
+        attCounter += 1;
+        const id = String(attCounter).padStart(64, 'a');
+        serverAttachments.set(id, {data: body.data, mime_type: body.mime_type || 'image/png', filename: body.filename || ''});
+        return okJson({id, url: CHAT_ATTACHMENT_URL_PREFIX + id, mime_type: body.mime_type || 'image/png', filename: body.filename || ''});
+    }
+    if (url.startsWith(CHAT_ATTACHMENT_URL_PREFIX) && method === 'GET') {
+        const id = url.slice(CHAT_ATTACHMENT_URL_PREFIX.length);
+        const att = serverAttachments.get(id);
+        if (!att) return {ok: false, status: 404};
+        const m = /^data:([^;]+);base64,(.+)$/.exec(att.data);
+        const buf = Buffer.from(m[2], 'base64');
+        return {
+            ok: true,
+            status: 200,
+            headers: {get: (k) => k.toLowerCase() === 'content-type' ? m[1] : null},
+            blob: async () => ({type: m[1], arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)}),
+        };
+    }
+    if (url.startsWith('/admin/api/chats/') && method === 'GET') {
+        const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+        const found = serverChats.get(id);
+        return found ? okJson(found) : {ok: false, status: 404};
+    }
+    if (url.startsWith('/admin/api/chats/') && method === 'PUT') {
+        const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+        const body = JSON.parse(opts.body || '{}');
+        serverChats.set(id, {...body, id});
+        return okJson(serverChats.get(id));
+    }
+    if (url.startsWith('/admin/api/chats/') && method === 'PATCH') {
+        const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+        const body = JSON.parse(opts.body || '{}');
+        const cur = serverChats.get(id);
+        if (!cur) return {ok: false, status: 404};
+        serverChats.set(id, {...cur, ...body});
+        return okJson(serverChats.get(id));
+    }
+    if (url.startsWith('/admin/api/chats/') && method === 'DELETE') {
+        const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+        serverChats.delete(id);
+        return okJson({success: true});
+    }
+    return {ok: false, status: 404};
 };
 const toasts = [];
 const downloads = [];
@@ -104,6 +184,9 @@ console.warn = () => {};
         + "};\n"
         + """
 app.chatHistory = [];
+app.chatHistoryPending = false;
+app._attachmentDataUrlCache = {};
+app._chatSaveChains = {};
 app.chatSessions = {};
 app.streamSessions = {};
 app.getStreamSession = id => app.streamSessions[id] || null;
@@ -139,7 +222,9 @@ app.$nextTick = fn => fn();
 app.startNewChat = () => { app.newChatCalls += 1; };
 app.isCurrentChatStreaming = () => app.streaming;
 app.stopStreaming = () => { app.stopStreamingCalls += 1; };
+const flushSaves = () => Promise.all(Object.values(app._chatSaveChains));
 const exportedChats = async () => {
+    await flushSaves();
     exported = null;
     await app.downloadChats();
     return exported ? JSON.parse(await exported.text()) : null;
@@ -152,38 +237,59 @@ const exportedChats = async () => {
     return json.loads(subprocess.check_output([node, "-e", script], text=True))
 
 
-def test_export_keeps_messages_that_exceed_the_storage_quota():
+def test_server_persistence_keeps_over_100_chats_and_preserves_attachments():
     result = _run("""
-const systemPrompt = 'context '.repeat(1000);
-const session = {messages: [], model: 'model', systemPrompt, modelSettingsByModel: {}};
-app.chatSessions.chat_1 = session;
-app.systemPrompt = systemPrompt;
-app.saveCurrentChat('chat_1');
-localStorage.quota = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY).length + 100;
-session.messages.push({id: 'u1', role: 'user', content: 'question'});
-session.messages.push({id: 'a1', role: 'assistant', content: 'answer',
-                       meta: {systemPrompt}});
-app.saveCurrentChat('chat_1', session.messages, session.model, systemPrompt);
-const stored = JSON.parse(localStorage.getItem(CHAT_HISTORY_STORAGE_KEY));
-const chats = await exportedChats();
+for (let i = 0; i < 105; i += 1) {
+    const id = 'chat_' + i;
+    const msgs = i === 0 ? [
+        {
+            id: 'u1',
+            role: 'user',
+            content: [
+                {type: 'image_url', image_url: {url: 'data:image/png;base64,AQID'}},
+                {type: 'file', file: {filename: 'spec.pdf', mime_type: 'application/pdf', file_data: 'data:application/pdf;base64,JVBERg=='}},
+                {type: 'text', text: 'check attachments'},
+            ],
+        },
+        {
+            id: 't1',
+            role: 'tool',
+            content: 'ok',
+            _images: ['data:image/png;base64,BAUG'],
+        },
+    ] : [{id: 'u_' + i, role: 'user', content: 'msg ' + i}];
+    app.chatSessions[id] = {messages: msgs, model: 'model', systemPrompt: '', modelSettingsByModel: {}};
+    app.saveCurrentChat(id, msgs, 'model', '');
+}
+await flushSaves();
+const saved0 = serverChats.get('chat_0');
+// Clear cache to simulate reload, then hydrate on demand for buildContentForApi
+app._attachmentDataUrlCache = {};
+await app.hydrateMessagesAttachments(saved0.messages);
+const apiContent = app.buildContentForApi(saved0.messages[0].content);
 console.log(JSON.stringify({
-    storedMessages: stored[0].messages.length,
-    exported: chats.map(c => ({id: c.id, systemPrompt: c.systemPrompt === systemPrompt,
-                               messages: c.messages.map(m => [m.role, m.content])})),
+    count: serverChats.size,
+    sidebarCount: app.chatHistory.length,
+    imgUrl: saved0.messages[0].content[0].image_url.url,
+    docHasAttId: Boolean(saved0.messages[0].content[1].file.attachment_id),
+    toolImages: saved0.messages[1]._images,
+    toolStripped: saved0.messages[1]._imagesStripped || null,
+    hydratedImgUrl: apiContent[0].image_url.url,
+    hydratedDocData: apiContent[1].file.file_data,
 }));
 """)
-    # Storage still holds the snapshot from before the quota hit.
-    assert result["storedMessages"] == 0
-    assert result["exported"] == [
-        {
-            "id": "chat_1",
-            "systemPrompt": True,
-            "messages": [["user", "question"], ["assistant", "answer"]],
-        }
-    ]
+    assert result["count"] == 105
+    assert result["sidebarCount"] == 105
+    assert result["imgUrl"].startswith("/admin/api/chats/attachments/")
+    assert result["docHasAttId"] is True
+    assert len(result["toolImages"]) == 1
+    assert result["toolImages"][0].startswith("/admin/api/chats/attachments/")
+    assert result["toolStripped"] is None
+    assert result["hydratedImgUrl"] == "data:image/png;base64,AQID"
+    assert result["hydratedDocData"] == "data:application/pdf;base64,JVBERg=="
 
 
-def test_temporary_chat_stays_out_of_history_and_export():
+def test_temporary_chat_stays_out_of_server_and_export():
     """Switching to temporary, saving, and a stream finishing after leaving."""
     result = _run("""
 app.chatSessions.chat_old = {messages: [], model: 'model', systemPrompt: '',
@@ -194,8 +300,16 @@ const session = {messages: [], model: 'model', systemPrompt: '',
 app.chatSessions.chat_1 = session;
 app.messages = session.messages;
 app.saveCurrentChat('chat_1');
+await flushSaves();
 await app.toggleTemporaryChat();
-session.messages.push({id: 'u1', role: 'user', content: 'secret'});
+session.messages.push({
+    id: 'u1',
+    role: 'user',
+    content: [
+        {type: 'image_url', image_url: {url: 'data:image/png;base64,AQID'}},
+        {type: 'text', text: 'secret'},
+    ],
+});
 app.saveCurrentChat('chat_1');
 const stream = {chatId: 'chat_1', isStreaming: true};
 app.streamSessions.chat_1 = stream;
@@ -203,71 +317,92 @@ app.discardTemporaryChat('chat_1');
 app.currentChatId = 'chat_2';
 app.saveCurrentChat('chat_1', session.messages, 'model', '');
 app.resetStreamSession(stream);
-const stored = JSON.parse(localStorage.getItem(CHAT_HISTORY_STORAGE_KEY));
 const chats = await exportedChats();
-console.log(JSON.stringify({stored: stored.map(c => c.id),
-                            exported: chats.map(c => c.id),
-                            sessions: Object.keys(app.chatSessions)}));
+console.log(JSON.stringify({
+    stored: [...serverChats.keys()],
+    attachments: serverAttachments.size,
+    exported: chats.map(c => c.id),
+    sessions: Object.keys(app.chatSessions),
+}));
 """)
-    assert result == {"stored": ["chat_old"], "exported": ["chat_old"],
-                      "sessions": ["chat_old"]}
+    assert result == {
+        "stored": ["chat_old"],
+        "attachments": 0,
+        "exported": ["chat_old"],
+        "sessions": ["chat_old"],
+    }
 
 
-def test_export_keeps_the_current_chat_when_another_chat_is_pinned():
-    """Pinned chats sort first, so the quota trim drops the chat in use."""
-    result = _run("""
-const systemPrompt = 'context '.repeat(1000);
-const newSession = () => ({messages: [], model: 'model', systemPrompt, modelSettingsByModel: {}});
-const say = (id, text) => {
-    const s = app.chatSessions[id];
-    s.messages.push({id: id + '_u' + s.messages.length, role: 'user', content: text});
-    s.messages.push({id: id + '_a' + s.messages.length, role: 'assistant', content: 're: ' + text,
-                     meta: {systemPrompt}});
-    app.saveCurrentChat(id, s.messages, s.model, systemPrompt);
-};
-app.systemPrompt = systemPrompt;
-app.chatSessions.chat_old = newSession();
-say('chat_old', 'earlier question');
-app.chatHistory.find(c => c.id === 'chat_old').pinned = true;
-app.sortChatHistory();
-app.saveChatHistory();
-app.chatSessions.chat_1 = newSession();
-app.currentChatId = 'chat_1';
-say('chat_1', 'first');
-localStorage.quota = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY).length + 100;
-say('chat_1', 'second');
-const chats = await exportedChats();
-console.log(JSON.stringify({chats}));
-""")
-    assert sorted(
-        (c["id"], [m["content"] for m in c["messages"]]) for c in result["chats"]
-    ) == [
-        ("chat_1", ["first", "re: first", "second", "re: second"]),
-        ("chat_old", ["earlier question", "re: earlier question"]),
-    ]
-
-
-def test_chat_started_before_history_loads_keeps_saved_chats():
-    """New Chat can save before init() has loaded the history."""
+def test_localstorage_migration_runs_once_without_duplicates_and_keeps_early_chats():
+    """Legacy localStorage chats migrate cleanly and early chats before load are kept."""
     result = _run("""
 localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify([
-    {id: 'chat_a', title: 'A', messages: [], updatedAt: '2026-01-02T00:00:00Z'},
+    {id: 'chat_a', title: 'A', messages: [{id: 'm1', role: 'user', content: 'hi'}], updatedAt: '2026-01-02T00:00:00Z'},
     {id: 'chat_b', title: 'B', messages: [], updatedAt: '2026-01-01T00:00:00Z'},
 ]));
 app.chatHistoryPending = true;
 app.chatSessions.chat_1 = {messages: [], model: 'model', systemPrompt: '',
                            modelSettingsByModel: {}};
 app.saveCurrentChat('chat_1');
-const ids = () => JSON.parse(localStorage.getItem(CHAT_HISTORY_STORAGE_KEY))
-    .map(c => c.id);
-const beforeLoad = ids();
-app.loadChatHistory();
-console.log(JSON.stringify({beforeLoad, after: ids()}));
+const beforeLoadServerCount = serverChats.size;
+await app.loadChatHistory();
+await flushSaves();
+const afterFirstLoad = [...serverChats.keys()].sort();
+const legacyAfterMigrate = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
+// Reloading again should not duplicate anything
+await app.loadChatHistory();
+console.log(JSON.stringify({
+    beforeLoadServerCount,
+    afterFirstLoad,
+    legacyAfterMigrate,
+    afterSecondLoadCount: app.chatHistory.length,
+}));
 """)
     assert result == {
-        "beforeLoad": ["chat_a", "chat_b"],
-        "after": ["chat_1", "chat_a", "chat_b"],
+        "beforeLoadServerCount": 0,
+        "afterFirstLoad": ["chat_1", "chat_a", "chat_b"],
+        "legacyAfterMigrate": None,
+        "afterSecondLoadCount": 3,
     }
+
+
+def test_all_chat_admin_fetches_send_api_key_authorization_header():
+    result = _run(
+        """
+localStorage.setItem(API_KEY_STORAGE_KEY, 'secret-key');
+localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify([
+    {id: 'legacy_chat', title: 'Legacy', messages: [], updatedAt: '2026-01-01T00:00:00Z'},
+]));
+app.chatSessions.chat_1 = {messages: [], model: 'model', systemPrompt: '',
+                           modelSettingsByModel: {}};
+app.saveCurrentChat('chat_1', [{
+    id: 'u1',
+    role: 'user',
+    content: [{type: 'image_url', image_url: {url: 'data:image/png;base64,AQID'}}],
+}]);
+await flushSaves();
+await app.patchChatMetadataOnServer('chat_1', {pinned: true});
+await app.downloadChats();
+const saved = serverChats.get('chat_1');
+app._attachmentDataUrlCache = {};
+await app.fetchAttachmentDataUrl(saved.messages[0].content[0].image_url.attachment_id);
+await app.loadChatHistory();
+delete app.chatSessions.chat_1;
+await app.exportChatAsMarkdown({id: 'chat_1'});
+await app.deleteChatFromServer('chat_1');
+console.log(JSON.stringify(fetchLog));
+""",
+        [*METHODS, *MARKDOWN_AND_SHORTCUT_METHODS],
+    )
+    chat_requests = [
+        entry for entry in result if entry["url"].startswith("/admin/api/chats")
+    ]
+    assert chat_requests
+    for entry in chat_requests:
+        assert entry["headers"].get("Authorization") == "Bearer secret-key", entry
+        assert entry["headers"].get("Content-Type") == (
+            "application/json" if entry["method"] in ("POST", "PUT", "PATCH") else None
+        ), entry
 
 
 MARKDOWN_AND_SHORTCUT_METHODS = [

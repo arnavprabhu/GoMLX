@@ -462,3 +462,40 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
                 )
         step = mx.random.randint(0, 100, (2, 1), key=mx.random.key(200 + cycle))
         mx.eval(language.model(step, cache=cache))
+
+
+def test_mixed_quantized_batch_unbounded_tail_skips_eager_realign_past_max_tail():
+    """Plain BatchKVCache layers keep tails past _MAX_TAIL while ragged-trim caches manage the batch."""
+    from mlx_vlm.models.cache import BatchKVCache
+
+    from omlx.patches import qwen35_deferred_realign as deferred
+
+    deferred.apply_qwen35_deferred_realign_patch()
+    aff_rows = []
+    for n in (37, 30):
+        row = quantized_cache_class("affine8")(bits=8)
+        k = mx.ones((1, 2, n, 64))
+        row.update_and_fetch(k, k)
+        aff_rows.append(row)
+    aff = type(aff_rows[0]).merge(aff_rows)
+    plain = BatchKVCache([0, 7])
+    seed = mx.ones((2, 2, 37, 64))
+    plain.update_and_fetch(seed, seed)
+    plain.__dict__[deferred.MARK] = True
+    caches = [aff, plain]
+
+    depth = 3
+    # Repeated asymmetric acceptances push row 1's tail past _MAX_TAIL (8).
+    for _ in range(4):
+        blk = mx.ones((2, 2, depth + 1, 64))
+        aff.update_and_fetch(blk, blk)
+        plain.update_and_fetch(blk, blk)
+        with fused_batch._ragged_trim_rows(caches, [3, 0], depth):
+            assert plain.__dict__.get(deferred.UNBOUNDED_TAIL) is True
+            cache_state._trim_append_caches(caches, [4, 1], depth + 1)
+        assert deferred.UNBOUNDED_TAIL not in plain.__dict__
+        assert fused_batch._mixed_rows_agree(caches) is True
+        assert fused_batch._align_mixed_rows_if_needed(caches) is False
+    tails = deferred.tails(plain)
+    assert tails == [0, 12] and max(tails) > deferred._MAX_TAIL
+    assert fused_batch._mixed_row_ends(aff) == fused_batch._mixed_row_ends(plain)

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from playwright_helpers import launch_chromium
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -29,13 +30,6 @@ def _render_template(template_name: str, extra_context: dict | None = None) -> s
         version="test",
     )
     return env.get_template(template_name).render(**(extra_context or {}))
-
-
-def _launch_chrome(driver):
-    return driver.chromium.launch(
-        channel="chrome",
-        args=["--no-sandbox", "--disable-gpu"],
-    )
 
 
 def _serve_static(route):
@@ -95,7 +89,7 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = _launch_chrome(driver)
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(5000)
         errors = []
@@ -258,13 +252,15 @@ def test_chat_structured_error_card_retry_and_toasts():
                     'data: [DONE]\n\n'
                 )
                 route.fulfill(status=200, content_type="text/event-stream", body=sse)
+        elif path == "/admin/api/chats/c-save-fail":
+            route.fulfill(status=500, json={"detail": "disk full"})
         elif path.startswith("/admin/api/") or path.startswith("/v1/"):
             route.fulfill(status=200, json={})
         else:
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = _launch_chrome(driver)
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(5000)
         errors = []
@@ -346,29 +342,16 @@ def test_chat_structured_error_card_retry_and_toasts():
             page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
         ).to_be_visible()
 
-        # QuotaExceededError in saveChatHistory triggers warning toast
+        # Failed server save in persistChatToServer triggers error toast
         page.evaluate("""() => {
             const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
             app.chatHistoryPending = false;
-            app.chatHistory = [{ id: 'c1', messages: [] }, { id: 'c2', messages: [] }];
-            const origSetItem = Storage.prototype.setItem;
-            let calls = 0;
-            Storage.prototype.setItem = function() {
-                calls += 1;
-                if (calls === 1) {
-                    const err = new Error('quota');
-                    err.name = 'QuotaExceededError';
-                    throw err;
-                }
-            };
-            try {
-                app.saveChatHistory();
-            } finally {
-                Storage.prototype.setItem = origSetItem;
-            }
+            return app.persistChatToServer({ id: 'c-save-fail', messages: [] });
         }""")
         playwright.expect(
-            page.locator('[data-omlx-toast="warning"]', has_text="Older chats were trimmed")
+            page.locator(
+                '[data-omlx-toast="error"]', has_text="Failed to save chat history"
+            )
         ).to_be_visible()
 
         browser.close()
