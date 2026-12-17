@@ -154,11 +154,12 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
-# _settle_restored_layer). Active for restores of at least 65536 cached
+# _settle_restored_layers). Active for restores of at least 65536 cached
 # tokens; drops each block's superseded top-level ArraysCache snapshot and
-# clears the MLX buffer pool only above 4GiB. The eager per-layer eval always
-# applies (the KV concat would otherwise need 2x its size at the first
-# prefill step); the snapshot drop matters when blocks are materialized on
+# clears the MLX buffer pool only above 4GiB. Layers are evaluated in batches
+# of up to this many (or sooner when pending result bytes reach the flush
+# threshold), which keeps the lazy concat's peak bounded while avoiding a GPU
+# barrier per layer; the snapshot drop matters when blocks are materialized on
 # load -- hot-cache promotion on, or blocks served from the hot or
 # pending-write tier.
 # Values measured, not tuned: the flush threshold fired rarely across the M5U
@@ -166,6 +167,7 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 # gate keeps repeated small restore churn on the lazy path.
 _RESTORE_POOL_FLUSH_BYTES = 4 * 1024**3
 _RESTORE_BOUND_MIN_TOKENS = 65536
+_RESTORE_SETTLE_BATCH_LAYERS = 8
 
 # Depth bound for collecting a rebuilt cache object's arrays (CacheList ->
 # SizedArraysCache -> ArraysCache -> list -> array is four levels).
@@ -4401,24 +4403,9 @@ class BlockAwarePrefixCache(CacheManager):
 
             reconstructed_caches: list[Any] = []
             healed_tq_layers = 0
+            pending_settle: list[tuple[int, list[Any]]] = []
+            pending_settle_bytes = 0
             for layer_idx in range(num_layers):
-                if bound_transient and layer_idx > 0:
-                    if len(reconstructed_caches) != layer_idx:
-                        logger.warning(
-                            "Layer %d: reconstructed %d caches, expected %d; "
-                            "skipping the bounded-restore settle",
-                            layer_idx,
-                            len(reconstructed_caches),
-                            layer_idx,
-                        )
-                    else:
-                        self._settle_restored_layer(
-                            all_block_data,
-                            layer_idx - 1,
-                            reconstructed_caches[-1],
-                            flush_bytes,
-                        )
-
                 cache_type_name = (
                     layer_cache_types[layer_idx]
                     if layer_cache_types and layer_idx < len(layer_cache_types)
@@ -4479,13 +4466,25 @@ class BlockAwarePrefixCache(CacheManager):
                 if cache is None:
                     return None
                 reconstructed_caches.append(cache)
+                if bound_transient:
+                    layer_arrays = _restored_cache_arrays(cache)
+                    pending_settle.append((layer_idx, layer_arrays))
+                    pending_settle_bytes += sum(arr.nbytes for arr in layer_arrays)
+                    if (
+                        len(pending_settle) >= _RESTORE_SETTLE_BATCH_LAYERS
+                        or pending_settle_bytes >= flush_bytes
+                    ):
+                        self._settle_restored_layers(
+                            all_block_data, pending_settle, flush_bytes
+                        )
+                        pending_settle = []
+                        pending_settle_bytes = 0
+                    elif layer_idx < num_layers - 1:
+                        self._flush_restore_pool_if_over(flush_bytes)
 
-            if bound_transient and len(reconstructed_caches) == num_layers:
-                self._settle_restored_layer(
-                    all_block_data,
-                    num_layers - 1,
-                    reconstructed_caches[-1],
-                    flush_bytes,
+            if bound_transient and pending_settle:
+                self._settle_restored_layers(
+                    all_block_data, pending_settle, flush_bytes
                 )
 
             if len(reconstructed_caches) != num_layers:
@@ -4637,30 +4636,29 @@ class BlockAwarePrefixCache(CacheManager):
             logger.debug("Restore pool flush failed", exc_info=True)
             return False
 
-    def _settle_restored_layer(
+    def _settle_restored_layers(
         self,
         all_block_data: list[list[Any]],
-        layer_idx: int,
-        cache: Any,
+        layers: list[tuple[int, list[Any]]],
         flush_bytes: int,
     ) -> None:
-        """Materialize one rebuilt layer and release the block tensors it used.
+        """Materialize a batch of rebuilt layers and release their block tensors.
 
-        Evaluating right away turns the lazy concat into a copy while only
-        this layer's block slices are alive; the slots in the private block
-        lists are nulled and the reconstruct loop drops its per-iteration
-        references, so the slice buffers return to the pool for the next
-        layer's flush check. (The layer settled here is fully reclaimable
-        only after the loop locals are cleared; the pool clear itself never
-        frees buffers live arrays still reference.) Values are unchanged:
-        the same graph is evaluated now instead of at the first prefill step.
+        Evaluating the batch together turns the lazy concats into copies while
+        only their block slices are alive, then the private block-list slots
+        are nulled so the slice buffers return to the pool for the next flush
+        check. (Settled layers are fully reclaimable only after the loop
+        locals are cleared; the pool clear itself never frees buffers live
+        arrays still reference.) Values are unchanged: the same graph is
+        evaluated now instead of at the first prefill step.
         """
-        arrays = _restored_cache_arrays(cache)
+        arrays = [arr for _, layer_arrays in layers for arr in layer_arrays]
         if arrays:
             mx.eval(arrays)
         for block_data in all_block_data:
-            if layer_idx < len(block_data):
-                block_data[layer_idx] = None
+            for layer_idx, _ in layers:
+                if layer_idx < len(block_data):
+                    block_data[layer_idx] = None
         self._flush_restore_pool_if_over(flush_bytes)
 
     @staticmethod
