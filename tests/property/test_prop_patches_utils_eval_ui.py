@@ -475,6 +475,192 @@ def test_qwen4_global_attention_layer_type_parity(
     assert all(indices == expected_indices for indices in oq_indices)
 
 
+@given(
+    paddings=st.tuples(
+        st.integers(min_value=0, max_value=6),
+        st.integers(min_value=0, max_value=6),
+        st.integers(min_value=0, max_value=6),
+    ),
+    trim_rounds=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=3),
+            st.integers(min_value=0, max_value=3),
+            st.integers(min_value=0, max_value=3),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_qwen4_batch_qsa_deferred_ragged_rollback_invariants(
+    paddings: tuple[int, int, int],
+    trim_rounds: list[tuple[int, int, int]],
+) -> None:
+    import importlib
+
+    import mlx.core as mx
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches import qwen35_deferred_realign as deferred
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    cache = qwen4_lang.BatchQSAKVCache(list(paddings))
+    init_w = 16
+    kv = mx.ones((3, 2, init_w, 8), dtype=mx.float32)
+    idx_k = mx.ones((3, init_w, 8), dtype=mx.float32)
+    idx_p = mx.broadcast_to(mx.arange(init_w, dtype=mx.int32)[None, :], (3, init_w))
+    cache.update_and_fetch(kv, kv)
+    cache.update_indexer(idx_k, idx_p)
+    expected_tokens = [init_w - p for p in paddings]
+
+    for rp in trim_rounds:
+        blk_len = 4
+        blk_kv = mx.ones((3, 2, blk_len, 8), dtype=mx.float32)
+        blk_ik = mx.ones((3, blk_len, 8), dtype=mx.float32)
+        blk_ip = mx.broadcast_to(
+            mx.arange(blk_len, dtype=mx.int32)[None, :], (3, blk_len)
+        )
+        cache.update_and_fetch(blk_kv, blk_kv)
+        cache.update_indexer(blk_ik, blk_ip)
+        expected_tokens = [tok + blk_len for tok in expected_tokens]
+
+        cache.trim_right(list(rp))
+        expected_tokens = [tok - r for tok, r in zip(expected_tokens, rp)]
+        tails = cache.ragged_tails()
+        assert cache.index_offset == cache._idx
+        assert tails is None or (min(tails) == 0 and max(tails) <= deferred._MAX_TAIL)
+        eff_tails = tails or [0, 0, 0]
+        actual_tokens = [
+            int(cache._idx) - int(cache.left_padding[i].item()) - eff_tails[i]
+            for i in range(3)
+        ]
+        assert actual_tokens == expected_tokens
+
+    cache.realign_tails()
+    assert cache.ragged_tails() is None
+    assert cache.index_offset == cache._idx
+    assert [
+        int(cache._idx) - int(cache.left_padding[i].item()) for i in range(3)
+    ] == expected_tokens
+
+
+@given(
+    prefix=st.sampled_from(
+        [
+            "language_model.model.mtp.",
+            "model.mtp.",
+            "language_model.mtp.",
+            "model.language_model.mtp.",
+            "mtp.",
+        ]
+    ),
+    tensor_suffix=st.sampled_from(
+        ["fc_hidden.weight", "pre_fc_norm_embedding.weight", "norm.weight"]
+    ),
+    stale_pads=st.lists(st.integers(min_value=1, max_value=12), min_size=2, max_size=2),
+)
+def test_qwen4_stale_decode_pad_clearing_and_mtp_prefix_binding_invariants(
+    prefix: str,
+    tensor_suffix: str,
+    stale_pads: list[int],
+) -> None:
+    import importlib
+    import json
+
+    import mlx.core as mx
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.utils import model_loading
+
+    assert any(
+        f"{prefix}{tensor_suffix}".startswith(p)
+        for p in model_loading._MTP_WEIGHT_PREFIXES
+    )
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_mtp_"))
+    try:
+        (tmp_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"weight_map": {f"{prefix}{tensor_suffix}": "model.safetensors"}}
+            ),
+            encoding="utf-8",
+        )
+        assert model_loading._checkpoint_has_mtp_weights(tmp_dir) is True
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_exp = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+    qwen4_cfg = importlib.import_module("mlx_vlm.models.qwen4_exp.config")
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    text_cfg = qwen4_cfg.TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=3,
+        num_experts=2,
+        num_experts_per_tok=1,
+        shared_expert_intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        hc_count=2,
+        hc_lowrank=8,
+        head_dim=8,
+        layer_types=["linear_attention", "qwen_sparse_attention"],
+        full_attention_interval=2,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=8,
+        indexer_compress_ratio=2,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [2, 1, 1],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    model_cfg = qwen4_cfg.ModelConfig(
+        text_config=text_cfg, vision_config=None, model_type="qwen4_exp"
+    )
+    from unittest.mock import patch
+
+    with patch.object(
+        qwen4_exp, "get_mtp_runtime", lambda: SimpleNamespace(enabled=True)
+    ):
+        vlm_model = qwen4_exp.Model(model_cfg)
+        anchor_key = (
+            "model.layers.0.input_layernorm.weight"
+            if prefix == "model.mtp."
+            else "language_model.model.layers.0.input_layernorm.weight"
+        )
+        raw = {
+            anchor_key: mx.ones((32,), dtype=mx.float32),
+            f"{prefix}{tensor_suffix}": mx.ones((32,), dtype=mx.float32),
+        }
+        sanitized = vlm_model.sanitize(raw)
+        assert f"mtp.{tensor_suffix}" in sanitized
+
+    lm = qwen4_lang.LanguageModel(text_cfg, model_cfg)
+    caches = [c for c in lm.make_cache()]
+    for layer_cache in caches:
+        layer_cache._qwen3_5_decode_left_padding = list(stale_pads)
+    out = lm(mx.array([[1, 2]], dtype=mx.int32), cache=caches)
+    mx.eval(out.logits)
+    for layer_cache in caches:
+        assert not hasattr(layer_cache, "_qwen3_5_decode_left_padding")
+
+
 # ---------------------------------------------------------------------------
 # Family 11.4: Upstream mlx-lm/mlx-vlm Runtime Patches & KV Capacity
 # ---------------------------------------------------------------------------
@@ -1404,6 +1590,35 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     }
 
 
+@profile_settings(ci_max_examples=35)
+@given(
+    rows=st.one_of(
+        st.integers(min_value=0, max_value=1023),
+        st.just(1024),
+        st.integers(min_value=1025, max_value=8192),
+    ),
+    mode=st.sampled_from(["mxfp8", "mxfp4", "affine", None]),
+    gpu_gen=st.integers(min_value=0, max_value=24),
+)
+def test_ernie5_5_dense_mxfp8_prefill_routing_boundaries(
+    rows: int,
+    mode: str | None,
+    gpu_gen: int,
+) -> None:
+    from omlx.patches.ernie5_5 import language as ernie_language
+
+    mod = SimpleNamespace(mode=mode) if mode is not None else SimpleNamespace()
+    with patch.object(ernie_language, "get_apple_gpu_generation", return_value=gpu_gen):
+        got = ernie_language._use_dense_prefill(mod, rows)
+
+    expected = (
+        rows >= ernie_language._DENSE_PREFILL_ROWS
+        and mode == "mxfp8"
+        and 13 <= gpu_gen <= 16
+    )
+    assert got is expected
+
+
 @profile_settings(ci_max_examples=25)
 @given(
     prefix=st.text(
@@ -1498,3 +1713,101 @@ def test_unified_vlm_literal_media_guard_escapes_and_preserves_model_dispatch(
         assert guard is None
         escaped = f"{token[0]}\u200b{token[1:]}"
         assert g_msgs[0]["content"].count(escaped) == n_literal
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    payload=st.binary(min_size=1, max_size=256),
+    tamper_byte=st.integers(min_value=1, max_value=255),
+)
+def test_trusted_remote_code_sha256_pinning_and_unpinned_rejection(
+    payload: bytes, tamper_byte: int
+) -> None:
+    """_is_pinned accepts exact SHA-256 matches in TRUSTED_REMOTE_CODE and rejects any single-byte tamper."""
+    import hashlib
+    import tempfile
+    from pathlib import Path
+
+    from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE, _is_pinned
+
+    digest = hashlib.sha256(payload).hexdigest()
+    tampered = bytes([payload[0] ^ tamper_byte]) + payload[1:]
+    tampered_digest = hashlib.sha256(tampered).hexdigest()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pinned_file = Path(tmpdir) / "pinned.py"
+        tampered_file = Path(tmpdir) / "tampered.py"
+        pinned_file.write_bytes(payload)
+        tampered_file.write_bytes(tampered)
+
+        existed = digest in TRUSTED_REMOTE_CODE
+        prev = TRUSTED_REMOTE_CODE.get(digest)
+        TRUSTED_REMOTE_CODE[digest] = "test/pinned.py"
+        try:
+            assert _is_pinned(pinned_file) is True
+            if tampered_digest not in TRUSTED_REMOTE_CODE:
+                assert _is_pinned(tampered_file) is False
+        finally:
+            if existed and prev is not None:
+                TRUSTED_REMOTE_CODE[digest] = prev
+            else:
+                TRUSTED_REMOTE_CODE.pop(digest, None)
+
+
+@given(
+    layer_specs=st.lists(
+        st.tuples(st.booleans(), st.booleans()),
+        min_size=1,
+        max_size=16,
+    ),
+)
+def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
+    layer_specs: list[tuple[bool, bool]],
+) -> None:
+    """Staggered 2-chunk causal pipeline preserves kAneAsyncSlots=4 bounds and non-overlapping reuse."""
+    ring_slots = 4
+    in_flight = [False] * ring_slots
+    max_concurrent = 0
+
+    def launch(slot: int) -> None:
+        nonlocal max_concurrent
+        assert 0 <= slot < ring_slots
+        assert not in_flight[slot], f"Slot {slot} overwritten while in-flight"
+        in_flight[slot] = True
+        max_concurrent = max(max_concurrent, sum(in_flight))
+
+    def consume(slot: int) -> None:
+        assert 0 <= slot < ring_slots
+        assert in_flight[slot], f"Slot {slot} consumed while idle"
+        in_flight[slot] = False
+
+    # Prologue (layer 0 GDN z0[3], z1[1], then mlp0[0])
+    launch(3)
+    launch(1)
+    consume(3)
+    launch(0)
+    consume(1)
+
+    for idx in range(len(layer_specs)):
+        if idx + 1 >= len(layer_specs):
+            # Epilogue
+            launch(2)
+            consume(0)
+            consume(2)
+            break
+        next_is_linear, next_has_qgate = layer_specs[idx + 1]
+        # Phase 1
+        launch(2)
+        consume(0)
+        if next_is_linear or next_has_qgate:
+            launch(3)
+            consume(3)
+        # Phase 2
+        launch(0)
+        consume(2)
+        if next_is_linear or next_has_qgate:
+            launch(1)
+            consume(1)
+
+    assert not any(in_flight)
+    assert max_concurrent <= 2

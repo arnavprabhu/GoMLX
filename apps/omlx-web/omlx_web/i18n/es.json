@@ -1414,6 +1414,7 @@
   "status.layout.dir_left": "a la izquierda",
   "status.layout.dir_right": "a la derecha",
   "status.layout.announce_added": "{block} añadido al panel",
+  "status.layout.announce_removed": "{block} eliminado del panel",
   "status.layout.announce_moved": "{block} movido {direction}",
   "status.layout.announce_resized": "Ancho de {block} establecido en {width} de {columns} columnas",
   "status.layout.announce_tile_moved": "{tile} movido a la posición {position} de {total}",

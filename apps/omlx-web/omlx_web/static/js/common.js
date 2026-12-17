@@ -110,11 +110,33 @@
         return el;
     }
 
+    function downloadBlob(blob, filename, { revokeDelayMs = 0 } = {}) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        if (document.body && typeof document.body.appendChild === 'function') {
+            document.body.appendChild(a);
+        }
+        a.click();
+        if (typeof a.remove === 'function') {
+            a.remove();
+        } else if (document.body && typeof document.body.removeChild === 'function') {
+            document.body.removeChild(a);
+        }
+        if (revokeDelayMs > 0) {
+            setTimeout(() => URL.revokeObjectURL(url), revokeDelayMs);
+        } else {
+            URL.revokeObjectURL(url);
+        }
+    }
+
     window.omlxCommon = {
         checkForUpdate,
         startUpdateCheckTimer,
         copyFallback,
         copyText,
+        downloadBlob,
         setTheme,
         applyTheme,
         makeScrollableRegion,

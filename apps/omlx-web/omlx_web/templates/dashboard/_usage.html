@@ -23,7 +23,7 @@
         <span>{{ t('usage.disabled') }}</span>
         <button type="button" @click="setSettingsTab('global')" class="font-medium text-neutral-900 underline">{{ t('usage.open_settings') }}</button>
     {% endcall %}
-    <div x-show="loading && !data && !disabled" class="text-sm text-neutral-500">{{ t('usage.loading') }}</div>
+    {% call ui.status_banner('loading && !data && !disabled', kind='status', cls='text-sm text-neutral-500') %}{{ t('usage.loading') }}{% endcall %}
     <template x-if="data">
         <div :aria-busy="loading">
             <div class="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
@@ -34,7 +34,7 @@
                     </div>
                 </template>
             </div>
-            <p class="text-sm text-neutral-500 mb-3" x-show="data.totals.requests === 0">{{ t('usage.empty') }}</p>
+            {% call ui.status_banner('data.totals.requests === 0', kind='status', cls='text-sm text-neutral-500 mb-3') %}{{ t('usage.empty') }}{% endcall %}
             <div class="border border-neutral-200 rounded-xl overflow-hidden mb-5">
                 {% call ui.scrollable_region(aria_label=t('usage.heading'), cls='overflow-x-auto') %}
                     <table class="usage-model-table w-full text-sm text-right">

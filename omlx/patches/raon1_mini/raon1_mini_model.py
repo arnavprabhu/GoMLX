@@ -29,7 +29,7 @@
 
 import mlx.core as mx
 
-from omlx.patches._shared_metal import get_or_compile_kernel
+from omlx.patches._shared_metal import RMS_INV_HEADER, get_or_compile_kernel
 
 _KERNELS: dict[str, object] = {}
 
@@ -121,21 +121,14 @@ def _build_fused_src1(*, moe: bool) -> str:
 
 def _build_norm_tail_msl(*, write_f32: bool) -> str:
     store = (
-        """const bfloat16_t o = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);
+        """const bfloat16_t o = w[h] * static_cast<bfloat16_t>(xs[i] * inv);
             normed[row * H + h] = o;
             if (WITH_F32) normed32[row * H + h] = static_cast<float>(o);"""
         if write_f32
-        else "normed[row * H + h] = w[h] * static_cast<bfloat16_t>(xs[i] * local_inv[0]);"
+        else "normed[row * H + h] = w[h] * static_cast<bfloat16_t>(xs[i] * inv);"
     )
     return f"""
-    acc = simd_sum(acc);
-    if (lane == 0) local_sums[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {{
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / (uint)H + eps[0]);
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = omlx_rms_inv(acc, local_sums, local_inv, lane, sg, float((uint)H), eps[0]);
     for (int i = 0; i < 4; ++i) {{
         const int h = tid * 4 + i;
         if (h < H) {{
@@ -330,8 +323,6 @@ _FUSED_SRC2_NORM = r"""
     threadgroup float local_inv[1];
     const uint lane = tid % 32;
     const uint sg = tid / 32;
-    if (sg == 0) local_sums[lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     float xs[4];
     float acc = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -356,8 +347,6 @@ _FINAL_SRC = f"""
     const int S = 4;
     threadgroup float local_sums[32];
     threadgroup float local_inv[1];
-    if (sg == 0) local_sums[lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const device bfloat16_t* rin = rows + row * S * H;
     float xs[4];
     float acc = 0.0f;
@@ -534,7 +523,12 @@ _DECODE_KERNEL_SPECS = {
 def decode_kernel(name):
     spec = _DECODE_KERNEL_SPECS[name]
     return get_or_compile_kernel(
-        _KERNELS, f"raon_{name}", spec[0], spec[1], spec[2]
+        _KERNELS,
+        f"raon_{name}",
+        spec[0],
+        spec[1],
+        spec[2],
+        header=RMS_INV_HEADER if name in ("pass2_norm", "final") else "",
     )
 
 
