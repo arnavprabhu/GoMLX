@@ -621,6 +621,100 @@ class TestResponsesEndpoint:
         ct_kwargs = recorded_chat_kwargs[0].get("chat_template_kwargs") or {}
         assert ct_kwargs["enable_thinking"] is False
 
+    def test_response_endpoint_excludes_null_fields_and_matches_get(
+        self, client, mock_llm_engine, monkeypatch, tmp_path
+    ):
+        from omlx.server import _server_state
+
+        monkeypatch.setattr(
+            _server_state,
+            "responses_store",
+            ResponseStore(state_dir=tmp_path / "responses"),
+        )
+        mock_llm_engine.chat = AsyncMock(
+            return_value=MockGenerationOutput(
+                text="<think>Check weather.</think>Calling weather tool.",
+                prompt_tokens=3,
+                completion_tokens=7,
+                finish_reason="stop",
+                finished=True,
+                tool_calls=[
+                    {
+                        "id": "call_weather_1",
+                        "name": "get_weather",
+                        "arguments": '{"city":"Paris"}',
+                    }
+                ],
+            )
+        )
+
+        post_resp = client.post(
+            "/v1/responses",
+            json={"model": "test-model", "input": "Weather in Paris?"},
+        )
+        assert post_resp.status_code == 200
+        data = post_resp.json()
+
+        assert [item["type"] for item in data["output"]] == [
+            "reasoning",
+            "message",
+            "function_call",
+        ]
+        assert all(v is not None for v in data.values())
+        assert "incomplete_details" not in data
+        assert data["tools"] == []
+        assert data["metadata"] == {}
+
+        for item in data["output"]:
+            assert all(v is not None for v in item.values())
+
+        reasoning_item, message_item, fn_item = data["output"]
+        assert set(reasoning_item) == {"type", "id", "status", "summary"}
+        assert set(message_item) == {"type", "id", "status", "role", "content"}
+        assert message_item["content"][0]["annotations"] == []
+        assert set(fn_item) == {
+            "type",
+            "id",
+            "status",
+            "call_id",
+            "name",
+            "arguments",
+        }
+
+        get_resp = client.get(f"/v1/responses/{data['id']}")
+        assert get_resp.status_code == 200
+        assert get_resp.json() == data
+
+    def test_response_endpoint_truncated_excludes_nulls_and_keeps_incomplete_details(
+        self, client, mock_llm_engine
+    ):
+        mock_llm_engine.chat = AsyncMock(
+            return_value=MockGenerationOutput(
+                text="<think>Thinking...</think>Partial",
+                prompt_tokens=2,
+                completion_tokens=4,
+                finish_reason="length",
+                finished=True,
+            )
+        )
+
+        response = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "Hello",
+                "max_output_tokens": 4,
+                "store": False,
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "incomplete"
+        assert data["incomplete_details"] == {"reason": "max_output_tokens"}
+        assert all(v is not None for v in data.values())
+        for item in data["output"]:
+            assert all(v is not None for v in item.values())
+
     def test_response_stream_includes_reasoning_item_for_think_blocks(
         self, client, mock_llm_engine
     ):
@@ -1857,7 +1951,7 @@ class TestChatCompletionEndpoint:
         )
 
         assert response.status_code == 200
-        assert recorded_chat_kwargs[0]["thinking_budget"] == 0
+        assert recorded_chat_kwargs[0].get("thinking_budget") is None
         assert (
             recorded_chat_kwargs[0]
             .get("chat_template_kwargs", {})

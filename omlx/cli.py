@@ -838,17 +838,50 @@ def _open_macos_app() -> None:
     )
 
 
-def _send_app_control(command: str, timeout: float = 2.0) -> dict:
+_APP_CONTROL_CONNECT_TIMEOUT = 2.0
+_APP_CONTROL_MUTATING_MIN_TIMEOUT = 15.0
+_APP_CONTROL_TERMINAL_FAILURE_STATES = frozenset({"failed", "stopped"})
+
+
+def _send_app_control(
+    command: str,
+    timeout: float | None = None,
+    *,
+    connect_timeout: float | None = None,
+) -> dict[str, object]:
     import json
     import socket
+    import time
+
+    if connect_timeout is None:
+        connect_timeout = _APP_CONTROL_CONNECT_TIMEOUT
+
+    read_timeout = (
+        timeout
+        if timeout is not None
+        else (
+            _APP_CONTROL_MUTATING_MIN_TIMEOUT
+            if command in {"stop", "restart"}
+            else _APP_CONTROL_CONNECT_TIMEOUT
+        )
+    )
+    if read_timeout <= 0:
+        raise TimeoutError("Timed out waiting for oMLX.app response")
 
     sock_path = _app_control_socket_path()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
+        sock.settimeout(min(connect_timeout, read_timeout))
         sock.connect(str(sock_path))
+
+        read_deadline = time.monotonic() + read_timeout
+        sock.settimeout(read_timeout)
         sock.sendall(json.dumps({"command": command}).encode("utf-8") + b"\n")
         chunks: list[bytes] = []
         while True:
+            remaining = read_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for oMLX.app response")
+            sock.settimeout(remaining)
             chunk = sock.recv(4096)
             if not chunk:
                 break
@@ -856,34 +889,69 @@ def _send_app_control(command: str, timeout: float = 2.0) -> dict:
             if b"\n" in chunk:
                 break
     raw = b"".join(chunks).split(b"\n", 1)[0]
-    return json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid response from oMLX.app control socket")
+    return data
 
 
-def _send_app_control_with_launch(command: str, timeout: float) -> dict:
+def _send_app_control_with_launch(
+    command: str,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> dict[str, object]:
     import time
 
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     _open_macos_app()
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            return _send_app_control(command)
-        except OSError as exc:
+            return _send_app_control(command, timeout=remaining)
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
             last_error = exc
-            time.sleep(0.2)
+            sleep_for = min(0.2, max(0.0, deadline - time.monotonic()))
+            if sleep_for <= 0:
+                break
+            time.sleep(sleep_for)
     raise RuntimeError(f"Could not reach oMLX.app control socket: {last_error}")
 
 
-def _wait_app_control_state(states: set[str], timeout: float) -> dict:
+def _wait_app_control_state(
+    states: set[str],
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> dict[str, object]:
     import time
 
-    deadline = time.monotonic() + timeout
-    last: dict = {}
-    while time.monotonic() < deadline:
-        last = _send_app_control("status")
-        if last.get("state") in states:
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    last: dict[str, object] = {}
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        last = _send_app_control(
+            "status",
+            timeout=min(_APP_CONTROL_CONNECT_TIMEOUT, remaining),
+        )
+        state = last.get("state")
+        if (
+            state in states
+            or state in _APP_CONTROL_TERMINAL_FAILURE_STATES
+            or not last.get("ok")
+        ):
             return last
-        time.sleep(0.5)
+        sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
+        if sleep_for <= 0:
+            break
+        time.sleep(sleep_for)
     return last
 
 
@@ -901,6 +969,8 @@ def _run_brew_services(command: str) -> int:
 
 def lifecycle_command(args) -> int:
     """Run background lifecycle commands for the current installation."""
+    import time
+
     from .utils.install import is_app_bundle, is_homebrew
 
     command = args.command
@@ -909,25 +979,46 @@ def lifecycle_command(args) -> int:
 
     if is_app_bundle():
         try:
+            deadline = time.monotonic() + timeout
             if command == "stop":
                 try:
-                    response = _send_app_control(command)
-                except OSError:
+                    response = _send_app_control(command, timeout=timeout)
+                except (FileNotFoundError, ConnectionRefusedError):
                     print(f"{PRODUCT_NAME} stopped")
                     return 0
             else:
-                response = _send_app_control_with_launch(command, timeout=timeout)
+                response = _send_app_control_with_launch(
+                    command,
+                    timeout=timeout,
+                    deadline=deadline,
+                )
             if not response.get("ok"):
                 print(response.get("message") or f"{PRODUCT_NAME} {command} failed")
                 return 1
 
             if command in {"start", "restart"} and not no_wait:
-                response = _wait_app_control_state({"running", "unresponsive"}, timeout)
-                if response.get("state") not in {"running", "unresponsive"}:
-                    print(
-                        f"{PRODUCT_NAME} server is {response.get('state', 'unknown')} "
-                        f"after {int(timeout)}s."
-                    )
+                response = _wait_app_control_state(
+                    {"running"},
+                    timeout,
+                    deadline=deadline,
+                )
+                state = response.get("state", "unknown")
+                if state != "running":
+                    message = response.get("message")
+                    if state in _APP_CONTROL_TERMINAL_FAILURE_STATES:
+                        if message:
+                            print(f"{PRODUCT_NAME} server {state}: {message}")
+                        else:
+                            print(f"{PRODUCT_NAME} server {state}.")
+                    elif message:
+                        print(
+                            f"{PRODUCT_NAME} server is {state} "
+                            f"after {int(timeout)}s: {message}"
+                        )
+                    else:
+                        print(
+                            f"{PRODUCT_NAME} server is {state} after {int(timeout)}s."
+                        )
                     return 1
 
             if command == "stop":
@@ -2143,6 +2234,11 @@ Example directory structure:
         description="List discovered models with format, size, and load state.",
     )
     ls_parser.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Show architecture, native context length, and source columns",
+    )
+    ls_parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON",
@@ -2169,7 +2265,7 @@ Example directory structure:
     pull_parser.add_argument(
         "repo_id",
         type=str,
-        help="Repository ID to download (e.g. mlx-community/Qwen3-8B-4bit)",
+        help="Repository ID (owner/model) or search query to download",
     )
     pull_parser.add_argument(
         "--source",
@@ -2277,7 +2373,7 @@ Example directory structure:
     run_parser.add_argument(
         "model_id",
         type=str,
-        help="Model ID to run",
+        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or mlx-community/Qwen3-8B-4bit)",
     )
     run_parser.add_argument(
         "prompt",
@@ -2315,7 +2411,122 @@ Example directory structure:
         default=False,
         help="Print token usage and generation speed statistics to stderr",
     )
+    run_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Download source when auto-pulling: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    run_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token",
+    )
+    run_parser.add_argument(
+        "--no-pull",
+        action="store_true",
+        default=False,
+        help="Do not automatically pull missing repository models",
+    )
     _add_connection_args(run_parser)
+
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search models on HuggingFace or ModelScope via the server",
+        description="Search remote models with size and memory-fit previews.",
+    )
+    search_parser.add_argument(
+        "query",
+        type=str,
+        help="Search query string (e.g. qwen3)",
+    )
+    search_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    search_parser.add_argument(
+        "--format",
+        choices=["mlx", "gguf", "all"],
+        default="mlx",
+        help="Model format filter: mlx (default), gguf, or all",
+    )
+    search_parser.add_argument(
+        "--sort",
+        choices=[
+            "trending",
+            "downloads",
+            "created",
+            "updated",
+            "most_params",
+            "least_params",
+            "largest",
+            "smallest",
+        ],
+        default="trending",
+        help="Sort order (default: trending)",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of results to display (default: 20)",
+    )
+    search_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(search_parser)
+
+    recommended_parser = subparsers.add_parser(
+        "recommended",
+        help="List hardware-fit recommended models from the server",
+        description="Display hardware-fit model recommendations and available disk space.",
+    )
+    recommended_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    recommended_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(recommended_parser)
+
+    show_parser = subparsers.add_parser(
+        "show",
+        help="Show detailed metadata for a local or remote model",
+        description="Inspect metadata for a local model or a remote owner/model repository.",
+    )
+    show_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Local model ID or remote owner/model repository ID",
+    )
+    show_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Remote hub source when model is not local: hf (default) or ms",
+    )
+    show_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token for remote lookup",
+    )
+    show_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(show_parser)
 
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
@@ -2354,14 +2565,28 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
-        elif args.command in {"ls", "ps", "pull", "load", "unload", "rm", "run"}:
+        elif args.command in {
+            "ls",
+            "ps",
+            "pull",
+            "load",
+            "unload",
+            "rm",
+            "run",
+            "search",
+            "recommended",
+            "show",
+        }:
             from .cli_models import (
                 load_command,
                 ls_command,
                 ps_command,
                 pull_command,
+                recommended_command,
                 rm_command,
                 run_command,
+                search_command,
+                show_command,
                 unload_command,
             )
 
@@ -2373,6 +2598,9 @@ Example directory structure:
                 "unload": unload_command,
                 "rm": rm_command,
                 "run": run_command,
+                "search": search_command,
+                "recommended": recommended_command,
+                "show": show_command,
             }
             sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
