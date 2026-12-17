@@ -55,6 +55,34 @@
     [data-theme="dark"] button.bg-neutral-900 svg.animate-spin circle { stroke: var(--btn-primary-text); }
     [data-theme="dark"] button.bg-neutral-900 svg.animate-spin path { fill: var(--btn-primary-text); }
 
+    /* === Solid semantic controls === */
+    .solid-warning {
+        background-color: var(--solid-warning-bg);
+        color: var(--solid-warning-fg);
+    }
+    .solid-warning:hover {
+        background-color: var(--solid-warning-hover);
+    }
+    .solid-success {
+        background-color: var(--solid-success-bg);
+        color: var(--solid-success-fg);
+        border-color: var(--solid-success-border);
+    }
+    .solid-success:hover {
+        background-color: var(--solid-success-hover);
+    }
+    .solid-danger {
+        background-color: var(--solid-danger-bg);
+        color: var(--solid-danger-fg);
+    }
+    .solid-danger:hover {
+        background-color: var(--solid-danger-hover);
+    }
+    .solid-neutral {
+        background-color: var(--solid-neutral-bg);
+        color: var(--solid-neutral-fg);
+    }
+
     /* Tensor segments use a semantic palette instead of theme-remapped
        Tailwind utilities. This prevents white-on-light text when dark-mode
        utility overrides alter a segment background independently. */
@@ -145,12 +173,14 @@
     [data-theme="dark"] .text-orange-700 { color: rgb(var(--palette-orange-300)) !important; }
     [data-theme="dark"] .bg-purple-50 { background-color: rgb(var(--palette-purple-500) / 0.15) !important; }
     [data-theme="dark"] .border-purple-200 { border-color: rgb(var(--palette-purple-500) / 0.3) !important; }
+    [data-theme="dark"] .text-purple-600 { color: rgb(var(--palette-violet-300)) !important; }
     [data-theme="dark"] .text-purple-700 { color: rgb(var(--palette-violet-300)) !important; }
     [data-theme="dark"] .bg-emerald-50 { background-color: rgb(var(--palette-emerald-500) / 0.15) !important; }
     [data-theme="dark"] .hover\:bg-emerald-100:hover { background-color: rgb(var(--palette-emerald-500) / 0.25) !important; }
     [data-theme="dark"] .border-emerald-200 { border-color: rgb(var(--palette-emerald-500) / 0.3) !important; }
     [data-theme="dark"] .text-emerald-600 { color: rgb(var(--palette-emerald-400)) !important; }
     [data-theme="dark"] .text-emerald-700 { color: rgb(var(--palette-emerald-300)) !important; }
+    [data-theme="dark"] .text-emerald-900 { color: rgb(var(--palette-emerald-300)) !important; }
     [data-theme="dark"] .bg-cyan-50 { background-color: rgb(var(--palette-cyan-500) / 0.15) !important; }
     [data-theme="dark"] .border-cyan-200 { border-color: rgb(var(--palette-cyan-500) / 0.3) !important; }
     [data-theme="dark"] .text-cyan-700 { color: rgb(var(--palette-cyan-300)) !important; }
@@ -501,6 +531,7 @@
 
     /* === Global settings section rail === */
     .settings-layout {
+        --dashboard-sticky-bottom-height: 5.5rem;
         display: grid;
         grid-template-columns: 11rem minmax(0, 1fr);
         gap: 1.5rem;
@@ -560,6 +591,7 @@
         background-color: var(--bg-tertiary);
     }
     .settings-sticky-bar {
+        --dashboard-sticky-bottom-height: 0px;
         position: sticky;
         bottom: 1.25rem;
         z-index: 30;
@@ -602,6 +634,9 @@
         flex-shrink: 0;
     }
     @media (max-width: 640px) {
+        .settings-layout {
+            --dashboard-sticky-bottom-height: 8rem;
+        }
         .settings-sticky-bar {
             border-radius: 1rem;
             padding: 0.75rem 1rem;

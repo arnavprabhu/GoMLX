@@ -2015,3 +2015,229 @@ class TestToolCallGrammarAlternative:
         assert "Structured weather summary" in with_tools
         assert without_tools is not None
         assert "tools" not in without_tools.lower()
+
+
+async def _run_with_heartbeat(coro):
+    import asyncio
+
+    ticks = 0
+    done = asyncio.Event()
+
+    async def heartbeat():
+        nonlocal ticks
+        while not done.is_set():
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    hb = asyncio.create_task(heartbeat())
+    try:
+        result = await coro
+    finally:
+        done.set()
+        await hb
+    return result, ticks
+
+
+class TestGrammarOffload:
+    """Event-loop responsiveness and behavioral equivalence for offloaded grammar compilation."""
+
+    @pytest.mark.asyncio
+    async def test_prepare_structured_output_offloads_slow_json_schema(self):
+        import threading
+        import time
+        from unittest.mock import AsyncMock
+
+        from omlx.server import _prepare_structured_output
+
+        loop_thread = threading.get_ident()
+        worker_threads: list[int] = []
+        sentinel = object()
+
+        def slow_compile(_schema_str, **_kwargs):
+            worker_threads.append(threading.get_ident())
+            time.sleep(0.1)
+            return sentinel
+
+        compiler = SimpleNamespace(compile_json_schema=slow_compile)
+        engine = SimpleNamespace(
+            start=AsyncMock(),
+            is_diffusion_model=False,
+            grammar_compiler=compiler,
+            tokenizer=SimpleNamespace(think_start=None, think_end=None),
+            model_type="qwen3",
+        )
+
+        result, ticks = await _run_with_heartbeat(
+            _prepare_structured_output(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                structured_outputs={
+                    "json": {"type": "object", "properties": {"a": {"type": "string"}}}
+                },
+            )
+        )
+        _messages, compiled, _native_rf, _warning, _rp = result
+        assert compiled is sentinel
+        assert ticks >= 10
+        assert worker_threads and worker_threads[0] != loop_thread
+
+    @pytest.mark.asyncio
+    async def test_completions_endpoint_offloads_slow_grammar(self, monkeypatch):
+        import time
+        from unittest.mock import AsyncMock
+
+        import httpx
+
+        from omlx import server as srv
+        from omlx.engine.base import GenerationOutput
+        from omlx.server import ServerState
+
+        compiled = object()
+
+        def slow_compile_grammar(_gbnf):
+            time.sleep(0.1)
+            return compiled
+
+        engine = MagicMock()
+        engine.is_diffusion_model = False
+        engine.grammar_compiler = SimpleNamespace(compile_grammar=slow_compile_grammar)
+        engine.count_completion_tokens = MagicMock(return_value=4)
+        engine.preflight_completion = AsyncMock()
+        engine.generate = AsyncMock(
+            return_value=GenerationOutput(
+                text="yes", finished=True, finish_reason="stop"
+            )
+        )
+        pool = MagicMock()
+        pool.preload_pinned_models = AsyncMock()
+        pool.check_ttl_expirations = AsyncMock()
+        pool.shutdown = AsyncMock()
+        pool.get_entry.return_value = None
+        state = ServerState()
+        state.engine_pool = pool
+        monkeypatch.setattr(srv, "_server_state", state)
+        monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+        monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+        monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+        monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+        monkeypatch.setitem(
+            srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+        )
+
+        transport = httpx.ASGITransport(app=srv.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            response, ticks = await _run_with_heartbeat(
+                client.post(
+                    "/v1/completions",
+                    json={
+                        "model": "test-model",
+                        "prompt": "Answer:",
+                        "grammar": 'root ::= "yes" | "no"',
+                    },
+                )
+            )
+
+        assert response.status_code == 200, response.text
+        assert ticks >= 10
+        assert engine.generate.call_args.kwargs["compiled_grammar"] is compiled
+
+    @pytest.mark.asyncio
+    async def test_plain_text_skips_to_thread_and_grammar_compiler(self):
+        from unittest.mock import AsyncMock
+
+        from omlx.server import _compile_grammar_off_loop, _prepare_structured_output
+
+        class NoGrammarEngine:
+            is_diffusion_model = False
+            start = AsyncMock()
+
+            @property
+            def grammar_compiler(self):
+                raise AssertionError("plain text must not access grammar_compiler")
+
+        engine = NoGrammarEngine()
+        with patch(
+            "omlx.server.asyncio.to_thread", new_callable=AsyncMock
+        ) as mock_to_thread:
+            assert await _compile_grammar_off_loop(engine) is None
+            _msgs, compiled, _native, warning, _rp = await _prepare_structured_output(
+                engine, [{"role": "user", "content": "plain text"}]
+            )
+
+        assert compiled is None
+        assert warning is None
+        mock_to_thread.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_structured_outputs_error_and_unavailable_raise_http_400(self):
+        from unittest.mock import AsyncMock
+
+        from fastapi import HTTPException
+
+        from omlx.server import _prepare_structured_output
+
+        unavailable = SimpleNamespace(
+            start=AsyncMock(),
+            is_diffusion_model=False,
+            grammar_compiler=None,
+            tokenizer=SimpleNamespace(think_start=None, think_end=None),
+            model_type="qwen3",
+        )
+        with pytest.raises(HTTPException) as exc_unavail:
+            await _prepare_structured_output(
+                unavailable,
+                [{"role": "user", "content": "hi"}],
+                structured_outputs={"regex": r"\d+"},
+            )
+        assert exc_unavail.value.status_code == 400
+
+        failing_compiler = SimpleNamespace(
+            compile_json_schema=MagicMock(side_effect=ValueError("invalid schema"))
+        )
+        failing = SimpleNamespace(
+            start=AsyncMock(),
+            is_diffusion_model=False,
+            grammar_compiler=failing_compiler,
+            tokenizer=SimpleNamespace(think_start=None, think_end=None),
+            model_type="qwen3",
+        )
+        with pytest.raises(HTTPException) as exc_invalid:
+            await _prepare_structured_output(
+                failing,
+                [{"role": "user", "content": "hi"}],
+                structured_outputs={"json": {"type": "object"}},
+            )
+        assert exc_invalid.value.status_code == 400
+        assert "Grammar compilation error" in exc_invalid.value.detail
+
+    @pytest.mark.asyncio
+    async def test_response_format_degrades_to_prompt_injection_when_compiler_none(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from omlx.server import _prepare_structured_output
+
+        engine = SimpleNamespace(
+            start=AsyncMock(),
+            is_diffusion_model=False,
+            grammar_compiler=None,
+            tokenizer=SimpleNamespace(think_start=None, think_end=None),
+            model_type="qwen3",
+        )
+        messages = [{"role": "user", "content": "Give JSON"}]
+        updated_messages, compiled, _native, warning, _rp = (
+            await _prepare_structured_output(
+                engine,
+                messages,
+                response_format={"type": "json_object"},
+            )
+        )
+        assert compiled is None
+        assert warning is not None
+        assert updated_messages != messages
+        assert any(
+            "json" in str(m.get("content", "")).lower() for m in updated_messages
+        )

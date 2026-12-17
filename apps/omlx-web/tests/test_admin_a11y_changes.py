@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from playwright_helpers import launch_chromium
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -24,7 +25,11 @@ def test_viewport_does_not_lock_zoom():
 
 
 def test_a11y_i18n_keys_exist_in_every_locale():
-    required = ("a11y.skip_to_main", "navbar.primary_nav_label", "chat.sidebar_nav_label")
+    required = (
+        "a11y.skip_to_main",
+        "navbar.primary_nav_label",
+        "chat.sidebar_nav_label",
+    )
     for locale_path in sorted(I18N.glob("*.json")):
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         for key in required:
@@ -105,7 +110,9 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
             label = attrs.get("aria-label")
             assert labelledby or label
             if labelledby:
-                assert labelledby in parser.ids, f"Missing id={labelledby} in {template_name}"
+                assert (
+                    labelledby in parser.ids
+                ), f"Missing id={labelledby} in {template_name}"
                 found_labelledby.add(labelledby)
         assert expected_titles.issubset(found_labelledby)
 
@@ -170,9 +177,9 @@ def _assert_heading_outline(page):
     prev_level = 0
     for h in headings:
         if prev_level:
-            assert h["level"] <= prev_level + 1, (
-                f"Skipped heading level from h{prev_level} to h{h['level']}: {headings}"
-            )
+            assert (
+                h["level"] <= prev_level + 1
+            ), f"Skipped heading level from h{prev_level} to h{h['level']}: {headings}"
         prev_level = h["level"]
     return headings
 
@@ -208,7 +215,7 @@ def keyboard_page():
     )
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -390,7 +397,7 @@ def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
         }];
         app.setSettingsTab('models');
     }""")
-    gguf_badge = page.locator("#panel-settings span.badge", has_text="GGUF").first
+    gguf_badge = page.locator("#panel-models span.badge", has_text="GGUF").first
     expect(gguf_badge).to_have_attribute("tabindex", "0")
     gguf_badge.focus()
     expect(floating_tip).to_be_visible()
@@ -480,7 +487,9 @@ def test_dashboard_skip_link_landmarks_and_headings(keyboard_page):
                 .map(el => (el.getAttribute('aria-label') || '').trim());
         }""")
         assert all(nav_labels), f"Unlabeled nav on {tab_id}: {nav_labels}"
-        assert len(nav_labels) == len(set(nav_labels)), f"Duplicate nav labels on {tab_id}: {nav_labels}"
+        assert len(nav_labels) == len(
+            set(nav_labels)
+        ), f"Duplicate nav labels on {tab_id}: {nav_labels}"
 
 
 @pytest.mark.integration
@@ -488,7 +497,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         for configured in (False, True):
             login_html = _render_template("login.html", api_key_configured=configured)
@@ -515,7 +524,9 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
         page.route("**/*", _route_static_and_html(chat_html))
         page.goto("http://127.0.0.1/admin/chat")
         playwright.expect(page.locator("main#main-content")).to_be_visible()
-        playwright.expect(page.locator('nav[aria-label="Chat history"]')).to_be_visible()
+        playwright.expect(
+            page.locator('nav[aria-label="Chat history"]')
+        ).to_be_visible()
         skip = page.locator("a.skip-link")
         skip.focus()
         page.keyboard.press("Enter")
@@ -529,7 +540,9 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
             data.chatHistory = [{ id: 'chat-1', title: 'Accessibility Audit', messages: [] }];
             data.messages = [{ id: 'm1', role: 'user', content: 'Hello', _web: {} }];
         }""")
-        playwright.expect(page.locator("h1.sr-only")).to_have_text("Accessibility Audit")
+        playwright.expect(page.locator("h1.sr-only")).to_have_text(
+            "Accessibility Audit"
+        )
         populated_headings = _assert_heading_outline(page)
         assert populated_headings[0] == {"level": 1, "text": "Accessibility Audit"}
         page.close()
@@ -672,13 +685,13 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
 
     nav = page.locator("nav")
     brand = nav.locator('a[href="/admin/dashboard"]', has_text="GoMLX")
-    version = nav.locator('a[href*="github.com/jundot/omlx"]')
+    version = nav.locator('a[aria-describedby="navbar-version-tooltip"]')
     brand_box = _assert_min_target_size(brand)
     version_box = _assert_min_target_size(version)
     assert version_box["x"] >= brand_box["x"] + brand_box["width"]
 
     models_panel = page.locator("#panel-models")
-    clear_search = models_panel.locator('button[\\@click="managerSearch = \'\'"]')
+    clear_search = models_panel.locator("button[\\@click=\"managerSearch = ''\"]")
     favorite = models_panel.locator('button[\\@click\\.stop*="is_favorite"]').first
     copy_name = models_panel.locator('button[\\@click\\.stop*="apiModelName"]').first
     expect(clear_search).to_be_visible()
@@ -710,9 +723,12 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         current_lang="en",
         version="test",
     )
-    rendered = env.get_template("chat.html").render(api_key="").replace(
-        "</body>",
-        f"""<script>
+    rendered = (
+        env.get_template("chat.html")
+        .render(api_key="")
+        .replace(
+            "</body>",
+            f"""<script>
         const originalChatApp = chatApp;
         chatApp = () => {{
             const data = originalChatApp();
@@ -733,6 +749,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             return data;
         }};
         </script></body>""",
+        )
     )
 
     def route_request(route):
@@ -750,7 +767,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -759,8 +776,10 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         page.goto("http://omlx.test/admin/chat")
         playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
-        brand = page.locator('a[href="/admin/dashboard"]', has_text=locale["chat.brand"])
-        version = page.locator('a[href*="github.com/jundot/omlx"]')
+        brand = page.locator(
+            'a[href="/admin/dashboard"]', has_text=locale["chat.brand"]
+        )
+        version = page.locator('a[aria-describedby="chat-version-tooltip"]')
         brand_box = _assert_min_target_size(brand)
         version_box = _assert_min_target_size(version)
         assert (
@@ -768,8 +787,10 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             or version_box["y"] >= brand_box["y"] + brand_box["height"]
         )
 
-        clear_search = page.locator('button[\\@click="chatSearchQuery = \'\'"]')
-        stop_streaming = page.locator('button[\\@click\\.stop="stopChatStreaming(chat.id)"]').first
+        clear_search = page.locator("button[\\@click=\"chatSearchQuery = ''\"]")
+        stop_streaming = page.locator(
+            'button[\\@click="stopChatStreaming(chat.id)"]'
+        ).first
         playwright.expect(clear_search).to_be_visible()
         playwright.expect(stop_streaming).to_be_visible()
         _assert_min_target_size(clear_search)
@@ -833,7 +854,7 @@ def chat_page():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -895,9 +916,7 @@ def _assert_visible_icon_buttons_named(page):
 @pytest.mark.integration
 def test_dashboard_rendered_svgs_and_icon_buttons_accessibility(keyboard_page):
     page, expect = keyboard_page
-    page.wait_for_function(
-        "() => document.querySelectorAll('svg.lucide').length > 0"
-    )
+    page.wait_for_function("() => document.querySelectorAll('svg.lucide').length > 0")
     _assert_rendered_svgs_hidden(page)
     _assert_visible_icon_buttons_named(page)
 
@@ -937,7 +956,7 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         # 1. Setup screen validation and focus recovery
         setup_html = _render_template("login.html", api_key_configured=False)
@@ -1114,7 +1133,6 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
         page.close()
         browser.close()
         assert not errors
-
 
 
 def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
@@ -1303,6 +1321,7 @@ def test_chat_focus_within_actions_and_composer_focus_visible(chat_page, theme):
         == "none"
     )
 
+
 def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
     from jinja2 import Environment, FileSystemLoader, UndefinedError
 
@@ -1423,13 +1442,17 @@ def test_dashboard_meters_usage_bars_and_status_indicators_markup():
         not parser.color_only_dots
     ), f"Color-only dots remain: {parser.color_only_dots}"
 
-    # Smarts and Speed meters in _recommendations.html
+    # Smarts/Speed rating meters (0-5) and memory/pressure meter bars (0-100)
     valuenow_exprs = {m.get(":aria-valuenow", "") for m in parser.meters}
     assert any("smarts_level" in expr for expr in valuenow_exprs), valuenow_exprs
     assert any("speed_level" in expr for expr in valuenow_exprs), valuenow_exprs
     for meter in parser.meters:
+        valuenow = meter.get(":aria-valuenow", "")
         assert meter.get("aria-valuemin") == "0"
-        assert meter.get("aria-valuemax") == "5"
+        if "smarts_level" in valuenow or "speed_level" in valuenow:
+            assert meter.get("aria-valuemax") == "5"
+        else:
+            assert meter.get("aria-valuemax") == "100"
         assert meter.get("aria-label") or meter.get(":aria-label")
         assert meter.get(":aria-valuetext")
 
@@ -1547,7 +1570,16 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     _assert_rendered_svgs_hidden(page)
     _assert_visible_icon_buttons_named(page)
 
+    # Block bodies are inert during edit mode so keyboard focus skips dimmed controls.
+    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
+    serving_body = serving_block.locator(".dash-block-body")
+    assert serving_body.evaluate("el => el.inert") is True
+    assert serving_body.get_attribute("inert") is not None
+
     # Remove Engine Versions block so it appears in the Available blocks tray, then add it back via keyboard.
+    live_region = page.locator(
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
+    )
     engine_block = page.locator('.dash-block[data-block="engine_versions"]')
     engine_block.locator('[data-dash-action="remove"]').click()
     tray_add = page.locator(
@@ -1555,14 +1587,13 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     )
     expect(tray_add).to_be_visible()
     expect(tray_add).to_have_attribute("aria-label", "Add Engine Versions to dashboard")
-    tray_add.focus()
     expect(tray_add).to_be_focused()
+    expect(live_region).to_have_text("Engine Versions removed from dashboard")
     page.keyboard.press("Enter")
     expect(engine_block).to_be_visible()
     expect(tray_add).not_to_be_visible()
 
     # Resize and move Serving Stats using native buttons.
-    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
     expect(serving_block.locator('[data-dash-action="wider"]')).to_be_disabled()
     narrower = serving_block.locator('[data-dash-action="narrower"]')
     narrower.focus()
@@ -1596,10 +1627,97 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     expect(
         picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
     ).to_be_focused()
-    live_text = page.locator(
-        '#panel-status [role="status"][aria-live="polite"].sr-only'
-    ).inner_text()
+    live_text = live_region.inner_text()
     assert "Prefill Tokens" in live_text
+
+    # Pressing Escape inside the tile picker closes it and returns focus to the trigger button.
+    page.keyboard.press("Escape")
+    expect(picker).to_have_count(0)
+    expect(tiles_btn).to_be_focused()
+
+    # Exiting edit mode clears inert on block bodies so normal view controls remain operable.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.cancelDashboardEdit();
+    }""")
+    expect(page.locator(".dash-tray")).not_to_be_visible()
+    assert serving_body.evaluate("el => el.inert") is False
+    assert serving_body.get_attribute("inert") is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("viewport", "expected_scroll_margin"),
+    [
+        ({"width": 1440, "height": 800}, "104px"),
+        ({"width": 390, "height": 844}, "144px"),
+    ],
+)
+def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
+    keyboard_page, viewport, expected_scroll_margin
+):
+    page, expect = keyboard_page
+    page.set_viewport_size(viewport)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'settings';
+        app.activeTab = 'global';
+        app.globalSettingsLoaded = true;
+        app.globalSettingsSnapshot = JSON.stringify(app.globalSettings);
+    }""")
+    expect(page.locator("#panel-settings")).to_be_visible()
+    expect(page.locator(".settings-layout")).to_be_visible()
+
+    first_input = page.locator("#settings-auth input, #settings-server input").first
+    first_input.focus()
+    first_input.fill("dirty-settings-check")
+
+    sticky_bar = page.locator(".settings-sticky-bar")
+    expect(sticky_bar).to_be_visible()
+
+    checked_controls = 0
+    for _ in range(45):
+        page.keyboard.press("Tab")
+        state = page.evaluate("""() => {
+            const el = document.activeElement;
+            const bar = document.querySelector('.settings-sticky-bar');
+            if (!el || !bar) return null;
+            const inBar = bar.contains(el);
+            const inLayout = !!el.closest('.settings-layout');
+            const rect = el.getBoundingClientRect();
+            const barRect = bar.getBoundingClientRect();
+            return {
+                inBar,
+                inLayout,
+                id: el.id || el.tagName,
+                top: rect.top,
+                bottom: rect.bottom,
+                barTop: barRect.top,
+                barBottom: barRect.bottom,
+                scrollMarginBottom: getComputedStyle(el).scrollMarginBottom,
+            };
+        }""")
+        assert state is not None
+        if state["inBar"]:
+            break
+        if not state["inLayout"]:
+            continue
+        checked_controls += 1
+        assert state["scrollMarginBottom"] == expected_scroll_margin
+        assert state["bottom"] <= state["barTop"], (
+            f"Focused control {state['id']} (bottom={state['bottom']}) "
+            f"obscured by .settings-sticky-bar (top={state['barTop']}) "
+            f"at viewport {viewport}"
+        )
+
+    assert checked_controls >= 15
+
+    sticky_button = sticky_bar.locator("button").first
+    sticky_button.focus()
+    assert (
+        sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
+        == "16px"
+    )
 
 
 @pytest.mark.integration

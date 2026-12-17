@@ -7,6 +7,7 @@ import math
 import shutil
 import tempfile
 import time
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,11 +25,15 @@ from hypothesis.stateful import (
     precondition,
     rule,
 )
-from .conftest import profile_settings
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
+from omlx.cache.paged_cache import (
+    _TAIL_INDEX_PER_PARENT,
+    BlockHash,
+    PagedCacheManager,
+    compute_block_hash,
+)
 from omlx.cache.paged_ssd_cache import (
     GDNCheckpointIndex,
     GDNCheckpointMetadata,
@@ -41,6 +46,8 @@ from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.patches.kv_roll import reserve_append_room
 from omlx.turboquant_kv import BatchTurboQuantKVCache
+
+from .conftest import profile_settings
 
 # ---------------------------------------------------------------------------
 # Family 2.1: SSD Cache Async Write Ordering, Eviction & Corruption Recovery
@@ -186,51 +193,254 @@ def test_paged_ssd_cache_roundtrip_and_corruption_recovery(
 # ---------------------------------------------------------------------------
 
 
+class _MockBudgetOwner:
+    """Lightweight hot-cache owner recording shrink_to eviction callbacks."""
+
+    def __init__(
+        self, owner_idx: int, eviction_log: list[tuple[int, bytes, int]]
+    ) -> None:
+        self.owner_idx = owner_idx
+        self.cached: dict[bytes, int] = {}
+        self._eviction_log = eviction_log
+
+    def _hot_cache_remove(
+        self, block_hash: bytes, update_budget: bool = True
+    ) -> int | None:
+        assert update_budget is False
+        return self.cached.pop(block_hash, None)
+
+    def _handle_hot_cache_eviction(self, block_hash: bytes, evicted: int) -> None:
+        self._eviction_log.append((self.owner_idx, block_hash, evicted))
+
+
+@profile_settings(ci_max_examples=25, ci_stateful_step_count=15)
 class SharedHotCacheBudgetStateMachine(RuleBasedStateMachine):
-    entries = Bundle("entries")
+    hashes = Bundle("hashes")
 
     def __init__(self) -> None:
         super().__init__()
         self.max_bytes = 1000
         self.budget = SharedHotCacheBudget(max_bytes=self.max_bytes)
-        self.owner = object()
-        self.sizes: dict[bytes, int] = {}
-        self.parents: dict[bytes, bytes | None] = {}
+        self.eviction_log: list[tuple[int, bytes, int]] = []
+        self.owners = [
+            _MockBudgetOwner(0, self.eviction_log),
+            _MockBudgetOwner(1, self.eviction_log),
+            _MockBudgetOwner(2, self.eviction_log),
+        ]
+        self.owner_idx_by_id = {id(o): o.owner_idx for o in self.owners}
+        self.sizes: dict[tuple[int, bytes], int] = {}
+        self.parents: dict[tuple[int, bytes], bytes | None] = {}
         self.seq = 0
 
+    def _would_create_cycle(
+        self, owner_idx: int, block_hash: bytes, parent_hash: bytes | None
+    ) -> bool:
+        cur = parent_hash
+        seen: set[bytes] = {block_hash}
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            cur = self.parents.get((owner_idx, cur))
+        return False
+
+    def _assert_leaf_first_evictions(
+        self,
+        victims: list[tuple[int, bytes]],
+        protected_hashes: set[bytes],
+    ) -> None:
+        """Replay victims against pre-eviction model and assert leaf-first eviction."""
+        for owner_idx, vh in victims:
+            assert vh not in protected_hashes
+            key = (owner_idx, vh)
+            assert key in self.sizes
+            active_parents = {
+                (oid, p) for (oid, _bh), p in self.parents.items() if p is not None
+            }
+            unprotected_leaves = {
+                k
+                for k in self.sizes
+                if k[1] not in protected_hashes and k not in active_parents
+            }
+            if unprotected_leaves:
+                assert (
+                    key in unprotected_leaves
+                ), f"Evicted non-leaf {key} while unprotected leaves {unprotected_leaves} existed"
+            self.sizes.pop(key)
+            self.parents.pop(key)
+
     @rule(
-        target=entries,
+        target=hashes,
+        owner_idx=st.integers(min_value=0, max_value=2),
         size=st.integers(min_value=50, max_value=1200),
-        parent=st.one_of(st.none(), entries),
+        parent_mode=st.sampled_from(["none", "existing", "unrooted"]),
+        existing_hash=st.one_of(st.none(), hashes),
+        overwrite_existing=st.booleans(),
     )
-    def put_entry(self, size: int, parent: bytes | None) -> bytes:
-        self.seq += 1
-        h = f"h-{self.seq}".encode()
-        parent_in_cache = parent if (parent is not None and parent in self.sizes) else None
-        victims = self.budget.put(self.owner, h, size, parent_hash=parent_in_cache)
-        self.sizes[h] = size
-        self.parents[h] = parent_in_cache
-        for _own, vh in victims:
-            self.sizes.pop(vh, None)
-            self.parents.pop(vh, None)
+    def put_entry(
+        self,
+        owner_idx: int,
+        size: int,
+        parent_mode: str,
+        existing_hash: bytes | None,
+        overwrite_existing: bool,
+    ) -> bytes:
+        owner = self.owners[owner_idx]
+        if overwrite_existing and existing_hash is not None:
+            h = existing_hash
+        else:
+            self.seq += 1
+            h = f"h-{self.seq}".encode()
+
+        if parent_mode == "existing" and existing_hash is not None:
+            parent_hash: bytes | None = (
+                existing_hash
+                if (owner_idx, existing_hash) in self.sizes
+                and not self._would_create_cycle(owner_idx, h, existing_hash)
+                else None
+            )
+        elif parent_mode == "unrooted":
+            parent_hash = f"missing-{self.seq}".encode()
+        else:
+            parent_hash = None
+
+        victims = self.budget.put(owner, h, size, parent_hash=parent_hash)
+
+        # Mirror _pop(key) on overwrite before oversized check
+        self.sizes.pop((owner_idx, h), None)
+        self.parents.pop((owner_idx, h), None)
+        owner.cached.pop(h, None)
+
+        if size > self.max_bytes:
+            assert victims == [(owner, h)]
+            return h
+
+        self.sizes[(owner_idx, h)] = size
+        self.parents[(owner_idx, h)] = parent_hash
+        owner.cached[h] = size
+
+        victim_keys = [(self.owner_idx_by_id[id(own)], vh) for own, vh in victims]
+        self._assert_leaf_first_evictions(victim_keys, protected_hashes=set())
+        for v_owner_idx, vh in victim_keys:
+            self.owners[v_owner_idx].cached.pop(vh, None)
         return h
 
-    @rule(h=entries)
-    def touch_entry(self, h: bytes) -> None:
-        if h in self.sizes:
-            self.budget.touch(self.owner, h)
+    @rule(
+        owner_idx=st.integers(min_value=0, max_value=2),
+        h=hashes,
+        repeat=st.sampled_from([1, 1, 1, 70]),
+    )
+    def touch_entry(self, owner_idx: int, h: bytes, repeat: int) -> None:
+        owner = self.owners[owner_idx]
+        for _ in range(repeat):
+            self.budget.touch(owner, h)
 
-    @rule(h=entries)
-    def forget_entry(self, h: bytes) -> None:
-        self.budget.forget(self.owner, h)
-        self.sizes.pop(h, None)
-        self.parents.pop(h, None)
+    @rule(owner_idx=st.integers(min_value=0, max_value=2), h=hashes)
+    def forget_entry(self, owner_idx: int, h: bytes) -> None:
+        owner = self.owners[owner_idx]
+        self.budget.forget(owner, h)
+        self.sizes.pop((owner_idx, h), None)
+        self.parents.pop((owner_idx, h), None)
+        owner.cached.pop(h, None)
+
+    @rule(owner_idx=st.integers(min_value=0, max_value=2))
+    def forget_owner(self, owner_idx: int) -> None:
+        owner = self.owners[owner_idx]
+        self.budget.forget_owner(owner)
+        for key in [k for k in self.sizes if k[0] == owner_idx]:
+            self.sizes.pop(key, None)
+            self.parents.pop(key, None)
+        owner.cached.clear()
+
+    @rule(
+        target_bytes=st.integers(min_value=0, max_value=1100),
+        protected_list=st.lists(hashes, max_size=3),
+    )
+    def shrink_to(self, target_bytes: int, protected_list: list[bytes]) -> None:
+        protected = set(protected_list)
+        before_total = sum(self.sizes.values())
+        releasable = self.budget.releasable_bytes(protected)
+        expected_releasable = sum(
+            sz for (_oid, bh), sz in self.sizes.items() if bh not in protected
+        )
+        assert releasable == expected_releasable
+
+        self.eviction_log.clear()
+
+        freed = self.budget.shrink_to(target_bytes, protected_hashes=protected)
+
+        evicted_keys = [(oid, bh) for oid, bh, _sz in self.eviction_log]
+        evicted_sum = sum(sz for _oid, _bh, sz in self.eviction_log)
+
+        assert freed == evicted_sum
+        assert freed <= releasable
+        assert self.budget.total_bytes == before_total - freed
+
+        self._assert_leaf_first_evictions(evicted_keys, protected_hashes=protected)
+
+        remaining_unprotected = [k for k in self.sizes if k[1] not in protected]
+        if self.budget.total_bytes > target_bytes:
+            assert not remaining_unprotected
 
     @invariant()
     def check_budget_and_tail_eviction(self) -> None:
-        assert self.budget.total_bytes == sum(self.sizes.values())
-        assert self.budget.remaining_bytes == max(0, self.max_bytes - self.budget.total_bytes)
+        expected_total = sum(self.sizes.values())
+        assert self.budget.total_bytes == expected_total
+        assert self.budget.remaining_bytes == max(0, self.max_bytes - expected_total)
         assert self.budget.total_bytes <= self.max_bytes
+
+        # _entries exact correspondence with model
+        expected_entry_keys = {(id(self.owners[oid]), bh) for oid, bh in self.sizes}
+        assert set(self.budget._entries.keys()) == expected_entry_keys
+        for (oid, bh), sz in self.sizes.items():
+            entry = self.budget._entries[(id(self.owners[oid]), bh)]
+            assert entry.size_bytes == sz
+            assert entry.parent_hash == self.parents[(oid, bh)]
+
+        # _children exactness (no stale or zero-count entries)
+        expected_children = Counter(
+            (key[0], entry.parent_hash) for key, entry in self.budget._entries.items()
+        )
+        assert self.budget._children == expected_children
+        assert all(count > 0 for count in self.budget._children.values())
+
+        # _leaf_heap size bound, min-heap property, and live-leaf coherence
+        heap = self.budget._leaf_heap
+        assert len(heap) <= max(64, 4 * len(self.budget._entries))
+        for i in range(len(heap)):
+            left = 2 * i + 1
+            right = 2 * i + 2
+            if left < len(heap):
+                assert heap[i] <= heap[left]
+            if right < len(heap):
+                assert heap[i] <= heap[right]
+
+        expected_leaves = {
+            (entry.order, key)
+            for key, entry in self.budget._entries.items()
+            if key not in self.budget._children
+        }
+        valid_heap_leaves = {
+            (order, key)
+            for order, key in heap
+            if key in self.budget._entries
+            and self.budget._entries[key].order == order
+            and key not in self.budget._children
+        }
+        assert valid_heap_leaves == expected_leaves
+
+        # releasable_bytes accuracy
+        assert self.budget.releasable_bytes(set()) == expected_total
+        all_hashes = {bh for _oid, bh in self.sizes}
+        assert self.budget.releasable_bytes(all_hashes) == 0
+        if all_hashes:
+            sample_protected = {next(iter(all_hashes))}
+            expected_partial = sum(
+                sz
+                for (_oid, bh), sz in self.sizes.items()
+                if bh not in sample_protected
+            )
+            assert self.budget.releasable_bytes(sample_protected) == expected_partial
 
 
 TestSharedHotCacheBudgetStateMachine = SharedHotCacheBudgetStateMachine.TestCase
@@ -404,6 +614,424 @@ def test_boundary_snapshot_store_roundtrip_and_pending_drain(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+class BoundarySnapshotSSDStoreStateMachine(RuleBasedStateMachine):
+    """Stateful model check for BoundarySnapshotSSDStore lifecycle and inline backpressure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_bss_sm_"))
+        self.store = BoundarySnapshotSSDStore(self.tmp_dir, pending_max_bytes=128)
+        self.expected: dict[tuple[str, int], list[float]] = {}
+
+    def teardown(self) -> None:
+        try:
+            self.store.shutdown()
+        finally:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _extract_kv(
+        snap: list[tuple[mx.array, mx.array]],
+    ) -> tuple[list[dict], list[str]]:
+        return (
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (snap[0][0], snap[0][1]),
+                }
+            ],
+            ["KVCache"],
+        )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_snapshot(self, req_id: str, token_count: int, vals: list[float]) -> None:
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        existed = self.store.has(req_id, token_count)
+        ok = self.store.save(
+            req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+        )
+        assert ok is True
+        if not existed or key not in self.expected:
+            self.expected[key] = list(vals)
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([64, 80]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_inline_under_backpressure(
+        self, req_id: str, token_count: int, vals: list[float]
+    ) -> None:
+        """Force the byte-reservation timeout path into _write_inline without blocking."""
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        if self.store.has(req_id, token_count):
+            return
+        sentinel_key = ("__bp_hold__", 0)
+        sentinel_pending = {"raw_size": 256, "reservation_released": False}
+        with self.store._pending_cond:
+            self.store._pending_writes[sentinel_key] = sentinel_pending
+            self.store._pending_bytes += 256
+        try:
+            with patch(
+                "omlx.cache.boundary_snapshot_store._PENDING_RESERVATION_TIMEOUT_S",
+                0.001,
+            ):
+                ok = self.store.save(
+                    req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+                )
+            assert ok is True
+            self.expected[key] = list(vals)
+        finally:
+            with self.store._pending_cond:
+                self.store._remove_pending_if_current_locked(
+                    sentinel_key, sentinel_pending, release_reservation=True
+                )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def load_and_verify(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        present = self.store.has(req_id, token_count)
+        assert present == (key in self.expected)
+        loaded = self.store.load(req_id, token_count)
+        if key not in self.expected:
+            assert loaded is None
+        else:
+            assert loaded is not None and len(loaded) == 1
+            lk, lv = loaded[0]["state"]
+            mx.eval(lk, lv)
+            expected_k = mx.array(self.expected[key], dtype=mx.float32).reshape(
+                1, 1, 2, 4
+            )
+            expected_v = mx.array(
+                [x * 0.5 for x in self.expected[key]], dtype=mx.float32
+            ).reshape(1, 1, 2, 4)
+            assert mx.array_equal(lk, expected_k).item()
+            assert mx.array_equal(lv, expected_v).item()
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def take_staged(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        staged = self.store.take_staged_file(req_id, token_count, timeout_s=5.0)
+        if key not in self.expected:
+            assert staged is None
+        else:
+            assert staged is not None and staged.is_file()
+            try:
+                loaded = self.store.load_file(staged)
+                assert loaded is not None and len(loaded) == 1
+            finally:
+                staged.unlink(missing_ok=True)
+            self.expected.pop(key, None)
+            assert self.store.has(req_id, token_count) is False
+
+    @rule(req_id=st.sampled_from(["req-a", "req-b", "req-c"]))
+    def cleanup_req(self, req_id: str) -> None:
+        self.store.cleanup_request(req_id)
+        for k in [k for k in self.expected if k[0] == req_id]:
+            self.expected.pop(k, None)
+            assert self.store.has(k[0], k[1]) is False
+            assert self.store.load(k[0], k[1]) is None
+
+    @rule()
+    def cleanup_all(self) -> None:
+        self.store.cleanup_all()
+        self.expected.clear()
+        with self.store._cancelled_lock:
+            assert self.store._cancelled_requests == {}
+
+    @invariant()
+    def check_store_invariants(self) -> None:
+        assert self.store.pending_bytes >= 0
+        for req_id, token_count in self.expected:
+            assert self.store.has(req_id, token_count) is True
+        with self.store._cancelled_lock:
+            assert all(v > 0 for v in self.store._cancelled_requests.values())
+
+
+TestBoundarySnapshotSSDStoreStateMachine = BoundarySnapshotSSDStoreStateMachine.TestCase
+
+
+@given(
+    state_dtype=st.sampled_from(["fp32", "bf16", "int8", "rht_int8", "rht_int16"]),
+    dim=st.sampled_from([8, 16]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_gdn_sidecar_all_dtypes_roundtrip_and_error_bounds(
+    state_dtype: str,
+    dim: int,
+    seed: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_codec_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            mx.random.seed(seed)
+            conv_state = mx.random.normal((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.random.normal((1, 2, dim), dtype=mx.float32)
+            mx.eval(conv_state, rec_state)
+
+            ok = store.save(
+                "req-gdn-rt",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            deadline = time.monotonic() + 5.0
+            while store.pending_bytes > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            loaded = store.load("req-gdn-rt", 16)
+            assert loaded is not None and len(loaded) == 1
+            l_conv, l_rec = loaded[0]["state"]
+            mx.eval(l_conv, l_rec)
+            assert l_conv.shape == conv_state.shape
+            assert l_rec.shape == rec_state.shape
+            assert l_rec.dtype == mx.float32
+            assert bool(mx.all(mx.isfinite(l_rec)).item())
+            assert mx.array_equal(l_conv, conv_state).item()
+
+            err_val = mx.max(mx.abs(l_rec - rec_state)).item()
+            if isinstance(err_val, complex):
+                err_val = err_val.real
+            max_err = float(err_val)
+            mag_val = mx.max(mx.abs(rec_state)).item()
+            if isinstance(mag_val, complex):
+                mag_val = mag_val.real
+            max_mag = max(float(mag_val), 1e-6)
+            rel_err = max_err / max_mag
+            if state_dtype == "fp32":
+                assert max_err == 0.0
+            elif state_dtype == "bf16":
+                assert rel_err <= 0.02
+            elif state_dtype == "rht_int16":
+                assert rel_err <= 0.005
+            else:
+                assert rel_err <= 0.08
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["rht_int8", "rht_int16"]),
+    dim=st.sampled_from([3, 5, 6, 7, 9, 10, 12]),
+)
+def test_gdn_rht_non_power_of_two_falls_back_to_fp32(
+    state_dtype: str,
+    dim: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_fb_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            conv_state = mx.ones((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.arange(2 * dim, dtype=mx.float32).reshape(1, 2, dim)
+            mx.eval(conv_state, rec_state)
+            assert store._rht_supports(rec_state) is False
+            assert store.gdn_capability_fallbacks >= 1
+
+            ok = store.save(
+                "req-gdn-fb",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            loaded = store.load("req-gdn-fb", 16)
+            assert loaded is not None
+            _, l_rec = loaded[0]["state"]
+            mx.eval(l_rec)
+            assert mx.array_equal(l_rec, rec_state).item()
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["bf16", "int8", "rht_int8", "rht_int16"]),
+    bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+    bad_idx=st.integers(min_value=0, max_value=7),
+)
+def test_gdn_verify_encode_checks_rejects_non_finite(
+    state_dtype: str,
+    bad_val: float,
+    bad_idx: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_nan_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            row = [0.25] * 8
+            row[bad_idx] = bad_val
+            tensor = mx.array([[row]], dtype=mx.float32)
+            mx.eval(tensor)
+            checks: list[tuple[str, tuple[int, ...], object]] = []
+            store._encode_gdn_state(tensor, checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(checks)
+            assert store.gdn_encode_failures == 1
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    tamper_kind=st.sampled_from(
+        [
+            "bad_orig_dtype",
+            "stray_rht_meta",
+            "bad_rht_seed",
+            "bad_rht_dim",
+            "missing_scale",
+            "zero_scale",
+            "nan_scale",
+            "wrong_scale_dtype",
+            "wrong_scale_shape",
+        ]
+    ),
+)
+def test_gdn_decode_state_rejects_metadata_and_scale_tampering(
+    tamper_kind: str,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_tamper_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype="rht_int8")
+        try:
+            tensor_q = mx.zeros((1, 2, 8), dtype=mx.int8)
+            scale_ok = mx.ones((1, 2, 1), dtype=mx.float32)
+            mx.eval(tensor_q, scale_ok)
+            scale_key = "layer_0_state_1__scale"
+
+            if tamper_kind == "bad_orig_dtype":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float16",
+                }
+            elif tamper_kind == "stray_rht_meta":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                }
+            elif tamper_kind == "bad_rht_seed":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "7",
+                    "state_1_rht_dim": "8",
+                }
+            elif tamper_kind == "bad_rht_dim":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "4",
+                }
+            elif tamper_kind == "missing_scale":
+                source = {}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "zero_scale":
+                source = {scale_key: mx.zeros((1, 2, 1), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "nan_scale":
+                source = {scale_key: mx.full((1, 2, 1), float("nan"), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "wrong_scale_dtype":
+                source = {scale_key: mx.ones((1, 2, 1), dtype=mx.float16)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            else:  # wrong_scale_shape
+                source = {scale_key: mx.ones((1, 2, 2), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+
+            checks: list[tuple[str, str, str, object]] = []
+            with pytest.raises(ValueError):
+                store._decode_gdn_state(
+                    source, info, 0, 1, tensor_q, from_raw=False, checks=checks
+                )
+                if tamper_kind in {"zero_scale", "nan_scale"}:
+                    store._verify_gdn_decode_checks(checks)
+            assert store.gdn_decode_failures == 1
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Family 2.4: TurboQuant/Affine Quantized KV Cache Trim, Rollback & Padding
 # ---------------------------------------------------------------------------
@@ -460,74 +1088,215 @@ def test_affine4_and_affine8_codec_roundtrip_bounds(
     assert deq_rmse < tol
 
 
+@profile_settings(ci_max_examples=20, ci_stateful_step_count=12)
 class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self.left_padding = [0, 2, 1]
         self.cache: BatchTurboQuantKVCache
-        self.row_added = [0, 0, 0]
-        self.row_trimmed = [0, 0, 0]
+        self.row_ends = [0, 0, 0]
+        self.offsets = [0, -2, -1]
+        self.has_stepped = False
+        self.bits = 4.0
         self.dim = 32
+        self.seed = 0
         self.heads = 1
 
-    @initialize(seed=st.integers(min_value=0, max_value=2**31 - 1))
-    def init_cache(self, seed: int) -> None:
-        self.cache = BatchTurboQuantKVCache(left_padding=list(self.left_padding), bits=4.0, seed=seed)
+    @initialize(
+        bits=st.sampled_from([2.0, 3.0, 4.0]),
+        dim=st.sampled_from([32, 72, 80]),
+        seed=st.integers(min_value=0, max_value=2**31 - 1),
+    )
+    def init_cache(self, bits: float, dim: int, seed: int) -> None:
+        self.bits = bits
+        self.dim = dim
+        self.seed = seed
+        self.left_padding = [0, 2, 1]
+        self.row_ends = [0, 0, 0]
+        self.offsets = [-p for p in self.left_padding]
+        self.has_stepped = False
+        self.cache = BatchTurboQuantKVCache(
+            left_padding=list(self.left_padding), bits=bits, seed=seed
+        )
+
+    @precondition(lambda self: not self.has_stepped and len(self.row_ends) > 0)
+    @rule(
+        extra_pad=st.lists(
+            st.integers(min_value=0, max_value=2), min_size=3, max_size=3
+        )
+    )
+    def prepare_left_padding(self, extra_pad: list[int]) -> None:
+        b = len(self.row_ends)
+        lp_add = extra_pad[:b]
+        self.cache.prepare(left_padding=lp_add)
+        for i in range(b):
+            self.left_padding[i] += lp_add[i]
+            self.offsets[i] -= lp_add[i]
 
     @rule(n_new=st.integers(min_value=1, max_value=6))
     def step(self, n_new: int) -> None:
-        b = len(self.row_added)
+        b = len(self.row_ends)
         if b == 0:
             return
         k = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
         v = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
         out_k, out_v = self.cache.update_and_fetch(k, v)
         mx.eval(out_k, out_v)
+        self.has_stepped = True
         for i in range(b):
-            self.row_added[i] += n_new
+            self.row_ends[i] += n_new
+            self.offsets[i] += n_new
 
-    @rule(trim_fracs=st.lists(st.integers(min_value=0, max_value=4), min_size=3, max_size=3))
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(
+        n_new=st.integers(min_value=2, max_value=5),
+        rp_raw=st.lists(st.integers(min_value=0, max_value=3), min_size=6, max_size=6),
+    )
+    def prepare_and_finalize_right_padding(self, n_new: int, rp_raw: list[int]) -> None:
+        b = len(self.row_ends)
+        rp = [min(rp_raw[i], n_new - 1) for i in range(b)]
+        self.cache.prepare(right_padding=rp)
+        k = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        v = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        out_k, out_v = self.cache.update_and_fetch(k, v)
+        mx.eval(out_k, out_v)
+        self.has_stepped = True
+        for i in range(b):
+            self.row_ends[i] += n_new
+            self.offsets[i] += n_new
+        self.cache.finalize()
+        if max(rp) > 0:
+            phys = max(self.row_ends)
+            for i in range(b):
+                shift = phys - self.row_ends[i]
+                self.left_padding[i] += shift + rp[i]
+                self.offsets[i] -= rp[i]
+                self.row_ends[i] = phys
+
+    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
+    @rule(
+        trim_fracs=st.lists(
+            st.integers(min_value=0, max_value=4), min_size=6, max_size=6
+        )
+    )
     def trim_rows(self, trim_fracs: list[int]) -> None:
-        b = len(self.row_added)
-        if b == 0:
-            return
-        counts = [
-            min(
-                trim_fracs[i],
-                max(0, self.row_added[i] - self.row_trimmed[i] - self.left_padding[i]),
-            )
-            for i in range(b)
-        ]
+        b = len(self.row_ends)
+        counts = [min(trim_fracs[i], max(0, self.offsets[i])) for i in range(b)]
         if any(c > 0 for c in counts):
             self.cache.trim_rows(counts)
             for i in range(b):
-                self.row_trimmed[i] += counts[i]
+                self.row_ends[i] -= counts[i]
+                self.offsets[i] -= counts[i]
 
-    @precondition(lambda self: max(self.row_added) > max(self.left_padding, default=0))
-    @rule(keep_mask=st.lists(st.booleans(), min_size=3, max_size=3))
+    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
+    @rule()
+    def align_row_ends(self) -> None:
+        self.cache._align_row_ends()
+        phys = max(self.row_ends)
+        for i in range(len(self.row_ends)):
+            shift = phys - self.row_ends[i]
+            self.left_padding[i] += shift
+            self.row_ends[i] = phys
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 1
+        and max(self.row_ends) > max(self.left_padding, default=0)
+    )
+    @rule(keep_mask=st.lists(st.booleans(), min_size=6, max_size=6))
     def filter_rows(self, keep_mask: list[bool]) -> None:
-        b = len(self.row_added)
-        if b <= 1:
-            return
+        b = len(self.row_ends)
         keep_indices = [i for i in range(b) if keep_mask[i]]
         assume(len(keep_indices) >= 1)
         old_min = min(self.left_padding[i] for i in keep_indices)
         self.cache.filter(keep_indices)
-        self.row_added = [self.row_added[i] - old_min for i in keep_indices]
-        self.row_trimmed = [self.row_trimmed[i] for i in keep_indices]
+        self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
+        self.offsets = [self.offsets[i] for i in keep_indices]
         self.left_padding = [self.left_padding[i] - old_min for i in keep_indices]
+
+    @precondition(lambda self: len(self.row_ends) <= 4)
+    @rule(
+        other_pad=st.integers(min_value=0, max_value=2),
+        other_len=st.integers(min_value=1, max_value=4),
+    )
+    def extend_batch(self, other_pad: int, other_len: int) -> None:
+        other_lp = [0, other_pad]
+        other = BatchTurboQuantKVCache(
+            left_padding=list(other_lp), bits=self.bits, seed=self.seed
+        )
+        n_tok = other_pad + other_len
+        ok, ov = other.update_and_fetch(
+            mx.ones((2, self.heads, n_tok, self.dim), dtype=mx.float32),
+            mx.ones((2, self.heads, n_tok, self.dim), dtype=mx.float32),
+        )
+        mx.eval(ok, ov)
+        other_ends = [n_tok, n_tok]
+        other_offsets = [n_tok - p for p in other_lp]
+
+        s_idx = max(self.row_ends) if self.has_stepped else 0
+        o_idx = max(other_ends)
+        if self.has_stepped:
+            self_lp_a = [
+                lp + (s_idx - re) for lp, re in zip(self.left_padding, self.row_ends)
+            ]
+        else:
+            self_lp_a = list(self.left_padding)
+        max_idx = max(s_idx, o_idx)
+
+        self.cache.extend(other)
+        self.left_padding = [p + (max_idx - s_idx) for p in self_lp_a] + [
+            p + (max_idx - o_idx) for p in other_lp
+        ]
+        self.offsets = self.offsets + other_offsets
+        self.row_ends = [max_idx] * len(self.offsets)
+        self.has_stepped = True
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 0
+        and all(o >= 0 for o in self.offsets)
+    )
+    @rule(idx_raw=st.integers(min_value=0, max_value=5))
+    def extract_row(self, idx_raw: int) -> None:
+        i = idx_raw % len(self.row_ends)
+        single = self.cache.extract(i)
+        assert single.offset == self.offsets[i]
+        assert single._head_dim == self.dim
+        assert len(single.meta_state) >= 6 and int(single.meta_state[5]) == self.dim
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 0
+        and all(o > 0 for o in self.offsets)
+    )
+    @rule()
+    def merge_roundtrip(self) -> None:
+        singles = [self.cache.extract(i) for i in range(len(self.row_ends))]
+        self.cache = BatchTurboQuantKVCache.merge(singles)
+        max_len = max(self.offsets)
+        self.left_padding = [max_len - o for o in self.offsets]
+        self.row_ends = [max_len] * len(self.offsets)
 
     @invariant()
     def check_ends_and_mask(self) -> None:
-        b = len(self.row_added)
+        b = len(self.row_ends)
         ends = self.cache._ends()
         assert len(ends) == b
+        if self.has_stepped:
+            assert self.cache._head_dim == self.dim
         for i in range(b):
-            logical = self.row_added[i] - self.row_trimmed[i]
-            assert int(self.cache.offset[i].item()) == logical - self.left_padding[i]
-            if max(self.row_added) > 0:
-                assert ends[i] == logical
-        if b > 0 and max(self.row_added) > 0:
+            lp_val = int(self.cache.left_padding[i].item())
+            assert lp_val == self.left_padding[i]
+            off_val = (
+                int(self.cache.offset)
+                if isinstance(self.cache.offset, int)
+                else int(self.cache.offset[i].item())
+            )
+            assert off_val == self.offsets[i]
+            if self.has_stepped:
+                assert ends[i] == self.row_ends[i]
+                assert lp_val + off_val == ends[i]
+        if b > 0 and self.has_stepped and max(self.row_ends) > 0:
             mask = self.cache.make_mask(N=1, return_array=True)
             if any(p > 0 for p in self.left_padding) or len(set(ends)) > 1:
                 assert mask is not None
@@ -873,3 +1642,464 @@ class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
 
 
 TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.TestCase
+
+
+@given(
+    token_count=st.integers(min_value=4, max_value=256),
+    use_copy_fallback=st.booleans(),
+    keep=st.booleans(),
+)
+def test_prop_boundary_snapshot_take_staged_file_keep_semantics(
+    token_count: int,
+    use_copy_fallback: bool,
+    keep: bool,
+) -> None:
+    """take_staged_file(keep=True) preserves staged file and registry under link or copy fallback."""
+    import tempfile
+    from pathlib import Path
+
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = BoundarySnapshotSSDStore(Path(tmp) / "cache")
+        try:
+            tensor = mx.ones((1, 2, 4), dtype=mx.float16)
+            mx.eval(tensor)
+            extracted = [
+                {
+                    "state": (tensor,),
+                    "cache_type": "ArraysCache",
+                    "class_name": "ArraysCache",
+                    "meta_state": (),
+                }
+            ]
+            store.save(
+                "req-prop", token_count, [object()], lambda _c: (extracted, None)
+            )
+
+            if use_copy_fallback:
+                with patch("os.link", side_effect=OSError("no hard links")):
+                    detached = store.take_staged_file(
+                        "req-prop", token_count, keep=keep
+                    )
+            else:
+                detached = store.take_staged_file("req-prop", token_count, keep=keep)
+
+            assert detached is not None and detached.is_file()
+            assert store.has("req-prop", token_count) is keep
+            if keep:
+                assert store._file_path("req-prop", token_count).is_file()
+            detached.unlink(missing_ok=True)
+        finally:
+            store.shutdown()
+
+
+@given(
+    num_blocks=st.integers(min_value=1, max_value=6),
+    stop_at=st.integers(min_value=0, max_value=6),
+)
+def test_prop_store_cache_should_stop_bounds_blocks_and_conserves_pool(
+    num_blocks: int,
+    stop_at: int,
+) -> None:
+    """store_cache(should_stop=...) stops before the stop_at block and conserves pool blocks."""
+    import tempfile
+    from pathlib import Path
+
+    block_size = 4
+    total_tokens = num_blocks * block_size
+    tokens = list(range(10, 10 + total_tokens))
+    with tempfile.TemporaryDirectory() as tmp:
+        paged = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="prop-stop",
+        )
+        ssd = PagedSSDCacheManager(
+            cache_dir=Path(tmp) / "ssd",
+            max_size_bytes=16 * 1024**2,
+            hot_cache_max_bytes=4 * 1024**2,
+            hot_cache_only=True,
+        )
+        cache = BlockAwarePrefixCache(
+            model=SimpleNamespace(layers=[object()]),
+            paged_cache_manager=paged,
+            paged_ssd_cache_manager=ssd,
+        )
+        try:
+            k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+            v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+            mx.eval(k, v)
+            checks = 0
+
+            def should_stop() -> bool:
+                nonlocal checks
+                should = checks >= stop_at
+                checks += 1
+                return should
+
+            table = cache.store_cache(
+                "req-stop",
+                tokens,
+                [
+                    {
+                        "state": (k, v),
+                        "cache_type": "KVCache",
+                        "class_name": "KVCache",
+                        "meta_state": (total_tokens,),
+                    }
+                ],
+                should_stop=should_stop,
+            )
+            expected_blocks = min(num_blocks, stop_at)
+            if expected_blocks == 0:
+                assert table is None or len(table.block_ids) == 0
+            else:
+                assert table is not None
+                assert len(table.block_ids) == expected_blocks
+                assert table.num_tokens == expected_blocks * block_size
+                paged.release_for_eviction(table.block_ids)
+            cache.clear_request_entry("req-stop")
+            st_pool = paged.get_stats()
+            assert (
+                st_pool.allocated_blocks + st_pool.free_blocks == st_pool.total_blocks
+            )
+        finally:
+            ssd.close()
+
+
+class PagedCacheManagerStateMachine(RuleBasedStateMachine):
+    """Stateful fuzzing of PagedCacheManager pool, refcount, tail cap, and eviction invariants."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mgr = PagedCacheManager(
+            block_size=4,
+            max_blocks=8,
+            initial_blocks=4,
+            model_name="prop-paged-sm",
+        )
+        self.hash_seq = 0
+        self.tail_seq = 0
+
+    @rule(
+        token_count=st.integers(min_value=0, max_value=4), register_hash=st.booleans()
+    )
+    def allocate(self, token_count: int, register_hash: bool) -> None:
+        block = self.mgr.allocate_block()
+        if block is None:
+            return
+        block.token_count = token_count
+        self.mgr.stats.total_tokens_cached += token_count
+        if register_hash:
+            self.hash_seq += 1
+            tokens = [
+                self.hash_seq,
+                self.hash_seq + 1,
+                self.hash_seq + 2,
+                self.hash_seq + 3,
+            ]
+            self.mgr.register_block_hash(block, tokens)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def increment_ref(self, idx: int) -> None:
+        self.mgr.increment_ref(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def free_block(self, idx: int) -> None:
+        self.mgr.free_block(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def release_for_eviction(self, idx: int) -> None:
+        self.mgr.release_for_eviction([idx])
+
+    @rule(idx=st.integers(min_value=0, max_value=7))
+    def touch_block(self, idx: int) -> None:
+        if idx < len(self.mgr.blocks):
+            self.mgr.touch([self.mgr.blocks[idx]])
+
+    @rule(idx=st.integers(min_value=-5, max_value=9))
+    def evict_permanently(self, idx: int) -> None:
+        evicted = self.mgr.evict_block_permanently(idx)
+        if idx < 0 or idx >= len(self.mgr.blocks):
+            assert evicted is False
+
+    @rule(
+        parent_idx=st.integers(min_value=0, max_value=2),
+        count=st.integers(min_value=1, max_value=8),
+        shared=st.booleans(),
+    )
+    def register_tail_blocks(self, parent_idx: int, count: int, shared: bool) -> None:
+        parent_hash = (
+            None if parent_idx == 0 else BlockHash(f"parent-{parent_idx}".encode())
+        )
+        for _ in range(count):
+            self.tail_seq += 1
+            tail_hash = BlockHash(f"tail-{self.tail_seq:06d}".encode())
+            self.mgr.register_tail_block(
+                parent_hash, tail_hash, token_count=2, shared=shared
+            )
+
+    @invariant()
+    def check_paged_cache_invariants(self) -> None:
+        stats = self.mgr.get_stats()
+        total = len(self.mgr.blocks)
+        assert stats.total_blocks == total
+        assert stats.allocated_blocks == len(self.mgr.allocated_blocks)
+        assert stats.free_blocks == self.mgr.free_block_queue.num_free_blocks
+        assert stats.allocated_blocks + stats.free_blocks == total
+
+        free_ids: set[int] = set()
+        node = self.mgr.free_block_queue.fake_head.next_free_block
+        while node is not None and node is not self.mgr.free_block_queue.fake_tail:
+            assert node.block_id not in free_ids
+            free_ids.add(node.block_id)
+            assert node.prev_free_block is not None
+            assert node.next_free_block is not None
+            node = node.next_free_block
+        assert len(free_ids) == self.mgr.free_block_queue.num_free_blocks
+
+        expected_tokens = 0
+        for block in self.mgr.blocks:
+            in_alloc = block.block_id in self.mgr.allocated_blocks
+            in_free = block.block_id in free_ids
+            assert in_alloc != in_free
+            assert (block.next_free_block is not None) == in_free
+            assert (block.prev_free_block is not None) == in_free
+            assert block.ref_count >= 0
+            if block.ref_count > 0:
+                assert in_alloc
+            if in_free:
+                assert block.ref_count == 0
+                assert block.token_count == 0
+                assert block.block_hash is None
+            else:
+                expected_tokens += block.token_count
+
+        assert stats.total_tokens_cached >= 0
+        assert stats.total_tokens_cached == expected_tokens
+
+        for tails in self.mgr._tail_index.values():
+            assert len(tails) <= _TAIL_INDEX_PER_PARENT
+
+
+TestPagedCacheManagerStateMachine = PagedCacheManagerStateMachine.TestCase
+
+
+@profile_settings(ci_max_examples=10)
+@given(
+    use_metadata=st.booleans(),
+    warm_idx=st.integers(min_value=0, max_value=2),
+    ram_only_blocks=st.integers(min_value=1, max_value=4),
+)
+def test_ssd_read_mtime_lru_reopen_and_hot_cache_only_close(
+    use_metadata: bool,
+    warm_idx: int,
+    ram_only_blocks: int,
+) -> None:
+    import logging
+    import os
+    import shutil
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_ssd_utime_"))
+    try:
+        cache_dir = tmp_dir / "ssd"
+        hashes = [bytes([i + 1]) * 32 for i in range(3)]
+        k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        v = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        mx.eval(k, v)
+
+        writer = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for h in hashes:
+                assert writer.save_block(h, [(k, v)], 8, model_name="prop-utime")
+        finally:
+            writer.close()
+
+        reader = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for idx, h in enumerate(hashes):
+                ts = 1_000_000_000 + idx * 100
+                meta = reader._index.get(h)
+                assert meta is not None
+                os.utime(meta.file_path, (ts, ts))
+            warm_hash = hashes[warm_idx]
+            if use_metadata:
+                loaded, _ = reader.load_block_with_metadata(warm_hash)
+                assert loaded is not None
+            else:
+                assert reader.load_block(warm_hash) is not None
+            warm_meta = reader._index.get(warm_hash)
+            assert warm_meta is not None
+            warm_path = Path(warm_meta.file_path)
+            one_block_limit = warm_path.stat().st_size + 64
+        finally:
+            reader.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=one_block_limit,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            assert reopened.has_block(warm_hash)
+            for idx, h in enumerate(hashes):
+                if idx != warm_idx:
+                    assert not reopened.has_block(h)
+        finally:
+            reopened.close()
+
+        ram_only = PagedSSDCacheManager(
+            cache_dir=tmp_dir / "ram_only",
+            max_size_bytes=1024 * 1024,
+            hot_cache_max_bytes=8 * 1024 * 1024,
+            hot_cache_only=True,
+            expected_model_name="prop-utime",
+        )
+        for i in range(ram_only_blocks):
+            assert ram_only.save_block(
+                bytes([100 + i]) * 32, [(k, v)], 8, model_name="prop-utime"
+            )
+        warnings_seen: list[str] = []
+
+        class _WarnCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.WARNING:
+                    warnings_seen.append(record.getMessage())
+
+        ssd_logger = logging.getLogger("omlx.cache.paged_ssd_cache")
+        handler = _WarnCapture()
+        ssd_logger.addHandler(handler)
+        try:
+            ram_only.close()
+        finally:
+            ssd_logger.removeHandler(handler)
+
+        assert len(ram_only._hot_cache) == 0
+        assert ram_only._hot_cache_total_bytes == 0
+        assert not any("Failed to flush" in msg for msg in warnings_seen)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=30)
+@given(
+    half_layers=st.integers(min_value=1, max_value=6),
+    window_size=st.integers(min_value=2, max_value=8),
+    mult=st.integers(min_value=1, max_value=3),
+    extra_step=st.integers(min_value=0, max_value=4),
+    held_width=st.integers(min_value=1, max_value=4),
+    extra_width=st.integers(min_value=0, max_value=4),
+)
+def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
+    half_layers: int,
+    window_size: int,
+    mult: int,
+    extra_step: int,
+    held_width: int,
+    extra_width: int,
+) -> None:
+    """Property: ced_tail covers decoder reach, _join_ids pads with -1, and v5 compact/restore validates boundaries."""
+    from omlx.cache.deepseek_v41_delta import (
+        compact_snapshot,
+        prepare_replay,
+        restore_chain,
+    )
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.language import _join_ids
+
+    n_layers = half_layers * 2
+    cfg = ModelConfig(
+        n_layers=n_layers,
+        window_size=window_size,
+        compress_ratios=(0,) * half_layers + (1,) * half_layers,
+        kv_source_layers=(half_layers,),
+        index_source_layers=(half_layers,),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+        ced_prefill=True,
+    )
+    tail = cfg.ced_tail()
+    assert tail == half_layers * (window_size - 1) + 1
+    assert tail >= window_size
+
+    held = mx.ones((1, 2, held_width), mx.int32)
+    rows = mx.full((1, 3, held_width + extra_width), 7, mx.int32)
+    joined = _join_ids(held, rows)
+    assert joined.shape == (1, 5, held_width + extra_width)
+    if extra_width:
+        assert (joined[:, :2, held_width:] == -1).all().item()
+
+    step = tail + extra_step
+    block_size = step * mult
+    mid = half_layers
+    base = (
+        mx.array([block_size], mx.int32),
+        mx.zeros((1, window_size, 8), mx.uint8),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, block_size, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    pending = (
+        mx.zeros((1, tail, 4, 8)),
+        mx.zeros((1, tail, 4)),
+        mx.zeros((1, tail, 2), mx.int32),
+        mx.zeros((1, 0, 0), mx.int32),
+    )
+    extracted = []
+    for i in range(n_layers):
+        ratio = 1 if i == mid else 0
+        state = (
+            base + pending
+            if i == mid
+            else (
+                mx.array([block_size], mx.int32),
+                mx.zeros((1, window_size, 8), mx.uint8),
+                mx.zeros((1, 0, 8), mx.uint8),
+                mx.zeros((1, 0, 4), mx.uint8),
+                mx.zeros((1, 0, 8), mx.bfloat16),
+                mx.zeros((1, 0, 8), mx.float32),
+                mx.zeros((1, 0), mx.int64),
+            )
+        )
+        extracted.append(
+            {
+                "class_name": "DeepseekV41Cache",
+                "state": state,
+                "meta_state": ("deepseek_v41", "4" if i == mid else "3", str(ratio)),
+                "replay_span": (0, block_size, step) if i == mid else (0, 0, 0),
+            }
+        )
+    compacted = compact_snapshot(extracted, block_size, block_size)
+    assert len(compacted[mid]["state"]) == 8
+    assert compacted[mid]["meta_state"] == ("deepseek_v41", "5", "1", str(step))
+
+    block = [("__nstate__", "DeepseekV41Delta", layer["state"]) for layer in compacted]
+    metas = [layer["meta_state"] for layer in compacted]
+    tokens = list(range(block_size + 2))
+    replay = prepare_replay([block], metas, block_size, block_size, tokens, cfg, None)
+    assert replay is not None
+    assert replay.step == step
+    assert replay.tokens == tokens[:block_size]
+    restored = restore_chain([block[mid]], [metas[mid]], block_size, replay=replay)
+    assert restored.deferred is replay
+    assert restored.has_pending()
+    assert restored.meta_state == ("deepseek_v41", "5", "1", str(step))
+
+    # Missing replay context must be rejected on v5 restore.
+    with pytest.raises(ValueError, match="Missing V4.1 replay context"):
+        restore_chain([block[mid]], [metas[mid]], block_size, replay=None)
