@@ -2623,6 +2623,7 @@ def paged_cache_block_size(
     same forwards with the cache on and off. Raises ValueError when the
     layers use more than one window size.
     """
+    _ensure_cache_type_handlers_loaded()
     windows: set[int] = set()
     for cache in caches:
         Scheduler._collect_rotating_window_sizes(cache, windows)

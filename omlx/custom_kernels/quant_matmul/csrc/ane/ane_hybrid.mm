@@ -723,8 +723,6 @@ struct AneIOSurface {
   id<MTLBuffer> buffer = nil;
 };
 
-constexpr int kAneAsyncSlots = 4;
-
 struct AneAsyncState {
   struct Slot {
     uint64_t done_val = 0;

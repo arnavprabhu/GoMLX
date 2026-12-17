@@ -16,6 +16,8 @@ class CommandBuffer;
 
 namespace omlx::quant_matmul {
 
+constexpr int kAneAsyncSlots = 4;
+
 // Opaque owner for one private-ANE, fixed-shape INT8 linear slice.
 // The public Python feature is opt-in because these APIs are undocumented and
 // may change between macOS releases.
