@@ -177,27 +177,20 @@ class _InteractiveControlParser(HTMLParser):
 
 
 def test_interactive_controls_never_suppress_keyboard_focus_outline():
-    # The chat composer textarea is the one deliberate exception: it is
-    # borderless inside .input-container, whose :focus-within border is the
-    # focus indicator, so its own outline stays suppressed on purpose.
     composer_wrapper = re.search(
         r"\.input-container:focus-within\s*\{([^}]*)\}", CHAT, re.DOTALL
     )
     assert composer_wrapper is not None
     assert "border-color:" in composer_wrapper.group(1)
-    composer_focus = re.search(
-        r"\.input-container textarea:focus\s*\{([^}]*)\}", CHAT, re.DOTALL
+    assert "outline: none !important" not in CHAT
+    assert (
+        re.search(
+            r'\.reasoning-slider input\[type="range"\]:focus\s*\{[^}]*outline:\s*none',
+            CHAT,
+            re.DOTALL,
+        )
+        is None
     )
-    assert composer_focus is not None
-    assert "outline: none !important;" in composer_focus.group(1)
-    # The reasoning slider likewise trades the outline for its thumb ring.
-    range_focus = re.search(
-        r'\.reasoning-slider input\[type="range"\]:focus\s*\{([^}]*)\}',
-        CHAT,
-        re.DOTALL,
-    )
-    assert range_focus is not None
-    assert "outline: none !important;" in range_focus.group(1)
 
     violations = []
     for page in PAGES:
@@ -231,8 +224,6 @@ def test_interactive_controls_never_suppress_keyboard_focus_outline():
             if "outline-none" in tokens and not any(
                 token.startswith(FOCUS_FALLBACK_PREFIXES) for token in tokens
             ):
-                if tag == "textarea" and attrs.get("x-ref") == "messageInput":
-                    continue
                 violations.append(
                     f"{page.relative_to(ROOT)}:{line_no}: <{tag}> bare outline-none"
                 )
@@ -1552,6 +1543,334 @@ def test_auth_forms_use_credential_input_and_programmatic_error_links():
     assert chat_key["@input"] == "apiKeyError = ''"
 
 
+def test_error_attrs_and_switch_macro_error_bindings():
+    for autoescape in (False, True):
+        env = Environment(
+            loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+            autoescape=autoescape,
+        )
+
+        def render_macro(call: str, _env=env) -> str:
+            return str(
+                _env.from_string(
+                    '{% import "components/ui.html" as ui %}' + call
+                ).render()
+            )
+
+        class _SingleTagParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.attrs: dict[str, str] = {}
+
+            def handle_starttag(self, tag, attrs):
+                if not self.attrs:
+                    self.attrs = {k: (v or "") for k, v in attrs}
+
+        def parse_tag(html: str) -> dict[str, str]:
+            parser = _SingleTagParser()
+            parser.feed(html)
+            return parser.attrs
+
+        basic = parse_tag(
+            render_macro("<input {{ ui.error_attrs('fieldErr', 'field-err-id') }}>")
+        )
+        assert basic[":aria-invalid"] == "fieldErr ? 'true' : 'false'"
+        assert basic[":aria-describedby"] == "fieldErr ? 'field-err-id' : null"
+
+        with_hint = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('fieldErr', 'field-err-id', error_expr='formErr', hint_id='field-hint') }}>"
+            )
+        )
+        assert with_hint[":aria-invalid"] == "fieldErr ? 'true' : 'false'"
+        assert (
+            with_hint[":aria-describedby"]
+            == "formErr ? 'field-hint field-err-id' : 'field-hint'"
+        )
+
+        dynamic = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('pairing.error', \"'row-err-' + row.id\", dynamic_error_id=True) }}>"
+            )
+        )
+        assert dynamic[":aria-invalid"] == "pairing.error ? 'true' : 'false'"
+        assert (
+            dynamic[":aria-describedby"]
+            == "pairing.error ? ('row-err-' + row.id) : null"
+        )
+
+        dynamic_with_hint = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('pairing.error', \"'row-err-' + row.id\", hint_id='row-hint', dynamic_error_id=True) }}>"
+            )
+        )
+        assert (
+            dynamic_with_hint[":aria-describedby"]
+            == "pairing.error ? ('row-hint ' + ('row-err-' + row.id)) : 'row-hint'"
+        )
+
+        plain_switch = parse_tag(
+            render_macro("{{ ui.switch('enabled', 'enabled = !enabled') }}")
+        )
+        assert ":aria-invalid" not in plain_switch
+        assert ":aria-describedby" not in plain_switch
+
+        validated_switch = parse_tag(
+            render_macro(
+                "{{ ui.switch('enabled', 'enabled = !enabled', id_attr='sw-1', "
+                "invalid_expr=\"err.field === 'sw'\", error_expr='err.msg', error_id='sw-err') }}"
+            )
+        )
+        assert validated_switch["id"] == "sw-1"
+        assert (
+            validated_switch[":aria-invalid"] == "err.field === 'sw' ? 'true' : 'false'"
+        )
+        assert validated_switch[":aria-describedby"] == "err.msg ? 'sw-err' : null"
+
+
+def test_dashboard_forms_expose_programmatic_aria_error_bindings():
+    class _DashboardFormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.id_counts: Counter[str] = Counter()
+            self.by_id: dict[str, tuple[str, dict[str, str]]] = {}
+            self.elements: list[tuple[str, dict[str, str], list[dict[str, str]]]] = []
+            self._stack: list[tuple[str, dict[str, str]]] = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            elem_id = attr_map.get("id", "").strip()
+            if elem_id:
+                self.id_counts[elem_id] += 1
+                self.by_id[elem_id] = (tag, attr_map)
+            ancestors = [item[1] for item in self._stack]
+            self.elements.append((tag, attr_map, ancestors))
+            if tag not in {"input", "img", "br", "hr", "meta", "link"}:
+                self._stack.append((tag, attr_map))
+
+        def handle_endtag(self, tag):
+            for idx in range(len(self._stack) - 1, -1, -1):
+                if self._stack[idx][0] == tag:
+                    del self._stack[idx:]
+                    break
+
+    parser = _DashboardFormParser()
+    parser.feed(_render_template("dashboard.html"))
+
+    expected_banner_ids = (
+        "ms-error-a8-prefill",
+        "ms-error-gpu-power-limit",
+        "ms-error-qwen35-ane",
+        "cluster-manual-error-empty",
+        "cluster-manual-error-discovering",
+        "cluster-plan-manual-error",
+        "cluster-membership-manual-error",
+        "cluster-target-pair-error",
+        "cluster-membership-pair-error",
+        "settings-sub-key-error",
+        "settings-splash-path-error",
+        "settings-custom-theme-validation-error",
+        "models-hf-repo-id-error",
+        "models-ms-repo-id-error",
+    )
+    for banner_id in expected_banner_ids:
+        assert parser.id_counts[banner_id] == 1, (
+            f"dashboard.html must render unique banner #{banner_id}, "
+            f"found {parser.id_counts[banner_id]}"
+        )
+
+    # Model Settings: 1 switch + 12 validated numeric inputs linked to 3 alert banners.
+    model_settings_controls = {
+        "ms-field-a8-prefill": ("a8_prefill_enabled", "ms-error-a8-prefill"),
+        "ms-field-a8-prefill-min-tokens": (
+            "a8_prefill_min_tokens",
+            "ms-error-a8-prefill",
+        ),
+        "ms-field-gpu-power-limit-w": (
+            "gpu_power_limit_w",
+            "ms-error-gpu-power-limit",
+        ),
+        "ms-field-qwen35-ane-seq-len": (
+            "qwen35_ane_prefill_sequence_length",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-tail-padding": (
+            "qwen35_ane_prefill_tail_padding_min_tokens",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-fraction": (
+            "qwen35_ane_prefill_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-max-layers": (
+            "qwen35_ane_prefill_max_layers",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-fraction": (
+            "qwen35_ane_prefill_cpu_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-down-fraction": (
+            "qwen35_ane_prefill_cpu_down_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-gdn-fraction": (
+            "qwen35_ane_prefill_cpu_gdn_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-threads": (
+            "qwen35_ane_prefill_cpu_threads",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-gdn-fraction": (
+            "qwen35_ane_prefill_gdn_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-gdn-max-layers": (
+            "qwen35_ane_prefill_gdn_max_layers",
+            "ms-error-qwen35-ane",
+        ),
+    }
+    for ctrl_id, (field_name, banner_id) in model_settings_controls.items():
+        assert ctrl_id in parser.by_id, f"missing #{ctrl_id}"
+        attrs = parser.by_id[ctrl_id][1]
+        assert (
+            attrs[":aria-invalid"]
+            == f"modelSettingsValidation.field === '{field_name}' ? 'true' : 'false'"
+        )
+        assert (
+            attrs[":aria-describedby"]
+            == f"modelSettingsValidation.field === '{field_name}' ? '{banner_id}' : null"
+        )
+
+    # Cluster Setup: 4 rendered peer IP inputs and 3 pairing code inputs.
+    manual_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "manualAddr"
+    ]
+    assert len(manual_inputs) == 4
+    assert {attrs[":aria-describedby"] for attrs in manual_inputs} == {
+        "manualError ? 'cluster-manual-error-empty' : null",
+        "manualError ? 'cluster-manual-error-discovering' : null",
+        "manualError ? 'cluster-plan-manual-error' : null",
+        "manualError ? 'cluster-membership-manual-error' : null",
+    }
+    for attrs in manual_inputs:
+        assert attrs[":aria-invalid"] == "manualError ? 'true' : 'false'"
+
+    pairing_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "pairing.code"
+    ]
+    assert len(pairing_inputs) == 3
+    assert {attrs[":aria-describedby"] for attrs in pairing_inputs} == {
+        "pairing.error ? ('cluster-pending-pair-error-' + deviceRowKey(device)) : null",
+        "pairing.error ? 'cluster-target-pair-error' : null",
+        "pairing.error ? 'cluster-membership-pair-error' : null",
+    }
+    for attrs in pairing_inputs:
+        assert attrs[":aria-invalid"] == "pairing.error ? 'true' : 'false'"
+
+    dynamic_pairing_banners = [
+        (attrs, ancestors)
+        for tag, attrs, ancestors in parser.elements
+        if tag == "div"
+        and attrs.get(":id") == "'cluster-pending-pair-error-' + deviceRowKey(device)"
+    ]
+    assert len(dynamic_pairing_banners) == 1
+    assert any(
+        anc.get("role") == "alert" and anc.get("aria-live") == "assertive"
+        for anc in dynamic_pairing_banners[0][1]
+    )
+
+    target_pairing_banners = [
+        ancestors
+        for tag, attrs, ancestors in parser.elements
+        if tag == "div" and attrs.get("id") == "cluster-target-pair-error"
+    ]
+    assert len(target_pairing_banners) == 1
+    assert any(
+        anc.get("role") == "alert" and anc.get("aria-live") == "assertive"
+        for anc in target_pairing_banners[0]
+    )
+
+    # Global Settings: sub-key name + credential_input, Splash path, and theme hex inputs.
+    sub_key_names = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "newSubKeyName"
+    ]
+    assert len(sub_key_names) == 1
+    assert sub_key_names[0][":aria-invalid"] == "subKeyError ? 'true' : 'false'"
+    assert (
+        sub_key_names[0][":aria-describedby"]
+        == "subKeyError ? 'settings-sub-key-error' : null"
+    )
+
+    assert "settings-new-sub-key-value" in parser.by_id
+    sub_key_val = parser.by_id["settings-new-sub-key-value"][1]
+    assert sub_key_val["autocomplete"] == "off"
+    assert sub_key_val[":aria-invalid"] == "subKeyError ? 'true' : 'false'"
+    assert (
+        sub_key_val[":aria-describedby"]
+        == "subKeyError ? 'settings-sub-key-error' : null"
+    )
+
+    splash_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "splashPath.draft"
+    ]
+    assert len(splash_inputs) == 1
+    assert splash_inputs[0][":aria-invalid"] == "splashPath.error ? 'true' : 'false'"
+    assert (
+        splash_inputs[0][":aria-describedby"]
+        == "splashPath.error ? 'settings-splash-path-error' : null"
+    )
+
+    theme_hex_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "customThemeDraft[mode][token]"
+    ]
+    assert len(theme_hex_inputs) == 1
+    assert (
+        theme_hex_inputs[0][":aria-invalid"]
+        == "themeTokenFlagged(mode, token) ? 'true' : 'false'"
+    )
+    assert (
+        theme_hex_inputs[0][":aria-describedby"]
+        == "themeTokenFlagged(mode, token) ? 'settings-custom-theme-validation-error' : null"
+    )
+
+    # Model Downloads: HuggingFace and ModelScope repo ID and token inputs.
+    for repo_id, token_id, error_expr, banner_id in (
+        (
+            "models-hf-repo-id",
+            "models-hf-token",
+            "hfError",
+            "models-hf-repo-id-error",
+        ),
+        (
+            "models-ms-repo-id",
+            "models-ms-token",
+            "msError",
+            "models-ms-repo-id-error",
+        ),
+    ):
+        repo_attrs = parser.by_id[repo_id][1]
+        assert repo_attrs[":aria-invalid"] == f"{error_expr} ? 'true' : 'false'"
+        assert repo_attrs[":aria-describedby"] == f"{error_expr} ? '{banner_id}' : null"
+        token_attrs = parser.by_id[token_id][1]
+        assert token_attrs["autocomplete"] == "off"
+        assert token_attrs[":aria-invalid"] == f"{error_expr} ? 'true' : 'false'"
+        assert (
+            token_attrs[":aria-describedby"] == f"{error_expr} ? '{banner_id}' : null"
+        )
+
+
 def test_shared_target_size_css_and_macro_contracts():
     log_action = re.search(r"\.log-action\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
     assert log_action is not None
@@ -1905,11 +2224,69 @@ def test_control_border_and_switch_tokens_meet_non_text_contrast():
     assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
     assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
 
-    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border-color: var(--border-control);" in THEME
+    assert "border-color: var(--border-control);" not in DASHBOARD
+    assert 'button[role="switch"].switch-off' in THEME
+    assert 'button[role="switch"].switch-off' not in DASHBOARD
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input\[type="range"\]\s*\{[^}]*background-color:\s*var\(--border-control\)\s*!important;',
+            THEME,
+            re.DOTALL,
+        )
+        is not None
+    )
+    assert 'input[type="range"]::-webkit-slider-thumb' in THEME
+    assert 'input[type="range"]::-moz-range-thumb' in THEME
+    assert 'input[type="range"]' not in DASHBOARD
+
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input(?:\[type="checkbox"\])?\s*\{[^}]*border-color:\s*var\(--border-faint\)',
+            LOGIN,
+            re.DOTALL,
+        )
+        is None
+    )
+
     assert "border: 1px solid var(--border-control);" in CHAT
     assert "background: var(--switch-off-track);" in CHAT
     assert "background: var(--switch-knob-on);" in CHAT
+    composer_switch = re.search(r"\.composer-switch\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert composer_switch is not None
+    assert "var(--switch-off-track)" in composer_switch.group(1)
+    assert "var(--switch-off-border)" in composer_switch.group(1)
+    reasoning_slider = re.search(r"\.reasoning-slider\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert reasoning_slider is not None
+    assert "var(--border-control)" in reasoning_slider.group(1)
+    reasoning_auto_fill = re.search(
+        r"\.reasoning-slider\.is-auto\s+\.reasoning-slider-fill\s*\{([^}]*)\}",
+        CHAT,
+        re.DOTALL,
+    )
+    assert reasoning_auto_fill is not None
+    assert "var(--border-control)" in reasoning_auto_fill.group(1)
+
     assert "switch-off" in UI_MACROS
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert models.count("switch-off") >= 5
+
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_block = THEME[forced_colors_idx:]
+    for expected in (
+        ":focus-visible",
+        "ButtonText",
+        "Highlight",
+        "HighlightText",
+        "Canvas",
+        'button[role="switch"]',
+        "::-webkit-slider-thumb",
+        "::-moz-range-thumb",
+    ):
+        assert expected in forced_colors_block
 
 
 def test_amber_and_red_status_fallbacks_meet_aa_contrast():

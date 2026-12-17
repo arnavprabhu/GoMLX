@@ -666,6 +666,14 @@ def _assert_min_target_size(locator, minimum=24):
     return box
 
 
+def _assert_non_overlapping_horizontal_gap(left_box, right_box, minimum_gap=8):
+    gap = round(right_box["x"] - (left_box["x"] + left_box["width"]), 2)
+    assert gap >= minimum_gap, (
+        f"Expected horizontal gap >= {minimum_gap}px between adjacent controls, got {gap}px "
+        f"(left={left_box}, right={right_box})"
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
@@ -678,6 +686,60 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
             app.globalSettings.auth.sub_keys = [
                 {name: 'CI Key', key: 'sk-omlx-1234567890abcdef', created_at: '2026-01-15T00:00:00Z'}
             ];
+            app.globalSettings.server.distributed_inference_active = true;
+            app.stats.active_models = {
+                memory_pressure: { enabled: false },
+                models: [{
+                    id: 'sample-model',
+                    pinned: false,
+                    request_abort: true,
+                    active_requests: 1,
+                    prefilling: [{
+                        request_id: 'req-prefill-12345678',
+                        processed: 512,
+                        total: 1024,
+                        speed: 120,
+                        elapsed: 1.2,
+                    }],
+                    generating: [{
+                        request_id: 'req-gen-12345678',
+                        generated_tokens: 42,
+                        tokens_per_second: 35.5,
+                        elapsed_seconds: 1.5,
+                        last_activity_age_seconds: 0,
+                    }],
+                }],
+            };
+            app.benchQueue = [{ queue_id: 'q-1', model_id: 'sample-model' }];
+            app.benchSingleResults = [{
+                prompt_tokens: 1024,
+                ttft_ms: 12.3,
+                tpot_ms: 4.5,
+                processing_tps: 100.0,
+                gen_tps: 50.0,
+                e2e_latency_s: 1.234,
+                total_throughput: 80.0,
+                peak_memory_bytes: 1073741824,
+            }];
+            app.benchBatchResults = [{
+                batch_size: 4,
+                gen_tps: 120.0,
+                speedup: 2.4,
+                processing_tps: 200.0,
+                ttft_ms: 20.0,
+                e2e_latency_s: 2.0,
+            }];
+            app.accQueue = [{ model_id: 'sample-model', benchmarks: ['mmlu'] }];
+            app.accAllResults = [{
+                benchmark: 'mmlu',
+                model_id: 'sample-model',
+                accuracy: 0.85,
+                correct: 85,
+                total: 100,
+                time_s: 12.4,
+                category_scores: { math: { correct: 10, total: 10, accuracy: 1.0 } },
+                _showCategories: false,
+            }];
         }""",
         theme,
     )
@@ -705,6 +767,172 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     reveal_subkey = page.locator('button[\\@click*="showSubKeys"]').first
     expect(reveal_subkey).to_be_visible()
     _assert_min_target_size(reveal_subkey)
+
+    # Active models stop-request icon buttons (blocks/_active_models.html)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'status';
+    }""")
+    expect(page.locator("#panel-status")).to_be_visible()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.dashLayout = DashboardLayout.defaultLayout();
+        app.ensureDashboardGrid();
+    }""")
+    stop_buttons = page.locator('button[\\@click*="abortRequest("]:visible')
+    expect(stop_buttons.first).to_be_visible()
+    assert stop_buttons.count() >= 2
+    for idx in range(stop_buttons.count()):
+        _assert_min_target_size(stop_buttons.nth(idx))
+
+    # Logs level help tooltip button (_logs.html)
+    page.locator("#tab-logs").click()
+    logs_tip_btn = page.locator('button[aria-describedby="logs-level-tooltip"]')
+    expect(logs_tip_btn).to_be_visible()
+    _assert_min_target_size(logs_tip_btn)
+
+    # Throughput benchmark table header tooltip buttons and queue remove (_bench.html)
+    page.locator("#tab-bench").click()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.benchTab = 'throughput';
+    }""")
+    bench_panel = page.locator("#panel-bench")
+    bench_queue_remove = bench_panel.locator(
+        'button[\\@click="removeFromBenchQueue(q.queue_id)"]'
+    ).first
+    expect(bench_queue_remove).to_be_visible()
+    _assert_min_target_size(bench_queue_remove)
+
+    bench_th_tips = bench_panel.locator('th button[\\@mouseenter*="showTip("]:visible')
+    expect(bench_th_tips.first).to_be_visible()
+    assert bench_th_tips.count() == 15
+    for idx in range(bench_th_tips.count()):
+        _assert_min_target_size(bench_th_tips.nth(idx))
+
+    # Accuracy benchmark compact controls (_bench_accuracy.html)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.benchTab = 'accuracy';
+    }""")
+    acc_advanced = bench_panel.locator(
+        'button[\\@click="accAdvancedOptionsOpen = !accAdvancedOptionsOpen"]'
+    )
+    acc_queue_remove = bench_panel.locator(
+        'button[\\@click="removeFromAccQueue(idx)"]'
+    ).first
+    acc_categories = bench_panel.locator(
+        'button[\\@click="r._showCategories = !r._showCategories"]'
+    ).first
+    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
+        expect(ctrl).to_be_visible()
+        _assert_min_target_size(ctrl)
+
+    # Cluster pairing and staging compact caption buttons (_cluster.html)
+    page.locator("#tab-cluster").click()
+    page.evaluate("""() => {
+        const cw = Alpine.$data(document.querySelector('[x-data="clusterWizard()"]'));
+        cw.devicesLoaded = true;
+        cw.devicesUnreachable = false;
+        cw.choosingModel = false;
+        cw.stage = null;
+        cw.join.state = 'error';
+        cw.join.error = 'Code expired';
+        cw.pairing.target = { node_id: 'peer-1', name: 'Peer Mac' };
+    }""")
+    join_restart = page.locator("[data-cluster-join-restart]")
+    pair_deny = page.locator("[data-cluster-deny]")
+    expect(join_restart).to_be_visible()
+    expect(pair_deny).to_be_visible()
+    _assert_min_target_size(join_restart)
+    _assert_min_target_size(pair_deny)
+
+    page.evaluate("""() => {
+        const cw = Alpine.$data(document.querySelector('[x-data="clusterWizard()"]'));
+        cw.choosingModel = true;
+        cw.stage = 'plan';
+        cw.plan = {
+            strategy: 'pipeline',
+            total_layers: 32,
+            assignments: [{ rank: 0, node_id: 'self', start_layer: 0, end_layer: 32, layer_count: 32 }],
+        };
+        cw.stagingJob = { status: 'running', nodes: [] };
+    }""")
+    staging_dismiss = page.locator("[data-cluster-staging-dismiss]")
+    expect(staging_dismiss).to_be_visible()
+    _assert_min_target_size(staging_dismiss)
+
+    # Model settings modal templates, profiles, delete confirm, and footer dismiss (_modal_model_settings.html)
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.presetsDrawerOpen = true;
+        app.templates = [{ name: 'tmpl-1', display_name: 'Fast Template', settings: { temperature: 0.2 } }];
+        app.templateDeleteConfirm = 'tmpl-1';
+        app.profiles = [{ name: 'prof-1', display_name: 'Coding Profile', expose_as_model: true, settings: { temperature: 0.7 } }];
+        app.profileDeleteConfirm = 'prof-1';
+        app.modelSettingsValidation = { message: '', tab: null };
+        app.modelSettingsSaveError = '';
+        app.modelSettingsStatusBanner = { visible: true, message: 'Reload required' };
+        app.profileScope = 'global';
+    }""")
+    footer_dismiss = model_dialog.locator(
+        'button[\\@click="dismissModelSettingsStatusBanner()"]'
+    )
+    expect(footer_dismiss).to_be_visible()
+    _assert_min_target_size(footer_dismiss)
+
+    tmpl_edit = model_dialog.locator(
+        'button[\\@click="editingTemplate = tmpl.name"]'
+    ).first
+    tmpl_delete = model_dialog.locator(
+        'button[\\@click="templateDeleteConfirm = tmpl.name"]'
+    ).first
+    tmpl_yes = model_dialog.locator(
+        'button[\\@click="deleteTemplate(tmpl.name)"]'
+    ).first
+    tmpl_no = model_dialog.locator(
+        'button[\\@click="templateDeleteConfirm = null"]'
+    ).first
+    for ctrl in (tmpl_edit, tmpl_delete, tmpl_yes, tmpl_no):
+        expect(ctrl).to_be_visible()
+    tmpl_edit_box = _assert_min_target_size(tmpl_edit)
+    tmpl_delete_box = _assert_min_target_size(tmpl_delete)
+    tmpl_yes_box = _assert_min_target_size(tmpl_yes)
+    tmpl_no_box = _assert_min_target_size(tmpl_no)
+    _assert_non_overlapping_horizontal_gap(
+        tmpl_edit_box, tmpl_delete_box, minimum_gap=8
+    )
+    _assert_non_overlapping_horizontal_gap(tmpl_yes_box, tmpl_no_box, minimum_gap=8)
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.profileScope = 'model';
+    }""")
+    prof_edit = model_dialog.locator(
+        'button[\\@click*="editingProfile = p.name"]'
+    ).first
+    prof_delete = model_dialog.locator(
+        'button[\\@click="profileDeleteConfirm = p.name"]'
+    ).first
+    prof_yes = model_dialog.locator('button[\\@click="deleteProfile(p.name)"]').first
+    prof_no = model_dialog.locator(
+        'button[\\@click="profileDeleteConfirm = null"]'
+    ).first
+    for ctrl in (prof_edit, prof_delete, prof_yes, prof_no):
+        expect(ctrl).to_be_visible()
+    prof_edit_box = _assert_min_target_size(prof_edit)
+    prof_delete_box = _assert_min_target_size(prof_delete)
+    prof_yes_box = _assert_min_target_size(prof_yes)
+    prof_no_box = _assert_min_target_size(prof_no)
+    _assert_non_overlapping_horizontal_gap(
+        prof_edit_box, prof_delete_box, minimum_gap=8
+    )
+    _assert_non_overlapping_horizontal_gap(prof_yes_box, prof_no_box, minimum_gap=8)
 
 
 @pytest.mark.integration
@@ -1157,19 +1385,11 @@ def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
     assert ".code-block-wrapper:focus-within .code-btn-row" in chat_html
     assert ".user-message:focus-within .user-message-actions" in chat_html
 
-    # Composer wrapper border and slider thumb ring stay the focus indicators
+    # Composer wrapper keeps :focus-within border without suppressing :focus-visible
     assert re.search(
         r"\.input-container:focus-within\s*\{[^}]*border-color:", chat_html
     )
-    textarea_focus = re.search(
-        r"\.input-container\s+textarea:focus\s*\{([^}]*)\}", chat_html
-    )
-    assert textarea_focus is not None
-    assert "outline: none !important;" in textarea_focus.group(1)
-    assert re.search(
-        r'\.reasoning-slider\s+input\[type="range"\]:focus\s*\{[^}]*outline:\s*none\s*!important;',
-        chat_html,
-    )
+    assert "outline: none !important" not in chat_html
 
 
 @pytest.mark.integration
@@ -1364,6 +1584,27 @@ def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
     assert 'aria-label="Smarts"' in meter_html
     assert ":aria-valuetext=" in meter_html
     assert 'aria-hidden="true"' in meter_html
+
+
+def test_tooltip_button_macro_requires_aria_label():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_tooltip_button"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.tooltip_button(icon='info') }}"
+        ).render()
+
+    rendered = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.tooltip_button(aria_label='Help', describedby='help-tip') }}"
+    ).render()
+    assert 'type="button"' in rendered
+    assert 'aria-label="Help"' in rendered
+    assert 'aria-describedby="help-tip"' in rendered
+    assert "target-min-24" in rendered
+    assert 'aria-hidden="true"' in rendered
 
 
 def test_rendered_dashboard_and_chat_images_all_have_alt():
