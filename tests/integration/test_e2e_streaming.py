@@ -5220,14 +5220,21 @@ async def test_qwen_recovery_delivers_calls_once(api, chunk_size, shape):
 async def test_qwen_unrecoverable_sibling_is_not_success(api, valid_prefix, bad, code):
     events = await _recovery_stream((_RECOVERY_CALL if valid_prefix else "") + bad, api)
     calls = _recovery_calls(events, api)
+    if api == "anthropic":
+        assert len(calls) == 0
+        error_events = [e for e in events if "error" in e]
+        assert len(error_events) == 1
+        assert error_events[0]["error"]["type"] == "api_error"
+        assert set(error_events[0]["error"].keys()) == {"type", "message"}
+        assert not any(e.get("type") == "message_delta" for e in events)
+        assert not any(e.get("type") == "message_stop" for e in events)
+        return
     assert len(calls) == int(valid_prefix)
     if api == "responses":
         assert events[-1]["type"] == "response.failed"
         assert events[-1]["response"]["error"]["code"] == code
     else:
         assert [e["error"]["code"] for e in events if "error" in e] == [code]
-        if api == "anthropic":
-            assert not any(e.get("type") == "message_delta" for e in events)
     if api == "chat":
         assert not any(
             c.get("finish_reason") for e in events for c in e.get("choices", [])
@@ -5282,12 +5289,14 @@ async def test_qwen_closed_envelope_with_unclosed_parameter_never_emits_call():
 async def test_tool_calls_finish_without_calls_is_invalid(api, raw):
     events = await _recovery_stream(raw, api, finish_reason="tool_calls")
 
-    assert _recovery_error_codes(events, api) == ["invalid_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "invalid_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert _recovery_calls(events, api) == []
     if api == "chat":
         assert _chat_finish_reasons(events) == []
     elif api == "anthropic":
         assert not any(e.get("type") == "message_delta" for e in events)
+        assert not any(e.get("type") == "message_stop" for e in events)
     else:
         assert events[-1]["type"] == "response.failed"
 
@@ -5371,6 +5380,8 @@ def _recovery_text(events, api):
 
 
 def _recovery_error_codes(events, api):
+    if api == "anthropic":
+        return [e["error"]["type"] for e in events if "error" in e]
     codes = [e["error"]["code"] for e in events if "error" in e]
     if api == "responses":
         codes += [
@@ -5472,7 +5483,8 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
 async def test_withheld_tool_payload_is_not_recovered(api, raw, visible):
     events = await _recovery_stream(raw, api)
 
-    assert _recovery_error_codes(events, api) == ["incomplete_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "incomplete_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert not _recovery_calls(events, api)
     assert _recovery_text(events, api) == visible
 
@@ -5516,7 +5528,8 @@ async def test_unclosed_tool_envelope_3153_is_not_stop_content(api, qwen_parser)
         )
     assert _ISSUE_3153_FRAGMENT not in content
     assert "<function=websearch>" not in content
-    assert _recovery_error_codes(events, api) == ["incomplete_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "incomplete_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert not _recovery_calls(events, api)
 
 
@@ -6233,6 +6246,7 @@ async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(
     assert reasoning == "Need the lookup tool."
 
 
+@pytest.mark.asyncio
 async def test_responses_stream_reports_resolved_sampling():
     from omlx.api.responses_models import ResponsesRequest
     from omlx.server import stream_responses_api
@@ -6249,3 +6263,58 @@ async def test_responses_stream_reports_resolved_sampling():
     for name in ("response.created", "response.completed"):
         response = next(e["response"] for e in events if e["type"] == name)
         assert (response["temperature"], response["top_p"]) == (0.2, 0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "raw,expected_text,expected_calls",
+    [
+        (
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            "Use `<tool_call>` and `</tool_call>` to wrap calls.",
+            0,
+        ),
+        (
+            "Use <function=example> in prose before calling: "
+            "<function=write><parameter=content>ok</parameter></function>",
+            "Use <function=example> in prose before calling: ",
+            1,
+        ),
+    ],
+)
+async def test_e2e_quoted_tags_stream_as_prose(
+    api, chunk_size, raw, expected_text, expected_calls
+):
+    events = await _recovery_stream(raw, api, chunk_size=chunk_size, qwen_parser=False)
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == expected_text
+    assert len(_recovery_calls(events, api)) == expected_calls
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Saving now.\nfunction=write><parameter=content>ok</parameter></function>",
+        "Saving now.\n<tool_call>\n<function=write\n<parameter=content>ok</parameter>\n</function>\n</tool_call>",
+        'Saving now.\n<function_calls><invoke name="write"><parameter name="content">ok</parameter></invoke></function_calls>',
+        "Saving now.\n<function_calls><write><content>ok</content></write></function_calls>",
+    ],
+)
+def test_e2e_nonstream_qwen4_drifted_shapes_recover(monkeypatch, raw):
+    client = _nonstream_tool_call_client(monkeypatch, raw, qwen_parser=False)
+    response = client.post(
+        "/v1/chat/completions",
+        json=_NONSTREAM_RECOVERY_REQUESTS["/v1/chat/completions"],
+    )
+    client.close()
+
+    assert response.status_code == 200, response.text
+    msg = response.json()["choices"][0]["message"]
+    assert msg["content"] == "Saving now."
+    assert len(msg["tool_calls"]) == 1
+    assert msg["tool_calls"][0]["function"]["name"] == "write"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {
+        "content": "ok"
+    }
