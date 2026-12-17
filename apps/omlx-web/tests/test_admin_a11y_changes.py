@@ -1748,6 +1748,7 @@ def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
     page.keyboard.press("Space")
     expect(attach_menu).to_be_visible()
     expect(attach_trigger).to_have_attribute("aria-expanded", "true")
+    expect(attach_menu.locator('[role="menuitem"]:visible').first).to_be_focused()
     web_search = attach_menu.locator('[role="menuitemcheckbox"]')
     expect(web_search).to_have_attribute("aria-checked", "false")
     page.keyboard.press("End")
