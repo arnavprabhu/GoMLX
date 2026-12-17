@@ -19,6 +19,7 @@ When TurboQuantKVCache is detected, routes attention to:
 """
 
 import logging
+import weakref
 from functools import cache
 from typing import Optional
 
@@ -47,6 +48,68 @@ _STATS_EPS = 1e-6
 # Below the token floor the fallbacks are cheap and 2-pass blocks get too few tokens.
 _FUSED_MULTIROW_MAX_Q_ROWS = 4
 _FUSED_MULTIROW_MIN_TOKENS = 2048
+_LEFT_PADDING_MASK_CHECKS: dict[int, tuple] = {}
+
+
+def _is_left_padding_only_decode_mask(real_cache, queries, keys, mask) -> bool:
+    from ..turboquant_kv import (
+        BatchTurboQuantKVCache,
+        _left_padding_decode_mask_pads,
+        _state_length,
+    )
+
+    if not isinstance(real_cache, BatchTurboQuantKVCache):
+        return False
+    if getattr(real_cache, "_row_ends", None) is not None:
+        return False
+    if mask is None:
+        return not real_cache._has_left_padding()
+    if not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or mask.ndim == 0:
+        return False
+    tokens = _state_length(real_cache._unwrap(keys))
+    if mask.shape[-1] != tokens:
+        return False
+    target = (queries.shape[0], queries.shape[1], 1, tokens)
+    try:
+        if tuple(mx.broadcast_shapes(mask.shape, target)) != target:
+            return False
+    except ValueError:
+        return False
+    pads = getattr(real_cache, "_left_padding_host", None)
+    pads_tuple = None if pads is None else tuple(pads)
+    tagged = _left_padding_decode_mask_pads(mask)
+    if tagged is not None and tagged == pads_tuple:
+        return True
+    left_padding = real_cache.left_padding
+    key = id(mask)
+    entry = _LEFT_PADDING_MASK_CHECKS.get(key)
+    if entry is not None:
+        mask_ref, lp_ref, cached_tokens, cached_pads, result = entry
+        if (
+            mask_ref() is mask
+            and lp_ref() is left_padding
+            and cached_tokens == tokens
+            and cached_pads == pads_tuple
+        ):
+            return bool(result)
+    expected = (
+        mx.arange(tokens)[None, None, None, :] >= left_padding[:, None, None, None]
+    )
+    result = bool(mx.all(mask == expected).item())
+
+    def _drop(reference, key=key):
+        cached = _LEFT_PADDING_MASK_CHECKS.get(key)
+        if cached is not None and cached[0] is reference:
+            _LEFT_PADDING_MASK_CHECKS.pop(key, None)
+
+    _LEFT_PADDING_MASK_CHECKS[key] = (
+        weakref.ref(mask, _drop),
+        weakref.ref(left_padding),
+        tokens,
+        pads_tuple,
+        result,
+    )
+    return result
 
 
 @cache
@@ -996,8 +1059,10 @@ def apply_turboquant_attention_patch() -> bool:
             from ..turboquant_kv import _state_length
 
             real_cache, _ = _unwrap_tq_cache(cache)
+            result: mx.array | None = None
             if real_cache is not None:
                 from ..affine4 import Affine4KVCache, Affine8KVCache
+                from ..turboquant_kv import BatchTurboQuantKVCache
 
                 if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
                     return real_cache.attention(
@@ -1008,10 +1073,27 @@ def apply_turboquant_attention_patch() -> bool:
                         mask=mask,
                         sinks=sinks,
                     )
-                if queries.shape[-2] == 1 and mask is None:
-                    result = _mma_mse_attention(
-                        real_cache, queries, keys, values, scale, sinks=sinks
-                    )
+                if queries.shape[-2] == 1:
+                    if mask is None and not isinstance(
+                        real_cache, BatchTurboQuantKVCache
+                    ):
+                        result = _mma_mse_attention(
+                            real_cache, queries, keys, values, scale, sinks=sinks
+                        )
+                    elif _is_left_padding_only_decode_mask(
+                        real_cache, queries, keys, mask
+                    ):
+                        result = _mma_mse_attention(
+                            real_cache,
+                            queries,
+                            keys,
+                            values,
+                            scale,
+                            starts=real_cache.left_padding,
+                            sinks=sinks,
+                        )
+                    else:
+                        result = None
                     if result is not None:
                         return result
                 if sinks is not None:
