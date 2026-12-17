@@ -474,4 +474,3 @@ test('Models Manager render pass performs O(N) array element reads at N=100', ()
         `expected O(N) array element reads (<= ${2 * N + 10}), got ${elementReads}`,
     );
 });
-
