@@ -6,8 +6,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const CHAT_HTML_PATH = path.join(__dirname, '../omlx_web/templates/chat.html');
+const COMMON_JS_PATH = path.join(__dirname, '../omlx_web/static/js/common.js');
 const EN_JSON_PATH = path.join(__dirname, '../omlx_web/i18n/en.json');
 const CHAT_HTML = fs.readFileSync(CHAT_HTML_PATH, 'utf8');
+const COMMON_JS = fs.readFileSync(COMMON_JS_PATH, 'utf8');
 const EN_STRINGS = JSON.parse(fs.readFileSync(EN_JSON_PATH, 'utf8'));
 
 function extractChatScript() {
@@ -140,6 +142,22 @@ class FakeElement {
         this._setConnected(child, this.isConnected);
         this.children.push(child);
         return child;
+    }
+
+    insertBefore(newNode, referenceNode) {
+        if (newNode.parentElement) {
+            const oldIdx = newNode.parentElement.children.indexOf(newNode);
+            if (oldIdx !== -1) newNode.parentElement.children.splice(oldIdx, 1);
+        }
+        newNode.parentElement = this;
+        this._setConnected(newNode, this.isConnected);
+        const refIdx = referenceNode ? this.children.indexOf(referenceNode) : -1;
+        if (refIdx === -1) {
+            this.children.push(newNode);
+        } else {
+            this.children.splice(refIdx, 0, newNode);
+        }
+        return newNode;
     }
 
     _setConnected(node, connected) {
@@ -293,6 +311,7 @@ function createStreamingHarness({ manualRaf = false, withKatex = true } = {}) {
     }
 
     vm.createContext(context);
+    vm.runInContext(COMMON_JS, context);
     vm.runInContext(CHAT_SCRIPT, context);
     const app = context.chatApp();
     app.$refs = { streamingOutput, streamingThinkingOutput };
@@ -693,4 +712,70 @@ test('chat switching, resetStreamSession, tool-round reset, and delayed KaTeX re
     assert.equal(stream2._domUpdateRaf, null);
     assert.equal(stream2._thinkingDomUpdateRaf, null);
     assert.equal(stream2.streamingThinkingOpen, false);
+});
+
+test('scrollable regions: thinking builders, addCodeCopyButtons, and idempotent wrapMarkdownTables', () => {
+    const h = createStreamingHarness();
+
+    // Thinking builders expose tabindex="0", role="region", and localized aria-label
+    const completedHtml = h.app._buildThinkingBlockHtml('t1', 'Thinking', '<p>Step 1</p>');
+    assert.ok(completedHtml.includes('tabindex="0"'));
+    assert.ok(completedHtml.includes('role="region"'));
+    assert.ok(completedHtml.includes(`aria-label="${EN_STRINGS['chat.thinking_region_label']}"`));
+
+    const activeHtml = h.app._buildActiveThinkContainerHtml('t2', 'Live step');
+    assert.ok(activeHtml.includes('tabindex="0"'));
+    assert.ok(activeHtml.includes('role="region"'));
+    assert.ok(activeHtml.includes(`aria-label="${EN_STRINGS['chat.thinking_region_label']}"`));
+
+    // addCodeCopyButtons applies makeScrollableRegion to <pre> code blocks
+    const chunk = new FakeElement('div');
+    chunk.className = 'streaming-stable-chunk';
+    const pre = new FakeElement('pre');
+    const code = new FakeElement('code');
+    code._textContent = 'const x = 1;';
+    pre.appendChild(code);
+    chunk.appendChild(pre);
+    // Support descendant 'pre code' lookup on this test node
+    const origQsa = chunk.querySelectorAll.bind(chunk);
+    chunk.querySelectorAll = (sel) => (sel === 'pre code' ? [code] : origQsa(sel));
+
+    h.app.addCodeCopyButtons(chunk);
+    assert.equal(pre.getAttribute('tabindex'), '0');
+    assert.equal(pre.getAttribute('role'), 'region');
+    assert.equal(pre.getAttribute('aria-label'), EN_STRINGS['chat.code_block_region_label']);
+
+    // wrapMarkdownTables wraps tables once per stable chunk and is idempotent on repeat calls
+    const tableChunk = new FakeElement('div');
+    tableChunk.className = 'streaming-stable-chunk';
+    const table = new FakeElement('table');
+    tableChunk.appendChild(table);
+
+    h.app.wrapMarkdownTables(tableChunk);
+    assert.equal(tableChunk.children.length, 1);
+    const wrapper = tableChunk.children[0];
+    assert.equal(wrapper.classList.contains('markdown-table-scroll'), true);
+    assert.equal(wrapper.getAttribute('tabindex'), '0');
+    assert.equal(wrapper.getAttribute('role'), 'region');
+    assert.equal(wrapper.getAttribute('aria-label'), EN_STRINGS['chat.table_region_label']);
+    assert.equal(wrapper.children[0], table);
+
+    // Calling wrapMarkdownTables again does not double-wrap
+    h.app.wrapMarkdownTables(tableChunk);
+    assert.equal(tableChunk.children.length, 1);
+    assert.equal(tableChunk.children[0], wrapper);
+    assert.equal(wrapper.children.length, 1);
+    assert.equal(wrapper.children[0], table);
+
+    // _appendStableMarkdownChunk invokes wrapMarkdownTables once per promoted chunk
+    const wrappedRoots = [];
+    const origWrap = h.app.wrapMarkdownTables.bind(h.app);
+    h.app.wrapMarkdownTables = (root) => {
+        wrappedRoots.push(root);
+        return origWrap(root);
+    };
+    const stableRoot = new FakeElement('div');
+    const promoted = h.app._appendStableMarkdownChunk(stableRoot, '<table><tr><td>1</td></tr></table>');
+    assert.equal(wrappedRoots.length, 1);
+    assert.equal(wrappedRoots[0], promoted);
 });

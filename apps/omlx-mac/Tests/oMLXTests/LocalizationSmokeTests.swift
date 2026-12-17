@@ -115,34 +115,157 @@ final class LocalizationSmokeTests: XCTestCase {
         }
     }
 
+    private static let minimumLocaleCoverage: Double = 0.95
+
+    private static var resourcesDirectoryURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources", isDirectory: true)
+    }
+
+    private static func declaredLocales() -> [String] {
+        if let locales = Bundle.main.infoDictionary?["CFBundleLocalizations"] as? [String],
+           !locales.isEmpty {
+            return locales
+        }
+        let plistURL = resourcesDirectoryURL.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data, options: [], format: nil
+              ) as? [String: Any],
+              let locales = plist["CFBundleLocalizations"] as? [String] else {
+            return []
+        }
+        return locales
+    }
+
+    private static func catalogURL() -> URL? {
+        if let bundled = Bundle.main.url(forResource: "Localizable", withExtension: "xcstrings") {
+            return bundled
+        }
+        let sourceURL = resourcesDirectoryURL.appendingPathComponent("Localizable.xcstrings")
+        return FileManager.default.fileExists(atPath: sourceURL.path) ? sourceURL : nil
+    }
+
+    private static func bundle(forLocale locale: String) -> Bundle? {
+        guard let path = Bundle.main.path(forResource: locale, ofType: "lproj") else {
+            return nil
+        }
+        return Bundle(path: path)
+    }
+
+    private static func normalizedPlaceholders(in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: "%(?:\\d+\\$)?(?:@|lld)") else {
+            return []
+        }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        return matches.map { match in
+            let token = nsText.substring(with: match.range)
+            return token.hasSuffix("@") ? "%@" : "%lld"
+        }.sorted()
+    }
+
     func testSentinelKeysArePresentInCatalog() {
-        // Presence-only check: NSLocalizedString returns the key itself
-        // when missing. We pass `value: <sentinel>` so a real missing key
-        // resolves to the sentinel and never accidentally equals the key.
         let sentinel = "__missing__"
-        // Resolve against the source-language bundle rather than `.main`.
-        // With a partial catalog for the host's language (Korean, Japanese,
-        // Traditional Chinese, and now German), `.main` picks that language's
-        // table, and an explicit `value:` suppresses the fallback to English,
-        // so every sentinel would come back unresolved.
-        for key in Self.sentinelKeys {
-            let resolved = NSLocalizedString(key, bundle: Self.englishBundle,
-                                             value: sentinel, comment: "")
-            XCTAssertNotEqual(resolved, sentinel,
-                              "key \(key) is wired in code but missing from xcstrings")
-            XCTAssertFalse(resolved.isEmpty,
-                           "key \(key) resolved to an empty string")
+        let locales = Self.declaredLocales()
+        XCTAssertFalse(locales.isEmpty, "CFBundleLocalizations in Info.plist is empty")
+
+        for locale in locales {
+            guard let bundle = Self.bundle(forLocale: locale) else {
+                XCTFail("Localization bundle \(locale).lproj is missing")
+                continue
+            }
+            for key in Self.sentinelKeys {
+                let resolved = NSLocalizedString(key, bundle: bundle,
+                                                 value: sentinel, comment: "")
+                XCTAssertNotEqual(resolved, sentinel,
+                                  "key \(key) is missing from \(locale) localization")
+                XCTAssertFalse(resolved.isEmpty,
+                               "key \(key) resolved to an empty string in \(locale)")
+            }
+        }
+    }
+
+    func testDeclaredLocalesMeetCoverageFloorAndPreservePlaceholders() {
+        let locales = Self.declaredLocales()
+        XCTAssertTrue(locales.contains("en"), "CFBundleLocalizations must include en")
+
+        guard let url = Self.catalogURL() else {
+            XCTFail("Localizable.xcstrings not found")
+            return
+        }
+        let strings: [String: [String: Any]]
+        do {
+            let data = try Data(contentsOf: url)
+            let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            strings = root?["strings"] as? [String: [String: Any]] ?? [:]
+        } catch {
+            XCTFail("Couldn't parse Localizable.xcstrings: \(error)")
+            return
+        }
+
+        let translatable = strings.filter { _, entry in
+            (entry["shouldTranslate"] as? Bool) != false
+        }
+        XCTAssertFalse(translatable.isEmpty, "No translatable keys found in catalog")
+
+        for locale in locales {
+            var translatedCount = 0
+            var placeholderMismatches: [String] = []
+
+            for (key, entry) in translatable {
+                let localizations = entry["localizations"] as? [String: [String: Any]] ?? [:]
+                let englishUnit = localizations["en"]?["stringUnit"] as? [String: Any]
+                let englishValue = (englishUnit?["value"] as? String) ?? key
+
+                if locale == "en" {
+                    if !englishValue.isEmpty {
+                        translatedCount += 1
+                    }
+                    continue
+                }
+
+                let unit = localizations[locale]?["stringUnit"] as? [String: Any]
+                guard let value = unit?["value"] as? String, !value.isEmpty else {
+                    continue
+                }
+                translatedCount += 1
+
+                let expectedPlaceholders = Self.normalizedPlaceholders(in: englishValue)
+                let actualPlaceholders = Self.normalizedPlaceholders(in: value)
+                if actualPlaceholders != expectedPlaceholders {
+                    placeholderMismatches.append(
+                        "\(key): expected \(expectedPlaceholders), got \(actualPlaceholders)"
+                    )
+                }
+            }
+
+            let coverage = Double(translatedCount) / Double(translatable.count)
+            XCTAssertGreaterThanOrEqual(
+                coverage,
+                Self.minimumLocaleCoverage,
+                String(
+                    format: "Locale %@ coverage %.2f%% is below %.0f%% floor (%d/%d)",
+                    locale,
+                    coverage * 100.0,
+                    Self.minimumLocaleCoverage * 100.0,
+                    translatedCount,
+                    translatable.count
+                )
+            )
+            XCTAssertTrue(
+                placeholderMismatches.isEmpty,
+                "Locale \(locale) has placeholder mismatches: \(placeholderMismatches.prefix(5).joined(separator: "; "))"
+            )
         }
     }
 
     func testCatalogIsValidJSON() {
-        // Direct file-level parse so a catalog corruption (extra trailing
-        // comma, bad nesting) shows up here rather than as a missing-string
-        // mystery at runtime.
-        guard let url = Bundle.main.url(forResource: "Localizable",
-                                        withExtension: "xcstrings") else {
-            // Some test hosts strip xcstrings; treat as non-fatal so the
-            // suite stays green when run outside Xcode's resource bundle.
+        guard let url = Self.catalogURL() else {
+            XCTFail("Localizable.xcstrings not found")
             return
         }
         let data: Data

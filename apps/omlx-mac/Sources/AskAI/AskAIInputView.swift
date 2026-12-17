@@ -39,8 +39,8 @@ struct AskAIInputView: NSViewRepresentable {
     let sendOnEnter: Bool
     let focus: AskAIInputFocus
     let onCommand: (AskAIInputCommand) -> Void
-    /// Returns true when the paste was taken as image attachments.
-    let onPasteImages: (NSPasteboard) -> Bool
+    /// Returns true when the paste was taken as image or file attachments.
+    let onPasteAttachments: (NSPasteboard) -> Bool
 
     static let font = NSFont.systemFont(ofSize: 15)
     static let maxLines: CGFloat = 8
@@ -202,30 +202,31 @@ private final class AskAITextView: NSTextView {
     weak var coordinator: AskAIInputView.Coordinator?
 
     override func paste(_ sender: Any?) {
-        if coordinator?.parent.onPasteImages(.general) == true { return }
+        if coordinator?.parent.onPasteAttachments(.general) == true { return }
         super.paste(sender)
     }
 
-    // An image drop attaches like Command-V instead of inserting the path.
+    // An image or supported file drop attaches like Command-V instead of inserting the path.
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        carriesImages(sender) ? .copy : super.draggingEntered(sender)
+        carriesAttachments(sender) ? .copy : super.draggingEntered(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        carriesImages(sender) ? .copy : super.draggingUpdated(sender)
+        carriesAttachments(sender) ? .copy : super.draggingUpdated(sender)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard carriesImages(sender),
-              coordinator?.parent.onPasteImages(sender.draggingPasteboard) == true
+        guard carriesAttachments(sender),
+              coordinator?.parent.onPasteAttachments(sender.draggingPasteboard) == true
         else { return super.performDragOperation(sender) }
         window?.makeKey()
         window?.makeFirstResponder(self)
         return true
     }
 
-    private func carriesImages(_ sender: NSDraggingInfo) -> Bool {
-        !AskAIImage.sources(on: sender.draggingPasteboard).isEmpty
+    private func carriesAttachments(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        return !AskAIImage.sources(on: pb).isEmpty || !AskAIFile.urls(on: pb).isEmpty
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

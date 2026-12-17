@@ -786,6 +786,65 @@ final class MenubarControllerPortTests: XCTestCase {
         }
     }
 
+    func testMenuAvailabilityForAskAIFollowsEnabledAndServerMode() {
+        XCTAssertFalse(
+            MenubarController.menuAvailability(
+                for: .running(pid: 123),
+                askAIEnabled: false,
+                askAIServerMode: .thisMac
+            ).askAI
+        )
+        XCTAssertTrue(
+            MenubarController.menuAvailability(
+                for: .running(pid: 123),
+                askAIEnabled: true,
+                askAIServerMode: .thisMac
+            ).askAI
+        )
+        XCTAssertFalse(
+            MenubarController.menuAvailability(
+                for: .stopped,
+                askAIEnabled: true,
+                askAIServerMode: .thisMac
+            ).askAI
+        )
+        XCTAssertTrue(
+            MenubarController.menuAvailability(
+                for: .stopped,
+                askAIEnabled: true,
+                askAIServerMode: .remote
+            ).askAI
+        )
+        XCTAssertFalse(
+            MenubarController.menuAvailability(
+                for: .stopped,
+                askAIEnabled: false,
+                askAIServerMode: .remote
+            ).askAI
+        )
+    }
+
+    func testMenuKeyEquivalentMapsHotKeyDisplayStrings() throws {
+        let optionSpace = try XCTUnwrap(MenubarController.menuKeyEquivalent(for: "⌥Space"))
+        XCTAssertEqual(optionSpace.keyEquivalent, " ")
+        XCTAssertEqual(optionSpace.modifiers, [.option])
+
+        let optionCmdK = try XCTUnwrap(MenubarController.menuKeyEquivalent(for: "⌥⌘K"))
+        XCTAssertEqual(optionCmdK.keyEquivalent, "k")
+        XCTAssertEqual(optionCmdK.modifiers, [.option, .command])
+
+        let optionShiftSpace = try XCTUnwrap(MenubarController.menuKeyEquivalent(for: "⌥⇧Space"))
+        XCTAssertEqual(optionShiftSpace.keyEquivalent, " ")
+        XCTAssertEqual(optionShiftSpace.modifiers, [.option, .shift])
+
+        let f5 = try XCTUnwrap(MenubarController.menuKeyEquivalent(for: "F5"))
+        XCTAssertEqual(f5.keyEquivalent, String(UnicodeScalar(NSF5FunctionKey)!))
+        XCTAssertEqual(f5.modifiers, [])
+
+        XCTAssertNil(MenubarController.menuKeyEquivalent(for: ""))
+        XCTAssertNil(MenubarController.menuKeyEquivalent(for: "⌥"))
+    }
+
     // MARK: - failure alerts
 
     func testGenericFailureAlertSkipsPortConflictMessages() {

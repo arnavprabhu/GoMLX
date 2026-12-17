@@ -562,6 +562,8 @@ private struct TextAdvancedSection: View {
                                      comment: "Ask AI option: new conversation after 5 idle minutes")),
                         (900, String(localized: "askai.new_conversation.15m", defaultValue: "15 Minutes",
                                      comment: "Ask AI option: new conversation after 15 idle minutes")),
+                        (AskAIPrefs.neverResetInterval, String(localized: "askai.new_conversation.never", defaultValue: "Never",
+                                     comment: "Ask AI option: never automatically start a new conversation")),
                     ])
                 }
                 Row(label: AskAIScreenStrings.thinking, sublabel: AskAIScreenStrings.thinkingSub) {

@@ -102,20 +102,15 @@ def test_each_state_section_is_guarded_by_its_state_machine_value():
 
     for state in WIZARD_STATES:
         assert f'data-cluster-state="{state}"' in template, state
-    # Each guarded state marker sits on an element whose x-show pins exactly
-    # the state it names.
-    for match in re.finditer(
-        r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-        template,
-    ):
+    # Each guarded state marker sits on an element whose x-show (or shared
+    # ui.status_banner show_expr) pins exactly the state it names.
+    guard_pattern = (
+        r'(?:x-show=|ui\.status_banner\()"wizardState\(\) === \'(\w+)\'"'
+        r'[^>)]*data-cluster-state="(\w+)"'
+    )
+    for match in re.finditer(guard_pattern, template):
         assert match.group(1) == match.group(2)
-    guarded = {
-        m.group(2)
-        for m in re.finditer(
-            r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-            template,
-        )
-    }
+    guarded = {m.group(2) for m in re.finditer(guard_pattern, template)}
     # device_card shares its section guard with later states, so it is checked
     # separately; every other state must be guarded 1:1.
     assert guarded >= {
@@ -1491,6 +1486,7 @@ def _run_wizard(body: str) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to execute the wizard component")
+    assert node is not None
     # The component resolves its copy through window.t(...); give the sandbox
     # the real English catalog so runtime assertions still read the shipped
     # strings. A missing key falls through as the key itself, which makes a
@@ -1509,7 +1505,7 @@ const component = clusterWizard();
 {body}
 """
     result = subprocess.run(
-        [node, "-e", script], capture_output=True, text=True, timeout=60
+        [node], input=script, capture_output=True, text=True, timeout=60
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -2574,7 +2570,7 @@ def test_staging_progress_rows_render_per_node_file_counts():
     assert "node.files_completed || 0" in template
     assert "Math.max(node.files_total || 0, 1)" in template
     # The bar is hidden for already-staged nodes (files_total === 0).
-    assert 'x-show="(node.files_total || 0) > 0"' in template
+    assert "show_expr='(node.files_total || 0) > 0'" in template
     # The activate button narrates the phase.
     assert "stagingButtonLabel()" in template
 
@@ -3165,3 +3161,140 @@ def test_wizard_verified_address_selection_preserves_login_and_fallback(
         )
     )
     assert result == expected
+
+
+def test_tick_polls_endpoints_concurrently_and_restores_accelerator_after_settlement():
+    result = _run_wizard("""
+global.document = { hidden: false };
+component.mainTab = 'cluster';
+let inFlight = 0;
+let peak = 0;
+let restoreSawInFlight = null;
+let restoreCalls = 0;
+const responses = {
+  '/api/cluster/devices': { self: { node_id: 'self' }, paired: [], discovered: [] },
+  '/admin/api/prefill-helper/lending': null,
+  '/api/cluster/pair/join': { state: 'idle' },
+  '/api/cluster/pair/invite': { invite: null },
+  '/admin/api/cluster/runtime': { jobs: [], launchers: [] },
+  '/admin/api/cluster/deployments': { deployments: [] },
+};
+component.apiFetch = async (url) => {
+  inFlight += 1;
+  if (inFlight > peak) peak = inFlight;
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  inFlight -= 1;
+  return responses[url];
+};
+component.restoreAccelerator = async () => {
+  restoreCalls += 1;
+  restoreSawInFlight = inFlight;
+};
+
+(async () => {
+  const ticks = [];
+  for (let i = 0; i < 5; i += 1) {
+    peak = 0;
+    restoreSawInFlight = null;
+    await component.tick();
+    ticks.push({
+      tick: component.tickCount,
+      peak,
+      restoreSawInFlight,
+      tickBusy: component.tickBusy,
+    });
+  }
+  // An unexpected rejection in one refresh must not abort the batch, skip
+  // restoreAccelerator(), or leave tickBusy stuck true.
+  const origHelper = component.refreshHelperRole;
+  component.refreshHelperRole = async () => {
+    throw new Error('unexpected helper failure');
+  };
+  peak = 0;
+  restoreSawInFlight = null;
+  await component.tick();
+  component.refreshHelperRole = origHelper;
+  process.stdout.write(JSON.stringify({
+    ticks,
+    rejectedTick: {
+      peak,
+      restoreSawInFlight,
+      restoreCalls,
+      tickBusy: component.tickBusy,
+    },
+  }));
+})();
+""")
+    assert [t["peak"] for t in result["ticks"]] == [6, 5, 5, 5, 6]
+    assert all(t["restoreSawInFlight"] == 0 for t in result["ticks"])
+    assert all(t["tickBusy"] is False for t in result["ticks"])
+    assert result["rejectedTick"] == {
+        "peak": 4,
+        "restoreSawInFlight": 0,
+        "restoreCalls": 6,
+        "tickBusy": False,
+    }
+
+
+@pytest.mark.parametrize("stale_fails", [False, True])
+def test_refresh_devices_ignores_stale_response_after_join_approval(stale_fails):
+    stale_settle = (
+        "deviceRequests[0].reject(new Error('stale timeout'));"
+        if stale_fails
+        else "deviceRequests[0].resolve({ self: { node_id: 'self' }, paired: [], discovered: [] });"
+    )
+    result = _run_wizard(f"""
+global.document = {{ hidden: false }};
+component.mainTab = 'cluster';
+component.notify = () => {{}};
+const deviceRequests = [];
+component.apiFetch = (url) => {{
+  if (url === '/api/cluster/devices') {{
+    return new Promise((resolve, reject) => {{
+      deviceRequests.push({{ resolve, reject }});
+      if (deviceRequests.length === 2) {{
+        // Newer refresh triggered by join approval finishes first.
+        resolve({{
+          self: {{ node_id: 'self' }},
+          paired: [{{ node_id: 'peer-new', paired: true }}],
+          discovered: [],
+        }});
+        setTimeout(() => {{
+          {stale_settle}
+        }}, 5);
+      }}
+    }});
+  }}
+  if (url === '/api/cluster/pair/join') {{
+    return Promise.resolve({{ state: 'approved', target_name: 'Peer New' }});
+  }}
+  if (url === '/admin/api/cluster/runtime') {{
+    return Promise.resolve({{ jobs: [], launchers: [] }});
+  }}
+  if (url === '/admin/api/cluster/deployments') {{
+    return Promise.resolve({{ deployments: [] }});
+  }}
+  return Promise.resolve({{ invite: null }});
+}};
+component.restoreAccelerator = async () => {{}};
+
+(async () => {{
+  await component.tick();
+  process.stdout.write(JSON.stringify({{
+    deviceCalls: deviceRequests.length,
+    pairedIds: component.pairedDevices().map((d) => d.node_id),
+    devicesFailureCount: component.devicesFailureCount,
+    devicesError: component.devicesError,
+    devicesUnreachable: component.devicesUnreachable,
+    tickBusy: component.tickBusy,
+  }}));
+}})();
+""")
+    assert result == {
+        "deviceCalls": 2,
+        "pairedIds": ["peer-new"],
+        "devicesFailureCount": 0,
+        "devicesError": "",
+        "devicesUnreachable": False,
+        "tickBusy": False,
+    }

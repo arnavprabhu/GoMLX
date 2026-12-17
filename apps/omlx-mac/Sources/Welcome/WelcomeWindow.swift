@@ -5,7 +5,7 @@
 //   • `WelcomeWindowController` is the AppKit owner of the NSWindow + the
 //     SwiftUI `WelcomeView`. AppDelegate creates one on first run only —
 //     returning users never see this window.
-//   • `WelcomeViewModel` is a @MainActor ObservableObject holding the wizard
+//   • `WelcomeViewModel` is a @MainActor @Observable class holding the wizard
 //     state across pages, the validation, and the "Start Server" action.
 //
 // First-run trigger lives in `AppDelegate` (PR 10 addition). When settings.json
@@ -135,39 +135,40 @@ enum StartupHealthResult: Equatable, Sendable {
 }
 
 @MainActor
-final class WelcomeViewModel: ObservableObject {
-    @Published var step: WelcomeStep = .intro
-    @Published var basePath: String
-    @Published var modelDir: String
-    @Published var portText: String
-    @Published var apiKey: String = ""
-    @Published var keylessLocalMode: Bool = false
-    @Published var lastError: String?
-    @Published var apiKeyWarning: String?
-    @Published var startupFailed: Bool = false
-    @Published var isStarting: Bool = false
-    @Published var startCompleted: Bool = false
+@Observable
+final class WelcomeViewModel {
+    var step: WelcomeStep = .intro
+    var basePath: String
+    var modelDir: String
+    var portText: String
+    var apiKey: String = ""
+    var keylessLocalMode: Bool = false
+    var lastError: String?
+    var apiKeyWarning: String?
+    var startupFailed: Bool = false
+    var isStarting: Bool = false
+    var startCompleted: Bool = false
 
     // Starter model step state
-    @Published var starterRecommendations: HFRecommendationsResponse?
-    @Published var starterModels: [RecommendationItemDTO] = []
-    @Published var isLoadingStarterModels: Bool = false
-    @Published var starterError: String?
-    @Published var activeDownloadRepoID: String?
-    @Published var activeDownloadTask: HFTaskDTO?
-    @Published var isStartingDownload: Bool = false
-    @Published var downloadedStarterModelID: String?
-    @Published var downloadedStarterModelName: String?
+    var starterRecommendations: HFRecommendationsResponse?
+    var starterModels: [RecommendationItemDTO] = []
+    var isLoadingStarterModels: Bool = false
+    var starterError: String?
+    var activeDownloadRepoID: String?
+    var activeDownloadTask: HFTaskDTO?
+    var isStartingDownload: Bool = false
+    var downloadedStarterModelID: String?
+    var downloadedStarterModelName: String?
 
-    var onFinish: ((AppConfig, ServerProcess?) -> Void)?
-    var onOpenAppView: (() -> Void)?
-    var onOpenDashboard: (() -> Void)?
-    var onClose: (() -> Void)?
+    @ObservationIgnored var onFinish: ((AppConfig, ServerProcess?) -> Void)?
+    @ObservationIgnored var onOpenAppView: (() -> Void)?
+    @ObservationIgnored var onOpenDashboard: (() -> Void)?
+    @ObservationIgnored var onClose: (() -> Void)?
 
-    private weak var services: AppServices?
-    private weak var server: ServerProcess?
-    private var starterPollTask: Task<Void, Never>?
-    private var lastFailedDownloadItem: RecommendationItemDTO?
+    @ObservationIgnored private weak var services: AppServices?
+    @ObservationIgnored private weak var server: ServerProcess?
+    @ObservationIgnored private var starterPollTask: Task<Void, Never>?
+    @ObservationIgnored private var lastFailedDownloadItem: RecommendationItemDTO?
 
     init(services: AppServices, server: ServerProcess?) {
         self.services = services
@@ -735,7 +736,7 @@ final class WelcomeViewModel: ObservableObject {
 // MARK: - View
 
 struct WelcomeView: View {
-    @ObservedObject var vm: WelcomeViewModel
+    let vm: WelcomeViewModel
 
     var body: some View {
         ZStack {
@@ -835,7 +836,7 @@ private struct WelcomeIntroBody: View {
 }
 
 private struct WelcomeSetupBody: View {
-    @ObservedObject var vm: WelcomeViewModel
+    @Bindable var vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
     @State private var keyCopied: Bool = false
 
@@ -1042,7 +1043,7 @@ private struct WelcomeSetupBody: View {
 }
 
 private struct WelcomeStarterModelBody: View {
-    @ObservedObject var vm: WelcomeViewModel
+    let vm: WelcomeViewModel
     @Environment(\.omlxTheme) private var theme
 
     private var hardwareSubtitle: String {
@@ -1346,7 +1347,7 @@ private struct StarterModelCard: View {
 }
 
 private struct WelcomeCompleteBody: View {
-    @ObservedObject var vm: WelcomeViewModel
+    let vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
     @State private var keyCopied: Bool = false
 
@@ -1469,7 +1470,7 @@ private struct WelcomeCompleteBody: View {
 }
 
 private struct WelcomeFooter: View {
-    @ObservedObject var vm: WelcomeViewModel
+    let vm: WelcomeViewModel
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {

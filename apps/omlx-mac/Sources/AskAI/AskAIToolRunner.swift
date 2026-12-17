@@ -5,8 +5,8 @@
 import Foundation
 
 /// One tool use, shown under the question in the panel.
-struct AskAIToolActivity: Equatable, Sendable {
-    enum Kind: Sendable { case search, read, screen }
+struct AskAIToolActivity: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable { case search, read, screen }
 
     let kind: Kind
     /// Search query or page host; empty for a screenshot.
