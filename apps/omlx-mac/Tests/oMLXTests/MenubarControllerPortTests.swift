@@ -872,4 +872,28 @@ final class MenubarControllerPortTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - chatRedirectPath
+
+    func testChatRedirectPathEncodesModelIDAndPreservesOneTimeCodeFlow() throws {
+        XCTAssertEqual(MenubarController.chatRedirectPath(forModelID: nil), "/admin/chat")
+        XCTAssertEqual(MenubarController.chatRedirectPath(forModelID: "   "), "/admin/chat")
+
+        let redirect = MenubarController.chatRedirectPath(forModelID: "mlx-community/Qwen3-8B-4bit")
+        XCTAssertTrue(redirect.hasPrefix("/admin/chat?model="))
+
+        let url = try XCTUnwrap(
+            MenubarController.webAdminURL(
+                host: "127.0.0.1",
+                port: 8000,
+                autoLoginCode: "one-time-code",
+                redirect: redirect
+            )
+        )
+        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(comps.path, "/admin/auto-login")
+        XCTAssertEqual(comps.queryItems?.first { $0.name == "code" }?.value, "one-time-code")
+        XCTAssertEqual(comps.queryItems?.first { $0.name == "redirect" }?.value, redirect)
+        XCTAssertNil(comps.queryItems?.first { $0.name == "key" })
+    }
 }

@@ -87,6 +87,22 @@ final class OMLXClient {
         try await post("/admin/api/global-settings", body: patch)
     }
 
+    func getMCPStatus() async throws -> MCPStatusDTO {
+        try await get(AdminAPI.mcpStatus)
+    }
+
+    func reloadMCP() async throws -> MCPStatusDTO {
+        try await postEmpty(AdminAPI.mcpReload)
+    }
+
+    func reconnectMCP(server: String? = nil) async throws -> MCPStatusDTO {
+        try await post(AdminAPI.mcpReconnect, body: MCPReconnectRequest(server: server))
+    }
+
+    func refreshMCPTools() async throws -> MCPStatusDTO {
+        try await postEmpty(AdminAPI.mcpRefreshTools)
+    }
+
     func getTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
         try await get(AdminAPI.transformersRuntime)
     }

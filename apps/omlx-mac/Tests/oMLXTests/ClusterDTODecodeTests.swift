@@ -26,6 +26,8 @@ final class ClusterDTODecodeTests: XCTestCase {
             "server": {
                 "host": "127.0.0.1",
                 "port": 8000,
+                "log_level": "info",
+                "server_aliases": [],
                 "distributed_inference_enabled": true,
                 "distributed_inference_active": false
             }
@@ -111,6 +113,17 @@ final class ClusterDTODecodeTests: XCTestCase {
                     }
                 ],
                 "approved_placement": "\(signature)",
+                "preflight": true,
+                "execution_profile": "balanced",
+                "allocation": "balanced",
+                "auto_tune": true,
+                "tensor_parallel_size": 1,
+                "sampling_rank_only": true,
+                "async_overlap": true,
+                "cache_affinity": true,
+                "prompt_cache_ssd": true,
+                "prompt_cache_ssd_max_bytes": 21474836480,
+                "mtp": false,
                 "target_context_tokens": 8192
             }
         }

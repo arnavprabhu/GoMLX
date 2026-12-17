@@ -1289,15 +1289,47 @@ private struct MCPSection: View {
     @Bindable var vm: IntegrationsScreenVM
     let client: OMLXClient
 
+    @Environment(\.omlxTheme) private var theme
+
     var body: some View {
         SectionHeader(
             String(localized: "integrations.section.mcp",
                    defaultValue: "MCP",
                    comment: "Section header for the MCP config path row"),
             subtitle: String(localized: "integrations.section.mcp.sub",
-                             defaultValue: "Path to an MCP server config file. Shared across all integration launchers.",
+                             defaultValue: "Path to an MCP server config file. Changes apply live without restarting.",
                              comment: "Subtitle for the MCP section")
-        )
+        ) {
+            HStack(spacing: 8) {
+                StatusPill(status: .custom(
+                    color: theme.greenDot,
+                    label: String(localized: "integrations.mcp.live_badge",
+                                  defaultValue: "Live",
+                                  comment: "Live badge indicating MCP config hot-reloads"),
+                    fillBg: true
+                ))
+                Button {
+                    Task { await vm.reloadMCP(client: client) }
+                } label: {
+                    Label(
+                        vm.mcpReloading
+                            ? String(localized: "integrations.mcp.reloading",
+                                     defaultValue: "Reloading…",
+                                     comment: "Label while MCP config is reloading")
+                            : String(localized: "integrations.mcp.reload",
+                                     defaultValue: "Reload",
+                                     comment: "Button to reload MCP config file"),
+                        systemImage: "arrow.clockwise"
+                    )
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .disabled(vm.mcpReloading)
+            }
+        }
+
+        let servers = vm.mcpStatus?.servers ?? []
+        let configured = vm.mcpStatus?.configured ?? false
+        let hasErrorBanner = (vm.mcpError?.isEmpty == false)
 
         ListGroup {
             Row(
@@ -1305,16 +1337,184 @@ private struct MCPSection: View {
                               defaultValue: "Config Path",
                               comment: "Row label for the MCP config path input"),
                 sublabel: String(localized: "integrations.mcp.config_path.sub",
-                                 defaultValue: "Absolute path to an MCP config JSON. Leave blank to disable.",
+                                 defaultValue: "Absolute path to an MCP JSON or YAML config file. Leave blank to disable.",
                                  comment: "Sublabel describing the MCP config path field"),
-                isLast: true
+                warning: vm.mcpStatus?.envOverride.map { overridePath in
+                    String(localized: "integrations.mcp.env_override",
+                           defaultValue: "OMLX_MCP_CONFIG (\(overridePath)) overrides the saved settings path at startup.",
+                           comment: "Inline note when OMLX_MCP_CONFIG overrides the saved settings path")
+                }
             ) {
-                TextInput(
-                    text: $vm.mcpConfigPath,
-                    placeholder: "/path/to/mcp.json",
-                    mono: true,
-                    width: .controlWide
-                )
+                HStack(spacing: 7) {
+                    TextInput(
+                        text: $vm.mcpConfigPath,
+                        placeholder: "/path/to/mcp.json",
+                        mono: true,
+                        width: .controlWide
+                    )
+                    Button {
+                        vm.chooseMCPConfig()
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                    .help(String(localized: "integrations.mcp.browse.help",
+                                 defaultValue: "Choose MCP config file",
+                                 comment: "Tooltip for choosing an MCP config file"))
+                }
+            }
+
+            Row(
+                label: String(localized: "integrations.mcp.expose_tools",
+                              defaultValue: "Expose MCP Tools",
+                              comment: "Row label for exposing backend MCP tools"),
+                sublabel: String(localized: "integrations.mcp.expose_tools.sub",
+                                 defaultValue: "Include discovered MCP tools in chat completions.",
+                                 comment: "Sublabel for exposing backend MCP tools"),
+                isLast: !hasErrorBanner && !configured && servers.isEmpty
+            ) {
+                RowSwitch(isOn: vm.bind($vm.mcpExposeTools, save: {
+                    Task { await vm.save(.mcpExposeTools, client: client) }
+                }))
+            }
+
+            if let mcpError = vm.mcpError, !mcpError.isEmpty {
+                FreeRow(isLast: !configured && servers.isEmpty) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(theme.redDot)
+                        Text(mcpError)
+                            .font(.omlxMono(DesignTokens.FontSize.caption))
+                            .foregroundStyle(theme.redDot)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.warningBg))
+                }
+            }
+
+            if configured || !servers.isEmpty {
+                Row(
+                    label: servers.isEmpty
+                        ? String(localized: "integrations.mcp.servers",
+                                 defaultValue: "Connected Servers",
+                                 comment: "Header for MCP connected servers list")
+                        : String(localized: "integrations.mcp.servers.summary",
+                                 defaultValue: "Connected Servers · \(vm.mcpStatus?.connectedCount ?? 0) of \(vm.mcpStatus?.totalCount ?? servers.count)",
+                                 comment: "Header showing connected MCP server count"),
+                    sublabel: servers.isEmpty
+                        ? String(localized: "integrations.mcp.servers.empty",
+                                 defaultValue: "No MCP servers are defined in the active config file.",
+                                 comment: "Empty state when active MCP config defines no servers")
+                        : nil,
+                    isLast: servers.isEmpty
+                ) {
+                    if !servers.isEmpty {
+                        Button {
+                            Task { await vm.refreshMCPTools(client: client) }
+                        } label: {
+                            Label(
+                                vm.mcpRefreshingTools
+                                    ? String(localized: "integrations.mcp.refreshing_tools",
+                                             defaultValue: "Refreshing…",
+                                             comment: "Label while MCP tools are refreshing")
+                                    : String(localized: "integrations.mcp.refresh_tools",
+                                             defaultValue: "Refresh Tools",
+                                             comment: "Button to refresh discovered MCP tools"),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                        }
+                        .buttonStyle(.omlx(.plain, size: .small))
+                        .disabled(vm.mcpRefreshingTools)
+                    }
+                }
+
+                ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
+                    FreeRow(isLast: index == servers.count - 1) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(server.name)
+                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                                    .foregroundStyle(theme.text)
+                                Text(server.transport)
+                                    .font(.omlxMono(DesignTokens.FontSize.caption))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 4).fill(theme.controlBg))
+                                StatusPill(status: mcpStatusPill(for: server.state))
+                                Spacer(minLength: 8)
+                                if server.toolsCount > 0 {
+                                    let isExpanded = vm.mcpExpandedServers.contains(server.name)
+                                    Button {
+                                        vm.toggleMCPServerExpanded(server.name)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(String(localized: "integrations.mcp.tools_count",
+                                                        defaultValue: "\(server.toolsCount) tools",
+                                                        comment: "Number of tools discovered on an MCP server"))
+                                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                }
+                                Button(
+                                    vm.mcpReconnectingServers.contains(server.name)
+                                        ? String(localized: "integrations.mcp.reconnecting",
+                                                 defaultValue: "Reconnecting…",
+                                                 comment: "Label while reconnecting an MCP server")
+                                        : String(localized: "integrations.mcp.reconnect",
+                                                 defaultValue: "Reconnect",
+                                                 comment: "Button to reconnect an MCP server")
+                                ) {
+                                    Task { await vm.reconnectMCP(server: server.name, client: client) }
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                                .disabled(vm.mcpReconnectingServers.contains(server.name))
+                            }
+
+                            if vm.mcpExpandedServers.contains(server.name),
+                               let tools = server.tools, !tools.isEmpty {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(tools) { tool in
+                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                            Text(tool.name)
+                                                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                                                .foregroundStyle(theme.text)
+                                            if let desc = tool.description, !desc.isEmpty {
+                                                Text(desc)
+                                                    .font(.omlxText(DesignTokens.FontSize.caption))
+                                                    .foregroundStyle(theme.textSecondary)
+                                                    .lineLimit(2)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlBg))
+                            }
+
+                            if let err = server.error, !err.isEmpty {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.circle.fill")
+                                        .foregroundStyle(theme.redDot)
+                                    Text(err)
+                                        .font(.omlxMono(DesignTokens.FontSize.caption))
+                                        .foregroundStyle(theme.redDot)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(theme.warningBg))
+                            }
+                        }
+                    }
+                }
             }
         }
         FooterBar {
@@ -1325,6 +1525,31 @@ private struct MCPSection: View {
             }
             .buttonStyle(.omlx(.primary))
             .disabled(!vm.hasPendingMCPChanges)
+        }
+    }
+
+    private func mcpStatusPill(for state: String) -> StatusPill.Status {
+        switch state {
+        case "connected":
+            return .custom(
+                color: theme.greenDot,
+                label: String(localized: "integrations.mcp.state.connected",
+                              defaultValue: "Connected",
+                              comment: "Connected MCP server state"),
+                fillBg: true
+            )
+        case "connecting":
+            return .starting
+        case "error":
+            return .error
+        default:
+            return .custom(
+                color: theme.textTertiary,
+                label: String(localized: "integrations.mcp.state.disconnected",
+                              defaultValue: "Disconnected",
+                              comment: "Disconnected MCP server state"),
+                fillBg: true
+            )
         }
     }
 }

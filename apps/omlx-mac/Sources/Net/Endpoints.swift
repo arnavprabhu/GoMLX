@@ -13,6 +13,10 @@ enum AdminAPI {
 
     static let login           = "\(prefix)/login"
     static let globalSettings  = "\(prefix)/global-settings"
+    static let mcpStatus       = "\(prefix)/mcp/status"
+    static let mcpReload       = "\(prefix)/mcp/reload"
+    static let mcpReconnect    = "\(prefix)/mcp/reconnect"
+    static let mcpRefreshTools = "\(prefix)/mcp/refresh-tools"
     static let serverInfo      = "\(prefix)/server-info"
     static let usage           = "\(prefix)/usage"
     static let stats           = "\(prefix)/stats"

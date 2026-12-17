@@ -8,7 +8,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         case claudeMode, opusModel, sonnetModel, haikuModel, desktopEnabled
         case codexModel, opencodeModel, openclawModel, piModel, openclawToolsProfile
         case hermesModel, copilotModel, dshModel, vibeModel
-        case mcpConfig
+        case mcpConfig, mcpExposeTools
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests
         case transformersEngineEnabled, latestTransformersEnabled
@@ -106,6 +106,14 @@ final class IntegrationsScreenVM: SettingsBindable {
     /// enabled state — diverges from `mcpConfigPath` whenever the user
     /// has unsaved edits, converges on a successful save.
     private(set) var mcpConfigLoaded: String = ""
+    var mcpExposeTools: Bool = true
+    private(set) var mcpExposeToolsLoaded: Bool = true
+    private(set) var mcpStatus: MCPStatusDTO?
+    private(set) var mcpReloading: Bool = false
+    private(set) var mcpRefreshingTools: Bool = false
+    private(set) var mcpReconnectingServers: Set<String> = []
+    var mcpExpandedServers: Set<String> = []
+    private(set) var mcpError: String?
 
     private(set) var availableModels: [String] = []
     var lastError: String?
@@ -256,6 +264,83 @@ final class IntegrationsScreenVM: SettingsBindable {
         editingSplashPath = true
     }
 
+    func chooseMCPConfig() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "integrations.mcp.browse.prompt",
+                              defaultValue: "Select",
+                              comment: "NSOpenPanel button label for choosing an MCP config file")
+        panel.message = String(localized: "integrations.mcp.browse.message",
+                               defaultValue: "Choose an MCP configuration file (mcp.json or mcp.yaml).",
+                               comment: "NSOpenPanel message for choosing an MCP config file")
+        if panel.runModal() == .OK, let url = panel.url {
+            mcpConfigPath = url.path
+        }
+    }
+
+    func toggleMCPServerExpanded(_ name: String) {
+        if mcpExpandedServers.contains(name) {
+            mcpExpandedServers.remove(name)
+        } else {
+            mcpExpandedServers.insert(name)
+        }
+    }
+
+    func loadMCPStatus(client: OMLXClient) async {
+        if let status = try? await client.getMCPStatus() {
+            self.mcpStatus = status
+            self.mcpError = status.lastError
+        }
+    }
+
+    func reloadMCP(client: OMLXClient) async {
+        guard !mcpReloading else { return }
+        mcpReloading = true
+        mcpError = nil
+        defer { mcpReloading = false }
+        do {
+            let status = try await client.reloadMCP()
+            self.mcpStatus = status
+            self.mcpError = status.lastError
+            self.lastError = nil
+        } catch {
+            self.mcpError = error.omlxDescription
+        }
+    }
+
+    func reconnectMCP(server: String? = nil, client: OMLXClient) async {
+        let key = server ?? "*"
+        guard !mcpReconnectingServers.contains(key) else { return }
+        mcpReconnectingServers.insert(key)
+        mcpError = nil
+        defer { mcpReconnectingServers.remove(key) }
+        do {
+            let status = try await client.reconnectMCP(server: server)
+            self.mcpStatus = status
+            self.mcpError = status.lastError
+            self.lastError = nil
+        } catch {
+            self.mcpError = error.omlxDescription
+        }
+    }
+
+    func refreshMCPTools(client: OMLXClient) async {
+        guard !mcpRefreshingTools else { return }
+        mcpRefreshingTools = true
+        mcpError = nil
+        defer { mcpRefreshingTools = false }
+        do {
+            let status = try await client.refreshMCPTools()
+            self.mcpStatus = status
+            self.mcpError = status.lastError
+            self.lastError = nil
+        } catch {
+            self.mcpError = error.omlxDescription
+        }
+    }
+
     func chooseSplashLauncher() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -333,7 +418,11 @@ final class IntegrationsScreenVM: SettingsBindable {
                 let path = mcp.configPath ?? ""
                 self.mcpConfigPath = path
                 self.mcpConfigLoaded = path
+                let expose = mcp.exposeTools ?? true
+                self.mcpExposeTools = expose
+                self.mcpExposeToolsLoaded = expose
             }
+            await loadMCPStatus(client: client)
 
             // Available models
             try await refreshModels(client: client)
@@ -374,6 +463,8 @@ final class IntegrationsScreenVM: SettingsBindable {
         case .dshModel:             patch.integrationsDshModel = dshModel
         case .mcpConfig:
             patch.mcpConfig = mcpConfigPath.trimmingCharacters(in: .whitespaces)
+        case .mcpExposeTools:
+            patch.mcpExposeTools = mcpExposeTools
         case .splashPath:
             patch.splashPath = Self.trimmed(splashPathDraft)
         case .splashKvFormat:       patch.splashKvFormat = splashKvFormat
@@ -443,6 +534,11 @@ final class IntegrationsScreenVM: SettingsBindable {
             switch field {
             case .mcpConfig:
                 self.mcpConfigLoaded = mcpConfigPath.trimmingCharacters(in: .whitespaces)
+                self.mcpError = nil
+                await loadMCPStatus(client: client)
+            case .mcpExposeTools:
+                self.mcpExposeToolsLoaded = mcpExposeTools
+                await loadMCPStatus(client: client)
             case .splashPath:
                 self.editingSplashPath = false
                 // Reload for the launcher status the server resolved.
@@ -478,6 +574,7 @@ final class IntegrationsScreenVM: SettingsBindable {
             case .markitdownEnabled: markitdownEnabled = markitdownLoaded.enabled
             case .markitdownExposeModel: markitdownExposeModel = markitdownLoaded.exposeModel
             case .markitdownPdfProcessingEngine: markitdownPdfProcessingEngine = markitdownLoaded.pdfProcessingEngine
+            case .mcpExposeTools: mcpExposeTools = mcpExposeToolsLoaded
             case .transformersEngineEnabled: transformersEngineEnabled.toggle()
             case .latestTransformersEnabled: latestTransformersEnabled.toggle()
             default: break

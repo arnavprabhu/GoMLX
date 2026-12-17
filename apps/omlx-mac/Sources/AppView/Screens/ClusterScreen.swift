@@ -215,7 +215,7 @@ struct ClusterScreen: View {
                                         selection: Binding(
                                             get: { member.role },
                                             set: { newRole in
-                                                Task { await vm.setRole(newRole, forNodeId: member.nodeId, client: services.client) }
+                                                Task<Void, Never> { await vm.setRole(newRole, forNodeId: member.nodeId, client: services.client) }
                                             }
                                         ),
                                         width: .controlMedium,

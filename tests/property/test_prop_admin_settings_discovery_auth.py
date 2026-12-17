@@ -18,11 +18,12 @@ from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException, Request, Response
 from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from omlx import cli
+from omlx import cli, server
 from omlx.admin import auth, benchmark, model_recommender
 from omlx.admin import routes as admin_routes
 from omlx.admin.auth import (
@@ -265,6 +266,118 @@ def test_merge_chat_template_request_kwargs_strips_reserved_chat_template(
     assert "chat_template" not in merged
     expected = model_flag if force_thinking else req_flag
     assert merged["enable_thinking"] is expected
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    server_name=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-",
+        min_size=1,
+        max_size=12,
+    ),
+    failure_mode=st.sampled_from(
+        ["none", "invalid_mcp_config", "validation_error", "save_error", "reload_error"]
+    ),
+    clear_mcp=st.booleans(),
+)
+def test_global_settings_mcp_hot_reload_transactional_invariants(
+    server_name: str,
+    failure_mode: Literal[
+        "none", "invalid_mcp_config", "validation_error", "save_error", "reload_error"
+    ],
+    clear_mcp: bool,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_mcp_tx_"))
+    try:
+        old_cfg = tmp_dir / "old.json"
+        new_cfg = tmp_dir / "new.json"
+        old_cfg.write_text(
+            json.dumps({"mcpServers": {"old": {"command": "echo"}}}),
+            encoding="utf-8",
+        )
+        new_cfg.write_text(
+            json.dumps({"mcpServers": {server_name: {"command": "echo"}}}),
+            encoding="utf-8",
+        )
+
+        gs = GlobalSettings(base_path=tmp_dir)
+        gs.mcp.config_path = str(old_cfg)
+        old_mgr = SimpleNamespace(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            get_all_tools=lambda: [],
+        )
+        saved_paths: list[str | None] = []
+        reloaded_paths: list[str | None] = []
+
+        async def fake_save(settings_obj: GlobalSettings) -> None:
+            if failure_mode == "save_error":
+                raise RuntimeError("disk full")
+            saved_paths.append(settings_obj.mcp.config_path)
+
+        async def fake_reload(config_path: str | None) -> None:
+            reloaded_paths.append(config_path)
+            if failure_mode == "reload_error":
+                raise ValueError("reload failed")
+
+        if failure_mode == "invalid_mcp_config":
+            requested_path = str(tmp_dir / "missing.json")
+            expected_target: str | None = requested_path
+        elif clear_mcp:
+            requested_path = ""
+            expected_target = None
+        else:
+            requested_path = str(new_cfg)
+            expected_target = str(new_cfg)
+
+        if failure_mode == "validation_error":
+            req = admin_routes.GlobalSettingsRequest(
+                mcp_config=requested_path, prefill_priority="bogus"
+            )
+        else:
+            req = admin_routes.GlobalSettingsRequest(mcp_config=requested_path)
+        http_req = Request(
+            {
+                "type": "http",
+                "method": "PUT",
+                "path": "/admin/api/global-settings",
+                "headers": [],
+            }
+        )
+
+        with (
+            patch.object(admin_routes, "_get_global_settings", return_value=gs),
+            patch.object(admin_routes, "_save_global_settings_async", fake_save),
+            patch.object(server, "reload_mcp", fake_reload),
+            patch.object(server._server_state, "mcp_manager", old_mgr),
+            patch.object(server._server_state, "mcp_config_path", str(old_cfg)),
+            patch.object(server._server_state, "mcp_last_error", None),
+        ):
+            coro = admin_routes.update_global_settings(
+                req, Response(), http_req, is_admin=True
+            )
+            if failure_mode == "none":
+                result = asyncio.run(coro)
+                assert gs.mcp.config_path == expected_target
+                assert saved_paths == [expected_target]
+                assert reloaded_paths == [expected_target]
+                assert "mcp_config" in result["runtime_applied"]
+            else:
+                with pytest.raises(HTTPException) as exc_info:
+                    asyncio.run(coro)
+                expected_status = 500 if failure_mode == "save_error" else 400
+                assert exc_info.value.status_code == expected_status
+                assert gs.mcp.config_path == str(old_cfg)
+                assert server._server_state.mcp_manager is old_mgr
+                old_mgr.stop.assert_not_awaited()
+                if failure_mode == "reload_error":
+                    assert reloaded_paths == [expected_target]
+                    assert saved_paths == [expected_target, str(old_cfg)]
+                else:
+                    assert reloaded_paths == []
+                    assert saved_paths == []
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

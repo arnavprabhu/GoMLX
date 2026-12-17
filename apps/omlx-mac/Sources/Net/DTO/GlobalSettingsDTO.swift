@@ -291,6 +291,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     /// Code, OpenClaw, Hermes, …). Empty / nil means no MCP server is wired.
     struct MCPSettings: Codable, Equatable, Sendable {
         let configPath: String?
+        let exposeTools: Bool?
     }
 
     /// Mirrors `omlx.settings.UsageSettings`. `usage_history` switches the
@@ -403,6 +404,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// the server (`global_settings.mcp.config_path = None`). Shared across
     /// every integration launcher.
     var mcpConfig: String? = nil
+    var mcpExposeTools: Bool? = nil
 
     /// Record local usage history (Status → Usage History). Applied at
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
@@ -522,4 +524,43 @@ struct WebSearchTestResponse: Decodable, Sendable {
     let ok: Bool
     let results: [Result]?
     let error: Failure?
+}
+
+struct MCPToolDTO: Codable, Equatable, Sendable, Identifiable {
+    let name: String
+    let toolName: String?
+    let description: String?
+    let server: String?
+
+    var id: String { name }
+}
+
+struct MCPServerStatusDTO: Codable, Equatable, Sendable, Identifiable {
+    let name: String
+    let state: String
+    let transport: String
+    let toolsCount: Int
+    let error: String?
+    let lastConnected: Double?
+    let tools: [MCPToolDTO]?
+
+    var id: String { name }
+}
+
+struct MCPStatusDTO: Codable, Equatable, Sendable {
+    let configured: Bool
+    let configPath: String?
+    let activeConfigPath: String?
+    let envOverride: String?
+    let exposeTools: Bool
+    let connectedCount: Int
+    let totalCount: Int
+    let toolsCount: Int
+    let lastError: String?
+    let servers: [MCPServerStatusDTO]
+    let tools: [MCPToolDTO]
+}
+
+struct MCPReconnectRequest: Encodable, Equatable, Sendable {
+    let server: String?
 }
