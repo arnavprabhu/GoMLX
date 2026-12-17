@@ -13,9 +13,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -140,19 +142,255 @@ class TestLifecycleCommand:
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def test_app_bundle_stop_without_running_app_is_success(self, monkeypatch, capsys):
-        """`omlx stop` must not launch the macOS app just to stop it."""
-        from omlx import cli
+    @pytest.fixture
+    def sock_path(self):
+        with tempfile.TemporaryDirectory(prefix="omlx-", dir="/tmp") as tmpdir:
+            yield Path(tmpdir) / "c.sock"
+
+    @staticmethod
+    def _start_unix_control_server(sock_path, responder):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock_path))
+        server.listen(8)
+        server.settimeout(0.05)
+        stop_event = threading.Event()
+        received = []
+
+        def serve():
+            try:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = server.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2.0)
+                        buf = b""
+                        while b"\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if not buf:
+                            continue
+                        req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                        cmd = req["command"]
+                        received.append(cmd)
+                        reply = responder(cmd, len(received))
+                        if reply is None:
+                            continue
+                        try:
+                            conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                        except OSError:
+                            continue
+            finally:
+                server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop_event.set()
+            thread.join(timeout=2.0)
+
+        return received, close
+
+    @staticmethod
+    def _patch_app_bundle(monkeypatch, sock_path):
         import omlx.utils.install as install
+        from omlx import cli
 
         monkeypatch.setattr(install, "is_app_bundle", lambda: True)
         monkeypatch.setattr(install, "is_homebrew", lambda: False)
-        monkeypatch.setattr(cli, "_send_app_control", MagicMock(side_effect=OSError))
-        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
+        monkeypatch.setattr(cli, "_app_control_socket_path", lambda: sock_path)
+        open_app = MagicMock()
+        monkeypatch.setattr(cli, "_open_macos_app", open_app)
+        return cli, open_app
+
+    def test_app_bundle_stop_without_running_app_is_success(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` must not launch the macOS app just to stop it."""
+        cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
 
         assert cli.lifecycle_command(self._args("stop")) == 0
-        assert capsys.readouterr().out.strip() == "oMLX stopped"
-        cli._open_macos_app.assert_not_called()
+        assert capsys.readouterr().out.strip() == "GoMLX stopped"
+        open_app.assert_not_called()
+
+    def test_app_bundle_stop_waits_for_slow_shutdown_reply(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` waits past the 2s connect timeout when --timeout allows."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            assert cmd == "stop"
+            release.wait(0.2)
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
+            assert capsys.readouterr().out.strip() == "GoMLX stopped"
+            assert received == ["stop"]
+            open_app.assert_not_called()
+        finally:
+            close()
+
+    def test_app_bundle_stop_timeout_returns_error(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` returns exit code 1 when the control socket times out."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("stop", timeout=0.3)) == 1
+            out = capsys.readouterr().out
+            assert "Failed to control GoMLX app" in out
+            assert "GoMLX stopped" not in out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_stop_post_connect_error_returns_error(
+        self, monkeypatch, capsys
+    ):
+        """Post-connect OSError on `omlx stop` must fail instead of exiting 0."""
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(
+            cli,
+            "_send_app_control",
+            MagicMock(side_effect=ConnectionResetError("peer reset")),
+        )
+
+        assert cli.lifecycle_command(self._args("stop")) == 1
+        assert "Failed to control GoMLX app" in capsys.readouterr().out
+
+    def test_app_bundle_restart_slow_handler_sends_single_request(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx restart` sends one restart request even when shutdown takes >2s."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            if cmd == "restart":
+                release.wait(0.2)
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {"ok": True, "status": "ok", "state": "running", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("restart", timeout=6.0)) == 0
+            assert received.count("restart") == 1
+            assert "restarted on port 8000" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_does_not_retry_after_read_timeout(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`_send_app_control_with_launch` must not retry after writing a command."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "starting", "state": "starting", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("restart", timeout=0.3)) == 1
+            assert received == ["restart"]
+            assert "Failed to control GoMLX app" in capsys.readouterr().out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_start_exits_quickly_on_failed_state_with_message(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` exits 1 within 1s and prints the server failure reason."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "failed",
+                "port": 8000,
+                "message": "Port 8000 in use",
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            started = time.monotonic()
+            rc = cli.lifecycle_command(self._args("start", timeout=10.0))
+            elapsed = time.monotonic() - started
+            assert rc == 1
+            assert elapsed < 1.0
+            assert "Port 8000 in use" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_rejects_unresponsive_as_healthy(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` treats `unresponsive` as unhealthy and exits 1 at timeout."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "unresponsive",
+                "port": 8000,
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("start", timeout=0.6)) == 1
+            assert "unresponsive" in capsys.readouterr().out
+        finally:
+            close()
 
     def test_app_bundle_start_sends_command_and_waits(self, monkeypatch):
         """`omlx start` asks the app to start and waits for a running state."""
@@ -167,8 +405,13 @@ class TestLifecycleCommand:
         monkeypatch.setattr(cli, "_wait_app_control_state", wait)
 
         assert cli.lifecycle_command(self._args("start")) == 0
-        send.assert_called_once_with("start", timeout=1.0)
-        wait.assert_called_once_with({"running", "unresponsive"}, 1.0)
+        send.assert_called_once()
+        assert send.call_args.args == ("start",)
+        assert send.call_args.kwargs["timeout"] == 1.0
+        assert "deadline" in send.call_args.kwargs
+        wait.assert_called_once()
+        assert wait.call_args.args == ({"running"}, 1.0)
+        assert wait.call_args.kwargs["deadline"] == send.call_args.kwargs["deadline"]
 
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""
@@ -2817,6 +3060,56 @@ class TestCLIModelCommands:
                 {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True},
             ),
             (
+                ["ls", "--detailed"],
+                {"command": "ls", "detailed": True, "json": False},
+            ),
+            (
+                [
+                    "search",
+                    "qwen3",
+                    "--source",
+                    "ms",
+                    "--format",
+                    "all",
+                    "--sort",
+                    "downloads",
+                    "--limit",
+                    "5",
+                    "--json",
+                ],
+                {
+                    "command": "search",
+                    "query": "qwen3",
+                    "source": "ms",
+                    "format": "all",
+                    "sort": "downloads",
+                    "limit": 5,
+                    "json": True,
+                },
+            ),
+            (
+                ["recommended", "--source", "ms", "--json"],
+                {"command": "recommended", "source": "ms", "json": True},
+            ),
+            (
+                [
+                    "show",
+                    "mlx-community/Qwen3-8B-4bit",
+                    "--source",
+                    "hf",
+                    "--token",
+                    "hf_tok",
+                    "--json",
+                ],
+                {
+                    "command": "show",
+                    "model_id": "mlx-community/Qwen3-8B-4bit",
+                    "source": "hf",
+                    "token": "hf_tok",
+                    "json": True,
+                },
+            ),
+            (
                 ["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"],
                 {
                     "command": "run",
@@ -2845,6 +3138,9 @@ class TestCLIModelCommands:
             patch("omlx.cli_models.unload_command", _capture),
             patch("omlx.cli_models.rm_command", _capture),
             patch("omlx.cli_models.run_command", _capture),
+            patch("omlx.cli_models.search_command", _capture),
+            patch("omlx.cli_models.recommended_command", _capture),
+            patch("omlx.cli_models.show_command", _capture),
         ):
             with pytest.raises(SystemExit) as exc:
                 cli.main()
@@ -3060,6 +3356,10 @@ class TestCLIModelCommandsEndToEnd:
                 {
                     "id": "Qwen3-8B-4bit",
                     "model_format": "mlx",
+                    "config_model_type": "qwen3",
+                    "model_context_length": 40960,
+                    "source_type": "huggingface",
+                    "source_repo_id": "mlx-community/Qwen3-8B-4bit",
                     "estimated_size": 4_500_000_000,
                     "estimated_size_formatted": "4.19GB",
                     "actual_size": 4_600_000_000,
@@ -3071,6 +3371,10 @@ class TestCLIModelCommandsEndToEnd:
                 {
                     "id": "Llama-3-8B",
                     "model_format": "gguf",
+                    "config_model_type": "llama",
+                    "model_context_length": 8192,
+                    "source_type": "local",
+                    "source_repo_id": None,
                     "estimated_size": 5_000_000_000,
                     "estimated_size_formatted": "4.66GB",
                     "actual_size": 0,
@@ -3080,6 +3384,143 @@ class TestCLIModelCommandsEndToEnd:
                     "pinned": False,
                 },
             ],
+            "hf_search_models": [
+                {
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "name": "mlx-community/Qwen3-8B-4bit",
+                    "size": 4 * 1024**3,
+                    "size_formatted": "4.00GB",
+                    "params": 8_000_000_000,
+                    "params_formatted": "8B",
+                    "downloads": 12000,
+                },
+                {
+                    "repo_id": "mlx-community/Qwen3-14B-8bit",
+                    "name": "mlx-community/Qwen3-14B-8bit",
+                    "size": 14 * 1024**3,
+                    "size_formatted": "14.00GB",
+                    "params": 14_000_000_000,
+                    "params_formatted": "14B",
+                    "downloads": 5000,
+                },
+                {
+                    "repo_id": "mlx-community/Qwen3-72B-4bit",
+                    "name": "mlx-community/Qwen3-72B-4bit",
+                    "size": 40 * 1024**3,
+                    "size_formatted": "40.00GB",
+                    "params": 72_000_000_000,
+                    "params_formatted": "72B",
+                    "downloads": 2000,
+                },
+                {
+                    "repo_id": "someone/Qwen3-GGUF",
+                    "name": "someone/Qwen3-GGUF",
+                    "size": 0,
+                    "size_formatted": "",
+                    "params": None,
+                    "params_formatted": None,
+                    "downloads": 300,
+                },
+            ],
+            "ms_search_models": [
+                {
+                    "repo_id": "Qwen/Qwen3-8B-MLX",
+                    "name": "Qwen3-8B-MLX",
+                    "size": 4 * 1024**3,
+                    "size_formatted": "4.00GB",
+                    "params": 8_000_000_000,
+                    "params_formatted": "8B",
+                    "downloads": 8000,
+                },
+            ],
+            "hf_recommendations": {
+                "device": {"chip": "Apple M4 Max"},
+                "memory": {
+                    "total_bytes": 32 * 1024**3,
+                    "static_ceiling_bytes": 16 * 1024**3,
+                    "scenarios": {
+                        "now": {
+                            "ceiling_bytes": 16 * 1024**3,
+                            "usable_bytes": 16 * 1024**3,
+                        }
+                    },
+                },
+                "sections": {
+                    "best": [
+                        {
+                            "repo_id": "mlx-community/Qwen3-8B-4bit",
+                            "name": "Qwen3-8B",
+                            "quant_label": "oQ4e",
+                            "download_bytes": 4_500_000_000,
+                            "tokens_per_second": 92.4,
+                            "max_context": 32768,
+                        }
+                    ],
+                    "bigger": [],
+                    "precise": [],
+                    "faster": [
+                        {
+                            "repo_id": "mlx-community/Qwen3-4B-4bit",
+                            "name": "Qwen3-4B",
+                            "quant_label": "oQ4e",
+                            "download_bytes": 2_200_000_000,
+                            "tokens_per_second": 150.0,
+                            "max_context": 32768,
+                        }
+                    ],
+                    "unlock": [],
+                },
+                "disk": {
+                    "model_dir": "/tmp/omlx-models",
+                    "free_bytes": 120 * 1024**3,
+                },
+            },
+            "ms_recommended": {
+                "trending": [
+                    {
+                        "repo_id": "Qwen/Qwen3-8B-MLX",
+                        "name": "Qwen3-8B-MLX",
+                        "params_formatted": "8B",
+                        "size": 4 * 1024**3,
+                        "size_formatted": "4.00GB",
+                        "downloads": 9500,
+                    }
+                ],
+                "popular": [
+                    {
+                        "repo_id": "Qwen/Qwen2.5-7B-MLX",
+                        "name": "Qwen2.5-7B-MLX",
+                        "params_formatted": "7B",
+                        "size": 3_800_000_000,
+                        "size_formatted": "3.54GB",
+                        "downloads": 25000,
+                    }
+                ],
+            },
+            "hf_model_info": {
+                "repo_id": "mlx-community/Qwen3-8B-4bit",
+                "name": "mlx-community/Qwen3-8B-4bit",
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+                "download_all_size": 4_500_000_000,
+                "disk_free": 120 * 1024**3,
+                "pipeline_tag": "text-generation",
+                "tags": ["mlx", "qwen3", "4bit"],
+            },
+            "ms_model_info": {
+                "repo_id": "Qwen/Qwen3-8B-MLX",
+                "name": "Qwen3-8B-MLX",
+                "params": None,
+                "params_formatted": None,
+                "size": 4_200_000_000,
+                "size_formatted": "3.91GB",
+                "disk_free": 100 * 1024**3,
+                "pipeline_tag": "text-generation",
+                "tags": ["mlx", "modelscope"],
+            },
+            "hf_tokens_seen": [],
             "health_loading": False,
         }
 
@@ -3179,6 +3620,27 @@ class TestCLIModelCommandsEndToEnd:
                                 }
                             )
                     self._send_json(200, {"tasks": [task]})
+                    return
+                if self.path.startswith("/admin/api/hf/search"):
+                    models = list(state["hf_search_models"])
+                    self._send_json(200, {"models": models, "total": len(models)})
+                    return
+                if self.path.startswith("/admin/api/ms/search"):
+                    models = list(state["ms_search_models"])
+                    self._send_json(200, {"models": models, "total": len(models)})
+                    return
+                if self.path == "/admin/api/hf/recommendations":
+                    self._send_json(200, state["hf_recommendations"])
+                    return
+                if self.path == "/admin/api/ms/recommended":
+                    self._send_json(200, state["ms_recommended"])
+                    return
+                if self.path.startswith("/admin/api/hf/model-info"):
+                    state["hf_tokens_seen"].append(self.headers.get("x-hf-token"))
+                    self._send_json(200, state["hf_model_info"])
+                    return
+                if self.path.startswith("/admin/api/ms/model-info"):
+                    self._send_json(200, state["ms_model_info"])
                     return
                 self._send_json(404, {"detail": "Not found"})
 
@@ -3345,6 +3807,33 @@ class TestCLIModelCommandsEndToEnd:
         state["unload_queued"] = True
         assert unload_command(args) == 0
         assert "Aborting active requests" in capsys.readouterr().out
+
+    def test_raise_for_http_error_distinguishes_unconfigured_server_from_invalid_key(
+        self,
+    ):
+        from omlx.cli_models import CLIError, _raise_for_http_error
+
+        unconfigured_resp = MagicMock()
+        unconfigured_resp.status_code = 401
+        unconfigured_resp.json.return_value = {
+            "detail": "No server API key is configured"
+        }
+        with pytest.raises(CLIError) as exc_unconfigured:
+            _raise_for_http_error(unconfigured_resp)
+        msg_unconfigured = str(exc_unconfigured.value)
+        assert "No server API key is configured" in msg_unconfigured
+        assert "Remove --api-key / unset OMLX_API_KEY" in msg_unconfigured
+        assert "Pass --api-key or set OMLX_API_KEY." not in msg_unconfigured
+
+        invalid_key_resp = MagicMock()
+        invalid_key_resp.status_code = 401
+        invalid_key_resp.json.return_value = {"detail": "Invalid API key"}
+        with pytest.raises(CLIError) as exc_invalid:
+            _raise_for_http_error(invalid_key_resp)
+        msg_invalid = str(exc_invalid.value)
+        assert "Invalid API key" in msg_invalid
+        assert "Check the value passed to --api-key or OMLX_API_KEY" in msg_invalid
+        assert "omit it if the server has no API key configured" in msg_invalid
 
     def test_load_overrides_payload_and_validation(self, mock_server, capsys):
         from omlx.cli_models import load_command
@@ -4106,6 +4595,265 @@ class TestCLIModelCommandsEndToEnd:
             "secret chain of thought" not in msg["content"]
             for msg in chat_posts[2]["messages"]
         )
+
+    def test_ls_detailed_flag(self, mock_server, capsys):
+        from omlx.cli_models import ls_command
+
+        port, _ = mock_server
+        # Default output remains 4 columns without --detailed
+        default_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            json=False,
+            detailed=False,
+        )
+        assert ls_command(default_args) == 0
+        default_out = capsys.readouterr().out
+        header_line = default_out.splitlines()[0]
+        assert header_line.split() == ["ID", "FORMAT", "SIZE", "STATE"]
+
+        # --detailed adds ARCHITECTURE, CONTEXT, and SOURCE
+        detailed_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            json=False,
+            detailed=True,
+        )
+        assert ls_command(detailed_args) == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()[0].split() == [
+            "ID",
+            "FORMAT",
+            "ARCHITECTURE",
+            "CONTEXT",
+            "SIZE",
+            "STATE",
+            "SOURCE",
+        ]
+        assert "qwen3" in out
+        assert "40960" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "llama" in out
+        assert "8192" in out
+        assert "local" in out
+
+    def test_search_hf_and_ms_table_fit_and_json(self, mock_server, capsys):
+        from omlx.cli_models import search_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            query="qwen3",
+            source="hf",
+            format="mlx",
+            sort="trending",
+            limit=10,
+            json=False,
+        )
+        assert search_command(args) == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()[0].split() == ["ID", "FORMAT", "PARAMS", "SIZE", "FIT"]
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "fits" in out
+        assert "tight" in out
+        assert "too large" in out
+        assert "unknown" in out
+
+        # JSON output includes memory_fit and memory_ceiling_bytes
+        json_args = SimpleNamespace(**{**vars(args), "json": True})
+        assert search_command(json_args) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["memory_ceiling_bytes"] == 16 * 1024**3
+        fits_by_id = {m["repo_id"]: m["memory_fit"] for m in payload["models"]}
+        assert fits_by_id["mlx-community/Qwen3-8B-4bit"] == "fits"
+        assert fits_by_id["mlx-community/Qwen3-14B-8bit"] == "tight"
+        assert fits_by_id["mlx-community/Qwen3-72B-4bit"] == "too large"
+        assert fits_by_id["someone/Qwen3-GGUF"] == "unknown"
+
+        # ModelScope search hits /admin/api/ms/search
+        ms_args = SimpleNamespace(**{**vars(args), "source": "ms", "format": "all"})
+        assert search_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert any(
+            method == "GET" and path.startswith("/admin/api/ms/search?")
+            for method, path, _ in state["requests"]
+        )
+
+    def test_recommended_hf_and_ms_and_json(self, mock_server, capsys):
+        from omlx.cli_models import recommended_command
+
+        port, _ = mock_server
+        hf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            source="hf",
+            json=False,
+        )
+        assert recommended_command(hf_args) == 0
+        out = capsys.readouterr().out
+        assert "Free disk: 120.00GB (/tmp/omlx-models)" in out
+        assert "Best fit:" in out
+        assert "Faster:" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "oQ4e" in out
+        assert "92.4 tok/s" in out
+
+        hf_json = SimpleNamespace(**{**vars(hf_args), "json": True})
+        assert recommended_command(hf_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed["disk"]["free_bytes"] == 120 * 1024**3
+        assert len(parsed["sections"]["best"]) == 1
+
+        ms_args = SimpleNamespace(**{**vars(hf_args), "source": "ms"})
+        assert recommended_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Trending:" in ms_out
+        assert "Popular:" in ms_out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "Qwen/Qwen2.5-7B-MLX" in ms_out
+
+    def test_show_local_and_remote_and_json(self, mock_server, capsys):
+        from omlx.cli_models import show_command
+
+        port, state = mock_server
+        # Local model
+        local_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            source="hf",
+            token="",
+            json=False,
+        )
+        assert show_command(local_args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "qwen3" in out
+        assert "40960" in out
+        assert "4.28GB" in out
+        assert "loaded" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+
+        local_json = SimpleNamespace(**{**vars(local_args), "json": True})
+        assert show_command(local_json) == 0
+        assert json.loads(capsys.readouterr().out)["config_model_type"] == "qwen3"
+
+        # Remote HF model with --token
+        hf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Qwen3-8B-4bit",
+            source="hf",
+            token="hf_secret_123",
+            json=False,
+        )
+        assert show_command(hf_args) == 0
+        hf_out = capsys.readouterr().out
+        assert "mlx-community/Qwen3-8B-4bit" in hf_out
+        assert "8B" in hf_out
+        assert "4.19GB" in hf_out
+        assert "120.00GB" in hf_out
+        assert "mlx, qwen3, 4bit" in hf_out
+        assert "hf_secret_123" in state["hf_tokens_seen"]
+
+        hf_json = SimpleNamespace(**{**vars(hf_args), "json": True})
+        assert show_command(hf_json) == 0
+        assert (
+            json.loads(capsys.readouterr().out)["repo_id"]
+            == "mlx-community/Qwen3-8B-4bit"
+        )
+
+        # Remote MS model
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen/Qwen3-8B-MLX",
+            source="ms",
+            token="",
+            json=False,
+        )
+        assert show_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "ModelScope" in ms_out
+        assert "100.00GB" in ms_out
+
+        # Unknown non-repo ID fails clearly
+        missing_args = SimpleNamespace(
+            **{**vars(local_args), "model_id": "nonexistent"}
+        )
+        assert show_command(missing_args) == 1
+        assert "not found locally" in capsys.readouterr().err
+
+    def test_pull_short_name_interactive_tty_and_non_tty(self, mock_server, capsys):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="qwen3",
+            source="hf",
+            token="",
+        )
+
+        # Non-TTY stdin prints candidates to stderr and exits non-zero without blocking
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "mlx-community/Qwen3-8B-4bit" in err
+        assert "omlx pull mlx-community/Qwen3-8B-4bit" in err
+
+        # Interactive TTY prompts and downloads the chosen repository
+        state["pull_polls"] = 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="2"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Successfully pulled mlx-community/Qwen3-14B-8bit" in out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {"repo_id": "mlx-community/Qwen3-14B-8bit"},
+        ) in state["requests"]
+
+        # Interactive TTY cancel
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="q"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 0
+        assert "Aborted." in capsys.readouterr().out
+
+        # Interactive TTY out-of-range selection
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="99"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 1
+        assert "out of range" in capsys.readouterr().err
 
     def test_run_preflight_missing_model_leaf_match_and_no_pull(
         self, mock_server, capsys
@@ -4929,3 +5677,289 @@ class TestCLIQuantizeAndHelpOverhaul:
         assert expected_err in captured.err
         if isinstance(exc, KeyboardInterrupt):
             assert str(out_dir) in captured.err
+
+
+class TestCli401GuidanceAndKeylessLoopback:
+    """Tests for actionable HTTP 401 guidance and keyless loopback CLI commands."""
+
+    @staticmethod
+    def _fake_401_response(detail: str):
+        resp = MagicMock()
+        resp.status_code = 401
+        resp.reason = "Unauthorized"
+        resp.json.return_value = {"detail": detail}
+        resp.text = json.dumps({"detail": detail})
+        return resp
+
+    def test_raise_for_http_error_distinguishes_401_causes(self):
+        from omlx.cli_models import CLIError, _raise_for_http_error
+
+        with pytest.raises(CLIError) as missing_exc:
+            _raise_for_http_error(
+                self._fake_401_response("Admin authentication required"),
+                has_api_key=False,
+            )
+        assert "Pass --api-key or set OMLX_API_KEY." in missing_exc.value.message
+
+        with pytest.raises(CLIError) as invalid_exc:
+            _raise_for_http_error(
+                self._fake_401_response("Invalid API key"),
+                has_api_key=True,
+            )
+        assert "Check the value passed to --api-key or OMLX_API_KEY" in (
+            invalid_exc.value.message
+        )
+        assert "omit it if the server has no API key configured" in (
+            invalid_exc.value.message
+        )
+
+        with pytest.raises(CLIError) as unconfigured_exc:
+            _raise_for_http_error(
+                self._fake_401_response(
+                    "Admin authentication required: no API key is configured on the server "
+                    "(keyless access is only allowed over direct loopback)"
+                ),
+                has_api_key=False,
+            )
+        assert "Configure an API key on the server" in unconfigured_exc.value.message
+        assert "connect directly over loopback" in unconfigured_exc.value.message
+
+    def test_all_six_cli_model_commands_succeed_keyless_on_unconfigured_loopback(
+        self, monkeypatch
+    ):
+        import asyncio
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import urlsplit
+
+        from starlette.requests import Request
+
+        import omlx.admin.auth as admin_auth
+        from omlx.cli_models import (
+            load_command,
+            ls_command,
+            ps_command,
+            pull_command,
+            rm_command,
+            unload_command,
+        )
+
+        gs = SimpleNamespace(
+            auth=SimpleNamespace(api_key=None, skip_api_key_verification=False),
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+        )
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send_json(self, code: int, payload: dict):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_admin(self) -> bool:
+                srv_port = int(getattr(self.server, "server_port", 8000))
+                path = urlsplit(self.path).path
+                req = Request(
+                    {
+                        "type": "http",
+                        "http_version": "1.1",
+                        "method": self.command,
+                        "scheme": "http",
+                        "path": path,
+                        "raw_path": path.encode(),
+                        "query_string": b"",
+                        "root_path": "",
+                        "headers": [
+                            (key.lower().encode("latin-1"), value.encode("latin-1"))
+                            for key, value in self.headers.items()
+                        ],
+                        "client": self.client_address,
+                        "server": ("127.0.0.1", srv_port),
+                    }
+                )
+                try:
+                    return asyncio.run(admin_auth.require_admin(req))
+                except Exception as exc:
+                    status = getattr(exc, "status_code", 401)
+                    detail = getattr(exc, "detail", "Admin authentication required")
+                    self._send_json(status, {"detail": detail})
+                    return False
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == "/health":
+                    self._send_json(200, {"status": "ok"})
+                    return
+                if not self._check_admin():
+                    return
+                if path == "/admin/api/models":
+                    self._send_json(
+                        200,
+                        {
+                            "models": [
+                                {
+                                    "id": "demo-model",
+                                    "loaded": False,
+                                    "estimated_size": 1024,
+                                }
+                            ]
+                        },
+                    )
+                elif path == "/admin/api/activity":
+                    self._send_json(200, {"active_models": {"models": []}})
+                elif path == "/admin/api/hf/tasks":
+                    self._send_json(
+                        200,
+                        {
+                            "tasks": [
+                                {
+                                    "task_id": "t1",
+                                    "status": "completed",
+                                    "total_size": 100,
+                                    "downloaded_size": 100,
+                                }
+                            ]
+                        },
+                    )
+                else:
+                    self._send_json(404, {"detail": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if not self._check_admin():
+                    return
+                path = urlsplit(self.path).path
+                if path == "/admin/api/hf/download":
+                    self._send_json(
+                        200,
+                        {
+                            "task": {
+                                "task_id": "t1",
+                                "status": "completed",
+                                "total_size": 100,
+                                "downloaded_size": 100,
+                            }
+                        },
+                    )
+                elif path.endswith("/load"):
+                    self._send_json(200, {"message": "Loaded demo-model"})
+                elif path.endswith("/unload"):
+                    self._send_json(200, {"message": "Unloaded demo-model"})
+                else:
+                    self._send_json(404, {"detail": "not found"})
+
+            def do_DELETE(self):
+                if not self._check_admin():
+                    return
+                self._send_json(200, {"message": "Removed demo-model"})
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch("omlx.cli_models.GlobalSettings.load", return_value=gs):
+                assert (
+                    ls_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    ps_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    pull_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            repo_id="org/demo-model",
+                            source="hf",
+                            token="",
+                        ),
+                        poll_interval=0.01,
+                    )
+                    == 0
+                )
+                assert (
+                    load_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    unload_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    rm_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                            yes=True,
+                        )
+                    )
+                    == 0
+                )
+
+                # Once an API key is configured, keyless CLI calls immediately fail with 401.
+                gs.auth.api_key = "configured-key-1234"
+                assert (
+                    ls_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                # Note: resolve_connection reads gs.auth.api_key when present locally;
+                # simulate a separate client with no local settings key.
+                empty_gs = SimpleNamespace(
+                    auth=SimpleNamespace(api_key=None, skip_api_key_verification=False),
+                    server=SimpleNamespace(host="127.0.0.1", port=port),
+                )
+                with patch(
+                    "omlx.cli_models.GlobalSettings.load", return_value=empty_gs
+                ):
+                    assert (
+                        ls_command(
+                            SimpleNamespace(
+                                host="127.0.0.1", port=port, api_key=None, json=False
+                            )
+                        )
+                        == 1
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()

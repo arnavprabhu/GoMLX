@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """
-CLI for oMLX.
+CLI for GoMLX.
 
 Commands:
     omlx serve --model-dir /path/to/models    Start multi-model server
@@ -26,6 +26,7 @@ import struct
 import sys
 from pathlib import Path
 
+from ._distribution import PRODUCT_NAME
 from ._version import __version__
 from .torch_runtime import latest_transformers, torch_runtime
 
@@ -517,7 +518,7 @@ def serve_command(args):
 
         if args.no_cache:
             print(
-                "Mode: Multi-model serving (no oMLX cache, mlx-lm BatchGenerator only)"
+                f"Mode: Multi-model serving (no {PRODUCT_NAME} cache, mlx-lm BatchGenerator only)"
             )
         elif paged_ssd_cache_dir:
             print("Mode: Multi-model serving (continuous batching + paged SSD cache)")
@@ -584,7 +585,7 @@ def serve_command(args):
 
 
 def launch_command(args, extra_args: list[str] | None = None):
-    """Launch an external tool integrated with oMLX.
+    """Launch an external tool integrated with GoMLX.
 
     extra_args are unknown CLI tokens forwarded to the underlying tool binary
     (e.g. ``-r`` / ``--resume <id>`` for Claude Code).
@@ -621,9 +622,9 @@ def launch_command(args, extra_args: list[str] | None = None):
     if tool_name == "claude_desktop" and not bool(
         getattr(getattr(settings, "claude_code", None), "desktop_enabled", False)
     ):
-        print("Claude Desktop mode is not enabled in oMLX settings.")
+        print(f"Claude Desktop mode is not enabled in {PRODUCT_NAME} settings.")
         print(
-            "Enable it in the oMLX dashboard (Integrations → Claude Desktop) "
+            f"Enable it in the {PRODUCT_NAME} dashboard (Integrations → Claude Desktop) "
             "and re-run this command."
         )
         sys.exit(1)
@@ -824,17 +825,50 @@ def _open_macos_app() -> None:
     )
 
 
-def _send_app_control(command: str, timeout: float = 2.0) -> dict:
+_APP_CONTROL_CONNECT_TIMEOUT = 2.0
+_APP_CONTROL_MUTATING_MIN_TIMEOUT = 15.0
+_APP_CONTROL_TERMINAL_FAILURE_STATES = frozenset({"failed", "stopped"})
+
+
+def _send_app_control(
+    command: str,
+    timeout: float | None = None,
+    *,
+    connect_timeout: float | None = None,
+) -> dict[str, object]:
     import json
     import socket
+    import time
+
+    if connect_timeout is None:
+        connect_timeout = _APP_CONTROL_CONNECT_TIMEOUT
+
+    read_timeout = (
+        timeout
+        if timeout is not None
+        else (
+            _APP_CONTROL_MUTATING_MIN_TIMEOUT
+            if command in {"stop", "restart"}
+            else _APP_CONTROL_CONNECT_TIMEOUT
+        )
+    )
+    if read_timeout <= 0:
+        raise TimeoutError("Timed out waiting for oMLX.app response")
 
     sock_path = _app_control_socket_path()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
+        sock.settimeout(min(connect_timeout, read_timeout))
         sock.connect(str(sock_path))
+
+        read_deadline = time.monotonic() + read_timeout
+        sock.settimeout(read_timeout)
         sock.sendall(json.dumps({"command": command}).encode("utf-8") + b"\n")
         chunks: list[bytes] = []
         while True:
+            remaining = read_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for oMLX.app response")
+            sock.settimeout(remaining)
             chunk = sock.recv(4096)
             if not chunk:
                 break
@@ -842,34 +876,69 @@ def _send_app_control(command: str, timeout: float = 2.0) -> dict:
             if b"\n" in chunk:
                 break
     raw = b"".join(chunks).split(b"\n", 1)[0]
-    return json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid response from oMLX.app control socket")
+    return data
 
 
-def _send_app_control_with_launch(command: str, timeout: float) -> dict:
+def _send_app_control_with_launch(
+    command: str,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> dict[str, object]:
     import time
 
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     _open_macos_app()
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            return _send_app_control(command)
-        except OSError as exc:
+            return _send_app_control(command, timeout=remaining)
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
             last_error = exc
-            time.sleep(0.2)
+            sleep_for = min(0.2, max(0.0, deadline - time.monotonic()))
+            if sleep_for <= 0:
+                break
+            time.sleep(sleep_for)
     raise RuntimeError(f"Could not reach oMLX.app control socket: {last_error}")
 
 
-def _wait_app_control_state(states: set[str], timeout: float) -> dict:
+def _wait_app_control_state(
+    states: set[str],
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> dict[str, object]:
     import time
 
-    deadline = time.monotonic() + timeout
-    last: dict = {}
-    while time.monotonic() < deadline:
-        last = _send_app_control("status")
-        if last.get("state") in states:
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    last: dict[str, object] = {}
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        last = _send_app_control(
+            "status",
+            timeout=min(_APP_CONTROL_CONNECT_TIMEOUT, remaining),
+        )
+        state = last.get("state")
+        if (
+            state in states
+            or state in _APP_CONTROL_TERMINAL_FAILURE_STATES
+            or not last.get("ok")
+        ):
             return last
-        time.sleep(0.5)
+        sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
+        if sleep_for <= 0:
+            break
+        time.sleep(sleep_for)
     return last
 
 
@@ -887,6 +956,8 @@ def _run_brew_services(command: str) -> int:
 
 def lifecycle_command(args) -> int:
     """Run background lifecycle commands for the current installation."""
+    import time
+
     from .utils.install import is_app_bundle, is_homebrew
 
     command = args.command
@@ -895,38 +966,59 @@ def lifecycle_command(args) -> int:
 
     if is_app_bundle():
         try:
+            deadline = time.monotonic() + timeout
             if command == "stop":
                 try:
-                    response = _send_app_control(command)
-                except OSError:
-                    print("oMLX stopped")
+                    response = _send_app_control(command, timeout=timeout)
+                except (FileNotFoundError, ConnectionRefusedError):
+                    print(f"{PRODUCT_NAME} stopped")
                     return 0
             else:
-                response = _send_app_control_with_launch(command, timeout=timeout)
+                response = _send_app_control_with_launch(
+                    command,
+                    timeout=timeout,
+                    deadline=deadline,
+                )
             if not response.get("ok"):
-                print(response.get("message") or f"oMLX {command} failed")
+                print(response.get("message") or f"{PRODUCT_NAME} {command} failed")
                 return 1
 
             if command in {"start", "restart"} and not no_wait:
-                response = _wait_app_control_state({"running", "unresponsive"}, timeout)
-                if response.get("state") not in {"running", "unresponsive"}:
-                    print(
-                        f"oMLX server is {response.get('state', 'unknown')} "
-                        f"after {int(timeout)}s."
-                    )
+                response = _wait_app_control_state(
+                    {"running"},
+                    timeout,
+                    deadline=deadline,
+                )
+                state = response.get("state", "unknown")
+                if state != "running":
+                    message = response.get("message")
+                    if state in _APP_CONTROL_TERMINAL_FAILURE_STATES:
+                        if message:
+                            print(f"{PRODUCT_NAME} server {state}: {message}")
+                        else:
+                            print(f"{PRODUCT_NAME} server {state}.")
+                    elif message:
+                        print(
+                            f"{PRODUCT_NAME} server is {state} "
+                            f"after {int(timeout)}s: {message}"
+                        )
+                    else:
+                        print(
+                            f"{PRODUCT_NAME} server is {state} after {int(timeout)}s."
+                        )
                     return 1
 
             if command == "stop":
-                print("oMLX stopped")
+                print(f"{PRODUCT_NAME} stopped")
             elif command == "start":
                 print(
-                    f"oMLX server {response.get('state')} on port {response.get('port')}"
+                    f"{PRODUCT_NAME} server {response.get('state')} on port {response.get('port')}"
                 )
             elif command == "restart":
-                print(f"oMLX server restarted on port {response.get('port')}")
+                print(f"{PRODUCT_NAME} server restarted on port {response.get('port')}")
             return 0
         except Exception as exc:
-            print(f"Failed to control oMLX.app: {exc}")
+            print(f"Failed to control {PRODUCT_NAME} app: {exc}")
             return 1
 
     if is_homebrew():
@@ -942,7 +1034,7 @@ def lifecycle_command(args) -> int:
 
 
 def diagnose_menubar() -> int:
-    """Diagnose why the oMLX menubar icon might be missing.
+    """Diagnose why the GoMLX menubar icon might be missing.
 
     Reports macOS version, app install path, running menubar process, and the
     most recent visibility warning from the log. Prints manual recovery steps
@@ -953,7 +1045,7 @@ def diagnose_menubar() -> int:
     import subprocess
     from pathlib import Path
 
-    print("oMLX menubar diagnostics")
+    print(f"{PRODUCT_NAME} menubar diagnostics")
     print("=" * 40)
 
     mac_ver = platform.mac_ver()[0] or "unknown"
@@ -1020,12 +1112,16 @@ def diagnose_menubar() -> int:
 
     print()
     print("If the icon is missing on macOS Tahoe (26.x):")
-    print("  1. In the oMLX app: Settings > Appearance > Menu Bar Icon > Restore")
+    print(
+        f"  1. In the {PRODUCT_NAME} app: Settings > Appearance > Menu Bar Icon > Restore"
+    )
     print("  2. Or turn it back on in System Settings > Menu Bar")
     print(
         "     open 'x-apple.systempreferences:com.apple.ControlCenter-Settings.extension?MenuBar'"
     )
-    print("  3. If oMLX isn't in the list, quit the app and relaunch oMLX.app")
+    print(
+        f"  3. If {PRODUCT_NAME} isn't in the list, quit the app and relaunch oMLX.app"
+    )
     print()
     print("Note: Restore edits ControlCenter's own StatusKit approval, which")
     print("needs Full Disk Access. Without it, use the System Settings toggle.")
@@ -1081,7 +1177,7 @@ def diagnose_kernels(as_json: bool = False) -> int:
         print(json.dumps(health, indent=2))
         return 0 if health["all_available"] else 1
 
-    print("oMLX native Metal kernel diagnostics")
+    print(f"{PRODUCT_NAME} native Metal kernel diagnostics")
     print(
         f"Status:          {health['status']} "
         f"({health['available_count']}/{health['total_count']} packages active)"
@@ -1208,7 +1304,7 @@ def cluster_command(args) -> int:
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            print("oMLX cluster worker smoke passed")
+            print(f"{PRODUCT_NAME} cluster worker smoke passed")
             print(f"Worker PID:  {result['worker_pid']}")
             print(f"Protocol:    {result['protocol_version']}")
             print(f"Round trip:  {result['elapsed_seconds']:.3f}s")
@@ -1228,7 +1324,7 @@ def cluster_command(args) -> int:
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            print("oMLX local MLX collective smoke passed")
+            print(f"{PRODUCT_NAME} local MLX collective smoke passed")
             print(f"Backend:     {result['backend']} (loopback only)")
             print(f"Ranks:       {result['rank_count']}")
             print(f"All-sum:     {result['expected_sum']}")
@@ -1250,7 +1346,7 @@ def cluster_command(args) -> int:
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            print("oMLX unequal Nemotron-H pipeline smoke passed")
+            print(f"{PRODUCT_NAME} unequal Nemotron-H pipeline smoke passed")
             print(f"Backend:     {result['backend']} (loopback only)")
             print(f"Ranks:       {result['rank_count']}")
             print(f"Checksum:    {result['ranks'][0]['checksum']}")
@@ -1519,14 +1615,14 @@ Examples:
         "--version",
         action="version",
         version=__version__,
-        help="Print the oMLX version and exit",
+        help=f"Print the {PRODUCT_NAME} version and exit",
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
     for name, help_text in (
-        ("start", "Start oMLX as a managed background server"),
-        ("stop", "Stop the managed background oMLX server"),
-        ("restart", "Restart the managed background oMLX server"),
+        ("start", f"Start {PRODUCT_NAME} as a managed background server"),
+        ("stop", f"Stop the managed background {PRODUCT_NAME} server"),
+        ("restart", f"Restart the managed background {PRODUCT_NAME} server"),
     ):
         lifecycle_parser = subparsers.add_parser(
             name,
@@ -1667,7 +1763,7 @@ Example directory structure:
         "--paged-ssd-cache-dir",
         type=str,
         default=None,
-        help="Directory for paged SSD cache storage (enables oMLX prefix cache)",
+        help=f"Directory for paged SSD cache storage (enables {PRODUCT_NAME} prefix cache)",
     )
     serve_parser.add_argument(
         "--paged-ssd-cache-max-size",
@@ -1691,7 +1787,7 @@ Example directory structure:
     serve_parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="Disable oMLX paged SSD cache. mlx-lm BatchGenerator still manages KV states internally.",
+        help=f"Disable {PRODUCT_NAME} paged SSD cache. mlx-lm BatchGenerator still manages KV states internally.",
     )
     serve_parser.add_argument(
         "--initial-cache-blocks",
@@ -1782,7 +1878,7 @@ Example directory structure:
         "--base-path",
         type=str,
         default=None,
-        help="Base directory for oMLX data (default: ~/.omlx)",
+        help=f"Base directory for {PRODUCT_NAME} data (default: ~/.omlx)",
     )
     serve_parser.add_argument(
         "--api-key",
@@ -1800,12 +1896,12 @@ Example directory structure:
     # Launch command
     launch_parser = subparsers.add_parser(
         "launch",
-        help="Launch an external tool with oMLX integration",
+        help=f"Launch an external tool with {PRODUCT_NAME} integration",
         description=(
             "Configure and launch external coding tools (Claude Code, Claude Desktop, "
             "Copilot, Codex, Codex App, OpenCode, OpenClaw, Hermes Agent, Pi, Mistral Vibe, "
             "DeepSeek "
-            "Harness) to use the running oMLX server."
+            f"Harness) to use the running {PRODUCT_NAME} server."
         ),
     )
     launch_parser.add_argument(
@@ -1821,19 +1917,19 @@ Example directory structure:
             "--host",
             type=str,
             default=None,
-            help="oMLX server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+            help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
         )
         subparser.add_argument(
             "--port",
             type=int,
             default=None,
-            help="oMLX server port (default: OMLX_PORT, settings, or 8000)",
+            help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
         )
         subparser.add_argument(
             "--api-key",
             type=str,
             default=None,
-            help="API key for oMLX server authentication (default: OMLX_API_KEY or settings)",
+            help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
         )
 
     launch_parser.add_argument(
@@ -2055,8 +2151,8 @@ Example directory structure:
 
     quantize_parser = subparsers.add_parser(
         "quantize",
-        help="Quantize a local model into GoMLX symmetric block-integer format",
-        description="Compress a local model checkpoint into GoMLX symmetric block-integer format.",
+        help=f"Quantize a local model into {PRODUCT_NAME} symmetric block-integer format",
+        description=f"Compress a local model checkpoint into {PRODUCT_NAME} symmetric block-integer format.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     quantize_parser.add_argument(
@@ -2121,8 +2217,13 @@ Example directory structure:
 
     ls_parser = subparsers.add_parser(
         "ls",
-        help="List discovered models on the running oMLX server",
+        help=f"List discovered models on the running {PRODUCT_NAME} server",
         description="List discovered models with format, size, and load state.",
+    )
+    ls_parser.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Show architecture, native context length, and source columns",
     )
     ls_parser.add_argument(
         "--json",
@@ -2151,7 +2252,7 @@ Example directory structure:
     pull_parser.add_argument(
         "repo_id",
         type=str,
-        help="Repository ID to download (e.g. mlx-community/Qwen3-8B-4bit)",
+        help="Repository ID (owner/model) or search query to download",
     )
     pull_parser.add_argument(
         "--source",
@@ -2317,6 +2418,103 @@ Example directory structure:
     )
     _add_connection_args(run_parser)
 
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search models on HuggingFace or ModelScope via the server",
+        description="Search remote models with size and memory-fit previews.",
+    )
+    search_parser.add_argument(
+        "query",
+        type=str,
+        help="Search query string (e.g. qwen3)",
+    )
+    search_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    search_parser.add_argument(
+        "--format",
+        choices=["mlx", "gguf", "all"],
+        default="mlx",
+        help="Model format filter: mlx (default), gguf, or all",
+    )
+    search_parser.add_argument(
+        "--sort",
+        choices=[
+            "trending",
+            "downloads",
+            "created",
+            "updated",
+            "most_params",
+            "least_params",
+            "largest",
+            "smallest",
+        ],
+        default="trending",
+        help="Sort order (default: trending)",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of results to display (default: 20)",
+    )
+    search_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(search_parser)
+
+    recommended_parser = subparsers.add_parser(
+        "recommended",
+        help="List hardware-fit recommended models from the server",
+        description="Display hardware-fit model recommendations and available disk space.",
+    )
+    recommended_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Hub source: hf (HuggingFace, default) or ms (ModelScope)",
+    )
+    recommended_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(recommended_parser)
+
+    show_parser = subparsers.add_parser(
+        "show",
+        help="Show detailed metadata for a local or remote model",
+        description="Inspect metadata for a local model or a remote owner/model repository.",
+    )
+    show_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Local model ID or remote owner/model repository ID",
+    )
+    show_parser.add_argument(
+        "--source",
+        choices=["hf", "ms"],
+        default="hf",
+        help="Remote hub source when model is not local: hf (default) or ms",
+    )
+    show_parser.add_argument(
+        "--token",
+        type=str,
+        default="",
+        help="Optional HuggingFace or ModelScope access token for remote lookup",
+    )
+    show_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(show_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2354,14 +2552,28 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
-        elif args.command in {"ls", "ps", "pull", "load", "unload", "rm", "run"}:
+        elif args.command in {
+            "ls",
+            "ps",
+            "pull",
+            "load",
+            "unload",
+            "rm",
+            "run",
+            "search",
+            "recommended",
+            "show",
+        }:
             from .cli_models import (
                 load_command,
                 ls_command,
                 ps_command,
                 pull_command,
+                recommended_command,
                 rm_command,
                 run_command,
+                search_command,
+                show_command,
                 unload_command,
             )
 
@@ -2373,6 +2585,9 @@ Example directory structure:
                 "unload": unload_command,
                 "rm": rm_command,
                 "run": run_command,
+                "search": search_command,
+                "recommended": recommended_command,
+                "show": show_command,
             }
             sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
