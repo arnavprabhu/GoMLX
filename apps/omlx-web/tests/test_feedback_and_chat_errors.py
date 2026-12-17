@@ -233,6 +233,8 @@ def test_chat_structured_error_card_retry_and_toasts():
             route.fulfill(status=200, json={"status": "ok"})
         elif path == "/admin/api/global-settings":
             route.fulfill(status=200, json={})
+        elif path == "/admin/api/chats/c-fail" and route.request.method == "PUT":
+            route.fulfill(status=500, json={"error": "disk full"})
         elif path == "/v1/chat/completions":
             completion_calls["count"] += 1
             if completion_calls["count"] == 1:
@@ -340,29 +342,17 @@ def test_chat_structured_error_card_retry_and_toasts():
             page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
         ).to_be_visible()
 
-        # QuotaExceededError in saveChatHistory triggers warning toast
+        # Failed chat persistence in persistChatToServer triggers error toast
         page.evaluate("""() => {
             const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
             app.chatHistoryPending = false;
-            app.chatHistory = [{ id: 'c1', messages: [] }, { id: 'c2', messages: [] }];
-            const origSetItem = Storage.prototype.setItem;
-            let calls = 0;
-            Storage.prototype.setItem = function() {
-                calls += 1;
-                if (calls === 1) {
-                    const err = new Error('quota');
-                    err.name = 'QuotaExceededError';
-                    throw err;
-                }
-            };
-            try {
-                app.saveChatHistory();
-            } finally {
-                Storage.prototype.setItem = origSetItem;
-            }
+            return app.persistChatToServer({ id: 'c-fail', messages: [] });
         }""")
         playwright.expect(
-            page.locator('[data-omlx-toast="warning"]', has_text="Older chats were trimmed")
+            page.locator(
+                '[data-omlx-toast="error"]',
+                has_text="Failed to save chat history to browser storage.",
+            )
         ).to_be_visible()
 
         browser.close()
