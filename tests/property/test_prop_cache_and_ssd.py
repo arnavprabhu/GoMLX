@@ -1018,8 +1018,13 @@ def test_gdn_decode_state_rejects_metadata_and_scale_tampering(
                     "state_1_original_dtype": "float32",
                 }
 
+            checks: list[tuple[str, str, str, object]] = []
             with pytest.raises(ValueError):
-                store._decode_gdn_state(source, info, 0, 1, tensor_q, from_raw=False)
+                store._decode_gdn_state(
+                    source, info, 0, 1, tensor_q, from_raw=False, checks=checks
+                )
+                if tamper_kind in {"zero_scale", "nan_scale"}:
+                    store._verify_gdn_decode_checks(checks)
             assert store.gdn_decode_failures == 1
         finally:
             store.shutdown()

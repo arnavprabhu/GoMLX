@@ -6363,14 +6363,18 @@ def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_pat
             if dtype_name.startswith("rht_"):
                 info["state_1_rht_seed"] = "0"
                 info["state_1_rht_dim"] = "8"
-            restored = store._decode_gdn_state(
+            decode_checks: list[tuple[str, str, str, object]] = []
+            restored, was_dequantized = store._decode_gdn_state(
                 {"layer_0_state_1__scale": s_zero},
                 info,
                 0,
                 1,
                 q_zero,
                 from_raw=False,
+                checks=decode_checks,
             )
+            store._verify_gdn_decode_checks(decode_checks)
+            assert was_dequantized is True
             mx.eval(restored)
             assert restored.shape == zeros.shape
             assert bool(mx.all(mx.isfinite(restored)).item())
