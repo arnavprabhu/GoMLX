@@ -219,9 +219,16 @@ class SymQmmTNaxPrimitive : public Primitive {
 
     int wm = 1;
     if (bits_ == 8) {
-      if (M >= 2048 && N >= 2048) {
-        wm = 4;
-      } else if (M >= 512 && N >= 1024) {
+      if (M >= 128 && (N >= 2048 || (M >= 512 && N >= 1024))) {
+        if (M >= 256 && N <= 4096 && K <= 4096 &&
+            (M >= 512 || N > 2048)) {
+          wm = 4;
+        } else {
+          wm = 2;
+        }
+      }
+    } else if (bits_ == 6) {
+      if (N >= 2048 && (M >= 256 || (M >= 128 && N >= 8192))) {
         wm = 2;
       }
     }

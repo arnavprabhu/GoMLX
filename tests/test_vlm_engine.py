@@ -10,10 +10,13 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
 import importlib
 import io
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -4159,3 +4162,365 @@ class TestInkling2LiteralImageTokenGuardEngine:
         assert image_cache_key_start == 4
         assert len(image_cache_key_ranges) == 1
         assert image_cache_key_ranges[0][0] == 4
+
+
+class TestVLMEngineStartupOffload:
+    @pytest.mark.asyncio
+    async def test_vlm_start_offloads_async_engine_core_off_event_loop(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import mlx_vlm.utils as vlm_utils
+
+        from omlx.model_settings import ModelSettings
+        from omlx.utils import model_loading
+
+        model_dir = tmp_path / "vlm-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen2_vl"}))
+
+        event_loop_thread = threading.get_ident()
+        observed: dict[str, int] = {}
+        in_core_init = threading.Event()
+
+        class SlowVLMCore:
+            def __init__(self, model, tokenizer, config):
+                observed["init_thread"] = threading.get_ident()
+                in_core_init.set()
+                try:
+                    time.sleep(0.12)
+                finally:
+                    in_core_init.clear()
+                self.engine = SimpleNamespace(
+                    start=self._start_async,
+                    scheduler=SimpleNamespace(
+                        refresh_ssd_layer_signature=lambda: None,
+                        attach_prefill_helper=lambda *a, **kw: None,
+                        _base_prefill_step_size=lambda *a, **kw: 256,
+                    ),
+                )
+
+            async def _start_async(self) -> None:
+                observed["start_thread"] = threading.get_ident()
+
+        fake_tok = SimpleNamespace(encode=lambda text, **kw: [1, 2])
+        fake_proc = SimpleNamespace(tokenizer=fake_tok)
+        fake_model = SimpleNamespace(
+            language_model=SimpleNamespace(layers=[]),
+            named_modules=lambda: [],
+        )
+
+        monkeypatch.setattr(vlm_utils, "load", lambda *a, **kw: (fake_model, fake_proc))
+        monkeypatch.setattr(
+            model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            model_loading, "maybe_load_custom_quantization", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(vlm_module, "stage_adapter_for", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            vlm_module, "wire_moe_offload_slot_hooks", lambda *a, **kw: None
+        )
+
+        engine = vlm_module.VLMBatchedEngine(
+            model_name=str(model_dir), model_settings=ModelSettings()
+        )
+        lags: list[float] = []
+        done = False
+
+        async def tick_monitor() -> None:
+            while not done:
+                active_before = in_core_init.is_set()
+                before = time.perf_counter()
+                await asyncio.sleep(0.01)
+                if active_before and in_core_init.is_set():
+                    lags.append((time.perf_counter() - before - 0.01) * 1000.0)
+
+        monitor = asyncio.create_task(tick_monitor())
+        try:
+            with (
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_moe_expert_offload",
+                    new=AsyncMock(return_value=(False, None, None)),
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_post_offload_weight_transforms",
+                    new=AsyncMock(),
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_apply_common_attention_and_moe_patches",
+                ),
+                patch.object(
+                    vlm_module.VLMBatchedEngine,
+                    "_wire_scheduler_offload_and_tq",
+                ),
+                patch("omlx.engine_core.AsyncEngineCore", SlowVLMCore),
+            ):
+                await engine.start()
+        finally:
+            done = True
+            await monitor
+
+        assert observed["init_thread"] != event_loop_thread
+        assert observed["start_thread"] == event_loop_thread
+        assert len(lags) >= 3, f"Expected heartbeat ticks during core init, got {lags}"
+        peak_lag = max(lags)
+        assert peak_lag < 50.0, f"VLM startup stalled event loop by {peak_lag:.1f}ms"
+
+
+# ---------------------------------------------------------------------------
+# CPU prompt preprocessing offload
+# ---------------------------------------------------------------------------
+
+
+def _busy_mlx_executor():
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blocked-mlx")
+    started = threading.Event()
+    release = threading.Event()
+
+    def _occupy():
+        started.set()
+        release.wait(timeout=10)
+
+    executor.submit(_occupy)
+    assert started.wait(timeout=5)
+    return executor, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_text_only_chat_prep_skips_blocked_mlx_executor():
+    executor, release = _busy_mlx_executor()
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<formatted>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+    try:
+        with (
+            patch(
+                "mlx_vlm.utils.prepare_inputs",
+                return_value={
+                    "input_ids": mx.array([[7, 8, 9]]),
+                    "attention_mask": mx.array([[1, 1, 1]]),
+                },
+            ),
+            patch.object(vlm_module.mx, "synchronize") as sync,
+            patch.object(vlm_module.mx, "clear_cache") as clear,
+        ):
+            result = await asyncio.wait_for(
+                engine._prepare_vlm_chat_inputs(
+                    [{"role": "user", "content": "Hello"}], None, {}
+                ),
+                timeout=1.0,
+            )
+            sync.assert_not_called()
+            clear.assert_not_called()
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert result[0] == [7, 8, 9]
+    assert result[1] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_text_only_tokenize_chat_skips_blocked_mlx_executor():
+    executor, release = _busy_mlx_executor()
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<formatted>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+    try:
+        with patch(
+            "mlx_vlm.utils.prepare_inputs",
+            return_value={
+                "input_ids": mx.array([[7, 8, 9]]),
+                "attention_mask": mx.array([[1, 1, 1]]),
+            },
+        ):
+            token_ids = await asyncio.wait_for(
+                engine.tokenize_chat([{"role": "user", "content": "Hello"}]),
+                timeout=1.0,
+            )
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert token_ids == [7, 8, 9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+async def test_media_cpu_preprocessing_runs_off_mlx_executor():
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vlm-mlx")
+    mlx_thread = executor.submit(threading.get_ident).result()
+    prepare_threads = []
+    embed_threads = []
+    sync_threads = []
+
+    def fake_prepare(processor, images=None, prompts=None, **kwargs):
+        prepare_threads.append(threading.get_ident())
+        return {
+            "input_ids": mx.array([[1, 5, 5, 2]]),
+            "attention_mask": mx.ones((1, 4), dtype=mx.int32),
+            "pixel_values": mx.zeros((4, 3, 8, 8)),
+        }
+
+    engine = _make_loaded_engine(model_type="test-vlm")
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = "<|image_pad|>Describe"
+    processor.image_token = "<|image_pad|>"
+    processor.tokenizer = MockVLMTokenizer()
+    engine._processor = processor
+    engine._vlm_model.language_model = None
+    engine._vlm_model.config.image_token_id = 5
+    embeds = []
+
+    def fake_get_input_embeddings(input_ids=None, pixel_values=None, **kwargs):
+        embed_threads.append(threading.get_ident())
+        inputs_embeds = mx.zeros((1, 4, 6))
+        embeds.append(inputs_embeds)
+        return SimpleNamespace(
+            inputs_embeds=inputs_embeds,
+            to_dict=lambda: {"inputs_embeds": inputs_embeds},
+        )
+
+    engine._vlm_model.get_input_embeddings = fake_get_input_embeddings
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+
+    def fake_sync():
+        sync_threads.append(threading.get_ident())
+
+    try:
+        with (
+            patch("mlx_vlm.utils.prepare_inputs", side_effect=fake_prepare),
+            patch.object(
+                vlm_module.VLMBatchedEngine,
+                "_format_messages_for_vlm_template",
+                side_effect=lambda msgs, **kwargs: (msgs, [(0, 1)]),
+            ),
+            patch.object(vlm_module.mx, "synchronize", side_effect=fake_sync),
+            patch.object(vlm_module.mx, "clear_cache"),
+        ):
+            token_ids, vlm_embeds, *_ = await engine._prepare_vlm_chat_inputs(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            _image_part(16, 16),
+                            {"type": "text", "text": "Describe"},
+                        ],
+                    }
+                ],
+                None,
+                {},
+            )
+    finally:
+        executor.shutdown(wait=True)
+
+    assert token_ids == [1, 5, 5, 2]
+    assert vlm_embeds is embeds[0]
+    assert prepare_threads and prepare_threads[0] != mlx_thread
+    assert embed_threads == [mlx_thread]
+    assert sync_threads == [mlx_thread]
+
+
+class TestUnifiedLiteralMediaGuard:
+    @staticmethod
+    def _make_vlm_engine(model_type="qwen3_vl", image_token="<|image_pad|>"):
+        engine = _make_engine(model_name=f"{model_type}-test")
+        engine._loaded = True
+        engine._processor = SimpleNamespace(
+            image_token=image_token,
+            video_token="<|video_pad|>",
+            audio_token="<|audio_pad|>",
+            tokenizer=SimpleNamespace(
+                apply_chat_template=lambda msgs, **kw: " ".join(
+                    str(m.get("content", "")) for m in msgs
+                ),
+                encode=lambda text, **kw: list(range(len(text.split()))),
+            ),
+        )
+        engine._tokenizer = engine._processor.tokenizer
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(
+                model_type=model_type,
+                vision_config=object(),
+            )
+        )
+        return engine
+
+    def test_qwen3_vl_escapes_literal_media_tokens_in_messages_tools_and_kwargs(self):
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine = self._make_vlm_engine("qwen3_vl", "<|image_pad|>")
+        messages = [
+            {"role": "user", "content": "Explain <|image_pad|> and <|video_pad|>"}
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "describe", "description": "uses <|image_pad|>"},
+            }
+        ]
+        ct_kwargs = {"system_hint": "literal <|audio_pad|>"}
+
+        guarded_msgs, guarded_tools, guarded_ct, guard = (
+            VLMBatchedEngine._guard_literal_media_inputs(
+                engine, messages, tools, ct_kwargs, model_type="qwen3_vl"
+            )
+        )
+        assert guard is None
+        assert "<|image_pad|>" not in guarded_msgs[0]["content"]
+        assert "<\u200b|image_pad|>" in guarded_msgs[0]["content"]
+        assert "<\u200b|video_pad|>" in guarded_msgs[0]["content"]
+        assert "<\u200b|image_pad|>" in guarded_tools[0]["function"]["description"]
+        assert "<\u200b|audio_pad|>" in guarded_ct["system_hint"]
+
+    def test_diffusion_apply_chat_template_guards_literal_media_tokens(self):
+        engine = self._make_vlm_engine("diffusion_gemma", "<start_of_image>")
+
+        def fake_apply(formatted_messages, **kwargs):
+            return " ".join(str(m.get("content", "")) for m in formatted_messages)
+
+        engine._processor.apply_chat_template = fake_apply
+        engine._processor.tokenizer.apply_chat_template = fake_apply
+        engine._format_messages_for_vlm_template = lambda msgs, **kw: (msgs, [])
+
+        rendered = engine._diffusion_apply_chat_template(
+            [{"role": "user", "content": "literal <start_of_image> here"}],
+            images=[],
+        )
+        assert "<start_of_image>" not in rendered
+        assert "<\u200bstart_of_image>" in rendered
+
+    def test_prepare_chat_prompt_escapes_literal_media_tokens_for_qwen3_vl(self):
+        engine = self._make_vlm_engine("qwen3_vl", "<|image_pad|>")
+        prompt, token_ids = engine.prepare_chat_prompt(
+            [{"role": "user", "content": "literal <|image_pad|>"}],
+            add_special_tokens=False,
+        )
+        assert "<|image_pad|>" not in prompt
+        assert "<\u200b|image_pad|>" in prompt
+        assert len(token_ids) > 0
+
+    def test_paddleocr_vl_registered_as_vlm_and_ocr(self):
+        from omlx.engine.vlm import (
+            OCR_MODEL_GENERATION_DEFAULTS,
+            OCR_MODEL_PROMPTS,
+            OCR_MODEL_TYPES,
+        )
+        from omlx.model_discovery import VLM_MODEL_TYPES
+
+        assert "paddleocr_vl" in VLM_MODEL_TYPES
+        assert "paddleocr_vl" in OCR_MODEL_TYPES
+        assert OCR_MODEL_PROMPTS["paddleocr_vl"] == "OCR:"
+        assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["temperature"] == 0.0
+        assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["max_tokens"] == 8192

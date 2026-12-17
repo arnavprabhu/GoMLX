@@ -329,7 +329,7 @@ class DraftVocabulary:
             return None
         pad = -rows % _LOGIT_WIDTH_STEP
         ids = [segment.token_ids for segment in segments]
-        ids.append(np.zeros((pad,), dtype=np.int32))
+        ids.append(np.full((pad,), -1, dtype=np.int32))
         return Selection(
             operands=[part for index in key for part in self._segment_operands(index)],
             ids=mx.array(np.concatenate(ids)),

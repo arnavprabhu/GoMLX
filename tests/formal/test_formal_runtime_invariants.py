@@ -464,6 +464,214 @@ def test_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     )
 
 
+def test_inv_sch_10_live_prefix_deferral_and_async_publish():
+    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, gate capacity, and no worker-thread eval."""
+    block, reusable, common, prompt_len, source_len = z3.Ints(
+        "block_10 reusable_10 common_10 prompt_10 source_10"
+    )
+    in_flight, cap = z3.Ints("in_flight_10 cap_10")
+    keys_match, published, worker_eval = z3.Bools("keys_10 pub_10 worker_eval_10")
+
+    limit = z3_min(prompt_len, source_len - 1)
+    target = z3_min(common, limit)
+    restorable = (target / block) * block
+    eligible = z3.And(
+        keys_match,
+        limit >= reusable + block,
+        target >= reusable + block,
+        restorable - reusable >= block,
+    )
+    has_cap = in_flight < cap
+    base_premises = [
+        block >= 1,
+        reusable >= 0,
+        common >= 0,
+        prompt_len >= 1,
+        source_len >= 1,
+        cap >= 1,
+        in_flight >= 0,
+        in_flight <= cap,
+    ]
+    post_premises = [
+        *base_premises,
+        z3.Implies(published, z3.And(eligible, has_cap, z3.Not(worker_eval))),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: allow publishing without checking key match or gate capacity
+        z3.Implies(published, z3.Not(worker_eval)),
+    ]
+    violation = z3.And(
+        published,
+        z3.Or(
+            z3.Not(keys_match),
+            restorable - reusable < block,
+            in_flight + 1 > cap,
+            worker_eval,
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-10",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_11_pre_restore_memory_pricing_ordering():
+    """INV-SCH-11: With admitted > 0, preflight memory check gates reconstruct_cache and preserves block_table on eviction."""
+    admitted, num_tokens = z3.Ints("admitted_11 num_tokens_11")
+    eviction_needed, rejected = z3.Bools("evict_11 reject_11")
+    reconstructed, table_kept = z3.Bools("recon_11 kept_11")
+
+    base_premises = [admitted >= 0, num_tokens >= 0]
+    guard_active = z3.And(admitted > 0, num_tokens > 0)
+    post_premises = [
+        *base_premises,
+        z3.Implies(
+            z3.And(guard_active, z3.Or(eviction_needed, rejected)),
+            z3.Not(reconstructed),
+        ),
+        z3.Implies(z3.And(guard_active, eviction_needed), table_kept),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: reconstruct unconditionally without pre-restore pricing
+        z3.Implies(num_tokens > 0, reconstructed),
+    ]
+    violation = z3.And(
+        guard_active,
+        z3.Or(
+            z3.And(z3.Or(eviction_needed, rejected), reconstructed),
+            z3.And(eviction_needed, z3.Not(table_kept)),
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-11",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_12_queued_only_retention_under_hard_pressure():
+    """INV-SCH-12: When all unfinished requests sit in waiting, hard-pressure requeue retains them without abort."""
+    queued, unfinished, live, kept = z3.Ints("queued_12 unfin_12 live_12 kept_12")
+    all_in_waiting, storage_ready = z3.Bools("all_wait_12 store_ready_12")
+
+    base_premises = [
+        queued >= 0,
+        unfinished >= 0,
+        live >= 0,
+        z3.Implies(all_in_waiting, z3.And(live == 0, queued >= unfinished)),
+    ]
+    queued_only = z3.And(queued > 0, all_in_waiting)
+    post_premises = [
+        *base_premises,
+        kept
+        == z3.If(
+            queued_only,
+            queued,
+            z3.If(z3.And(storage_ready, live >= 2), live, 0),
+        ),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: require storage_ready and live >= 2 even for queued-only requests
+        kept == z3.If(z3.And(storage_ready, live >= 2), live, 0),
+    ]
+    violation = z3.Or(
+        z3.And(queued_only, kept != queued),
+        z3.And(z3.Not(queued_only), z3.Not(storage_ready), kept != 0),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-12",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_13_abortable_requeue_store_isolation():
+    """INV-SCH-13: Aborted request stops between blocks without blocking non-aborted stores or violating atomic detach."""
+    n_reqs = 2
+    max_blocks = 4
+
+    def build_model(per_request_abort: bool):
+        aborted = [z3.Bool(f"ab_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        failed = [z3.Bool(f"fail_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        stop_at = [z3.Int(f"stop_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        stored_blocks = [
+            z3.Int(f"sb_13_{per_request_abort}_{i}") for i in range(n_reqs)
+        ]
+        stored_ok = [z3.Bool(f"ok_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        detached = [z3.Bool(f"det_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+
+        premises = []
+        any_failed = z3.Or(*failed)
+        any_aborted = z3.Or(*aborted)
+        for i in range(n_reqs):
+            premises.append(stop_at[i] >= 0)
+            premises.append(stop_at[i] <= max_blocks)
+            if per_request_abort:
+                premises.append(
+                    stored_blocks[i]
+                    == z3.If(
+                        failed[i],
+                        0,
+                        z3.If(aborted[i], stop_at[i], max_blocks),
+                    )
+                )
+                premises.append(
+                    stored_ok[i] == z3.And(z3.Not(failed[i]), z3.Not(aborted[i]))
+                )
+            else:
+                # Mutation: global abort breaks the loop for every request
+                premises.append(
+                    stored_blocks[i]
+                    == z3.If(z3.Or(any_failed, any_aborted), 0, max_blocks)
+                )
+                premises.append(
+                    stored_ok[i] == z3.And(z3.Not(any_failed), z3.Not(any_aborted))
+                )
+        unstored_non_aborted = z3.Or(
+            *[z3.And(z3.Not(aborted[i]), z3.Not(stored_ok[i])) for i in range(n_reqs)]
+        )
+        for i in range(n_reqs):
+            premises.append(
+                detached[i] == z3.And(z3.Not(any_failed), z3.Not(unstored_non_aborted))
+            )
+
+        # Violation: either an aborted request stored past stop_at, OR a non-aborted
+        # request was prevented from storing when nothing failed, OR a non-aborted
+        # unstored request was detached.
+        violation = z3.Or(
+            *[
+                z3.Or(
+                    z3.And(aborted[i], stored_blocks[i] > stop_at[i]),
+                    z3.And(
+                        z3.Not(any_failed),
+                        z3.Not(aborted[i]),
+                        stored_blocks[i] != max_blocks,
+                    ),
+                    z3.And(detached[i], z3.Not(aborted[i]), z3.Not(stored_ok[i])),
+                )
+                for i in range(n_reqs)
+            ]
+        )
+        return premises, violation
+
+    post_p, post_v = build_model(per_request_abort=True)
+    pre_p, pre_v = build_model(per_request_abort=False)
+    assert_proven_invariant(
+        name="INV-SCH-13",
+        premises=post_p,
+        violation=post_v,
+        mutated_premises=pre_p,
+        mutated_violation=pre_v,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Prefix Cache & Paged SSD Cache (INV-CAC-01 .. INV-CAC-09)
 # ---------------------------------------------------------------------------
@@ -531,15 +739,17 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
     """INV-CAC-03: Pool partition (in_alloc xor in_free) and refcount >= 0 invariants."""
     steps = 4
 
-    def build_pool(guard_ref_ge_1: bool):
-        in_alloc = [z3.Bool(f"alloc_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        in_free = [z3.Bool(f"free_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        ref = [z3.Int(f"ref_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
+    def build_pool(clamp_free_ref: bool):
+        in_alloc = [z3.Bool(f"alloc_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        in_free = [z3.Bool(f"free_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ref = [z3.Int(f"ref_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ops = [z3.Int(f"op_{clamp_free_ref}_{t}") for t in range(steps)]
 
         premises = [z3.Not(in_alloc[0]), in_free[0], ref[0] == 0]
         for t in range(steps):
-            op = z3.Int(f"op_{guard_ref_ge_1}_{t}")
-            premises.extend([op >= 0, op <= 3])
+            op = ops[t]
+            premises.extend([op >= 0, op <= 5])
+            # op == 0: allocate_block
             c0 = z3.And(
                 op == 0,
                 in_free[t],
@@ -548,6 +758,7 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == 1,
             )
+            # op == 1: increment_ref
             c1 = z3.And(
                 op == 1,
                 in_alloc[t],
@@ -555,14 +766,18 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == ref[t] + 1,
             )
+            # op == 2: free_block
+            next_ref = (
+                z3.If(ref[t] > 0, ref[t] - 1, 0) if clamp_free_ref else (ref[t] - 1)
+            )
             c2 = z3.And(
                 op == 2,
                 in_alloc[t],
-                ref[t] >= 1 if guard_ref_ge_1 else z3.BoolVal(True),
-                ref[t + 1] == ref[t] - 1,
-                in_alloc[t + 1] == (ref[t] > 1),
-                in_free[t + 1] == (ref[t] == 1),
+                ref[t + 1] == next_ref,
+                in_alloc[t + 1] == (next_ref > 0),
+                in_free[t + 1] == (next_ref <= 0),
             )
+            # op == 3: evict_block_permanently
             c3 = z3.And(
                 op == 3,
                 in_alloc[t],
@@ -571,7 +786,22 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 in_free[t + 1],
                 ref[t + 1] == 0,
             )
-            premises.append(z3.Or(c0, c1, c2, c3))
+            # op == 4: release_for_eviction
+            c4 = z3.And(
+                op == 4,
+                in_alloc[t],
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == z3.If(ref[t] > 0, ref[t] - 1, 0),
+            )
+            # op == 5: touch
+            c5 = z3.And(
+                op == 5,
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == ref[t] + 1,
+            )
+            premises.append(z3.Or(c0, c1, c2, c3, c4, c5))
 
         bad = []
         for t in range(steps + 1):
@@ -582,23 +812,14 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Implies(in_free[t], ref[t] == 0),
             )
             bad.append(z3.Not(inv))
-        return premises, z3.Or(*bad)
+        return premises, z3.Or(*bad), ops
 
-    premises, violation = build_pool(guard_ref_ge_1=True)
-    # Mutation: allow free_block when in_free (double-free without ref >= 1 guard)
-    in_alloc_m = [z3.Bool(f"alloc_m_{t}") for t in range(steps + 1)]
-    in_free_m = [z3.Bool(f"free_m_{t}") for t in range(steps + 1)]
-    ref_m = [z3.Int(f"ref_m_{t}") for t in range(steps + 1)]
-    mut_premises = [z3.Not(in_alloc_m[0]), in_free_m[0], ref_m[0] == 0]
-    for t in range(steps):
-        mut_premises.append(
-            z3.And(
-                in_alloc_m[t + 1] == in_alloc_m[t],
-                in_free_m[t + 1] == in_free_m[t],
-                ref_m[t + 1] == ref_m[t] - 1,
-            )
-        )
-    mut_violation = z3.Or(*[ref_m[t] < 0 for t in range(steps + 1)])
+    premises, violation, ops = build_pool(clamp_free_ref=True)
+    reach = z3.Solver()
+    reach.add(*premises, z3.Or(*[ops[t] == 3 for t in range(steps)]))
+    assert reach.check() == z3.sat
+
+    mut_premises, mut_violation, _ = build_pool(clamp_free_ref=False)
     assert_proven_invariant(
         name="INV-CAC-03",
         premises=premises,
@@ -748,6 +969,128 @@ def test_bug_04_and_inv_cac_06_shared_hot_cache_budget():
         premises=premises,
         violation=build_violation(reject_oversized=True),
         mutated_violation=build_violation(reject_oversized=False),
+    )
+
+    # Sub-proof A: _children refcount conservation across put overwrite, forget, and forget_owner
+    p0_present, p1_present, c_present = z3.Bools("p0_present p1_present c_present")
+    old_parent, new_parent, op = z3.Ints("old_parent new_parent op")
+    oversized_c = z3.Bool("oversized_c")
+    ch_premises = [
+        z3.Or(old_parent == 0, old_parent == 1),
+        z3.Or(new_parent == 0, new_parent == 1),
+        z3.Or(op == 0, op == 1, op == 2),  # 0=put(c), 1=forget(c), 2=forget_owner
+    ]
+
+    def build_children_violation(decrement_old: bool):
+        ch0_before = z3.If(z3.And(c_present, old_parent == 0), 1, 0)
+        ch1_before = z3.If(z3.And(c_present, old_parent == 1), 1, 0)
+
+        dec0 = z3.If(z3.And(c_present, old_parent == 0), 1, 0) if decrement_old else 0
+        dec1 = z3.If(z3.And(c_present, old_parent == 1), 1, 0) if decrement_old else 0
+        inc0 = z3.If(z3.And(op == 0, z3.Not(oversized_c), new_parent == 0), 1, 0)
+        inc1 = z3.If(z3.And(op == 0, z3.Not(oversized_c), new_parent == 1), 1, 0)
+
+        ch0_after = z3.If(op == 2, 0, ch0_before - dec0 + inc0)
+        ch1_after = z3.If(op == 2, 0, ch1_before - dec1 + inc1)
+
+        c_after = z3.And(op == 0, z3.Not(oversized_c))
+        exp_ch0 = z3.If(z3.And(c_after, new_parent == 0), 1, 0)
+        exp_ch1 = z3.If(z3.And(c_after, new_parent == 1), 1, 0)
+
+        p0_after = z3.And(p0_present, op != 2)
+        p0_restored_leaf = z3.Implies(
+            z3.And(p0_after, ch0_before > 0, exp_ch0 == 0),
+            ch0_after == 0,
+        )
+        return z3.Or(
+            ch0_after != exp_ch0,
+            ch1_after != exp_ch1,
+            ch0_after < 0,
+            ch1_after < 0,
+            z3.Not(p0_restored_leaf),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-children-refcount",
+        premises=ch_premises,
+        violation=build_children_violation(decrement_old=True),
+        mutated_violation=build_children_violation(decrement_old=False),
+    )
+
+    # Sub-proof B: leaf-first and rootedness eviction priority
+    order_p, order_c, order_u = z3.Ints("order_p order_c order_u")
+    children_p, children_c, children_u = z3.Ints("children_p children_c children_u")
+    u_present = z3.Bool("u_present")
+    prio_premises = [
+        order_p > 0,
+        order_c > 0,
+        order_p < order_c,  # internal parent is older than its rooted leaf child
+        order_u < 0,  # unrooted leaf receives negative order in _touch
+        children_p >= 1,
+        children_c == 0,
+        children_u == 0,
+    ]
+
+    def build_priority_violation(enforce_leaf_and_rooted: bool):
+        # victim encoding: 0=internal parent p, 1=rooted leaf c, 2=unrooted leaf u
+        if enforce_leaf_and_rooted:
+            victim = z3.If(
+                z3.And(u_present, children_u == 0, order_u < order_c),
+                2,
+                z3.If(children_c == 0, 1, 0),
+            )
+        else:
+            # Mutated model ignores leaf constraint and picks oldest rooted entry when u absent
+            victim = z3.If(u_present, 2, z3.If(order_p < order_c, 0, 1))
+        return z3.Or(
+            victim == 0,
+            z3.And(u_present, victim != 2),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-leaf-and-rooted-priority",
+        premises=prio_premises,
+        violation=build_priority_violation(enforce_leaf_and_rooted=True),
+        mutated_violation=build_priority_violation(enforce_leaf_and_rooted=False),
+    )
+
+    # Sub-proof C: protected_hashes deferral and fallback during _evict_until / shrink_to
+    sz_r, sz_l, target = z3.Ints("sz_r sz_l target")
+    prot_r, prot_l = z3.Bools("prot_r prot_l")
+    prot_premises = [sz_r >= 0, sz_l >= 0, target >= 0]
+
+    def build_protected_violation(respect_protected: bool):
+        total_before = sz_r + sz_l
+        prot_total = z3.If(prot_r, sz_r, 0) + z3.If(prot_l, sz_l, 0)
+        releasable = z3.If(z3.Not(prot_r), sz_r, 0) + z3.If(z3.Not(prot_l), sz_l, 0)
+
+        can_evict_l = z3.Not(prot_l) if respect_protected else z3.BoolVal(True)
+        evict_l = z3.And(total_before > target, can_evict_l)
+        rem_after_l = total_before - z3.If(evict_l, sz_l, 0)
+
+        # Fallback evicts unprotected root when all leaves are protected (or after leaf evicted)
+        can_evict_r = z3.Not(prot_r) if respect_protected else z3.BoolVal(True)
+        evict_r = z3.And(rem_after_l > target, can_evict_r)
+
+        leaf_after = z3.Not(evict_l)
+        root_after = z3.Not(evict_r)
+        total_after = z3.If(root_after, sz_r, 0) + z3.If(leaf_after, sz_l, 0)
+        freed = z3.If(evict_l, sz_l, 0) + z3.If(evict_r, sz_r, 0)
+
+        return z3.Or(
+            z3.And(prot_l, z3.Not(leaf_after)),
+            z3.And(prot_r, z3.Not(root_after)),
+            total_after > z3_max(target, prot_total),
+            freed > releasable,
+            total_before - total_after != freed,
+            z3.And(total_before > target, prot_l, z3.Not(prot_r), root_after),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-protected-deferral",
+        premises=prot_premises,
+        violation=build_protected_violation(respect_protected=True),
+        mutated_violation=build_protected_violation(respect_protected=False),
     )
 
 
@@ -1072,6 +1415,329 @@ def test_inv_cac_10_batched_ssd_flush_and_reverse_rollback():
         violation=violation,
         mutated_premises=mut_premises_ord,
         mutated_violation=mut_violation_ord,
+    )
+
+
+def test_inv_cac_11_boundary_snapshot_cancellation_drain_bmc():
+    """INV-CAC-11: _cancelled_requests drains to zero across save, cleanup_request, _write_inline, _process_write_item, and cleanup_all."""
+    steps = 6
+
+    def build_cancellation_bmc(dec_on_owned_inline_cancel: bool):
+        tag = "fix" if dec_on_owned_inline_cancel else "bug"
+        pending_q = [z3.Int(f"pq_{tag}_{t}") for t in range(steps + 1)]
+        pending_inl = [z3.Int(f"pi_{tag}_{t}") for t in range(steps + 1)]
+        inflight_q = [z3.Int(f"iq_{tag}_{t}") for t in range(steps + 1)]
+        # Inline writes split into pre-check (before L914) and post-check with owns_pending=True (between L918 and L927).
+        inflight_inl_pre = [z3.Int(f"ipre_{tag}_{t}") for t in range(steps + 1)]
+        inflight_inl_owned = [z3.Int(f"iown_{tag}_{t}") for t in range(steps + 1)]
+        cancelled = [z3.Int(f"can_{tag}_{t}") for t in range(steps + 1)]
+        # Actions:
+        # 0 = save_queued
+        # 1 = save_inline
+        # 2 = write_inline_check_owns (L914-L918: transitions one pending inline write to owns_pending=True)
+        # 3 = cleanup_request (removes all pending entries and adds count to _cancelled_requests)
+        # 4 = process_write_item (drains one queued write, decrements cancelled if > 0)
+        # 5 = write_inline_finish_pre (owns_pending=False path L919-L926)
+        # 6 = write_inline_finish_owned (owns_pending=True path L927-L928)
+        # 7 = cleanup_all (drains queue, acquires _writer_busy, clears all)
+        act = [z3.Int(f"act_{tag}_{t}") for t in range(steps)]
+
+        premises = [
+            pending_q[0] == 0,
+            pending_inl[0] == 0,
+            inflight_q[0] == 0,
+            inflight_inl_pre[0] == 0,
+            inflight_inl_owned[0] == 0,
+            cancelled[0] == 0,
+        ]
+        for t in range(steps):
+            a = act[t]
+            premises.append(z3.And(a >= 0, a <= 7))
+
+            pq, pi = pending_q[t], pending_inl[t]
+            iq, ipre, iown = inflight_q[t], inflight_inl_pre[t], inflight_inl_owned[t]
+            c = cancelled[t]
+            pq1, pi1 = pending_q[t + 1], pending_inl[t + 1]
+            iq1, ipre1, iown1 = (
+                inflight_q[t + 1],
+                inflight_inl_pre[t + 1],
+                inflight_inl_owned[t + 1],
+            )
+            c1 = cancelled[t + 1]
+
+            t_save_q = z3.And(
+                a == 0,
+                pq1 == pq + 1,
+                pi1 == pi,
+                iq1 == iq + 1,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == c,
+            )
+            t_save_i = z3.And(
+                a == 1,
+                pq1 == pq,
+                pi1 == pi + 1,
+                iq1 == iq,
+                ipre1 == ipre + 1,
+                iown1 == iown,
+                c1 == c,
+            )
+            t_inl_check = z3.And(
+                a == 2,
+                ipre > 0,
+                pi > iown,
+                pq1 == pq,
+                pi1 == pi,
+                iq1 == iq,
+                ipre1 == ipre - 1,
+                iown1 == iown + 1,
+                c1 == c,
+            )
+            t_cleanup_req = z3.And(
+                a == 3,
+                pq1 == 0,
+                pi1 == 0,
+                iq1 == iq,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == c + pq + pi,
+            )
+            t_proc_q = z3.And(
+                a == 4,
+                iq > 0,
+                iq1 == iq - 1,
+                pq1 == z3.If(pq > 0, pq - 1, 0),
+                pi1 == pi,
+                ipre1 == ipre,
+                iown1 == iown,
+                c1 == z3.If(c > 0, c - 1, 0),
+            )
+            t_inl_fin_pre = z3.And(
+                a == 5,
+                ipre > 0,
+                pi == 0,
+                pq1 == pq,
+                pi1 == pi,
+                iq1 == iq,
+                ipre1 == ipre - 1,
+                iown1 == iown,
+                c1 == z3.If(c > 0, c - 1, 0),
+            )
+            c_after_owned = z3.If(c > 0, c - 1, 0) if dec_on_owned_inline_cancel else c
+            t_inl_fin_owned = z3.And(
+                a == 6,
+                iown > 0,
+                pq1 == pq,
+                pi1 == z3.If(pi > 0, pi - 1, 0),
+                iq1 == iq,
+                ipre1 == ipre,
+                iown1 == iown - 1,
+                c1 == c_after_owned,
+            )
+            t_cleanup_all = z3.And(
+                a == 7,
+                pq1 == 0,
+                pi1 == 0,
+                iq1 == 0,
+                ipre1 == 0,
+                iown1 == 0,
+                c1 == 0,
+            )
+            premises.append(
+                z3.Or(
+                    t_save_q,
+                    t_save_i,
+                    t_inl_check,
+                    t_cleanup_req,
+                    t_proc_q,
+                    t_inl_fin_pre,
+                    t_inl_fin_owned,
+                    t_cleanup_all,
+                )
+            )
+
+        bad = []
+        for t in range(steps + 1):
+            total_inflight = inflight_q[t] + inflight_inl_pre[t] + inflight_inl_owned[t]
+            inv = z3.And(
+                cancelled[t] >= 0,
+                cancelled[t] <= total_inflight,
+                z3.Implies(total_inflight == 0, cancelled[t] == 0),
+            )
+            bad.append(z3.Not(inv))
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_cancellation_bmc(dec_on_owned_inline_cancel=True)
+    mut_premises, mut_violation = build_cancellation_bmc(
+        dec_on_owned_inline_cancel=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-11",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_12_boundary_snapshot_pending_bytes_accounting():
+    """INV-CAC-12: _pending_bytes stays non-negative, releases each reservation at most once, and excludes inline writes."""
+    steps = 5
+
+    def build_reservation_bmc(guard_single_release: bool):
+        tag = "fix" if guard_single_release else "bug"
+        sz0, sz1, sz_inl = z3.Ints(f"sz0_{tag} sz1_{tag} sz_inl_{tag}")
+        pending_bytes = [z3.Int(f"pb_{tag}_{t}") for t in range(steps + 1)]
+        res0 = [z3.Bool(f"res0_{tag}_{t}") for t in range(steps + 1)]
+        rel0 = [z3.Bool(f"rel0_{tag}_{t}") for t in range(steps + 1)]
+        cnt0 = [z3.Int(f"cnt0_{tag}_{t}") for t in range(steps + 1)]
+        res1 = [z3.Bool(f"res1_{tag}_{t}") for t in range(steps + 1)]
+        rel1 = [z3.Bool(f"rel1_{tag}_{t}") for t in range(steps + 1)]
+        cnt1 = [z3.Int(f"cnt1_{tag}_{t}") for t in range(steps + 1)]
+        inl_active = [z3.Bool(f"inl_{tag}_{t}") for t in range(steps + 1)]
+        inl_rel = [z3.Bool(f"inl_rel_{tag}_{t}") for t in range(steps + 1)]
+        # Actions:
+        # 0 = reserve queued slot 0 (+sz0)
+        # 1 = reserve queued slot 1 (+sz1)
+        # 2 = reserve inline slot (+0, raw_size=0)
+        # 3 = release queued slot 0 (may be called repeatedly)
+        # 4 = release queued slot 1 (may be called repeatedly)
+        # 5 = release inline slot (subtracts 0)
+        act = [z3.Int(f"act_r_{tag}_{t}") for t in range(steps)]
+
+        premises = [
+            sz0 > 0,
+            sz1 > 0,
+            sz_inl > 0,
+            pending_bytes[0] == 0,
+            z3.Not(res0[0]),
+            z3.Not(rel0[0]),
+            cnt0[0] == 0,
+            z3.Not(res1[0]),
+            z3.Not(rel1[0]),
+            cnt1[0] == 0,
+            z3.Not(inl_active[0]),
+            z3.Not(inl_rel[0]),
+        ]
+
+        for t in range(steps):
+            a = act[t]
+            premises.append(z3.And(a >= 0, a <= 5))
+            pb, pb1 = pending_bytes[t], pending_bytes[t + 1]
+
+            # Slot 0 release transition
+            do_rel0 = z3.Not(rel0[t]) if guard_single_release else z3.BoolVal(True)
+            pb_after_rel0 = z3.If(do_rel0, z3_max(0, pb - sz0), pb)
+            cnt0_after_rel0 = z3.If(do_rel0, cnt0[t] + 1, cnt0[t])
+
+            # Slot 1 release transition
+            do_rel1 = z3.Not(rel1[t]) if guard_single_release else z3.BoolVal(True)
+            pb_after_rel1 = z3.If(do_rel1, z3_max(0, pb - sz1), pb)
+            cnt1_after_rel1 = z3.If(do_rel1, cnt1[t] + 1, cnt1[t])
+
+            t_res0 = z3.And(
+                a == 0,
+                z3.Not(res0[t]),
+                pb1 == pb + sz0,
+                res0[t + 1],
+                z3.Not(rel0[t + 1]),
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_res1 = z3.And(
+                a == 1,
+                z3.Not(res1[t]),
+                pb1 == pb + sz1,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1],
+                z3.Not(rel1[t + 1]),
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_res_inl = z3.And(
+                a == 2,
+                z3.Not(inl_active[t]),
+                pb1 == pb,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1],
+                z3.Not(inl_rel[t + 1]),
+            )
+            t_rel0 = z3.And(
+                a == 3,
+                res0[t],
+                pb1 == pb_after_rel0,
+                res0[t + 1] == res0[t],
+                rel0[t + 1],
+                cnt0[t + 1] == cnt0_after_rel0,
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_rel1 = z3.And(
+                a == 4,
+                res1[t],
+                pb1 == pb_after_rel1,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1],
+                cnt1[t + 1] == cnt1_after_rel1,
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1] == inl_rel[t],
+            )
+            t_rel_inl = z3.And(
+                a == 5,
+                inl_active[t],
+                pb1 == pb,
+                res0[t + 1] == res0[t],
+                rel0[t + 1] == rel0[t],
+                cnt0[t + 1] == cnt0[t],
+                res1[t + 1] == res1[t],
+                rel1[t + 1] == rel1[t],
+                cnt1[t + 1] == cnt1[t],
+                inl_active[t + 1] == inl_active[t],
+                inl_rel[t + 1],
+            )
+            premises.append(z3.Or(t_res0, t_res1, t_res_inl, t_rel0, t_rel1, t_rel_inl))
+
+        bad = []
+        for t in range(steps + 1):
+            expected = z3.If(z3.And(res0[t], z3.Not(rel0[t])), sz0, 0) + z3.If(
+                z3.And(res1[t], z3.Not(rel1[t])), sz1, 0
+            )
+            inv = z3.And(
+                pending_bytes[t] >= 0,
+                pending_bytes[t] == expected,
+                cnt0[t] <= 1,
+                cnt1[t] <= 1,
+            )
+            bad.append(z3.Not(inv))
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_reservation_bmc(guard_single_release=True)
+    mut_premises, mut_violation = build_reservation_bmc(guard_single_release=False)
+    assert_proven_invariant(
+        name="INV-CAC-12",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
     )
 
 
@@ -2032,6 +2698,10 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
     origin_matches_netloc = z3.Bool("origin_matches_netloc")
     bind_loopback = z3.Bool("bind_loopback")
     skip_auth = z3.Bool("skip_auth")
+    api_key_configured = z3.Bool("api_key_configured")
+    has_bearer = z3.Bool("has_bearer")
+    is_html_request = z3.Bool("is_html_request")
+    is_admin_api_path = z3.Bool("is_admin_api_path")
 
     foreign_page = z3.Or(
         z3.And(has_origin, z3.Not(origin_matches_netloc)),
@@ -2049,9 +2719,23 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
         lockout_exempt = z3.And(peer_is_local, is_local_origin)
         no_auth_allowed = z3.And(bind_loopback, skip_auth, is_local_origin)
         first_key_setup_allowed = z3.And(bind_loopback, peer_loopback, is_local_origin)
+        unconfigured_admin_api_allowed = z3.And(
+            z3.Not(api_key_configured),
+            z3.Not(has_bearer),
+            z3.Not(is_html_request),
+            is_admin_api_path,
+            bind_loopback,
+            peer_loopback,
+            is_local_origin,
+        )
         return z3.And(
             foreign_page,
-            z3.Or(lockout_exempt, no_auth_allowed, first_key_setup_allowed),
+            z3.Or(
+                lockout_exempt,
+                no_auth_allowed,
+                first_key_setup_allowed,
+                unconfigured_admin_api_allowed,
+            ),
         )
 
     assert_proven_invariant(
@@ -2309,4 +2993,446 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
         premises=premises,
         violation=violation,
         mutated_premises=mutated_premises,
+    )
+
+
+def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
+    """INV-SCH-15: Contended finish-only packing conserves cap, preserves finishing head, and skips partial companions."""
+    grid = 64
+
+    def ceil_grid(v):
+        return ((v + grid - 1) / grid) * grid
+
+    def snap_grid(v):
+        return (v / grid) * grid
+
+    def build_model(*, enforce_finish_only_skip: bool):
+        tag = "good" if enforce_finish_only_skip else "mut"
+        cap = z3.Int(f"cap_{tag}")
+        row_min = z3.Int(f"row_min_{tag}")
+        head_rem = z3.Int(f"head_rem_{tag}")
+        c1_rem = z3.Int(f"c1_rem_{tag}")
+        c2_rem = z3.Int(f"c2_rem_{tag}")
+        finish_only = z3.Bool(f"finish_only_{tag}")
+
+        min_grid = ceil_grid(row_min)
+        premises = [
+            cap >= grid,
+            cap <= 8192,
+            cap % grid == 0,
+            row_min >= 1,
+            row_min <= cap,
+            min_grid <= cap,
+            head_rem >= 1,
+            head_rem <= 16384,
+            c1_rem >= 1,
+            c1_rem <= 16384,
+            c2_rem >= c1_rem,
+            c2_rem <= 16384,
+        ]
+
+        floor = z3.If(
+            z3.And(finish_only, head_rem <= cap),
+            head_rem,
+            z3_min(head_rem, min_grid),
+        )
+        budget0 = cap - floor
+
+        def alloc_companion(want, budget):
+            avail = z3_max(budget, 0)
+            skip = (
+                z3.And(finish_only, want > avail)
+                if enforce_finish_only_skip
+                else z3.BoolVal(False)
+            )
+            raw_share = z3_min(want, avail)
+            snapped = z3.If(raw_share < want, snap_grid(raw_share), raw_share)
+            bounded = z3.If(snapped < row_min, 0, snapped)
+            share = z3.If(skip, 0, bounded)
+            return share, budget - share
+
+        head_want = head_rem - floor
+
+        def alloc_head(budget):
+            avail = z3_max(budget, 0)
+            raw_share = z3_min(head_want, avail)
+            snapped = z3.If(raw_share < head_want, snap_grid(raw_share), raw_share)
+            return floor + snapped, budget - snapped
+
+        h1, b1a = alloc_head(budget0)
+        s1_1, b1b = alloc_companion(c1_rem, b1a)
+        s2_1, _ = alloc_companion(c2_rem, b1b)
+
+        s1_2, b2a = alloc_companion(c1_rem, budget0)
+        h2, b2b = alloc_head(b2a)
+        s2_2, _ = alloc_companion(c2_rem, b2b)
+
+        s1_3, b3a = alloc_companion(c1_rem, budget0)
+        s2_3, b3b = alloc_companion(c2_rem, b3a)
+        h3, _ = alloc_head(b3b)
+
+        ord1 = head_rem <= c1_rem
+        ord2 = z3.And(head_rem > c1_rem, head_rem <= c2_rem)
+
+        lim_h = z3.If(ord1, h1, z3.If(ord2, h2, h3))
+        lim_1 = z3.If(ord1, s1_1, z3.If(ord2, s1_2, s1_3))
+        lim_2 = z3.If(ord1, s2_1, z3.If(ord2, s2_2, s2_3))
+
+        fin_tokens = z3.If(lim_1 == c1_rem, lim_1, 0) + z3.If(lim_2 == c2_rem, lim_2, 0)
+        lim_h_final = z3.If(
+            z3.And(fin_tokens > 0, lim_h - floor > fin_tokens),
+            floor,
+            lim_h,
+        )
+
+        total = lim_h_final + lim_1 + lim_2
+        violation = z3.Or(
+            total > cap,
+            lim_h_final < floor,
+            lim_1 < 0,
+            lim_2 < 0,
+            z3.And(finish_only, head_rem <= cap, lim_h_final != head_rem),
+            z3.And(finish_only, lim_1 > 0, lim_1 < c1_rem),
+            z3.And(finish_only, lim_2 > 0, lim_2 < c2_rem),
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_finish_only_skip=True)
+    mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
+    assert_proven_invariant(
+        name="INV-SCH-15",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate():
+    """INV-ERN-01: ERNIE 5.5 _use_dense_prefill activates iff rows >= 1024, mxfp8, and GPU gen in [13, 16]."""
+
+    def build_model(*, max_gpu_gen: int):
+        tag = f"g{max_gpu_gen}"
+        rows = z3.Int(f"rows_{tag}")
+        is_mxfp8 = z3.Bool(f"is_mxfp8_{tag}")
+        gpu_gen = z3.Int(f"gpu_gen_{tag}")
+
+        premises = [rows >= 0, gpu_gen >= 0, gpu_gen <= 32]
+        use_dense = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= max_gpu_gen,
+        )
+        expected = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= 16,
+        )
+        violation = use_dense != expected
+        return premises, violation
+
+    premises, violation = build_model(max_gpu_gen=16)
+    mut_premises, mut_violation = build_model(max_gpu_gen=17)
+    assert_proven_invariant(
+        name="INV-ERN-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1 CED, SSD v5 Replay & Batched DSpark (INV-DS41-01 .. INV-DS41-03)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_ds41_01_ced_tail_window_reach_coverage():
+    """INV-DS41-01: ModelConfig.ced_tail() covers the full decoder SWA receptive field."""
+    n_layers = z3.Int("n_layers")
+    window_size = z3.Int("window_size")
+    seq_len = z3.Int("seq_len")
+
+    dec_layers = n_layers - n_layers / 2
+    ced_tail = dec_layers * (window_size - 1) + 1
+    # Receptive field of the last token through dec_layers sliding-window layers:
+    # each layer looks back (window_size - 1) positions, so earliest needed index
+    # relative to the end is dec_layers * (window_size - 1) + 1 rows.
+    needed_rows = dec_layers * (window_size - 1) + 1
+
+    base_premises = [
+        n_layers >= 4,
+        n_layers % 2 == 0,
+        window_size >= 2,
+        seq_len >= needed_rows,
+    ]
+    # Fixed tail covers full reach; mutated (old buggy tail = window_size) truncates it.
+    tail_kept = z3_min(ced_tail, seq_len)
+    mutated_tail_kept = z3_min(window_size, seq_len)
+
+    violation = z3.Or(tail_kept < needed_rows, tail_kept <= 0)
+    mutated_violation = z3.Or(mutated_tail_kept < needed_rows, mutated_tail_kept <= 0)
+
+    assert_proven_invariant(
+        name="INV-DS41-01",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
+    """INV-DS41-02: v5 replay_span compaction guarantees aligned, non-overlapping replay chunks."""
+    token_count = z3.Int("token_count")
+    block_size = z3.Int("block_size")
+    first = z3.Int("first")
+    last = z3.Int("last")
+    step = z3.Int("step")
+    ced_tail = z3.Int("ced_tail")
+    chunk_idx = z3.Int("chunk_idx")
+
+    start = token_count - block_size
+    n_chunks = block_size / step
+    chunk_start = start + chunk_idx * step
+    chunk_end = chunk_start + step
+
+    base_premises = [
+        token_count > 0,
+        block_size > 0,
+        ced_tail >= 1,
+        step >= ced_tail,
+        last == token_count,
+        first >= 0,
+        first <= start,
+        token_count % block_size == 0,
+        chunk_idx >= 0,
+        chunk_idx < n_chunks,
+    ]
+    # Exact divisibility guarantees start >= 0, start % block_size == 0, exact cover.
+    premises = [*base_premises, block_size % step == 0]
+    # Mutated: drop block_size % step == 0, allowing partial/uncovered tail tokens.
+    mutated_premises = [*base_premises, block_size >= step]
+
+    violation = z3.Or(
+        start < 0,
+        start % block_size != 0,
+        chunk_start < start,
+        chunk_end > token_count,
+        n_chunks * step != block_size,
+    )
+    assert_proven_invariant(
+        name="INV-DS41-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mutated_premises,
+    )
+
+
+def test_inv_ds41_03_dspark_batch_offset_alignment():
+    """INV-DS41-03: Per-row cache_offset forwarding satisfies expected_target_offset == target_offset - 1."""
+    off_a = z3.Int("off_a")
+    off_b = z3.Int("off_b")
+
+    # After 1-token shared activation forward, each row advances by +1.
+    post_a = off_a + 1
+    post_b = off_b + 1
+    shared_max = z3_max(post_a, post_b)
+
+    base_premises = [
+        off_a >= 1,
+        off_b >= 1,
+    ]
+    # Fixed: each row validates against its own cache_offset (post_a / post_b).
+    violation = z3.Or(off_a != post_a - 1, off_b != post_b - 1)
+    # Mutated: reading the merged batch's shared max offset breaks unequal-length rows.
+    mutated_violation = z3.Or(off_a != shared_max - 1, off_b != shared_max - 1)
+
+    assert_proven_invariant(
+        name="INV-DS41-03",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_sch_14_prefix_cache_bypass_isolation():
+    """INV-SCH-14: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, and 0 requeue store."""
+    bypass, req_skip, has_cache, has_vlm_keys = z3.Bools(
+        "bypass req_skip has_cache has_vlm_keys"
+    )
+    stored_tokens = z3.Int("stored_tokens")
+
+    eff_skip = z3.Or(bypass, req_skip)
+    eff_cache = z3.And(z3.Not(bypass), has_cache)
+    can_reuse_drafter = z3.And(z3.Not(bypass), z3.Not(has_vlm_keys))
+    requeue_stored = z3.If(bypass, 0, stored_tokens)
+
+    premises = [stored_tokens >= 0]
+    violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    # Mutation: forget to force skip_cache_store when bypass_prefix_cache is set.
+    mut_eff_skip = req_skip
+    mutated_violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(mut_eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-14-prefix-cache-bypass-isolation",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment():
+    """INV-SCH-16: Active causal 2-chunk ANE pipeline raises prefill floor and block alignment to 2 * sequence_length."""
+
+    def build_model(*, double_floor: bool):
+        seq_len = z3.Int("seq_len")
+        active = z3.Bool("active")
+        cfg_step = z3.Int("cfg_step")
+        cfg_block = z3.Int("cfg_block")
+        qwen4_step = z3.Int("qwen4_step")
+
+        premises = [
+            seq_len >= 64,
+            seq_len <= 16384,
+            seq_len % 64 == 0,
+            cfg_step >= 64,
+            cfg_step <= 16384,
+            cfg_block >= 64,
+            cfg_block <= 32768,
+            qwen4_step >= 0,
+            qwen4_step <= 16384,
+            active,
+        ]
+        pair_len = 2 * seq_len
+        causal_floor = z3.If(active, pair_len if double_floor else seq_len, 0)
+        effective_step = z3.If(cfg_step < causal_floor, causal_floor, cfg_step)
+        arrays_floor = z3.If(causal_floor >= qwen4_step, causal_floor, qwen4_step)
+        # Align paged_cache_block_size upward to at least arrays_floor and a multiple of causal_floor.
+        rem = cfg_block % arrays_floor
+        aligned_block = z3.If(
+            cfg_block < arrays_floor,
+            arrays_floor,
+            z3.If(rem == 0, cfg_block, cfg_block + (arrays_floor - rem)),
+        )
+        violation = z3.Or(
+            causal_floor != pair_len,
+            effective_step < pair_len,
+            aligned_block < pair_len,
+            z3.And(qwen4_step <= causal_floor, aligned_block % pair_len != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(double_floor=True)
+    mut_premises, mut_violation = build_model(double_floor=False)
+    assert_proven_invariant(
+        name="INV-SCH-16",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
+    """INV-ANE-01: kAneAsyncSlots=4 ring-slot indexing in staggered 2-chunk pipeline stays in bounds and never overwrites an in-flight slot."""
+
+    def build_ring_bmc(*, num_slots: int, mlp_t1_slot: int):
+        # Model the staggered 2-chunk pipeline launch/consume sequence across:
+        # Prologue: L(3), L(1), C(3), L(0), C(1)
+        # Phase 1:  L(mlp_t1_slot), C(0), L(3), C(3)
+        # Phase 2:  L(0), C(mlp_t1_slot), L(1), C(1)
+        # Epilogue: L(mlp_t1_slot), C(0), C(mlp_t1_slot)
+        events = [
+            ("launch", 3),
+            ("launch", 1),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", 1),
+            # Layer step 0 -> 1
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("launch", 3),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", mlp_t1_slot),
+            ("launch", 1),
+            ("consume", 1),
+            # Layer step 1 -> 2
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("launch", 3),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", mlp_t1_slot),
+            ("launch", 1),
+            ("consume", 1),
+            # Epilogue
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("consume", mlp_t1_slot),
+        ]
+        n_steps = len(events)
+        ring_size = z3.Int("kAneAsyncSlots")
+        in_flight = [
+            [z3.Bool(f"inflight_{t}_{s}") for s in range(4)] for t in range(n_steps + 1)
+        ]
+        premises = [ring_size == num_slots]
+        for s in range(4):
+            premises.append(z3.Not(in_flight[0][s]))
+
+        bad = []
+        for t, (kind, raw_slot) in enumerate(events):
+            slot_idx = z3.Int(f"slot_{t}")
+            premises.append(slot_idx == raw_slot % ring_size)
+            bad.append(z3.Or(slot_idx < 0, slot_idx >= ring_size))
+
+            for s in range(4):
+                is_target = slot_idx == s
+                if kind == "launch":
+                    # Launching onto an already in-flight slot violates reuse order.
+                    bad.append(z3.And(is_target, in_flight[t][s]))
+                    premises.append(
+                        in_flight[t + 1][s] == z3.If(is_target, True, in_flight[t][s])
+                    )
+                else:
+                    # Consuming a slot that is not in-flight violates ordering.
+                    bad.append(z3.And(is_target, z3.Not(in_flight[t][s])))
+                    premises.append(
+                        in_flight[t + 1][s] == z3.If(is_target, False, in_flight[t][s])
+                    )
+            # At most 2 slots are simultaneously in-flight in the 4-slot ring.
+            active_sum = z3.Sum([z3.If(in_flight[t + 1][s], 1, 0) for s in range(4)])
+            bad.append(active_sum > 2)
+
+        # After epilogue, all 4 ring slots must be drained.
+        for s in range(4):
+            bad.append(in_flight[n_steps][s])
+
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_ring_bmc(num_slots=4, mlp_t1_slot=2)
+    mut_premises, mut_violation = build_ring_bmc(num_slots=2, mlp_t1_slot=2)
+    assert_proven_invariant(
+        name="INV-ANE-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
     )

@@ -265,3 +265,90 @@ test('copyFallback copies text via temporary textarea and cleans up DOM', () => 
     assert.equal(document._lastCommand, 'copy');
     assert.equal(document.body.children.length, 0);
 });
+
+test('downloadBlob clicks anchor and revokes object URL immediately by default', () => {
+    const created = [];
+    const revoked = [];
+    const clicks = [];
+    const scheduled = [];
+    const document = {
+        body: {
+            children: [],
+            appendChild(el) { this.children.push(el); },
+            removeChild(el) {
+                const idx = this.children.indexOf(el);
+                if (idx >= 0) this.children.splice(idx, 1);
+            },
+        },
+        createElement(tag) {
+            const el = {
+                tagName: tag.toUpperCase(),
+                href: '',
+                download: '',
+                click() { clicks.push({ href: this.href, download: this.download }); },
+                remove() { document.body.removeChild(el); },
+            };
+            return el;
+        },
+    };
+    const { common } = loadCommon({
+        document,
+        URL: {
+            createObjectURL(blob) {
+                created.push(blob);
+                return 'blob:immediate';
+            },
+            revokeObjectURL(url) { revoked.push(url); },
+        },
+        setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); },
+    });
+
+    const blob = { kind: 'json' };
+    common.downloadBlob(blob, 'chats.json');
+    assert.deepEqual(created, [blob]);
+    assert.deepEqual(clicks, [{ href: 'blob:immediate', download: 'chats.json' }]);
+    assert.equal(document.body.children.length, 0);
+    assert.deepEqual(revoked, ['blob:immediate']);
+    assert.equal(scheduled.length, 0);
+});
+
+test('downloadBlob defers object URL revocation when revokeDelayMs is positive', () => {
+    const revoked = [];
+    const clicks = [];
+    const scheduled = [];
+    const document = {
+        body: {
+            children: [],
+            appendChild(el) { this.children.push(el); },
+            removeChild(el) {
+                const idx = this.children.indexOf(el);
+                if (idx >= 0) this.children.splice(idx, 1);
+            },
+        },
+        createElement(tag) {
+            return {
+                tagName: tag.toUpperCase(),
+                href: '',
+                download: '',
+                click() { clicks.push({ href: this.href, download: this.download }); },
+            };
+        },
+    };
+    const { common } = loadCommon({
+        document,
+        URL: {
+            createObjectURL: () => 'blob:delayed',
+            revokeObjectURL(url) { revoked.push(url); },
+        },
+        setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); },
+    });
+
+    common.downloadBlob({ kind: 'png' }, 'theme.png', { revokeDelayMs: 1000 });
+    assert.deepEqual(clicks, [{ href: 'blob:delayed', download: 'theme.png' }]);
+    assert.equal(document.body.children.length, 0);
+    assert.deepEqual(revoked, []);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 1000);
+    scheduled[0].fn();
+    assert.deepEqual(revoked, ['blob:delayed']);
+});
