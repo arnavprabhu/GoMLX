@@ -910,6 +910,7 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
         pool._lock = asyncio.Lock()
         pool._prefill_headroom_recurring = OrderedDict()
         pool._current_model_memory = 45 * gb
+        pool._reserved_load_memory = 0
         pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
         pool._hot_cache_bytes = lambda: 0
         pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
@@ -1794,6 +1795,240 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     sched.running.clear()
     sched._refresh_generation_overflow_recovery_ids()
     assert sched._failed_memory_requeue_ids == set()
+
+
+def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
+    """Live conformance for INV-SCH-10: zero-copy live-prefix deferral and gated async publication."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(num_tokens=8)
+    sched._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    sched._store_cache_gate = sched_mod._StoreCacheGate(cap=1)
+    try:
+        shared = list(range(10, 18))
+        producer = Request(
+            request_id="p1",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_match = Request(
+            request_id="w1",
+            prompt=shared + [2],
+            prompt_token_ids=shared + [2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_vlm_mismatch = Request(
+            request_id="w2",
+            prompt=shared + [3],
+            prompt_token_ids=shared + [3],
+            sampling_params=SamplingParams(max_tokens=4),
+            vlm_image_hash="img-other",
+            vlm_cache_key_start=0,
+        )
+        assert sched._live_prefix_len(waiter_match, producer) == 8
+        assert sched._live_prefix_len(waiter_vlm_mismatch, producer) == 0
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=4, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is True
+        assert sched._should_defer_for_live_prefix(waiter_vlm_mismatch) is False
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=8, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is False
+
+        with patch.object(
+            sched,
+            "_prepare_live_cache_store",
+            return_value=(shared, [{"state": ()}], None, None),
+        ):
+            assert sched._publish_live_prefix(waiter_match) is True
+        assert waiter_match.request_id in sched._cache_freshness_waits
+        wait = sched._cache_freshness_waits[waiter_match.request_id]
+        wait.future.result(timeout=10)
+        sched._drain_pending_async_removes()
+        assert producer.prefix_published_tokens == 8
+        assert sched._store_cache_gate.in_flight == 0
+    finally:
+        sched.shutdown()
+
+
+def test_live_inv_sch_11_pre_restore_memory_pricing_ordering():
+    """Live conformance for INV-SCH-11: pre-restore memory pricing blocks reconstruct_cache on rejection/eviction."""
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    fake_table = SimpleNamespace(num_tokens=8, block_ids=[1, 2])
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.fetch_cache.return_value = (fake_table, [9, 10])
+
+    req = Request(
+        request_id="r-evict",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    assert sched._preflight_memory_check(req) is None
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            side_effect=sched_mod._PrefillEvictionNeeded(
+                SimpleNamespace(reason="memory pressure")
+            ),
+        ),
+        pytest.raises(sched_mod._PrefillEvictionNeeded),
+    ):
+        sched._prepare_prefix_cache_for_request(req, admitted=1)
+    assert req.block_table is fake_table
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+    req_reject = Request(
+        request_id="r-reject",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            return_value=sched_mod._PreflightRejection(
+                message="over limit", estimated_bytes=2048, limit_bytes=1024
+            ),
+        ),
+        pytest.raises(sched_mod.PrefillMemoryExceededError),
+    ):
+        sched._prepare_prefix_cache_for_request(req_reject, admitted=1)
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+
+def test_live_inv_sch_12_queued_only_retention_under_hard_pressure():
+    """Live conformance for INV-SCH-12: queued-only requests are kept even without requeue storage."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    reqs = [
+        Request(
+            request_id=f"q-{i}",
+            prompt=[1, 2, 3],
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        for i in range(3)
+    ]
+    for r in reqs:
+        sched.requests[r.request_id] = r
+        sched.waiting.append(r)
+
+    assert sched.request_memory_requeue() == 3
+
+    # Once a request leaves waiting (e.g. being admitted), queued-only retention
+    # no longer applies and storage-not-ready returns 0 so enforcer can abort.
+    sched.waiting.popleft()
+    assert sched.request_memory_requeue() == 0
+
+
+def test_live_inv_sch_13_abortable_requeue_store_isolation():
+    """Live conformance for INV-SCH-13: per-request abort stops only the aborted request while keeping non-aborted stores."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_ssd_cache_manager = SimpleNamespace(
+        bounded_pending_writes=lambda _n: nullcontext()
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(
+        num_tokens=4, block_ids=[1]
+    )
+
+    req_a = Request(
+        request_id="req-a",
+        prompt=[1, 2, 3, 4],
+        prompt_token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_b = Request(
+        request_id="req-b",
+        prompt=[5, 6, 7, 8],
+        prompt_token_ids=[5, 6, 7, 8],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_a.arrival_time = 1.0
+    req_b.arrival_time = 2.0
+    sched.running = {"req-a": req_a, "req-b": req_b}
+    sched.request_id_to_uid = {"req-a": 1, "req-b": 2}
+    sched.batch_generator = SimpleNamespace(name="bg")
+
+    # Verify _store_live_cache forwards should_stop to store_cache
+    def stop_fn() -> bool:
+        return True
+
+    assert (
+        sched._store_live_cache(
+            req_a,
+            "req-a#requeue0",
+            ([1, 2, 3, 4], [], None, None),
+            hot_cache_write_back=False,
+            should_stop=stop_fn,
+        )
+        == 4
+    )
+    assert (
+        sched.block_aware_cache.store_cache.call_args.kwargs["should_stop"] is stop_fn
+    )
+
+    # Aborting req-a before its store skips req-a, stores req-b, and detaches cleanly
+    sched._pending_abort_ids.add("req-a")
+    stored_for: list[str] = []
+    detached_for: list[str] = []
+
+    with (
+        patch.object(sched, "_memory_requeue_storage_ready", return_value=True),
+        patch.object(sched, "_memory_requeue_blocker", return_value=None),
+        patch.object(sched, "_memory_requeue_row", return_value=("row", 0)),
+        patch.object(sched, "_save_requeue_row_state"),
+        patch.object(
+            sched,
+            "_store_for_memory_requeue",
+            side_effect=lambda r: (stored_for.append(r.request_id) or 4),
+        ),
+        patch.object(
+            sched,
+            "_detach_for_memory_requeue",
+            side_effect=lambda r: detached_for.append(r.request_id),
+        ),
+    ):
+        sched._pending_memory_requeue = True
+        sched._process_pending_memory_requeue()
+
+    assert stored_for == ["req-b"]
+    assert detached_for == ["req-a", "req-b"]
 
 
 # ---------------------------------------------------------------------------
@@ -6119,3 +6354,473 @@ def test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
     )
     _, calls_b, errors_b = parse_qwen_tool_calls(bad_type, tok, tools, "stop")
     assert calls_b is None and errors_b == ("malformed",)
+
+
+def test_live_inv_cac_11_boundary_snapshot_cancellation_drain(tmp_path):
+    """Live conformance for INV-CAC-11: _write_inline cancellation race drains _cancelled_requests and drops stale registry entries."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c11")
+    try:
+        req_id = "req-live-c11"
+        tok_inline = 16
+        tok_next = 32
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+
+        def _extract(snap):
+            return (
+                [
+                    {
+                        "class_name": "KVCache",
+                        "cache_type": "KVCache",
+                        "meta_state": (),
+                        "state": (snap[0][0], snap[0][1]),
+                    }
+                ],
+                ["KVCache"],
+            )
+
+        # 1. Reproduce the exact _write_inline race: owns_pending=True while _is_cancelled=True.
+        tensors_raw, metadata = store._serialize_extracted(
+            _extract([(k, v)])[0], req_id, tok_inline
+        )
+        pw_key = (req_id, tok_inline)
+        file_path = store._file_path(req_id, tok_inline)
+        pending = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[tok_inline] = file_path
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        ok_inline = store._write_inline(pw_key, pending, file_path)
+        assert ok_inline is False
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, tok_inline) is False
+
+        # 2. Verify _process_write_item drops stale registry entry and decrements _cancelled_requests.
+        pw_key_q = (req_id, 24)
+        file_path_q = store._file_path(req_id, 24)
+        pending_q = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 16,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key_q] = pending_q
+            store._pending_bytes += 16
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[24] = file_path_q
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        store._process_write_item((pw_key_q, pending_q, file_path_q))
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, 24) is False
+
+        # 3. Subsequent save/load for the same request_id must NOT be silently dropped.
+        assert store.save(req_id, tok_next, [(k, v)], _extract, block_size=16) is True
+        loaded = store.load(req_id, tok_next)
+        assert loaded is not None and len(loaded) == 1
+
+        # 4. cleanup_request, _dec_cancelled, and cleanup_all leave cancellation map empty.
+        store.cleanup_request(req_id)
+        store._dec_cancelled(req_id)
+        store.cleanup_all()
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_cac_12_boundary_snapshot_pending_bytes_accounting(tmp_path):
+    """Live conformance for INV-CAC-12: pending_bytes stays non-negative, releases once, and excludes inline writes."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c12", pending_max_bytes=64)
+    try:
+        # 1. Queued reservation releases exactly once under repeated _release_pending_reservation_locked calls.
+        pending_q = {"raw_size": 48, "reservation_released": False}
+        with store._pending_cond:
+            store._pending_bytes += 48
+            assert store._pending_bytes == 48
+            store._release_pending_reservation_locked(pending_q)
+            assert pending_q["reservation_released"] is True
+            assert store._pending_bytes == 0
+            # Second release must be a no-op and never underflow.
+            store._release_pending_reservation_locked(pending_q)
+            assert store._pending_bytes == 0
+        assert store.pending_bytes == 0
+
+        # 2. Inline write excludes its payload from pending_bytes.
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+        tensors_raw, metadata = store._serialize_extracted(
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (k, v),
+                }
+            ],
+            "req-live-c12",
+            16,
+        )
+        pw_key = ("req-live-c12", 16)
+        file_path = store._file_path("req-live-c12", 16)
+        pending_inl = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending_inl
+            with store._registry_lock:
+                store._file_registry.setdefault("req-live-c12", {})[16] = file_path
+        assert store.pending_bytes == 0
+        assert store._write_inline(pw_key, pending_inl, file_path) is True
+        assert store.pending_bytes == 0
+        assert pending_inl["reservation_released"] is True
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q43_gdn_rht_power_of_two_and_metadata_consistency(tmp_path):
+    """Live conformance for INV-Q43: GDN RHT power-of-two gating and strict metadata consistency."""
+    from omlx.cache.boundary_snapshot_store import (
+        BoundarySnapshotSSDStore,
+        _gdn_rht_dimension_supported,
+    )
+
+    # 1. Power-of-two gating on Z3-synthesized valid and invalid widths.
+    for valid_dim in (1, 2, 4, 8, 16, 64, 128):
+        assert _gdn_rht_dimension_supported(valid_dim) is True
+    for bad_dim in (-4, 0, 3, 5, 6, 12, 100):
+        assert _gdn_rht_dimension_supported(bad_dim) is False
+
+    store = BoundarySnapshotSSDStore(
+        tmp_path / "bss_q43", gdn_sidecar_state_dtype="rht_int8"
+    )
+    try:
+        t_ok = mx.zeros((1, 2, 8), dtype=mx.float32)
+        t_bad = mx.zeros((1, 2, 6), dtype=mx.float32)
+        mx.eval(t_ok, t_bad)
+        assert store._rht_supports(t_ok) is True
+        assert store._rht_supports(t_bad) is False
+        assert store.gdn_capability_fallbacks == 1
+
+        # 2. _validate_gdn_codec_metadata rejects wrong source dtype and stray RHT keys.
+        store._validate_gdn_codec_metadata(
+            {"state_1_original_dtype": "float32"}, 1, "int8_rowwise_last_axis_v1"
+        )
+        with pytest.raises(ValueError, match="source dtype"):
+            store._validate_gdn_codec_metadata(
+                {"state_1_original_dtype": "float16"}, 1, "int8_rowwise_last_axis_v1"
+            )
+        with pytest.raises(ValueError, match="non-RHT codec"):
+            store._validate_gdn_codec_metadata(
+                {
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "8",
+                },
+                1,
+                "int8_rowwise_last_axis_v1",
+            )
+
+        # 3. _gdn_rht_metadata validates seed, literal format, power-of-two, and shape match.
+        seed, dim = store._gdn_rht_metadata(
+            {"state_1_rht_seed": "0", "state_1_rht_dim": "8"}, 1, t_ok
+        )
+        assert (seed, dim) == (0, 8)
+        with pytest.raises(ValueError, match="unsupported GDN RHT seed"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "1", "state_1_rht_dim": "8"}, 1, t_ok
+            )
+        with pytest.raises(ValueError, match="not a power of two"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "6"}, 1, t_bad
+            )
+        with pytest.raises(ValueError, match="expected 8, got 4"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "4"}, 1, t_ok
+            )
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_path):
+    """Live conformance for INV-Q44: int8/int16 clamping, scale floor > 0, and deferred finiteness rejection."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    # 1. Symmetric int8 and rht_int16 clamping bounds and scale floor on zero tensors.
+    for dtype_name, qmax, expected_dtype in (
+        ("int8", 127, mx.int8),
+        ("rht_int8", 127, mx.int8),
+        ("rht_int16", 32767, mx.int16),
+    ):
+        store = BoundarySnapshotSSDStore(
+            tmp_path / f"bss_q44_{dtype_name}", gdn_sidecar_state_dtype=dtype_name
+        )
+        try:
+            zeros = mx.zeros((1, 2, 8), dtype=mx.float32)
+            mx.eval(zeros)
+            checks = []
+            q_zero, s_zero, codec = store._encode_gdn_state(zeros, checks)
+            store._verify_gdn_encode_checks(checks)
+            mx.eval(q_zero, s_zero)
+            assert q_zero.dtype == expected_dtype
+            assert s_zero is not None and bool(mx.all(s_zero >= 1e-12).item())
+            assert int(mx.min(q_zero).item()) >= -qmax
+            assert int(mx.max(q_zero).item()) <= qmax
+
+            # Valid decode roundtrip via _decode_gdn_state
+            info = {
+                "state_1_storage_codec": codec,
+                "state_1_original_dtype": "float32",
+            }
+            if dtype_name.startswith("rht_"):
+                info["state_1_rht_seed"] = "0"
+                info["state_1_rht_dim"] = "8"
+            decode_checks: list[tuple[str, str, str, object]] = []
+            restored, was_dequantized = store._decode_gdn_state(
+                {"layer_0_state_1__scale": s_zero},
+                info,
+                0,
+                1,
+                q_zero,
+                from_raw=False,
+                checks=decode_checks,
+            )
+            store._verify_gdn_decode_checks(decode_checks)
+            assert was_dequantized is True
+            mx.eval(restored)
+            assert restored.shape == zeros.shape
+            assert bool(mx.all(mx.isfinite(restored)).item())
+
+            # 2. Deferred finiteness check rejects NaN and increments gdn_encode_failures.
+            bad_nan = mx.array([[[float("nan")] + [0.0] * 7]], dtype=mx.float32)
+            mx.eval(bad_nan)
+            nan_checks = []
+            store._encode_gdn_state(bad_nan, nan_checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(nan_checks)
+            assert store.gdn_encode_failures == 1
+
+            # 3. _validate_gdn_scale rejects non-positive scales.
+            bad_scale = mx.zeros_like(s_zero)
+            mx.eval(bad_scale)
+            with pytest.raises(ValueError, match="invalid GDN"):
+                store._validate_gdn_scale(
+                    q_zero,
+                    bad_scale,
+                    "layer_0_state_1__scale",
+                    payload_dtype=expected_dtype,
+                )
+        finally:
+            store.shutdown()
+
+
+def test_live_inv_a23_multimodal_cache_keys_prefix_and_junction_bound():
+    """INV-A23 live: Z3-synthesized multimodal divergence clamps _common_key_prefix_len and junction_end."""
+    from collections import deque
+    from types import SimpleNamespace
+
+    from omlx.scheduler import Scheduler, _cache_keys, _CacheKeys
+
+    s = z3.Solver()
+    tok_prefix, key_div = z3.Ints("tok_prefix_live key_div_live")
+    s.add(tok_prefix >= 2600, tok_prefix <= 3000, key_div >= 2200, key_div < tok_prefix)
+    m = assert_sat_counterexample(s, "INV-A23-live-synth")
+    tp_val = eval_int(m, tok_prefix)
+    kd_val = eval_int(m, key_div)
+
+    sched = object.__new__(Scheduler)
+    sched._cache_probe_seqs = deque(maxlen=4)
+    sched._boundary_snapshot_required = True
+    sched.tokenizer = SimpleNamespace(decode=lambda ids: "")
+    sched.config = SimpleNamespace(paged_cache_block_size=1024)
+
+    stored_tokens = list(range(tp_val))
+    stored_keys = _CacheKeys(((kd_val, "img-a"),))
+    sched._cache_probe_seqs.append(("req-old", stored_tokens, stored_keys))
+
+    req = SimpleNamespace(
+        request_id="req-new",
+        prompt_token_ids=list(range(tp_val)),
+        cached_tokens=1024,
+        vlm_cache_key_ranges=[(kd_val, "img-b")],
+        generation_prompt_start=tp_val + 100,
+    )
+    req_keys = _cache_keys(req)
+    eff = Scheduler._common_key_prefix_len(req_keys, stored_keys, tp_val)
+    assert eff == kd_val
+
+    sched._log_prefix_divergence(req)
+    sched._resolve_junction_end(req)
+    assert getattr(req, "junction_end", 0) <= kd_val
+
+
+def test_live_inv_a24_detokenizer_out_of_range_token_bounds_guard():
+    """INV-A24 live: Z3-synthesized OOB token ID returns empty text and keeps batch alive."""
+    from types import SimpleNamespace
+
+    from omlx.request import Request, RequestStatus, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    s = z3.Solver()
+    vocab_size, oob_tok, good_tok = z3.Ints("vs_a24 oob_a24 good_a24")
+    s.add(
+        vocab_size >= 16,
+        vocab_size <= 64,
+        oob_tok >= vocab_size,
+        oob_tok <= vocab_size + 50,
+        good_tok >= 0,
+        good_tok < vocab_size,
+    )
+    m = assert_sat_counterexample(s, "INV-A24-live-synth")
+    vs_val = eval_int(m, vocab_size)
+    oob_val = eval_int(m, oob_tok)
+    good_val = eval_int(m, good_tok)
+
+    class _BoundedDetok:
+        def __init__(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, token: int) -> None:
+            if token < 0 or token >= vs_val:
+                raise IndexError("oob")
+            self.last_segment = f"t{token}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    tok = SimpleNamespace(
+        eos_token_id=vs_val - 1,
+        eos_token_ids={vs_val - 1},
+        encode=lambda s: [1],
+        decode=lambda ids: "".join(f"t{i}" for i in ids),
+    )
+    model = SimpleNamespace(
+        layers=[],
+        config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=8),
+    )
+    sched = Scheduler(model=model, tokenizer=tok)
+    req = Request(
+        request_id="req-live-a24",
+        prompt="hi",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=8),
+    )
+    req.status = RequestStatus.RUNNING
+    sched.running[req.request_id] = req
+    sched.uid_to_request_id[1] = req.request_id
+    sched.request_id_to_uid[req.request_id] = 1
+    sched._request_detokenizers[req.request_id] = _BoundedDetok()
+
+    out_bad, _ = sched._process_batch_responses(
+        [SimpleNamespace(uid=1, token=oob_val, finish_reason=None, logprobs=None)]
+    )
+    assert out_bad[0].new_text == ""
+    out_good, _ = sched._process_batch_responses(
+        [SimpleNamespace(uid=1, token=good_val, finish_reason=None, logprobs=None)]
+    )
+    assert out_good[0].new_text == f"t{good_val}"
+
+
+def test_live_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
+    """INV-A25 live: _load_block_impl touches mtime for reopen LRU and close() skips RAM-only flush."""
+    import logging
+    import os
+
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    cache_dir = tmp_path / "live_a25_ssd"
+    hash_a = b"1" * 32
+    hash_b = b"2" * 32
+    k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+    v = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+    mx.eval(k, v)
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        assert mgr.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
+        assert mgr.save_block(hash_b, [(k, v)], 8, model_name="live-a25")
+    finally:
+        mgr.close()
+
+    reader = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        path_a = reader._index.get(hash_a).file_path
+        path_b = reader._index.get(hash_b).file_path
+        os.utime(path_a, (1_000_000_000, 1_000_000_000))
+        os.utime(path_b, (1_000_000_100, 1_000_000_100))
+        assert reader.load_block(hash_a) is not None
+        assert os.stat(path_a).st_mtime > os.stat(path_b).st_mtime
+        tight_limit = os.stat(path_a).st_size + 64
+    finally:
+        reader.close()
+
+    reopened = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=tight_limit,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        assert reopened.has_block(hash_a)
+        assert not reopened.has_block(hash_b)
+    finally:
+        reopened.close()
+
+    ram_only = PagedSSDCacheManager(
+        cache_dir=tmp_path / "live_a25_ram",
+        max_size_bytes=1024 * 1024,
+        hot_cache_max_bytes=4 * 1024 * 1024,
+        hot_cache_only=True,
+        expected_model_name="live-a25",
+    )
+    assert ram_only.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    ssd_logger = logging.getLogger("omlx.cache.paged_ssd_cache")
+    handler = _Capture()
+    ssd_logger.addHandler(handler)
+    try:
+        ram_only.close()
+    finally:
+        ssd_logger.removeHandler(handler)
+
+    assert len(ram_only._hot_cache) == 0
+    assert ram_only._hot_cache_total_bytes == 0
+    assert not any("Failed to flush" in msg for msg in records)
