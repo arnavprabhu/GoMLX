@@ -696,6 +696,165 @@ class RequestLifecycleStateMachine(RuleBasedStateMachine):
 TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase
 
 
+@profile_settings(ci_max_examples=35)
+@given(
+    family=st.sampled_from(
+        [
+            "deepseek_v41",
+            "glm5_next",
+            "hy_v3",
+            "qwen4_exp",
+            "qwen4_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            None,
+        ]
+    ),
+    experts=st.integers(min_value=1, max_value=512),
+    top_k=st.integers(min_value=1, max_value=16),
+)
+def test_packed_min_row_tokens_and_contended_finish_only_gating(
+    family: str | None,
+    experts: int,
+    top_k: int,
+) -> None:
+    from omlx.prefill.packed import (
+        packed_contended_finish_only,
+        packed_min_row_tokens,
+    )
+
+    assert packed_contended_finish_only(family) is (family == "deepseek_v41")
+
+    if family == "deepseek_v41":
+        model = SimpleNamespace(
+            model_type=family,
+            _language_model=SimpleNamespace(
+                _config=SimpleNamespace(
+                    n_routed_experts=experts,
+                    n_activated_experts=top_k,
+                )
+            ),
+            _vlm_model=None,
+        )
+    elif family == "hy_v3":
+        model = SimpleNamespace(
+            args=SimpleNamespace(
+                model_type=family,
+                num_experts=experts,
+                num_experts_per_tok=top_k,
+            )
+        )
+    else:
+        model = SimpleNamespace(
+            model_type=family,
+            _language_model=SimpleNamespace(
+                args=SimpleNamespace(
+                    n_routed_experts=experts,
+                    num_experts_per_tok=top_k,
+                )
+            ),
+            _vlm_model=None,
+        )
+
+    got = packed_min_row_tokens(model)
+    if family in {"glm5_next", "hy_v3", "deepseek_v41"}:
+        expected = max(64, -(-4 * experts // top_k))
+    else:
+        expected = 64
+    assert got == expected
+    assert got >= 64
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    cap_mult=st.integers(min_value=2, max_value=16),
+    row_min=st.integers(min_value=32, max_value=128),
+    head_rem=st.integers(min_value=64, max_value=1536),
+    comp_rems=st.lists(
+        st.integers(min_value=64, max_value=1536), min_size=1, max_size=3
+    ),
+    finish_only=st.booleans(),
+)
+def test_packed_contended_finish_only_budget_invariants(
+    cap_mult: int,
+    row_min: int,
+    head_rem: int,
+    comp_rems: list[int],
+    finish_only: bool,
+) -> None:
+    from omlx.scheduler import (
+        _CONTENDED_CHUNK_GRID,
+        Scheduler,
+        _ceil_to_contended_grid,
+        _PrefillChunkPlan,
+        _PrefillState,
+    )
+
+    cap = cap_mult * _CONTENDED_CHUNK_GRID
+    assume(_ceil_to_contended_grid(row_min) <= cap)
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.model = SimpleNamespace()
+    scheduler._packed_prefill_family = "deepseek_v41" if finish_only else "qwen3_5_moe"
+    scheduler._packed_min_row_tokens = row_min
+    scheduler._pending_abort_ids = set()
+
+    def _make_state(rid: str, rem: int) -> tuple[Request, _PrefillState]:
+        req = Request(request_id=rid, prompt="", sampling_params=SamplingParams())
+        req.packed_prefill_excluded = False
+        st_obj = _PrefillState.__new__(_PrefillState)
+        st_obj.request = req
+        st_obj.helper = None
+        st_obj.tokens_remaining = SimpleNamespace(shape=(1, rem))
+        return req, st_obj
+
+    head_req, head_state = _make_state("head", head_rem)
+    scheduler._prefill_states = {"head": head_state}
+    candidates: list[Request] = []
+    comp_map: dict[str, int] = {}
+    for idx, rem in enumerate(comp_rems):
+        rid = f"c{idx}"
+        req, st_obj = _make_state(rid, rem)
+        scheduler._prefill_states[rid] = st_obj
+        candidates.append(req)
+        comp_map[rid] = rem
+
+    def _plan_chunk(
+        state_obj: _PrefillState, *, limit: int | None = None, guarded: bool = True
+    ) -> _PrefillChunkPlan:
+        del guarded
+        rem = int(state_obj.tokens_remaining.shape[1])
+        tok = rem if limit is None else min(rem, limit)
+        return _PrefillChunkPlan(
+            state=state_obj,
+            tokens=tok,
+            requested_step=cap,
+            gathered_core=False,
+            qwen4_accounting=False,
+            throttled=False,
+            started=0.0,
+            helper=False,
+        )
+
+    with (
+        patch.object(Scheduler, "_contended_prefill_cap", return_value=cap),
+        patch.object(Scheduler, "_packed_prefill_fits", return_value=True),
+        patch.object(Scheduler, "_plan_prefill_chunk", side_effect=_plan_chunk),
+    ):
+        plans = Scheduler._plan_prefill_rows(scheduler, head_state, candidates)
+
+    assert len(plans) >= 1
+    assert plans[0].state.request.request_id == head_req.request_id
+    if len(plans) > 1:
+        assert sum(p.tokens for p in plans) <= cap
+        if finish_only:
+            if head_rem <= cap:
+                assert plans[0].tokens == head_rem
+            for comp_plan in plans[1:]:
+                rid = comp_plan.state.request.request_id
+                assert comp_plan.tokens == comp_map[rid]
+
+
 @given(
     ranges_a=st.lists(
         st.tuples(

@@ -12,14 +12,6 @@ from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
 
-readline: ModuleType | None
-try:
-    import readline as _readline_mod
-
-    readline = _readline_mod
-except ImportError:
-    readline = None
-
 import requests
 from rich.progress import (
     BarColumn,
@@ -34,6 +26,15 @@ from tabulate import tabulate
 
 from .integrations.base import bracket_host
 from .settings import GlobalSettings
+from .utils.formatting import format_bytes
+
+readline: ModuleType | None
+try:
+    import readline as _readline_mod
+
+    readline = _readline_mod
+except ImportError:
+    readline = None
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8000
@@ -98,15 +99,6 @@ def _format_usage_stats(usage: dict, elapsed: float) -> str:
         lines.append(f"completion tokens: {completion_tokens}{suffix}")
 
     return "\n".join(lines)
-
-
-def _format_bytes(size_bytes: int | float) -> str:
-    size = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(size) < 1024.0:
-            return f"{size:.2f}{unit}"
-        size /= 1024.0
-    return f"{size:.2f}PB"
 
 
 def _parse_env_port() -> int | None:
@@ -242,10 +234,14 @@ def _format_sse_error(err: object) -> str:
     mem_parts: list[str] = []
     estimated_bytes = err.get("estimated_bytes")
     if _is_non_negative_number(estimated_bytes):
-        mem_parts.append(f"estimated {_format_bytes(estimated_bytes)}")
+        mem_parts.append(
+            f"estimated {format_bytes(estimated_bytes, max_unit='PB', space=False, unit_decimals={'B': 2})}"
+        )
     limit_bytes = err.get("limit_bytes")
     if _is_non_negative_number(limit_bytes):
-        mem_parts.append(f"limit {_format_bytes(limit_bytes)}")
+        mem_parts.append(
+            f"limit {format_bytes(limit_bytes, max_unit='PB', space=False, unit_decimals={'B': 2})}"
+        )
 
     details: list[str] = []
     if code and code not in base:
@@ -516,7 +512,7 @@ def _model_size_label(model: dict) -> str:
         return str(est_fmt)
     est = model.get("estimated_size")
     if isinstance(est, (int, float)) and est > 0:
-        return _format_bytes(est)
+        return format_bytes(est, max_unit="PB", space=False, unit_decimals={"B": 2})
     return "-"
 
 
@@ -809,10 +805,14 @@ def _ps_impl(args) -> int:
     total_active = active.get("total_active_requests", 0) or 0
     total_waiting = active.get("total_waiting_requests", 0) or 0
     if mem_used or mem_max or total_active or total_waiting:
+        mem_used_fmt = format_bytes(
+            mem_used, max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
         mem_part = (
-            f"{_format_bytes(mem_used)} / {_format_bytes(mem_max)}"
+            f"{mem_used_fmt} / "
+            f"{format_bytes(mem_max, max_unit='PB', space=False, unit_decimals={'B': 2})}"
             if mem_max
-            else _format_bytes(mem_used)
+            else mem_used_fmt
         )
         print(
             f"\nMemory: {mem_part} | Active requests: {total_active} | Waiting: {total_waiting}"
@@ -948,7 +948,9 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
             m.get("params_formatted") or _format_params(m.get("params")),
             m.get("size_formatted")
             or (
-                _format_bytes(m["size"])
+                format_bytes(
+                    m["size"], max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(m.get("size")) and m["size"] > 0
                 else "-"
             ),
@@ -1505,7 +1507,9 @@ def _search_impl(args) -> int:
             m.get("params_formatted") or _format_params(m.get("params")),
             m.get("size_formatted")
             or (
-                _format_bytes(m["size"])
+                format_bytes(
+                    m["size"], max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(m.get("size")) and m["size"] > 0
                 else "-"
             ),
@@ -1555,7 +1559,10 @@ def _recommended_impl(args) -> int:
     if isinstance(disk, dict) and _is_non_negative_number(disk.get("free_bytes")):
         model_dir = disk.get("model_dir")
         disk_suffix = f" ({model_dir})" if model_dir else ""
-        print(f"Free disk: {_format_bytes(disk['free_bytes'])}{disk_suffix}")
+        free_disk_fmt = format_bytes(
+            disk["free_bytes"], max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
+        print(f"Free disk: {free_disk_fmt}{disk_suffix}")
 
     if source == "ms":
         printed_any = False
@@ -1573,7 +1580,12 @@ def _recommended_impl(args) -> int:
                     m.get("params_formatted") or _format_params(m.get("params")),
                     m.get("size_formatted")
                     or (
-                        _format_bytes(m["size"])
+                        format_bytes(
+                            m["size"],
+                            max_unit="PB",
+                            space=False,
+                            unit_decimals={"B": 2},
+                        )
                         if _is_non_negative_number(m.get("size")) and m["size"] > 0
                         else "-"
                     ),
@@ -1613,7 +1625,9 @@ def _recommended_impl(args) -> int:
                 continue
             dl_bytes = m.get("download_bytes")
             size_label = (
-                _format_bytes(dl_bytes)
+                format_bytes(
+                    dl_bytes, max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(dl_bytes) and dl_bytes > 0
                 else "-"
             )
@@ -1734,17 +1748,23 @@ def _show_impl(args) -> int:
     params_label = info.get("params_formatted") or _format_params(info.get("params"))
     size_val = info.get("size")
     size_label = info.get("size_formatted") or (
-        _format_bytes(size_val)
+        format_bytes(size_val, max_unit="PB", space=False, unit_decimals={"B": 2})
         if _is_non_negative_number(size_val) and size_val > 0
         else "-"
     )
     dl_all = info.get("download_all_size")
     if _is_non_negative_number(dl_all):
-        download_label = _format_bytes(dl_all)
+        download_label = format_bytes(
+            dl_all, max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
     else:
         download_label = size_label
     disk_free = info.get("disk_free")
-    disk_label = _format_bytes(disk_free) if _is_non_negative_number(disk_free) else "-"
+    disk_label = (
+        format_bytes(disk_free, max_unit="PB", space=False, unit_decimals={"B": 2})
+        if _is_non_negative_number(disk_free)
+        else "-"
+    )
     raw_tags = info.get("tags") or []
     tags_label = ", ".join(str(t) for t in raw_tags) if raw_tags else "-"
 
