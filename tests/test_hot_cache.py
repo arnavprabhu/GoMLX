@@ -2067,3 +2067,23 @@ class TestHotCacheWriteThrough:
         settings.cache.hot_cache_write_through = True
         config = settings.to_scheduler_config()
         assert config.hot_cache_write_through is True
+
+    def test_close_hot_cache_only_clears_without_flush_warning(self, tmp_path, caplog):
+        import logging
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ram_only_close",
+            max_size_bytes=1024 * 1024,
+            hot_cache_max_bytes=10 * 1024 * 1024,
+            hot_cache_only=True,
+        )
+        block_hash = b"ram_only_close_block_hash_123456"
+        assert self._save_block(mgr, block_hash) is True
+        assert mgr._hot_cache_total_bytes > 0
+
+        with caplog.at_level(logging.WARNING, logger="omlx.cache.paged_ssd_cache"):
+            mgr.close()
+
+        assert len(mgr._hot_cache) == 0
+        assert mgr._hot_cache_total_bytes == 0
+        assert "Failed to flush" not in caplog.text

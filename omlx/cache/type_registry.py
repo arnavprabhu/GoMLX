@@ -28,6 +28,50 @@ from .type_handlers import (
 
 logger = logging.getLogger(__name__)
 
+KNOWN_SLICEABLE_CACHE_TYPES: frozenset[str] = frozenset(
+    {
+        "KVCache",
+        "BatchKVCache",
+        "QuantizedKVCache",
+        "TurboQuantKVCache",
+        "BatchTurboQuantKVCache",
+        "Affine4KVCache",
+        "BatchAffine4KVCache",
+        "Affine8KVCache",
+        "BatchAffine8KVCache",
+        "ChunkedKVCache",
+        "MiniMaxM3KVCache",
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+    }
+)
+
+AFFINE4_CACHE_TYPES: frozenset[str] = frozenset(
+    {
+        "Affine4KVCache",
+        "BatchAffine4KVCache",
+    }
+)
+
+AFFINE8_CACHE_TYPES: frozenset[str] = frozenset(
+    {
+        "Affine8KVCache",
+        "BatchAffine8KVCache",
+    }
+)
+
+AFFINE_CACHE_TYPES: frozenset[str] = AFFINE4_CACHE_TYPES | AFFINE8_CACHE_TYPES
+
+PACKED_KV_CACHE_TYPES: frozenset[str] = (
+    frozenset(
+        {
+            "TurboQuantKVCache",
+            "BatchTurboQuantKVCache",
+        }
+    )
+    | AFFINE_CACHE_TYPES
+)
+
 
 class CacheTypeRegistry:
     """Registry for cache type handlers.
@@ -163,6 +207,16 @@ class CacheTypeRegistry:
         if class_name == "SizedArraysCache":
             return True
         return cls._class_name_map.get(class_name) == CacheType.ARRAYS_CACHE
+
+    @classmethod
+    def is_known_sliceable(cls, class_name: str) -> bool:
+        """Return True only for cache classes explicitly known to be block-sliceable."""
+        return class_name in KNOWN_SLICEABLE_CACHE_TYPES
+
+    @classmethod
+    def is_packed_kv_family(cls, class_name: str) -> bool:
+        """Return True if a class name belongs to the packed KV cache family."""
+        return class_name in PACKED_KV_CACHE_TYPES
 
     @classmethod
     def detect_cache_type(cls, cache_obj: Any) -> CacheType:

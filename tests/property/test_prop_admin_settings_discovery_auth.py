@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -52,6 +53,15 @@ from omlx.admin.benchmark import (
 )
 from omlx.admin.hf_downloader import DownloadStatus, DownloadTask, _SpeedMeter
 from omlx.admin.routes import _normalize_profile_settings
+from omlx.chat_store import (
+    ALLOWED_DOCUMENT_MIME_TYPES,
+    ALLOWED_IMAGE_MIME_TYPES,
+    ChatStore,
+    format_data_url,
+    normalize_mime_type,
+    parse_data_url,
+    validate_attachment_mime_type,
+)
 from omlx.model_discovery import (
     detect_model_type,
     detect_thinking_default,
@@ -71,7 +81,6 @@ from omlx.settings import GlobalSettings, ModelSettings, ServerSettings, SubKeyE
 from omlx.usage_history import UsageHistory
 
 from .conftest import profile_settings
-
 
 # ---------------------------------------------------------------------------
 # Family 10.1: Admin Routes, Model Profiles, Recipes & Usage Metrics
@@ -1131,3 +1140,229 @@ def test_admin_settings_budget_fields_and_recommended_max_memory(
             assert rec_max == int(total_ram * 0.75)
         else:
             assert rec_max == 16 * gib
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    root_segment=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=0,
+        max_size=12,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/-_"
+        ),
+        min_size=0,
+        max_size=24,
+    ),
+    secret=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=6,
+        max_size=20,
+    ),
+)
+def test_debug_request_logging_excludes_admin_and_root_path_admin(
+    root_segment: str, suffix: str, secret: str
+) -> None:
+    """Trace-level POST logging never buffers or records /admin/ or root_path+/admin/ bodies."""
+    import asyncio
+    import logging
+
+    from omlx.server import DebugRequestLoggingMiddleware
+
+    root_path = f"/{root_segment}" if root_segment else ""
+    path = f"{root_path}/admin/{suffix.lstrip('/')}"
+    body = f'{{"secret":"{secret}"}}'.encode()
+
+    server_logger = logging.getLogger("omlx.server")
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    handler = _ListHandler()
+    prev_level = server_logger.level
+    server_logger.setLevel(5)
+    server_logger.addHandler(handler)
+    try:
+        received: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            msg = await receive()
+            received.append(msg["body"])
+
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def noop_send(msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": root_path,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        asyncio.run(DebugRequestLoggingMiddleware(inner_app)(scope, receive, noop_send))
+        assert received == [body]
+        assert all(secret not in line for line in captured)
+    finally:
+        server_logger.removeHandler(handler)
+        server_logger.setLevel(prev_level)
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    cache_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+    store_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+)
+def test_cache_kwargs_header_precedence_and_case_insensitivity(
+    cache_val: str | None, store_val: str | None
+) -> None:
+    """X-oMLX-Cache: off takes strict precedence over X-oMLX-Cache-Store: off."""
+    from starlette.requests import Request as StarletteRequest
+
+    from omlx.server import _cache_kwargs
+
+    raw_headers: list[tuple[bytes, bytes]] = []
+    if cache_val is not None:
+        raw_headers.append((b"x-omlx-cache", cache_val.encode()))
+    if store_val is not None:
+        raw_headers.append((b"x-omlx-cache-store", store_val.encode()))
+    req = StarletteRequest({"type": "http", "headers": raw_headers})
+    result = _cache_kwargs(req)
+
+    cache_is_off = cache_val is not None and cache_val.strip().lower() == "off"
+    store_is_off = store_val is not None and store_val.strip().lower() == "off"
+    if cache_is_off:
+        assert result == {"bypass_prefix_cache": True}
+    elif store_is_off:
+        assert result == {"skip_cache_store": True}
+    else:
+        assert result == {}
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    image_mime=st.sampled_from(sorted(ALLOWED_IMAGE_MIME_TYPES)),
+    doc_mime=st.sampled_from(sorted(ALLOWED_DOCUMENT_MIME_TYPES)),
+    text_subtype=st.from_regex(r"[a-z0-9][a-z0-9.+-]{0,15}", fullmatch=True),
+    bad_mime=st.sampled_from(
+        [
+            "not a mime type",
+            "image/",
+            "/png",
+            "image/png extra",
+            "text/plain\nfoo",
+            "text/html/extra",
+        ]
+    ),
+    image_kind=st.sampled_from(["image", "tool_image"]),
+    bad_kind=st.sampled_from(["other", "video", "audio", "", "IMAGE"]),
+    img_bytes=st.binary(min_size=1, max_size=128),
+    doc_bytes=st.binary(min_size=12, max_size=128),
+    orphan_hex=st.text(alphabet="0123456789abcdef", min_size=64, max_size=64),
+)
+def test_chat_store_mime_validation_data_url_and_rollback_invariants(
+    image_mime: str,
+    doc_mime: str,
+    text_subtype: str,
+    bad_mime: str,
+    image_kind: str,
+    bad_kind: str,
+    img_bytes: bytes,
+    doc_bytes: bytes,
+    orphan_hex: str,
+) -> None:
+    expected_img = "image/jpeg" if image_mime == "image/jpg" else image_mime
+    norm_img = validate_attachment_mime_type(
+        f"  {image_mime.upper()}; charset=utf-8 ", image_kind
+    )
+    assert norm_img == expected_img
+    assert normalize_mime_type(norm_img) == expected_img
+
+    assert (
+        validate_attachment_mime_type(f"{doc_mime.upper()}; charset=utf-8", "document")
+        == doc_mime
+    )
+    assert (
+        validate_attachment_mime_type(
+            f"TEXT/{text_subtype.upper()}; charset=utf-8", "document"
+        )
+        == f"text/{text_subtype}"
+    )
+
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type(bad_mime, "document")
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("text/html", image_kind)
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("application/x-msdownload", "document")
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type(image_mime, bad_kind)
+
+    encoded_img = format_data_url(image_mime, img_bytes)
+    assert parse_data_url(encoded_img) == (expected_img, img_bytes)
+    encoded_doc = format_data_url(doc_mime, doc_bytes)
+    assert parse_data_url(encoded_doc) == (doc_mime, doc_bytes)
+    assert parse_data_url(f"data:{bad_mime};base64,AQID") is None
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_chat_"))
+    try:
+        store = ChatStore(tmp_dir)
+        with pytest.raises(ValueError, match="exceeds limit"):
+            store.upsert_chat(
+                {
+                    "id": "chat_failed",
+                    "messages": [
+                        {
+                            "id": "u1",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": encoded_img},
+                                },
+                                {
+                                    "type": "file",
+                                    "file": {
+                                        "filename": "big.bin",
+                                        "mime_type": doc_mime,
+                                        "file_data": encoded_doc,
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+                max_image_bytes=len(img_bytes) + 16,
+                max_document_bytes=len(doc_bytes) - 1,
+            )
+        assert store.list_chats() == []
+        assert list(store.attachments_dir.iterdir()) == []
+        conn = sqlite3.connect(store.db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+        store.upsert_chat({"id": "chat_ok", "messages": []})
+        orphan_blob = store.attachments_dir / orphan_hex
+        orphan_blob.write_bytes(b"orphaned")
+        deleted, removed = store.delete_chat("chat_ok")
+        assert deleted is True
+        assert removed == 1
+        assert not orphan_blob.exists()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
