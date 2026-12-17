@@ -374,6 +374,7 @@ def test_oqh_reinvest_block_for_and_from_tensors_invariants(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
@@ -425,6 +426,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
         assert rel_rmse < 0.03
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
@@ -665,6 +667,184 @@ def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
     assert captured_modules == [{mixer_key}]
 
 
+@profile_settings(ci_max_examples=50)
+@given(
+    rounds_spec=st.lists(
+        st.tuples(
+            st.booleans(),
+            st.integers(min_value=0, max_value=64),
+            st.floats(
+                min_value=0.0,
+                max_value=64.0,
+                allow_nan=False,
+                allow_infinity=False,
+            ),
+        ),
+        min_size=0,
+        max_size=5,
+    )
+)
+def test_imatrix_coverage_stalled_round_transition_invariants(
+    rounds_spec: list[tuple[bool, int, float]],
+) -> None:
+    coverages: list[dict[str, bool | int | float]] = [
+        {
+            "has_expert_counts": has_counts,
+            "zero_count_experts": zeros,
+            "p05_count": p05,
+        }
+        for has_counts, zeros, p05 in rounds_spec
+    ]
+    rounds = [
+        {"processed_samples": (idx + 1) * 8, "coverage": coverage}
+        for idx, coverage in enumerate(coverages)
+    ]
+    before_last = dict(coverages[-1]) if coverages else None
+
+    stalled = oq._imatrix_coverage_stalled(rounds)
+
+    if coverages:
+        assert coverages[-1] == before_last
+
+    if len(rounds_spec) < 2:
+        expected = False
+    else:
+        _, prev_zeros, _ = rounds_spec[-2]
+        cur_has_counts, cur_zeros, cur_p05 = rounds_spec[-1]
+        expected = (
+            cur_has_counts
+            and cur_zeros == prev_zeros
+            and cur_p05 >= oq._OQE_MIN_EXPERT_COUNT
+        )
+    assert stalled is expected
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    num_unique_layers=st.integers(min_value=2, max_value=4),
+    share_first=st.integers(min_value=0, max_value=3),
+    share_second=st.integers(min_value=0, max_value=3),
+    repeat_idx=st.one_of(st.none(), st.integers(min_value=0, max_value=3)),
+    share_with_head=st.booleans(),
+)
+def test_resident_refine_shared_module_refcount_release_invariants(
+    num_unique_layers: int,
+    share_first: int,
+    share_second: int,
+    repeat_idx: int | None,
+    share_with_head: bool,
+) -> None:
+    s0 = share_first % num_unique_layers
+    s1 = share_second % num_unique_layers
+    if s0 == s1:
+        s1 = (s0 + 1) % num_unique_layers
+    shared_layer_indices = {s0, s1}
+    dim = 16
+
+    class _Block(nn.Module):
+        def __init__(
+            self,
+            shared: nn.Linear | None,
+            head_norm: nn.RMSNorm | None,
+        ) -> None:
+            super().__init__()
+            self.proj = nn.Linear(dim, dim, bias=False)
+            if shared is not None:
+                self.shared = shared
+            if head_norm is not None:
+                self.head_norm = head_norm
+
+        def __call__(self, x, mask=None, cache=None):
+            assert self.proj.weight.size == dim * dim
+            y = self.proj(x)
+            if hasattr(self, "shared"):
+                assert self.shared.weight.size == dim * dim
+                y = y + self.shared(x)
+            if hasattr(self, "head_norm"):
+                assert self.head_norm.weight.size == dim
+                y = self.head_norm(y)
+            return y
+
+    shared_proj = nn.Linear(dim, dim, bias=False)
+    head_norm = nn.RMSNorm(dim)
+    unique_blocks = [
+        _Block(
+            shared=shared_proj if i in shared_layer_indices else None,
+            head_norm=head_norm if (share_with_head and i == 0) else None,
+        )
+        for i in range(num_unique_layers)
+    ]
+    walk_layers = list(unique_blocks)
+    if repeat_idx is not None:
+        walk_layers.append(unique_blocks[repeat_idx % num_unique_layers])
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(16, dim)
+            self.layers = walk_layers
+            self.norm = head_norm
+            self.lm_head = nn.Linear(dim, 16, bias=False)
+
+    model = _Model()
+    tokens = mx.zeros((1, 4), dtype=mx.int32)
+    config = {
+        "model_type": "llama",
+        "hidden_size": dim,
+        "num_hidden_layers": len(walk_layers),
+    }
+
+    last_visit: dict[int, int] = {}
+    for step, block in enumerate(walk_layers):
+        last_visit[id(block)] = step
+    last_shared_step = max(
+        step for step, block in enumerate(walk_layers) if hasattr(block, "shared")
+    )
+
+    class _NoopWriter:
+        def spec(self, _name: str):
+            return None
+
+        def process(self, _collector, _modules, _stats):
+            return None
+
+        def layer_done(self, _layer_idx: int):
+            return None
+
+    def _check_after_step(done: int, _total: int) -> None:
+        step = done - 1
+        for block in unique_blocks:
+            finished = step >= last_visit[id(block)]
+            assert (block.proj.weight.size == 0) is finished
+        assert (shared_proj.weight.size == 0) is (step >= last_shared_step)
+        assert head_norm.weight.size == dim
+
+    stats = {
+        "tensors": 0,
+        "kept": 0,
+        "before": 0.0,
+        "after": 0.0,
+        "quantized": 0,
+        "skipped_layers": 0,
+    }
+    with (
+        patch.object(oq, "_load_calibration_model", return_value=(model, None)),
+        patch.object(oq, "_load_calibration_data", return_value=tokens),
+        patch.object(oq, "_calibration_resident_checkpoint_bytes", return_value=0),
+    ):
+        oq._refine_oqe_resident(
+            Path("/tmp/unused"),
+            config,
+            _NoopWriter(),
+            stats,
+            trust_remote_code=False,
+            progress=_check_after_step,
+        )
+    assert stats["skipped_layers"] == 0
+    assert head_norm.weight.size == dim
+    assert model.lm_head.weight.size == 16 * dim
+
+
 # ---------------------------------------------------------------------------
 # Family 8.4: GGUF Binary Parsing, Split Variants & Projector Discovery
 # ---------------------------------------------------------------------------
@@ -747,6 +927,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@pytest.mark.native_kernel
 @profile_settings(ci_max_examples=8)
 @given(
     m_tok=st.sampled_from([16, 24, 32]),

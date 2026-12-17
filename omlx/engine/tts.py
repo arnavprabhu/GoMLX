@@ -10,8 +10,10 @@ when mlx-audio is not installed.
 
 import asyncio
 import gc
+import inspect
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any, Dict, Optional, get_args, get_type_hints
 
@@ -171,8 +173,26 @@ class TTSEngine(BaseNonStreamingEngine):
         self._kwargs = kwargs
 
     @staticmethod
+    def _audio_to_float32_numpy(audio: Any) -> np.ndarray:
+        if (
+            not isinstance(audio, np.ndarray)
+            and getattr(audio, "dtype", None) == mx.bfloat16
+        ):
+            audio = audio.astype(mx.float32)
+        return np.array(audio)
+
+    @staticmethod
+    def _resolve_sample_rate(result: Any, model: Any) -> int:
+        sample_rate = getattr(result, "sample_rate", None)
+        if sample_rate is None:
+            sample_rate = getattr(model, "sample_rate", None)
+        if sample_rate is None:
+            sample_rate = _DEFAULT_SAMPLE_RATE
+        return int(sample_rate)
+
+    @staticmethod
     def _audio_array_to_pcm_bytes(audio: Any) -> bytes:
-        audio_array = np.array(audio).flatten()
+        audio_array = TTSEngine._audio_to_float32_numpy(audio).flatten()
         audio_array = np.clip(audio_array, -1.0, 1.0)
         return (audio_array * 32767).astype(np.int16).tobytes()
 
@@ -185,8 +205,6 @@ class TTSEngine(BaseNonStreamingEngine):
         """Return whether the loaded model exposes model-native audio streaming."""
         if self._model is None:
             return False
-        import inspect
-
         try:
             gen_params = inspect.signature(self._model.generate).parameters
         except (TypeError, ValueError):
@@ -294,8 +312,6 @@ class TTSEngine(BaseNonStreamingEngine):
         streaming_interval: Optional[float] = None,
         extra_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        import inspect
-
         gen_kwargs: Dict[str, Any] = {
             "text": text,
             "verbose": False,
@@ -341,6 +357,53 @@ class TTSEngine(BaseNonStreamingEngine):
             gen_kwargs.update(extra_kwargs)
         return gen_kwargs
 
+    def _prepare_synthesis(
+        self,
+        text: str,
+        *,
+        stream: bool = False,
+        extra_kwargs: dict[str, Any] | None = None,
+        **gen_options: Any,
+    ) -> tuple[Any, dict[str, Any]]:
+        if self._model is None:
+            raise RuntimeError("Engine not started. Call start() first.")
+        if stream and not self.supports_native_tts_streaming():
+            raise NotImplementedError(
+                "Loaded TTS model does not expose native streaming"
+            )
+
+        voice = gen_options.get("voice")
+        language = gen_options.get("language")
+        if stream:
+            logger.info(
+                "TTS native stream start: model=%s, text_len=%d, voice=%s, language=%s, interval=%.2fs",
+                self._model_name,
+                len(text),
+                voice,
+                language or "auto",
+                gen_options.get("streaming_interval"),
+            )
+        else:
+            logger.info(
+                "TTS synthesize: model=%s, text_len=%d, voice=%s, language=%s, speed=%.1f, ref_audio=%s",
+                self._model_name,
+                len(text),
+                voice,
+                language or "auto",
+                gen_options.get("speed", 1.0),
+                "yes" if gen_options.get("ref_audio") else "no",
+            )
+
+        model = self._model
+        gen_kwargs = self._build_generate_kwargs(
+            model,
+            text,
+            stream=stream,
+            extra_kwargs=extra_kwargs,
+            **gen_options,
+        )
+        return model, gen_kwargs
+
     async def synthesize(
         self,
         text: str,
@@ -379,64 +442,50 @@ class TTSEngine(BaseNonStreamingEngine):
         Returns:
             WAV-encoded bytes (RIFF header + 16-bit mono PCM)
         """
-        if self._model is None:
-            raise RuntimeError("Engine not started. Call start() first.")
-
-        import time
+        model, gen_kwargs = self._prepare_synthesis(
+            text,
+            voice=voice,
+            speed=speed,
+            instructions=instructions,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            max_tokens=max_tokens,
+            cfg_scale=cfg_scale,
+            language=language,
+            extra_kwargs=kwargs,
+        )
 
         from ..engine_core import get_mlx_executor
 
-        logger.info(
-            "TTS synthesize: model=%s, text_len=%d, voice=%s, language=%s, speed=%.1f, ref_audio=%s",
-            self._model_name,
-            len(text),
-            voice,
-            language or "auto",
-            speed,
-            "yes" if ref_audio else "no",
-        )
-
-        model = self._model
         t0 = time.monotonic()
 
         def _synthesize_sync():
             # model.generate() returns an iterable of results,
             # each with .audio (array) and .sample_rate (int).
-            gen_kwargs = self._build_generate_kwargs(
-                model,
-                text,
-                voice=voice,
-                speed=speed,
-                instructions=instructions,
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                repetition_penalty=repetition_penalty,
-                max_tokens=max_tokens,
-                cfg_scale=cfg_scale,
-                language=language,
-                extra_kwargs=kwargs,
-            )
-
             results = model.generate(**gen_kwargs)
 
-            # Use model.sample_rate if available (e.g. Qwen3-TTS)
-            sample_rate = getattr(model, "sample_rate", _DEFAULT_SAMPLE_RATE)
+            sample_rate = self._resolve_sample_rate(None, model)
             audio_chunks = []
 
             for result in results:
-                audio = result.audio
-                if isinstance(audio, mx.array) and audio.dtype == mx.bfloat16:
-                    audio = audio.astype(mx.float32)
-                audio_chunks.append(np.array(audio))
+                audio = getattr(result, "audio", None)
+                if audio is None:
+                    continue
+                sample_rate = self._resolve_sample_rate(result, model)
+                chunk = self._audio_to_float32_numpy(audio)
+                if chunk.size == 0:
+                    continue
+                audio_chunks.append(chunk)
 
             if not audio_chunks:
                 raise RuntimeError("TTS model produced no audio output")
 
             audio = np.concatenate(audio_chunks, axis=0)
-            return _audio_to_wav_bytes(audio, int(sample_rate))
+            return _audio_to_wav_bytes(audio, sample_rate)
 
         activity_id = self._begin_activity(
             "synthesizing speech",
@@ -477,27 +526,27 @@ class TTSEngine(BaseNonStreamingEngine):
         **kwargs,
     ) -> AsyncIterator[tuple[int, int, int, bytes]]:
         """Stream synthesized PCM chunks from models that natively support it."""
-        if self._model is None:
-            raise RuntimeError("Engine not started. Call start() first.")
-        if not self.supports_native_tts_streaming():
-            raise NotImplementedError(
-                "Loaded TTS model does not expose native streaming"
-            )
-
-        import time
+        model, gen_kwargs = self._prepare_synthesis(
+            text,
+            voice=voice,
+            speed=speed,
+            instructions=instructions,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            max_tokens=max_tokens,
+            cfg_scale=cfg_scale,
+            language=language,
+            stream=True,
+            streaming_interval=streaming_interval,
+            extra_kwargs=kwargs,
+        )
 
         from ..engine_core import get_mlx_executor
 
-        logger.info(
-            "TTS native stream start: model=%s, text_len=%d, voice=%s, language=%s, interval=%.2fs",
-            self._model_name,
-            len(text),
-            voice,
-            language or "auto",
-            streaming_interval,
-        )
-
-        model = self._model
         t0 = time.monotonic()
 
         iterator: Any = None
@@ -508,25 +557,6 @@ class TTSEngine(BaseNonStreamingEngine):
         def _next_pcm_chunk():
             nonlocal iterator
             if iterator is None:
-                gen_kwargs = self._build_generate_kwargs(
-                    model,
-                    text,
-                    voice=voice,
-                    speed=speed,
-                    instructions=instructions,
-                    ref_audio=ref_audio,
-                    ref_text=ref_text,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                    repetition_penalty=repetition_penalty,
-                    max_tokens=max_tokens,
-                    cfg_scale=cfg_scale,
-                    language=language,
-                    stream=True,
-                    streaming_interval=streaming_interval,
-                    extra_kwargs=kwargs,
-                )
                 iterator = iter(model.generate(**gen_kwargs))
             try:
                 result = next(iterator)
@@ -535,13 +565,7 @@ class TTSEngine(BaseNonStreamingEngine):
             audio = getattr(result, "audio", None)
             if audio is None:
                 return None
-            sample_rate = int(
-                getattr(
-                    result,
-                    "sample_rate",
-                    getattr(model, "sample_rate", _DEFAULT_SAMPLE_RATE),
-                )
-            )
+            sample_rate = self._resolve_sample_rate(result, model)
             return sample_rate, 1, 2, self._audio_array_to_pcm_bytes(audio)
 
         activity_id = self._begin_activity(
