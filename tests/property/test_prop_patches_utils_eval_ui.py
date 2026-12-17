@@ -1590,63 +1590,33 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     }
 
 
+@profile_settings(ci_max_examples=35)
 @given(
-    layer_specs=st.lists(
-        st.tuples(st.booleans(), st.booleans()),
-        min_size=1,
-        max_size=16,
+    rows=st.one_of(
+        st.integers(min_value=0, max_value=1023),
+        st.just(1024),
+        st.integers(min_value=1025, max_value=8192),
     ),
+    mode=st.sampled_from(["mxfp8", "mxfp4", "affine", None]),
+    gpu_gen=st.integers(min_value=0, max_value=24),
 )
-def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
-    layer_specs: list[tuple[bool, bool]],
+def test_ernie5_5_dense_mxfp8_prefill_routing_boundaries(
+    rows: int,
+    mode: str | None,
+    gpu_gen: int,
 ) -> None:
-    """Staggered 2-chunk causal pipeline preserves kAneAsyncSlots=4 bounds and non-overlapping reuse."""
-    ring_slots = 4
-    in_flight = [False] * ring_slots
-    max_concurrent = 0
+    from omlx.patches.ernie5_5 import language as ernie_language
 
-    def launch(slot: int) -> None:
-        nonlocal max_concurrent
-        assert 0 <= slot < ring_slots
-        assert not in_flight[slot], f"Slot {slot} overwritten while in-flight"
-        in_flight[slot] = True
-        max_concurrent = max(max_concurrent, sum(in_flight))
+    mod = SimpleNamespace(mode=mode) if mode is not None else SimpleNamespace()
+    with patch.object(ernie_language, "get_apple_gpu_generation", return_value=gpu_gen):
+        got = ernie_language._use_dense_prefill(mod, rows)
 
-    def consume(slot: int) -> None:
-        assert 0 <= slot < ring_slots
-        assert in_flight[slot], f"Slot {slot} consumed while idle"
-        in_flight[slot] = False
-
-    # Prologue (layer 0 GDN z0[3], z1[1], then mlp0[0])
-    launch(3)
-    launch(1)
-    consume(3)
-    launch(0)
-    consume(1)
-
-    for idx in range(len(layer_specs)):
-        if idx + 1 >= len(layer_specs):
-            # Epilogue
-            launch(2)
-            consume(0)
-            consume(2)
-            break
-        next_is_linear, next_has_qgate = layer_specs[idx + 1]
-        # Phase 1
-        launch(2)
-        consume(0)
-        if next_is_linear or next_has_qgate:
-            launch(3)
-            consume(3)
-        # Phase 2
-        launch(0)
-        consume(2)
-        if next_is_linear or next_has_qgate:
-            launch(1)
-            consume(1)
-
-    assert not any(in_flight)
-    assert max_concurrent <= 2
+    expected = (
+        rows >= ernie_language._DENSE_PREFILL_ROWS
+        and mode == "mxfp8"
+        and 13 <= gpu_gen <= 16
+    )
+    assert got is expected
 
 
 @profile_settings(ci_max_examples=25)
@@ -1743,3 +1713,101 @@ def test_unified_vlm_literal_media_guard_escapes_and_preserves_model_dispatch(
         assert guard is None
         escaped = f"{token[0]}\u200b{token[1:]}"
         assert g_msgs[0]["content"].count(escaped) == n_literal
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    payload=st.binary(min_size=1, max_size=256),
+    tamper_byte=st.integers(min_value=1, max_value=255),
+)
+def test_trusted_remote_code_sha256_pinning_and_unpinned_rejection(
+    payload: bytes, tamper_byte: int
+) -> None:
+    """_is_pinned accepts exact SHA-256 matches in TRUSTED_REMOTE_CODE and rejects any single-byte tamper."""
+    import hashlib
+    import tempfile
+    from pathlib import Path
+
+    from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE, _is_pinned
+
+    digest = hashlib.sha256(payload).hexdigest()
+    tampered = bytes([payload[0] ^ tamper_byte]) + payload[1:]
+    tampered_digest = hashlib.sha256(tampered).hexdigest()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pinned_file = Path(tmpdir) / "pinned.py"
+        tampered_file = Path(tmpdir) / "tampered.py"
+        pinned_file.write_bytes(payload)
+        tampered_file.write_bytes(tampered)
+
+        existed = digest in TRUSTED_REMOTE_CODE
+        prev = TRUSTED_REMOTE_CODE.get(digest)
+        TRUSTED_REMOTE_CODE[digest] = "test/pinned.py"
+        try:
+            assert _is_pinned(pinned_file) is True
+            if tampered_digest not in TRUSTED_REMOTE_CODE:
+                assert _is_pinned(tampered_file) is False
+        finally:
+            if existed and prev is not None:
+                TRUSTED_REMOTE_CODE[digest] = prev
+            else:
+                TRUSTED_REMOTE_CODE.pop(digest, None)
+
+
+@given(
+    layer_specs=st.lists(
+        st.tuples(st.booleans(), st.booleans()),
+        min_size=1,
+        max_size=16,
+    ),
+)
+def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
+    layer_specs: list[tuple[bool, bool]],
+) -> None:
+    """Staggered 2-chunk causal pipeline preserves kAneAsyncSlots=4 bounds and non-overlapping reuse."""
+    ring_slots = 4
+    in_flight = [False] * ring_slots
+    max_concurrent = 0
+
+    def launch(slot: int) -> None:
+        nonlocal max_concurrent
+        assert 0 <= slot < ring_slots
+        assert not in_flight[slot], f"Slot {slot} overwritten while in-flight"
+        in_flight[slot] = True
+        max_concurrent = max(max_concurrent, sum(in_flight))
+
+    def consume(slot: int) -> None:
+        assert 0 <= slot < ring_slots
+        assert in_flight[slot], f"Slot {slot} consumed while idle"
+        in_flight[slot] = False
+
+    # Prologue (layer 0 GDN z0[3], z1[1], then mlp0[0])
+    launch(3)
+    launch(1)
+    consume(3)
+    launch(0)
+    consume(1)
+
+    for idx in range(len(layer_specs)):
+        if idx + 1 >= len(layer_specs):
+            # Epilogue
+            launch(2)
+            consume(0)
+            consume(2)
+            break
+        next_is_linear, next_has_qgate = layer_specs[idx + 1]
+        # Phase 1
+        launch(2)
+        consume(0)
+        if next_is_linear or next_has_qgate:
+            launch(3)
+            consume(3)
+        # Phase 2
+        launch(0)
+        consume(2)
+        if next_is_linear or next_has_qgate:
+            launch(1)
+            consume(1)
+
+    assert not any(in_flight)
+    assert max_concurrent <= 2

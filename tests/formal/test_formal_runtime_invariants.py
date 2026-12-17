@@ -2996,8 +2996,310 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
     )
 
 
-def test_inv_sch_14_qwen35_ane_causal_prefill_floor_alignment():
-    """INV-SCH-14: Active causal 2-chunk ANE pipeline raises prefill floor and block alignment to 2 * sequence_length."""
+def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
+    """INV-SCH-15: Contended finish-only packing conserves cap, preserves finishing head, and skips partial companions."""
+    grid = 64
+
+    def ceil_grid(v):
+        return ((v + grid - 1) / grid) * grid
+
+    def snap_grid(v):
+        return (v / grid) * grid
+
+    def build_model(*, enforce_finish_only_skip: bool):
+        tag = "good" if enforce_finish_only_skip else "mut"
+        cap = z3.Int(f"cap_{tag}")
+        row_min = z3.Int(f"row_min_{tag}")
+        head_rem = z3.Int(f"head_rem_{tag}")
+        c1_rem = z3.Int(f"c1_rem_{tag}")
+        c2_rem = z3.Int(f"c2_rem_{tag}")
+        finish_only = z3.Bool(f"finish_only_{tag}")
+
+        min_grid = ceil_grid(row_min)
+        premises = [
+            cap >= grid,
+            cap <= 8192,
+            cap % grid == 0,
+            row_min >= 1,
+            row_min <= cap,
+            min_grid <= cap,
+            head_rem >= 1,
+            head_rem <= 16384,
+            c1_rem >= 1,
+            c1_rem <= 16384,
+            c2_rem >= c1_rem,
+            c2_rem <= 16384,
+        ]
+
+        floor = z3.If(
+            z3.And(finish_only, head_rem <= cap),
+            head_rem,
+            z3_min(head_rem, min_grid),
+        )
+        budget0 = cap - floor
+
+        def alloc_companion(want, budget):
+            avail = z3_max(budget, 0)
+            skip = (
+                z3.And(finish_only, want > avail)
+                if enforce_finish_only_skip
+                else z3.BoolVal(False)
+            )
+            raw_share = z3_min(want, avail)
+            snapped = z3.If(raw_share < want, snap_grid(raw_share), raw_share)
+            bounded = z3.If(snapped < row_min, 0, snapped)
+            share = z3.If(skip, 0, bounded)
+            return share, budget - share
+
+        head_want = head_rem - floor
+
+        def alloc_head(budget):
+            avail = z3_max(budget, 0)
+            raw_share = z3_min(head_want, avail)
+            snapped = z3.If(raw_share < head_want, snap_grid(raw_share), raw_share)
+            return floor + snapped, budget - snapped
+
+        h1, b1a = alloc_head(budget0)
+        s1_1, b1b = alloc_companion(c1_rem, b1a)
+        s2_1, _ = alloc_companion(c2_rem, b1b)
+
+        s1_2, b2a = alloc_companion(c1_rem, budget0)
+        h2, b2b = alloc_head(b2a)
+        s2_2, _ = alloc_companion(c2_rem, b2b)
+
+        s1_3, b3a = alloc_companion(c1_rem, budget0)
+        s2_3, b3b = alloc_companion(c2_rem, b3a)
+        h3, _ = alloc_head(b3b)
+
+        ord1 = head_rem <= c1_rem
+        ord2 = z3.And(head_rem > c1_rem, head_rem <= c2_rem)
+
+        lim_h = z3.If(ord1, h1, z3.If(ord2, h2, h3))
+        lim_1 = z3.If(ord1, s1_1, z3.If(ord2, s1_2, s1_3))
+        lim_2 = z3.If(ord1, s2_1, z3.If(ord2, s2_2, s2_3))
+
+        fin_tokens = z3.If(lim_1 == c1_rem, lim_1, 0) + z3.If(lim_2 == c2_rem, lim_2, 0)
+        lim_h_final = z3.If(
+            z3.And(fin_tokens > 0, lim_h - floor > fin_tokens),
+            floor,
+            lim_h,
+        )
+
+        total = lim_h_final + lim_1 + lim_2
+        violation = z3.Or(
+            total > cap,
+            lim_h_final < floor,
+            lim_1 < 0,
+            lim_2 < 0,
+            z3.And(finish_only, head_rem <= cap, lim_h_final != head_rem),
+            z3.And(finish_only, lim_1 > 0, lim_1 < c1_rem),
+            z3.And(finish_only, lim_2 > 0, lim_2 < c2_rem),
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_finish_only_skip=True)
+    mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
+    assert_proven_invariant(
+        name="INV-SCH-15",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate():
+    """INV-ERN-01: ERNIE 5.5 _use_dense_prefill activates iff rows >= 1024, mxfp8, and GPU gen in [13, 16]."""
+
+    def build_model(*, max_gpu_gen: int):
+        tag = f"g{max_gpu_gen}"
+        rows = z3.Int(f"rows_{tag}")
+        is_mxfp8 = z3.Bool(f"is_mxfp8_{tag}")
+        gpu_gen = z3.Int(f"gpu_gen_{tag}")
+
+        premises = [rows >= 0, gpu_gen >= 0, gpu_gen <= 32]
+        use_dense = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= max_gpu_gen,
+        )
+        expected = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= 16,
+        )
+        violation = use_dense != expected
+        return premises, violation
+
+    premises, violation = build_model(max_gpu_gen=16)
+    mut_premises, mut_violation = build_model(max_gpu_gen=17)
+    assert_proven_invariant(
+        name="INV-ERN-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1 CED, SSD v5 Replay & Batched DSpark (INV-DS41-01 .. INV-DS41-03)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_ds41_01_ced_tail_window_reach_coverage():
+    """INV-DS41-01: ModelConfig.ced_tail() covers the full decoder SWA receptive field."""
+    n_layers = z3.Int("n_layers")
+    window_size = z3.Int("window_size")
+    seq_len = z3.Int("seq_len")
+
+    dec_layers = n_layers - n_layers / 2
+    ced_tail = dec_layers * (window_size - 1) + 1
+    # Receptive field of the last token through dec_layers sliding-window layers:
+    # each layer looks back (window_size - 1) positions, so earliest needed index
+    # relative to the end is dec_layers * (window_size - 1) + 1 rows.
+    needed_rows = dec_layers * (window_size - 1) + 1
+
+    base_premises = [
+        n_layers >= 4,
+        n_layers % 2 == 0,
+        window_size >= 2,
+        seq_len >= needed_rows,
+    ]
+    # Fixed tail covers full reach; mutated (old buggy tail = window_size) truncates it.
+    tail_kept = z3_min(ced_tail, seq_len)
+    mutated_tail_kept = z3_min(window_size, seq_len)
+
+    violation = z3.Or(tail_kept < needed_rows, tail_kept <= 0)
+    mutated_violation = z3.Or(mutated_tail_kept < needed_rows, mutated_tail_kept <= 0)
+
+    assert_proven_invariant(
+        name="INV-DS41-01",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
+    """INV-DS41-02: v5 replay_span compaction guarantees aligned, non-overlapping replay chunks."""
+    token_count = z3.Int("token_count")
+    block_size = z3.Int("block_size")
+    first = z3.Int("first")
+    last = z3.Int("last")
+    step = z3.Int("step")
+    ced_tail = z3.Int("ced_tail")
+    chunk_idx = z3.Int("chunk_idx")
+
+    start = token_count - block_size
+    n_chunks = block_size / step
+    chunk_start = start + chunk_idx * step
+    chunk_end = chunk_start + step
+
+    base_premises = [
+        token_count > 0,
+        block_size > 0,
+        ced_tail >= 1,
+        step >= ced_tail,
+        last == token_count,
+        first >= 0,
+        first <= start,
+        token_count % block_size == 0,
+        chunk_idx >= 0,
+        chunk_idx < n_chunks,
+    ]
+    # Exact divisibility guarantees start >= 0, start % block_size == 0, exact cover.
+    premises = [*base_premises, block_size % step == 0]
+    # Mutated: drop block_size % step == 0, allowing partial/uncovered tail tokens.
+    mutated_premises = [*base_premises, block_size >= step]
+
+    violation = z3.Or(
+        start < 0,
+        start % block_size != 0,
+        chunk_start < start,
+        chunk_end > token_count,
+        n_chunks * step != block_size,
+    )
+    assert_proven_invariant(
+        name="INV-DS41-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mutated_premises,
+    )
+
+
+def test_inv_ds41_03_dspark_batch_offset_alignment():
+    """INV-DS41-03: Per-row cache_offset forwarding satisfies expected_target_offset == target_offset - 1."""
+    off_a = z3.Int("off_a")
+    off_b = z3.Int("off_b")
+
+    # After 1-token shared activation forward, each row advances by +1.
+    post_a = off_a + 1
+    post_b = off_b + 1
+    shared_max = z3_max(post_a, post_b)
+
+    base_premises = [
+        off_a >= 1,
+        off_b >= 1,
+    ]
+    # Fixed: each row validates against its own cache_offset (post_a / post_b).
+    violation = z3.Or(off_a != post_a - 1, off_b != post_b - 1)
+    # Mutated: reading the merged batch's shared max offset breaks unequal-length rows.
+    mutated_violation = z3.Or(off_a != shared_max - 1, off_b != shared_max - 1)
+
+    assert_proven_invariant(
+        name="INV-DS41-03",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_sch_14_prefix_cache_bypass_isolation():
+    """INV-SCH-14: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, and 0 requeue store."""
+    bypass, req_skip, has_cache, has_vlm_keys = z3.Bools(
+        "bypass req_skip has_cache has_vlm_keys"
+    )
+    stored_tokens = z3.Int("stored_tokens")
+
+    eff_skip = z3.Or(bypass, req_skip)
+    eff_cache = z3.And(z3.Not(bypass), has_cache)
+    can_reuse_drafter = z3.And(z3.Not(bypass), z3.Not(has_vlm_keys))
+    requeue_stored = z3.If(bypass, 0, stored_tokens)
+
+    premises = [stored_tokens >= 0]
+    violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    # Mutation: forget to force skip_cache_store when bypass_prefix_cache is set.
+    mut_eff_skip = req_skip
+    mutated_violation = z3.And(
+        bypass,
+        z3.Or(
+            z3.Not(mut_eff_skip),
+            eff_cache,
+            can_reuse_drafter,
+            requeue_stored != 0,
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-14-prefix-cache-bypass-isolation",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment():
+    """INV-SCH-16: Active causal 2-chunk ANE pipeline raises prefill floor and block alignment to 2 * sequence_length."""
 
     def build_model(*, double_floor: bool):
         seq_len = z3.Int("seq_len")
@@ -3040,7 +3342,7 @@ def test_inv_sch_14_qwen35_ane_causal_prefill_floor_alignment():
     premises, violation = build_model(double_floor=True)
     mut_premises, mut_violation = build_model(double_floor=False)
     assert_proven_invariant(
-        name="INV-SCH-14",
+        name="INV-SCH-16",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
