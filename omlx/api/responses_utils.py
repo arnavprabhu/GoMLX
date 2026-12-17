@@ -11,8 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from pydantic import ValidationError
+
 from ..exceptions import InvalidRequestError
 from .responses_models import (
+    _TOOL_OUTPUT_TEXT_TYPES,
     InputItem,
     InputTokensDetails,
     OutputContent,
@@ -21,7 +24,11 @@ from .responses_models import (
     ResponseUsage,
 )
 from .shared_models import IDPrefix, generate_id
-from .utils import _consolidate_system_messages, _try_parse_json
+from .utils import (
+    _consolidate_system_messages,
+    _extract_text_from_content_list,
+    _try_parse_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +45,12 @@ class ResponseStateCorruptError(ResponseStateError):
     """Raised when a stored response chain is incomplete or invalid."""
 
 
-_TOOL_OUTPUT_TEXT_TYPES = ("input_text", "text", "output_text")
+def _extract_optional_text(raw_text: Any, label: str = "Content part 'text'") -> str:
+    if raw_text is None:
+        return ""
+    if isinstance(raw_text, str):
+        return raw_text
+    raise InvalidRequestError(f"{label} must be a string or null", field="input")
 
 
 def _extract_tool_output_text(
@@ -67,7 +79,7 @@ def _extract_tool_output_text(
         elif isinstance(part, dict):
             part_type = part.get("type")
             if part_type in _TOOL_OUTPUT_TEXT_TYPES:
-                text_parts.append(part.get("text", ""))
+                text_parts.append(_extract_optional_text(part.get("text")))
             elif part_type == "input_image":
                 if image_parts is not None:
                     image_url = part.get("image_url", part.get("url", ""))
@@ -288,7 +300,10 @@ def convert_responses_input_to_messages(
             # the server is deferring placement until the template is known.
             if role == "system":
                 if consolidate_system_messages:
-                    system_parts.append(content or "")
+                    if isinstance(content, list):
+                        system_parts.append(_extract_text_from_content_list(content))
+                    else:
+                        system_parts.append(content or "")
                 else:
                     messages.append({"role": "system", "content": content or ""})
             else:
@@ -307,12 +322,25 @@ def convert_responses_input_to_messages(
                 else None
             )
             if summary:
+                if not isinstance(summary, list):
+                    raise InvalidRequestError(
+                        "Reasoning 'summary' must be a list",
+                        field="input",
+                    )
                 parts = []
                 for s in summary:
                     if isinstance(s, dict):
-                        parts.append(s.get("text", ""))
+                        raw_text = s.get("text")
+                    elif hasattr(s, "text"):
+                        raw_text = s.text
                     else:
-                        parts.append(getattr(s, "text", ""))
+                        raise InvalidRequestError(
+                            "Reasoning summary part must be an object",
+                            field="input",
+                        )
+                    parts.append(
+                        _extract_optional_text(raw_text, "Reasoning summary 'text'")
+                    )
                 pending_reasoning = "\n".join(p for p in parts if p)
 
         elif item.type == "function_call":
@@ -371,7 +399,8 @@ def convert_responses_input_to_messages(
 
     # Insert merged system message at position 0
     if system_parts:
-        messages.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
+        merged_system = "\n\n".join(p for p in system_parts if p)
+        messages.insert(0, {"role": "system", "content": merged_system})
 
     return (
         _consolidate_system_messages(messages)
@@ -442,7 +471,13 @@ def convert_responses_tools(
         if tool.type == "namespace" and tool.name:
             for member in getattr(tool, "tools", None) or []:
                 if isinstance(member, dict):
-                    member = ResponsesTool(**member)
+                    try:
+                        member = ResponsesTool(**member)
+                    except ValidationError as exc:
+                        raise InvalidRequestError(
+                            f"Invalid namespace tool member: {exc}",
+                            field="tools",
+                        ) from exc
                 if not isinstance(member, ResponsesTool) or not member.name:
                     continue
                 wire = _namespace_wire_name(tool.name, member.name, taken)

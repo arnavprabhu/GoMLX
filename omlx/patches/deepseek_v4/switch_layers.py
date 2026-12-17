@@ -83,6 +83,8 @@ def _gather_sort(x, indices):
 @cache
 def _mxfp4_block_builder(num_experts: int, bm: int):
     source = r"""
+        const int M = int(params[0]);
+        const int MAX_BLOCKS = int(params[1]);
         const uint expert = thread_index_in_threadgroup;
 
         threadgroup atomic_int local_count;
@@ -138,7 +140,7 @@ def _mxfp4_block_builder(num_experts: int, bm: int):
 
     return mx.fast.metal_kernel(
         name=f"deepseek_v4_mxfp4_block_builder_e{num_experts}_bm{bm}",
-        input_names=["indices"],
+        input_names=["indices", "params"],
         output_names=["block_meta", "block_count"],
         source=source,
         ensure_row_contiguous=True,
@@ -150,12 +152,13 @@ def _build_mxfp4_blocks(indices: mx.array, num_experts: int, bm: int):
     max_blocks = (indices.size + bm - 1) // bm + num_experts
     builder = _mxfp4_block_builder(num_experts, bm)
     return builder(
-        inputs=[indices],
+        inputs=[
+            indices,
+            mx.array([indices.size, max_blocks], dtype=mx.int32),
+        ],
         template=[
             ("NUM_EXPERTS", num_experts),
             ("BM", bm),
-            ("M", indices.size),
-            ("MAX_BLOCKS", max_blocks),
         ],
         grid=(num_experts, 1, 1),
         threadgroup=(num_experts, 1, 1),
