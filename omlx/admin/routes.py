@@ -10502,13 +10502,21 @@ async def start_oq_quantization(
             ),
         )
     trust_remote_code = False
-    if _get_settings_manager is not None and _get_engine_pool is not None:
-        settings_manager = _get_settings_manager()
-        trust_remote_code = any(
-            settings_manager.get_settings(model_id).trust_remote_code
-            for model_id, entry in _get_engine_pool()._entries.items()
-            if Path(entry.model_path).resolve() == source
-        )
+    if callable(_get_settings_manager) and callable(_get_engine_pool):
+        try:
+            settings_manager = _get_settings_manager()
+            engine_pool = _get_engine_pool()
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+        else:
+            entries = getattr(engine_pool, "_entries", None) or {}
+            if settings_manager is not None and entries:
+                trust_remote_code = any(
+                    settings_manager.get_settings(model_id).trust_remote_code
+                    for model_id, entry in entries.items()
+                    if Path(entry.model_path).resolve() == source
+                )
     try:
         task = await oq_manager.start_quantization(
             model_path=request.model_path,
