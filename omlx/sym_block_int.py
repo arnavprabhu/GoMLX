@@ -685,6 +685,75 @@ def _refit_block_scales_full_h(
     return out
 
 
+def _validate_cd_sweep_step(
+    cand: mx.array,
+    s_full: mx.array,
+    w: mx.array,
+    r: mx.array,
+    last: float,
+    base_scale: float,
+    *,
+    rhs: mx.array | None = None,
+    lut: mx.array | None = None,
+    qmin: float = 0.0,
+    max_code: int | None = None,
+    vq_idx_cand: mx.array | None = None,
+    vq_sgn_cand: mx.array | None = None,
+    max_vq_idx: int | None = None,
+    max_vq_sgn: int | None = None,
+) -> tuple[bool, bool, float]:
+    """Validate a coordinate-descent sweep candidate and enforce monotonic rollback.
+
+    Clips non-uniform LUT indices to ``[0, n_lev - 1]`` before indexing, checks
+    candidate code and VQ index/sign finiteness and range, injects ``NaN`` into
+    the objective on any invalid candidate, and rejects sweeps whose objective
+    is non-finite or exceeds ``last``.
+
+    Returns ``(accepted, should_stop, updated_last)``.
+    """
+    if lut is not None:
+        n_lev = int(lut.shape[0])
+        u_idx = mx.clip(cand.astype(mx.int32), 0, n_lev - 1)
+        valid_cand = mx.isfinite(cand) & (cand >= 0.0) & (cand <= float(n_lev - 1))
+        q_cand = lut[u_idx]
+    elif vq_idx_cand is not None or vq_sgn_cand is not None:
+        valid_cand = mx.isfinite(cand)
+        q_cand = cand
+    else:
+        valid_cand = mx.isfinite(cand)
+        if max_code is not None:
+            valid_cand = valid_cand & (cand >= 0.0) & (cand <= float(max_code))
+        q_cand = cand + qmin
+
+    err_now = mx.where(valid_cand, s_full * q_cand - w, float("nan"))
+    grad = r - rhs if rhs is not None else r
+    obj_arr = mx.sum(err_now * grad)
+
+    if vq_idx_cand is not None:
+        idx_ok = mx.isfinite(vq_idx_cand) & (vq_idx_cand >= 0.0)
+        if max_vq_idx is not None:
+            idx_ok = idx_ok & (vq_idx_cand <= float(max_vq_idx))
+        obj_arr = mx.where(
+            mx.all(idx_ok), obj_arr, mx.array(float("nan"), dtype=mx.float32)
+        )
+    if vq_sgn_cand is not None:
+        sgn_ok = mx.isfinite(vq_sgn_cand) & (vq_sgn_cand >= 0.0)
+        if max_vq_sgn is not None:
+            sgn_ok = sgn_ok & (vq_sgn_cand <= float(max_vq_sgn))
+        obj_arr = mx.where(
+            mx.all(sgn_ok), obj_arr, mx.array(float("nan"), dtype=mx.float32)
+        )
+
+    obj_value = obj_arr.item()
+    if isinstance(obj_value, complex):
+        obj_value = obj_value.real
+    obj = float(obj_value)
+    if not math.isfinite(obj) or obj > last:
+        return False, True, last
+    converged = (last - obj) <= 1e-4 * base_scale
+    return True, converged, obj
+
+
 def _hessian_refine_nonuniform_gpu(
     wf: mx.array,
     scales_f: mx.array,
@@ -757,19 +826,14 @@ def _hessian_refine_nonuniform_gpu(
                 if g % 16 == 15:
                     mx.eval(r, blocks)
             u3_cand = mx.concatenate(blocks, axis=-1)
-            u3_idx = mx.clip(u3_cand.astype(mx.int32), 0, n_lev - 1)
-            err_now = (
-                s_full * lut[u3_idx]
-                - w3
-                + mx.where(mx.isfinite(u3_cand), 0.0, float("nan"))
+            accepted, should_stop, last = _validate_cd_sweep_step(
+                u3_cand, s_full, w3, r, last, base_scale, lut=lut, rhs=rhs3
             )
-            obj = float(mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)))
-            if not math.isfinite(obj) or obj > last:
+            if not accepted:
                 break
             u3 = u3_cand
-            if last - obj <= 1e-4 * base_scale:
+            if should_stop:
                 break
-            last = obj
         mx.eval(u3)
         if refit_scales:
             cur_s = _refit_block_scales_full_h(
@@ -869,16 +933,22 @@ def _hessian_refine_full_gpu(
                     if g % 16 == 15:
                         mx.eval(r, blocks)
                 u3_cand = mx.clip(mx.concatenate(blocks, axis=-1), 0.0, float(qmax_u))
-                err_now = s_full * u3_cand + b_full - w3
-                obj = float(
-                    mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)).item()
+                accepted, should_stop, last = _validate_cd_sweep_step(
+                    u3_cand,
+                    s_full,
+                    w3,
+                    r,
+                    last,
+                    base_scale,
+                    rhs=rhs3,
+                    qmin=qmin,
+                    max_code=qmax_u,
                 )
-                if not math.isfinite(obj) or obj > last:
+                if not accepted:
                     break
                 u3 = u3_cand
-                if last - obj <= 1e-4 * base_scale:
+                if should_stop:
                     break
-                last = obj
             mx.eval(u3)
         if refit_scales:
             cur_s = _refit_block_scales_full_h(

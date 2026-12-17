@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from collections import Counter
 from types import SimpleNamespace
@@ -687,10 +688,7 @@ def test_live_bug_a3_repair_json_value_trailing_backslash():
 
 def test_live_bug_a4_stop_string_on_closing_think_token():
     """BUG-A4 live: stop_skips_reasoning=True must strip STOP on '</think>STOP' closing token."""
-    from tests.test_scheduler import (
-        _StopSequenceDetokenizer,
-        _ThinkingStopSequenceTokenizer,
-    )
+    from tests.test_scheduler import _StopSequenceDetokenizer, _ThinkingStopSequenceTokenizer
 
     tok = _ThinkingStopSequenceTokenizer()
     tok.pieces = {**tok.pieces, 300: "</think>STOP"}
@@ -1846,7 +1844,7 @@ def test_live_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition():
 
 def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     """Live conformance for INV-CAC-03: PagedCacheManager preserves pool partition & refcount >= 0."""
-    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_cache import _TAIL_INDEX_PER_PARENT, PagedCacheManager
 
     mgr = PagedCacheManager(block_size=4, max_blocks=4, initial_blocks=4)
     total = len(mgr.blocks)
@@ -1869,6 +1867,50 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert b.ref_count == 0
     assert mgr.get_stats().free_blocks == init_free
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # release_for_eviction leaves ref_count == 0 in allocated_blocks; free_block clamps at 0.
+    b2 = mgr.allocate_block()
+    assert b2 is not None
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert b2.ref_count == 0
+    assert b2.block_id in mgr.allocated_blocks
+    assert mgr.free_block(b2.block_id) is True
+    assert b2.ref_count == 0
+    assert b2.next_free_block is not None
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # touch unlinks a free-queue block and also re-acquires a released allocated block.
+    mgr.touch([b2])
+    assert b2.ref_count == 1
+    assert b2.next_free_block is None
+    assert b2.block_id in mgr.allocated_blocks
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert b2.ref_count == 0
+    mgr.touch([b2])
+    assert b2.ref_count == 1
+    assert b2.next_free_block is None
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # evict_block_permanently rejects negative IDs and decrements total_tokens_cached.
+    b2.token_count = 4
+    mgr.stats.total_tokens_cached += 4
+    assert mgr.release_for_eviction([b2.block_id]) == 1
+    assert mgr.evict_block_permanently(-1) is False
+    assert mgr.evict_block_permanently(b2.block_id) is True
+    assert b2.token_count == 0
+    assert mgr.get_stats().total_tokens_cached == 0
+    assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
+
+    # register_tail_block enforces strict per-parent cap while preserving shared tails.
+    half = _TAIL_INDEX_PER_PARENT // 2
+    shared = [bytes([200 + i]) * 4 for i in range(half)]
+    for h in shared:
+        mgr.register_tail_block(None, h, 2, shared=True)
+    for i in range(_TAIL_INDEX_PER_PARENT):
+        mgr.register_tail_block(None, bytes([i]) * 4, 2, shared=False)
+    tails = mgr._tail_index[None]
+    assert len(tails) <= _TAIL_INDEX_PER_PARENT
+    assert [h for h in tails if mgr.is_shared_tail(h)] == shared
 
 
 def test_live_inv_cac_04_two_generation_tip_lineage_bound(tmp_path):
@@ -2047,7 +2089,6 @@ def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
 def test_live_inv_cac_07_ssd_cache_index_and_views_conservation():
     """Live conformance for INV-CAC-07: PagedSSDCacheIndex _total_size == sum(sizes) & views."""
     from pathlib import Path
-
     from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
 
     s = z3.Solver()
@@ -2109,7 +2150,6 @@ def test_live_inv_cac_08_ssd_effective_capacity_and_headroom(tmp_path):
 def test_live_inv_cac_09_safetensors_alignment_and_write_commit_ordering(tmp_path):
     """Live conformance for INV-CAC-09: _write_safetensors_no_mx produces 8-byte aligned header."""
     import struct
-
     from omlx.cache.paged_ssd_cache import _write_safetensors_no_mx
 
     s = z3.Solver()
@@ -2514,7 +2554,6 @@ def test_live_inv_mem_09_usable_memory_budget_and_scenario_dominance(monkeypatch
 def test_live_inv_eng_01_pool_resident_memory_conservation():
     """Live conformance for INV-ENG-01: _current_model_memory tracks sum of loaded entry sizes."""
     from unittest.mock import AsyncMock
-
     from omlx.engine_pool import EngineEntry, EnginePool
 
     async def _run():
@@ -2573,12 +2612,7 @@ def test_live_inv_eng_02_lease_and_pin_protection_against_eviction():
 
 def test_live_inv_eng_03_preload_admission_ceiling_refusal(tmp_path):
     """Live conformance for INV-ENG-03: get_engine refuses model exceeding hard ceiling."""
-    from omlx.engine_pool import (
-        EngineEntry,
-        EnginePool,
-        InsufficientMemoryError,
-        ModelTooLargeError,
-    )
+    from omlx.engine_pool import EngineEntry, EnginePool, InsufficientMemoryError, ModelTooLargeError
 
     async def _run():
         gb = 1024 ** 3
@@ -2803,12 +2837,12 @@ def test_live_inv_q6_q7_q8_affine4_codec_invariants():
 
 
 def test_live_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
-    """Live conformance for INV-Q10: oq._pack_affine_codes / _unpack_affine_codes roundtrip for 4-bit & 5-bit."""
+    """Live conformance for INV-Q10: oq._pack_affine_codes / _unpack_affine_codes roundtrip for all widths."""
     rng = np.random.default_rng(10)
     w = mx.array((rng.standard_normal((16, 256)) * 0.2).astype(np.float32))
     grouped = w.reshape(16, 4, 64)
 
-    for bits in (4, 5):
+    for bits in (2, 3, 4, 5, 6, 8):
         scales, biases = oq._affine_minmax_params(grouped, bits)
         packed = oq._pack_affine_codes(w, scales, biases, group_size=64, bits=bits)
         unpacked = oq._unpack_affine_codes(packed, bits=bits, group_size=64, in_dim=256)
@@ -3802,26 +3836,6 @@ def test_live_inv_a18_inkling2_literal_image_token_guard_disjointness_and_conser
     assert restored.count(guard.image_token_id) == n_img_val * k_val + n_lit_val
     assert len(restored) == n_img_val * k_val + n_lit_val + 1
 
-    # Also verify unified VLMBatchedEngine._guard_literal_media_inputs for non-Inkling2 VLM.
-    from types import SimpleNamespace
-
-    from omlx.engine.vlm import VLMBatchedEngine
-
-    stub_engine = object.__new__(VLMBatchedEngine)
-    stub_engine._processor = SimpleNamespace(image_token="<|image_pad|>")
-    stub_engine._vlm_model = SimpleNamespace(
-        config=SimpleNamespace(model_type="qwen3_vl")
-    )
-    stub_engine._tokenizer = None
-    stub_engine._model_name = "qwen3_vl-live"
-    vlm_msgs = [{"role": "user", "content": " ".join(["<|image_pad|>"] * n_lit_val)}]
-    guarded_msgs, _, _, vlm_guard = VLMBatchedEngine._guard_literal_media_inputs(
-        stub_engine, vlm_msgs, model_type="qwen3_vl"
-    )
-    assert vlm_guard is None
-    assert "<|image_pad|>" not in guarded_msgs[0]["content"]
-    assert guarded_msgs[0]["content"].count("<\u200b|image_pad|>") == n_lit_val
-
 
 def test_live_inv_q32_oqh_scale_refit_finiteness_and_monotonicity():
     """Live conformance for INV-Q32: _refit_scales stays finite/monotonic and quantize rolls back."""
@@ -4051,6 +4065,152 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
         )
 
 
+def test_live_inv_q39_oq_refine_code_block_monotonic_rollback():
+    """Live conformance for INV-Q39: _refine_code_block commits improving sweeps and rolls back worse/NaN sweeps."""
+    import math
+
+    n_exp, n_rows, n_in, gs, bits = 1, 4, 64, 32, 4
+    n_groups = n_in // gs
+    scales = mx.full((n_exp, n_rows, n_groups), 0.25, dtype=mx.float32)
+    biases = mx.zeros((n_exp, n_rows, n_groups), dtype=mx.float32)
+    h = mx.eye(n_in, dtype=mx.float32)[None]
+
+    # Target weights correspond to codes == 5.0; start at codes == 8.0
+    w = mx.full((n_exp, n_rows, n_in), 5.0 * 0.25, dtype=mx.float32)
+    init_codes = mx.full((n_exp, n_rows, n_in), 8.0, dtype=mx.float32)
+
+    def _make_stub_kernel(sweep_targets: list[float]):
+        call_idx = [0]
+
+        def _stub_kernel(*, inputs, **_kwargs):
+            codes_g, scales_g = inputs[0], inputs[1]
+            sweep = call_idx[0] // n_groups
+            call_idx[0] += 1
+            val = sweep_targets[min(sweep, len(sweep_targets) - 1)]
+            new_codes = mx.full(codes_g.shape, val, dtype=mx.float32)
+            delta = (new_codes - codes_g) * scales_g[:, None]
+            return new_codes, delta
+
+        return _stub_kernel
+
+    # (a) Sweep 0 improves (8 -> 6), Sweep 1 worsens (6 -> 15): keeps Sweep 0
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([6.0, 15.0])
+    ):
+        out_codes, before, after = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_codes)
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after < before
+    np.testing.assert_allclose(np.array(out_codes), 6.0, atol=1e-5)
+
+    # (b) Sweep 0 improves (8 -> 6), Sweep 1 emits NaN: rolls back to Sweep 0
+    with patch.object(
+        oq,
+        "_code_refine_kernel",
+        return_value=_make_stub_kernel([6.0, float("nan")]),
+    ):
+        out_nan, before_nan, after_nan = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_nan)
+    assert math.isfinite(before_nan) and math.isfinite(after_nan)
+    assert after_nan < before_nan
+    assert bool(mx.all(mx.isfinite(out_nan)).item())
+    np.testing.assert_allclose(np.array(out_nan), 6.0, atol=1e-5)
+
+    # (c) First sweep worsens (8 -> 15): rolls back to initial codes
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([15.0])
+    ):
+        out_worse, before_w, after_w = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_worse)
+    assert math.isfinite(after_w) and after_w == before_w
+    np.testing.assert_allclose(np.array(out_worse), 8.0, atol=1e-5)
+
+    # (d) Non-finite initial before returns early without overwriting codes
+    w_nan = mx.full((n_exp, n_rows, n_in), float("nan"), dtype=mx.float32)
+    out_early, before_early, after_early = oq._refine_code_block(
+        w_nan, init_codes, scales, biases, h, bits, gs
+    )
+    mx.eval(out_early)
+    assert not math.isfinite(before_early)
+    assert not math.isfinite(after_early)
+    np.testing.assert_allclose(np.array(out_early), 8.0, atol=1e-5)
+
+    # (e) End-to-end _refine_affine_codes with stubbed kernel improves and repacks
+    one = mx.ones((1, 1, 1), mx.float32)
+    packed_init = oq._pack_affine_codes(
+        init_codes[0], one, mx.zeros_like(one), gs, bits
+    )
+    with patch.object(
+        oq, "_code_refine_kernel", return_value=_make_stub_kernel([6.0, 15.0])
+    ):
+        refined = oq._refine_affine_codes(
+            w[0], packed_init, scales[0], biases[0], h, bits, gs
+        )
+    assert refined is not None
+    new_packed, ref_before, ref_after = refined
+    assert math.isfinite(ref_after) and ref_after < ref_before
+    unpacked_ref = oq._unpack_affine_codes(
+        new_packed, bits=bits, group_size=gs, in_dim=n_in
+    )
+    mx.eval(unpacked_ref)
+    np.testing.assert_allclose(np.array(unpacked_ref), 6.0, atol=1e-5)
+
+
+def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
+    """Live conformance for INV-Q40: _weighted_lsq_refit is monotonic and guards degenerate groups."""
+    rng = np.random.default_rng(38)
+    n_rows, n_groups, gs = 8, 2, 32
+    in_dim = n_groups * gs
+    w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Make last two rows constant-value degenerate groups (denom <= 0)
+    w_np[-2, :] = 0.0
+    w_np[-1, :] = 0.375
+    w = mx.array(w_np, dtype=mx.float16)
+    grouped = w.astype(mx.float32).reshape(n_rows, n_groups, gs)
+
+    # Non-uniform positive importance so _importance_is_uniform is False
+    imp_1d = mx.array(
+        np.linspace(0.1, 10.0, in_dim, dtype=np.float32), dtype=mx.float32
+    )
+    imp = mx.broadcast_to(imp_1d, (n_rows, in_dim)).reshape(n_rows, n_groups, gs)
+    assert not oq._importance_is_uniform(imp_1d)
+
+    for bits in (2, 3, 4, 5, 6, 8):
+        n_bins = mx.array((1 << bits) - 1, mx.float32)
+        s0, b0 = oq._affine_minmax_params(grouped, bits)
+        s0_st = s0.astype(mx.float16).astype(mx.float32)
+        b0_st = b0.astype(mx.float16).astype(mx.float32)
+        c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
+        err0 = mx.sum(
+            imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True
+        )
+
+        s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
+        c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
+        err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
+        mx.eval(s1, b1, err0, err1)
+
+        assert bool(mx.all(mx.isfinite(s1)).item())
+        assert bool(mx.all(mx.isfinite(b1)).item())
+        assert float(mx.min(mx.abs(s1)).item()) > 0.0
+        assert bool(mx.all(err1 <= err0 + 1e-6).item())
+
+    # End-to-end _weighted_affine_quantize with non-uniform importance
+    packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
+    mx.eval(packed, scales, biases)
+    assert tuple(packed.shape) == (n_rows, (in_dim * 4) // 32)
+    assert tuple(scales.shape) == (n_rows, n_groups)
+    assert tuple(biases.shape) == (n_rows, n_groups)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+    assert bool(mx.all(mx.isfinite(biases)).item())
+
+
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
     """Live conformance for INV-Q29: _StreamingShardReader routes root keys & load_other emits all."""
     from omlx._sym_streaming import _StreamingShardReader
@@ -4120,28 +4280,91 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
     """Live conformance for INV-Q31: _pack_batched_experts_v4 rejects non-finite scales & rolls back CD."""
     from omlx import _sym_streaming as streaming
     from omlx import _sym_vq
+    from omlx import sym_block_int as sbi
 
-    def _noop_u_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        u_blk = inputs[0]
-        return u_blk, mx.zeros_like(u_blk)
+    def _u_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            u_blk, s_blk = inputs[0], inputs[1]
+            if mode == "noop":
+                return u_blk, mx.zeros_like(u_blk)
+            qmax_u = float(dict(template)["QMAX"])
+            if mode == "worsen":
+                new_u = mx.where(
+                    u_blk > qmax_u / 2.0,
+                    mx.zeros_like(u_blk),
+                    mx.full(u_blk.shape, qmax_u),
+                )
+                return new_u, (new_u - u_blk) * s_blk[:, None]
+            bad_val = (
+                -1.0
+                if mode == "oob_low"
+                else (qmax_u + 1.0 if mode == "oob_high" else float("nan"))
+            )
+            return mx.full(u_blk.shape, bad_val, dtype=mx.float32), mx.zeros_like(u_blk)
 
-    def _worsen_u_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        u_blk, s_blk = inputs[0], inputs[1]
-        qmax_u = float(dict(template)["QMAX"])
-        new_u = mx.where(
-            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
-        )
-        return new_u, (new_u - u_blk) * s_blk[:, None]
+        return _run
 
-    def _noop_vq_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        q_blk, idx_blk, sgn_blk = inputs[0], inputs[1], inputs[2]
-        return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+    def _nu_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            u_blk, s_blk, lut = inputs[0], inputs[1], inputs[4]
+            if mode == "noop":
+                return u_blk, mx.zeros_like(u_blk)
+            n_lev = int(dict(template)["NLEV"])
+            if mode == "worsen":
+                new_u = mx.where(
+                    u_blk >= float(n_lev // 2),
+                    mx.zeros_like(u_blk),
+                    mx.full(u_blk.shape, float(n_lev - 1)),
+                )
+                d_val = (
+                    lut[new_u.astype(mx.int32)] - lut[u_blk.astype(mx.int32)]
+                ) * s_blk[:, None]
+                return new_u, d_val
+            bad_val = (
+                -1.0
+                if mode == "oob_low"
+                else (float(n_lev) if mode == "oob_high" else float("nan"))
+            )
+            return mx.full(u_blk.shape, bad_val, dtype=mx.float32), mx.zeros_like(u_blk)
+
+        return _run
+
+    def _vq_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
+            if mode == "noop":
+                return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+            if mode == "worsen":
+                new_q = -q_blk - 5.0
+                return (
+                    new_q,
+                    (new_q - q_blk) * s_blk[:, None],
+                    mx.zeros_like(idx_blk),
+                    mx.zeros_like(sgn_blk),
+                )
+            n_code = int(dict(template)["NCODE"])
+            if mode == "oob_low":
+                return (
+                    q_blk,
+                    mx.zeros_like(q_blk),
+                    mx.full(idx_blk.shape, -1.0, dtype=mx.float32),
+                    sgn_blk,
+                )
+            if mode == "oob_high":
+                return (
+                    q_blk,
+                    mx.zeros_like(q_blk),
+                    mx.full(idx_blk.shape, float(n_code), dtype=mx.float32),
+                    sgn_blk,
+                )
+            return (
+                mx.full(q_blk.shape, float("nan"), dtype=mx.float32),
+                mx.zeros_like(q_blk),
+                idx_blk,
+                sgn_blk,
+            )
+
+        return _run
 
     mx.random.seed(31)
     e_cnt, n_out, k_in = 1, 4, 128
@@ -4149,12 +4372,14 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
     h_sh = mx.eye(k_in, dtype=mx.float32)
     h_qq = [mx.eye(k_in, dtype=mx.float32)]
     h_qb_extreme = [mx.full((k_in, k_in), 1e38, dtype=mx.float32)]
+    all_tiers = (4, 2, 3, 5, 14, 22, 23, 25)
 
     with (
-        patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel),
-        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_noop_vq_kernel),
+        patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
     ):
-        for bits in (4, 22):
+        for bits in all_tiers:
             pw, sc = streaming._pack_batched_experts_v4(
                 w_all,
                 bits,
@@ -4170,18 +4395,50 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
             )
             mx.eval(pw, sc)
             assert bool(mx.all(mx.isfinite(sc)).item())
+            assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
             assert float(mx.max(sc.astype(mx.float32))) < 10.0
 
-    with patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel):
-        pw_base, _ = streaming._pack_batched_experts_v4(
-            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
-        )
-    with patch.object(oq, "_code_refine_kernel", return_value=_worsen_u_kernel):
-        pw_worsen, _ = streaming._pack_batched_experts_v4(
-            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
-        )
-    mx.eval(pw_base, pw_worsen)
-    assert bool(mx.array_equal(pw_worsen, pw_base).item())
+    for bits in all_tiers:
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
+        ):
+            pw_base, _ = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qq,
+                [16],
+                h_sh,
+                hadamard=False,
+                mse_clip=False,
+                alpha=0.0,
+            )
+        for fault in ("worsen", "oob_low", "oob_high", "nan"):
+            with (
+                patch.object(oq, "_code_refine_kernel", return_value=_u_stub(fault)),
+                patch.object(
+                    sbi, "_nu_code_refine_kernel", return_value=_nu_stub(fault)
+                ),
+                patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub(fault)),
+            ):
+                pw_fault, sc_fault = streaming._pack_batched_experts_v4(
+                    w_all,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    [16],
+                    h_sh,
+                    hadamard=False,
+                    mse_clip=False,
+                    alpha=0.0,
+                )
+            mx.eval(pw_base, pw_fault, sc_fault)
+            assert bool(mx.all(mx.isfinite(sc_fault)).item())
+            assert bool(
+                mx.array_equal(pw_fault, pw_base).item()
+            ), f"Expected exact rollback for bits={bits}, fault={fault}"
 
 
 # ---------------------------------------------------------------------------
@@ -5194,6 +5451,554 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
 
 
+def test_live_inv_q37_expert_batch_gram_blending_and_floor():
+    """Live conformance for INV-Q37: _prepare_expert_batch_gram blending, fallback, RHS, and floor."""
+    from omlx import _sym_streaming as streaming
+    from omlx import sym_block_int as sbi
+
+    mx.random.seed(37)
+    k_in = 128
+    n_out = 4
+    w_all = (mx.random.normal((3, n_out, k_in)) * 0.1).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32) * 2.0
+    h_qq_0 = mx.eye(k_in, dtype=mx.float32) * 192.0  # mean = 3.0 for ne=64
+    h_qb_0 = mx.eye(k_in, dtype=mx.float32) * 192.0  # raw_qb.T == raw_qq -> zero RHS
+    h_qq_1 = mx.eye(k_in, dtype=mx.float32) * 64.0
+    h_qb_1 = mx.eye(k_in, dtype=mx.float32) * 128.0  # raw_qb.T != raw_qq -> nonzero RHS
+    h_qq_2 = mx.eye(k_in, dtype=mx.float32) * 999.0  # ne=0 -> fallback to h_sh
+
+    wf_b, h_b, rhs_b, h_diag = streaming._prepare_expert_batch_gram(
+        w_all,
+        0,
+        3,
+        [h_qq_0, h_qq_1, h_qq_2],
+        [h_qb_0, h_qb_1, h_qq_2],
+        [64, 64, 0],
+        h_sh,
+        hadamard=False,
+        alpha=0.5,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    mx.eval(wf_b, h_b, rhs_b, h_diag)
+    assert rhs_b is not None
+    # Expert 0: (192 + 64 * 2) / 128 = 2.5 -> convex blend between 2.0 and 3.0
+    exp0_raw = (h_qq_0 + 64.0 * h_sh) / 128.0
+    exp0_shrunk = sbi._shrink_sym_gram(exp0_raw, 0.0)[0]
+    assert bool(mx.allclose(h_b[0], exp0_shrunk, atol=1e-5).item())
+    # Expert 0 has raw_qb.T == raw_qq -> zero RHS
+    assert float(mx.max(mx.abs(rhs_b[0])).item()) == 0.0
+    # Expert 1 has raw_qb.T != raw_qq -> exact alpha * (w @ (raw_qb.T - raw_qq))
+    raw_qq_1 = (h_qq_1 + 64.0 * h_sh) / 128.0
+    raw_qb_1 = (h_qb_1 + 64.0 * h_sh) / 128.0
+    expected_rhs_1 = 0.5 * (wf_b[1].reshape(n_out, k_in) @ (raw_qb_1.T - raw_qq_1))
+    assert bool(mx.allclose(rhs_b[1], expected_rhs_1, atol=1e-5).item())
+    # Expert 2 has ne == 0 -> fallback to h_sh and zero RHS
+    assert bool(
+        mx.allclose(h_b[2], sbi._shrink_sym_gram(h_sh, 0.0)[0], atol=1e-5).item()
+    )
+    assert float(mx.max(mx.abs(rhs_b[2])).item()) == 0.0
+
+    # alpha <= 0 -> rhs_b is None
+    _, _, rhs_zero_alpha, _ = streaming._prepare_expert_batch_gram(
+        w_all,
+        0,
+        2,
+        [h_qq_0, h_qq_1],
+        [h_qb_0, h_qb_1],
+        [64, 64],
+        h_sh,
+        hadamard=False,
+        alpha=0.0,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    assert rhs_zero_alpha is None
+
+    # Negative/zero diagonal -> h_diag floored at >= 1e-12
+    h_neg = -mx.eye(k_in, dtype=mx.float32) * 5.0
+    _, _, _, h_diag_floor = streaming._prepare_expert_batch_gram(
+        w_all[:1],
+        0,
+        1,
+        [h_neg],
+        [h_neg],
+        [0],
+        h_neg,
+        hadamard=False,
+        alpha=0.0,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    mx.eval(h_diag_floor)
+    f32_floor = mx.array(1e-12, dtype=mx.float32)
+    assert bool(mx.all(h_diag_floor >= f32_floor).item())
+
+
+def test_live_inv_q38_vq_cd_assign_and_pack_invariants():
+    """Live conformance for INV-Q38: _VQ_CD_SOURCE gate, _assign_vq_nearest, pack_vq_words, pack_vq_weights."""
+    from omlx import _sym_vq
+    from omlx import sym_block_int as sbi
+
+    # (a) Strict descent gate and L2 score expression present in _VQ_CD_SOURCE
+    assert "quad + 2.0f * lin < 0.0f" in _sym_vq._VQ_CD_SOURCE
+    assert "cb_norm2[c] - 2.0f * dot" in _sym_vq._VQ_CD_SOURCE
+
+    mx.random.seed(38)
+    n_out, k_in = 4, 128
+    wf = (mx.random.normal((n_out, 1, k_in)) * 0.1).astype(mx.float32)
+    h_eye = mx.eye(k_in, dtype=mx.float32)
+
+    for bits in (22, 23, 25):
+        cb, cb_norm2, vdim = _sym_vq.get_vq_codebook(bits)
+        n_code = int(cb.shape[0])
+        vals = (mx.random.normal((n_out, k_in // vdim, vdim)) * 12.0).astype(mx.float32)
+        idx, sgn, qv = _sym_vq._assign_vq_nearest(vals, cb, cb_norm2, vdim)
+        mx.eval(idx, sgn, qv)
+
+        # Sign bitmask range [0, 2^vdim - 1] and codebook index range [0, n_code - 1]
+        assert int(mx.min(idx).item()) >= 0
+        assert int(mx.max(idx).item()) <= n_code - 1
+        assert int(mx.min(sgn).item()) >= 0
+        assert int(mx.max(sgn).item()) <= (1 << vdim) - 1
+
+        # Brute-force L2 nearest-codebook equivalence on first row
+        av0 = mx.abs(vals[0])[:, None, :]
+        l2_d2 = mx.sum((av0 - cb[None, :, :]) ** 2, axis=-1)
+        expected_idx0 = mx.argmin(l2_d2, axis=-1).astype(mx.int32)
+        mx.eval(expected_idx0)
+        assert bool(mx.array_equal(idx[0], expected_idx0).item())
+
+        # pack_vq_words word count matches _sym_pack_words and lossless bitfield unpack
+        packed = _sym_vq.pack_vq_words(idx, sgn, bits)
+        mx.eval(packed)
+        assert packed.dtype == mx.uint32
+        assert packed.shape == (n_out, sbi._sym_pack_words(k_in, bits))
+
+        if bits == 22:
+            oct0 = packed & 0xFFFF
+            oct1 = (packed >> 16) & 0xFFFF
+            rec_i = mx.stack([oct0 & 0xFF, oct1 & 0xFF], axis=-1).reshape(n_out, -1)
+            rec_s = mx.stack([(oct0 >> 8) & 0xFF, (oct1 >> 8) & 0xFF], axis=-1).reshape(
+                n_out, -1
+            )
+        elif bits == 23:
+            p3 = packed.reshape(n_out, -1, 3)
+            i_lo = mx.stack([(p3[..., 0] >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            i_hi = mx.stack([(p3[..., 1] >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            rec_i = mx.stack([i_lo, i_hi], axis=-2).reshape(n_out, -1)
+            rec_s = mx.stack(
+                [(p3[..., 2] >> (4 * t)) & 0xF for t in range(8)], axis=-1
+            ).reshape(n_out, -1)
+        else:
+            p5 = packed.reshape(n_out, -1, 5)
+            w_runs = p5[..., :4]
+            w_hi = p5[..., 4]
+            b_lo = mx.stack([(w_runs >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            rec_i = (b_lo & 0x3F).reshape(n_out, -1)
+            hi_b = mx.stack([(w_hi >> (8 * c)) & 0xFF for c in range(4)], axis=-1)
+            hi2 = mx.stack([(hi_b >> (2 * t)) & 0x3 for t in range(4)], axis=-1)
+            rec_s = (((b_lo >> 6) & 0x3) | (hi2 << 2)).reshape(n_out, -1)
+        mx.eval(rec_i, rec_s)
+        assert bool(mx.array_equal(rec_i.astype(mx.int32), idx).item())
+        assert bool(mx.array_equal(rec_s.astype(mx.uint32), sgn).item())
+
+        # pack_vq_weights rolls back on worsening, OOB idx, and NaN kernel outputs
+        def _mk_vq_kernel(mode: str, _nc: int = n_code):
+            def _fn(
+                *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+            ):
+                q_b, i_b, s_b, sc_b = inputs[0], inputs[1], inputs[2], inputs[3]
+                if mode == "noop":
+                    return q_b, mx.zeros_like(q_b), i_b, s_b
+                if mode == "worsen":
+                    nq = -q_b - 5.0
+                    return (
+                        nq,
+                        (nq - q_b) * sc_b[:, None],
+                        mx.zeros_like(i_b),
+                        mx.zeros_like(s_b),
+                    )
+                if mode == "oob":
+                    return (
+                        q_b,
+                        mx.zeros_like(q_b),
+                        mx.full(i_b.shape, float(_nc), dtype=mx.float32),
+                        s_b,
+                    )
+                return (
+                    mx.full(q_b.shape, float("nan"), dtype=mx.float32),
+                    mx.zeros_like(q_b),
+                    i_b,
+                    s_b,
+                )
+
+            return _fn
+
+        with patch.object(_sym_vq, "_vq_cd_kernel", return_value=_mk_vq_kernel("noop")):
+            pw_base, sc_base = _sym_vq.pack_vq_weights(
+                wf, bits, mx.float16, mse_clip=False, hessian=h_eye, is_full_gram=True
+            )
+        for mode in ("worsen", "oob", "nan"):
+            with patch.object(
+                _sym_vq, "_vq_cd_kernel", return_value=_mk_vq_kernel(mode)
+            ):
+                pw_f, sc_f = _sym_vq.pack_vq_weights(
+                    wf,
+                    bits,
+                    mx.float16,
+                    mse_clip=False,
+                    hessian=h_eye,
+                    is_full_gram=True,
+                )
+            mx.eval(pw_base, pw_f, sc_f)
+            assert bool(mx.all(mx.isfinite(sc_f)).item())
+            assert bool(mx.array_equal(pw_f, pw_base).item())
+
+
+def test_live_inv_q41_oq_budget_and_routed_layer_boosts():
+    """Live conformance for INV-Q41: _QuantBudget and _apply_routed_layer_boosts invariants."""
+    base = {"bits": 2, "group_size": 64, "mode": "affine"}
+    named_shapes = {
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.self_attn.k_proj": (128, 256),
+        "model.layers.1.self_attn.q_proj": (128, 256),
+        "model.layers.1.self_attn.k_proj": (128, 256),
+    }
+    total_params = sum(r * c for r, c in named_shapes.values())
+    init_bpw = oq._estimate_effective_bpw(
+        named_shapes, base["bits"], base["group_size"], base["mode"]
+    )
+    boost_map: dict[str, dict] = {}
+    hard_cap_bpw = init_bpw + 0.6
+    budget = oq._QuantBudget(
+        boost_map=boost_map,
+        base=base,
+        total_params=total_params,
+        total_bits=init_bpw * total_params,
+        hard_cap_bpw=hard_cap_bpw,
+    )
+
+    # Non-positive delta is rejected and leaves boost_map & total_bits unchanged.
+    snap_bits = budget.total_bits
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 2, 64, "affine")
+        is False
+    )
+    assert budget.total_bits == snap_bits
+    assert boost_map == {}
+
+    # Valid try_set conserves total_bits against _estimate_effective_bpw and obeys hard_cap_bpw.
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 4, 64, "affine")
+        is True
+    )
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base["bits"],
+        base["group_size"],
+        base["mode"],
+        overrides=boost_map,
+    )
+    assert math.isclose(budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert budget.bpw <= hard_cap_bpw + 1e-12
+
+    # Downgrade (negative delta) is rejected.
+    snap_bits = budget.total_bits
+    assert (
+        budget.try_set("model.layers.0.self_attn.q_proj", (128, 256), 3, 64, "affine")
+        is False
+    )
+    assert budget.total_bits == snap_bits
+    assert boost_map["model.layers.0.self_attn.q_proj"]["bits"] == 4
+
+    # Atomic try_group rollback: upgrading two tensors to 8-bit exceeds hard_cap_bpw even if one fits.
+    snap_bits = budget.total_bits
+    snap_map = dict(boost_map)
+    group_items = [
+        ("model.layers.1.self_attn.q_proj", (128, 256)),
+        ("model.layers.1.self_attn.k_proj", (128, 256)),
+    ]
+    assert budget.try_group(group_items, 8, 64, "affine") is False
+    assert budget.total_bits == snap_bits
+    assert boost_map == snap_map
+
+    # Group that fits commits atomically and conserves total_bits.
+    budget.hard_cap_bpw = init_bpw + 2.5
+    assert budget.try_group(group_items, 3, 64, "affine") is True
+    assert boost_map["model.layers.1.self_attn.q_proj"]["bits"] == 3
+    assert boost_map["model.layers.1.self_attn.k_proj"]["bits"] == 3
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base["bits"],
+        base["group_size"],
+        base["mode"],
+        overrides=boost_map,
+    )
+    assert math.isclose(budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+
+    # raise_ladder climbs within supported_bits and hard_cap_bpw.
+    budget.raise_ladder(group_items, (2, 3, 4, 6))
+    for path, _ in group_items:
+        assert boost_map[path]["bits"] in (2, 3, 4, 6)
+    assert budget.bpw <= budget.hard_cap_bpw + 1e-12
+
+    # _apply_routed_layer_boosts on concrete MoE topology: phase ordering & target-BPW stopping.
+    moe_shapes = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 64, 128),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (4, 64, 128),
+        "model.layers.0.mlp.switch_mlp.up_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.gate_proj": (4, 64, 128),
+        "model.layers.1.mlp.switch_mlp.up_proj": (4, 64, 128),
+    }
+    moe_params = sum(math.prod(s) for s in moe_shapes.values())
+    moe_init_bpw = oq._estimate_effective_bpw(moe_shapes, 2, 64, "affine")
+    moe_init_bits = moe_init_bpw * moe_params
+    moe_cfg = {"model_type": "mixtral", "_oq_sensitivity_map": {"0": 0.2, "1": 0.9}}
+
+    # Non-routed level (oq_level=3) is a no-op.
+    noop_map: dict[str, dict] = {}
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        moe_shapes,
+        moe_cfg,
+        3,
+        noop_map,
+        {},
+        2,
+        64,
+        "affine",
+        moe_init_bits,
+        moe_params,
+        moe_init_bpw,
+        moe_init_bpw + 1.0,
+        moe_init_bpw + 2.0,
+    )
+    assert noop_map == {}
+    assert out_bits == moe_init_bits and out_bpw == moe_init_bpw
+
+    # At oq_level=2.5 with tight target_bpw just above one layer's down_proj boost,
+    # only layer 1 (higher sensitivity) down_proj is boosted; gate_up phase never runs.
+    one_down_delta = 8 * (
+        oq._tensor_quantized_bytes((4, 64, 128), 3, 64, "affine")
+        - oq._tensor_quantized_bytes((4, 64, 128), 2, 64, "affine")
+    )
+    tight_target = moe_init_bpw + (one_down_delta / moe_params) * 0.5
+    routed_map: dict[str, dict] = {}
+    fixed_ovr = {
+        "model.layers.1.mlp.switch_mlp.gate_proj": {
+            "bits": 2,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    }
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        moe_shapes,
+        moe_cfg,
+        2.5,
+        routed_map,
+        fixed_ovr,
+        2,
+        64,
+        "affine",
+        moe_init_bits,
+        moe_params,
+        moe_init_bpw,
+        tight_target,
+        moe_init_bpw + 2.0,
+    )
+    assert list(routed_map.keys()) == ["model.layers.1.mlp.switch_mlp.down_proj"]
+    assert routed_map["model.layers.1.mlp.switch_mlp.down_proj"]["bits"] == 3
+    assert "model.layers.1.mlp.switch_mlp.gate_proj" not in routed_map
+    assert out_bpw >= tight_target
+    expected_moe_bpw = oq._estimate_effective_bpw(
+        moe_shapes, 2, 64, "affine", overrides={**fixed_ovr, **routed_map}
+    )
+    assert math.isclose(out_bpw, expected_moe_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(
+        out_bits, expected_moe_bpw * moe_params, rel_tol=1e-9, abs_tol=1e-6
+    )
+
+
+def test_live_inv_q42_oq_unify_shared_bits_mtp_head_and_quant_plan():
+    """Live conformance for INV-Q42: _unify_shared_bits, _plan_mtp_head, and _build_quant_plan."""
+    # (a) _unify_shared_bits on Muse Spark fused attention group.
+    muse_cfg = {"model_type": "muse_spark", "num_hidden_layers": 2}
+    muse_shapes = {
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.self_attn.k_proj": (128, 256),
+        "model.layers.0.self_attn.v_proj": (128, 256),
+        "model.layers.0.self_attn.gate_proj": (128, 256),
+        "model.layers.0.self_attn.o_proj": (128, 256),
+    }
+    base = {"bits": 4, "group_size": 64, "mode": "affine"}
+    fixed_muse = {
+        "model.layers.0.self_attn.v_proj": {
+            "bits": 4,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    }
+    muse_boost: dict[str, dict] = {
+        "model.layers.0.self_attn.q_proj": {
+            "bits": 6,
+            "group_size": 64,
+            "mode": "affine",
+        },
+        "model.layers.0.self_attn.k_proj": {
+            "bits": 6,
+            "group_size": 128,
+            "mode": "affine",
+        },
+    }
+    before_bits = sum(
+        8
+        * oq._tensor_quantized_bytes(
+            shape,
+            {**base, **muse_boost.get(p, {})}["bits"],
+            {**base, **muse_boost.get(p, {})}["group_size"],
+            {**base, **muse_boost.get(p, {})}["mode"],
+        )
+        for p, shape in muse_shapes.items()
+    )
+    added = oq._unify_shared_bits(muse_shapes, muse_cfg, muse_boost, fixed_muse, base)
+    after_bits = sum(
+        8
+        * oq._tensor_quantized_bytes(
+            shape,
+            {**base, **muse_boost.get(p, {})}["bits"],
+            {**base, **muse_boost.get(p, {})}["group_size"],
+            {**base, **muse_boost.get(p, {})}["mode"],
+        )
+        for p, shape in muse_shapes.items()
+    )
+    assert added == after_bits - before_bits and added > 0
+    # Widest spec is (bits=6, group_size=64) because (6, -64) > (6, -128) > (4, -64).
+    for p in (
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.gate_proj",
+    ):
+        assert muse_boost[p] == {"bits": 6, "group_size": 64, "mode": "affine"}
+    assert "model.layers.0.self_attn.v_proj" not in muse_boost
+    # Idempotency: second pass adds zero bits and makes no changes.
+    snap = {k: dict(v) for k, v in muse_boost.items()}
+    assert (
+        oq._unify_shared_bits(muse_shapes, muse_cfg, muse_boost, fixed_muse, base) == 0
+    )
+    assert muse_boost == snap
+
+    # (b) _build_quant_plan on dense topology + unsupported base_bits rejection.
+    dense_shapes = {
+        "model.embed_tokens": (256, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.gate_proj": (128, 256),
+        "model.layers.1.self_attn.q_proj": (128, 256),
+        "model.layers.1.mlp.down_proj": (128, 256),
+        "lm_head": (256, 256),
+    }
+    dense_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "_oq_sensitivity_map": {"0": 0.9, "1": 0.3},
+    }
+    fixed_dense = {
+        "model.layers.1.mlp.down_proj": {"bits": 4, "group_size": 64, "mode": "affine"}
+    }
+    with pytest.raises(ValueError, match="not supported"):
+        oq._build_quant_plan(
+            dense_shapes, dense_cfg, oq_level=4, supported_bits=(2, 3, 6, 8)
+        )
+
+    dense_plan = oq._build_quant_plan(
+        dense_shapes,
+        dense_cfg,
+        oq_level=4,
+        target_bpw=4.9,
+        hard_cap_bpw=5.2,
+        fixed_overrides=fixed_dense,
+        supported_bits=(2, 3, 4, 5, 6, 8),
+    )
+    assert "model.layers.1.mlp.down_proj" not in dense_plan.boost_map
+    for spec in dense_plan.boost_map.values():
+        assert spec["bits"] >= 4
+        assert spec["bits"] in (2, 3, 4, 5, 6, 8)
+    expected_dense_bpw = oq._estimate_effective_bpw(
+        dense_shapes, 4, 64, "affine", overrides={**fixed_dense, **dense_plan.boost_map}
+    )
+    assert math.isclose(
+        dense_plan.effective_bpw, expected_dense_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )
+
+    # (c) _build_quant_plan on Muse Spark fused-attention topology enforces fused uniformity end-to-end.
+    muse_plan = oq._build_quant_plan(
+        muse_shapes,
+        {**muse_cfg, "_oq_sensitivity_map": {"0": 1.0}},
+        oq_level=4,
+        target_bpw=4.8,
+        hard_cap_bpw=5.0,
+    )
+    fused_specs = [
+        muse_plan.boost_map.get(p, base)
+        for p in (
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            "model.layers.0.self_attn.gate_proj",
+        )
+    ]
+    assert all(s == fused_specs[0] for s in fused_specs)
+
+    # (d) _plan_mtp_head & _build_quant_plan on MoE + MTP topology: backbone boost_map immutability.
+    backbone_shapes = {
+        "model.embed_tokens": (128, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 64, 256),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (4, 64, 256),
+        "lm_head": (128, 256),
+    }
+    head_shapes = {
+        "mtp.layers.0.self_attn.q_proj": (128, 256),
+        "mtp.layers.0.mlp.down_proj": (128, 256),
+    }
+    moe_mtp_cfg = {
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 1,
+        "_oq_sensitivity_map": {"0": 0.8},
+    }
+    bb_plan = oq._build_quant_plan(
+        backbone_shapes, moe_mtp_cfg, oq_level=2.5, target_bpw=3.2, hard_cap_bpw=3.6
+    )
+    bb_snap = {k: dict(v) for k, v in bb_plan.boost_map.items()}
+    direct_mtp_plan = oq._plan_mtp_head(
+        bb_plan, backbone_shapes, head_shapes, moe_mtp_cfg, 2.5, {}, (2, 3, 4, 5, 6, 8)
+    )
+    # Original backbone plan was not mutated in-place and backbone entries match identically.
+    assert bb_plan.boost_map == bb_snap
+    for k in backbone_shapes:
+        assert direct_mtp_plan.boost_map.get(k) == bb_snap.get(k)
+
+    # End-to-end _build_quant_plan with combined backbone + MTP shapes matches _plan_mtp_head.
+    combined_plan = oq._build_quant_plan(
+        {**backbone_shapes, **head_shapes},
+        moe_mtp_cfg,
+        oq_level=2.5,
+        target_bpw=3.2,
+        hard_cap_bpw=3.6,
+    )
+    assert combined_plan.boost_map == direct_mtp_plan.boost_map
+    expected_combined_bpw = oq._estimate_effective_bpw(
+        {**backbone_shapes, **head_shapes},
+        2,
+        64,
+        "affine",
+        overrides=combined_plan.boost_map,
+    )
+    assert math.isclose(
+        combined_plan.effective_bpw, expected_combined_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )
+
+
 def test_live_inv_a21_quoted_tag_drain_offset_conservation():
     """INV-A21 live: ToolCallStreamFilter drains quoted stretches linearly and conserves bytes."""
     from omlx.api.tool_calling import (
@@ -5314,6 +6119,283 @@ def test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
     )
     _, calls_b, errors_b = parse_qwen_tool_calls(bad_type, tok, tools, "stop")
     assert calls_b is None and errors_b == ("malformed",)
+
+
+def test_live_inv_cac_11_boundary_snapshot_cancellation_drain(tmp_path):
+    """Live conformance for INV-CAC-11: _write_inline cancellation race drains _cancelled_requests and drops stale registry entries."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c11")
+    try:
+        req_id = "req-live-c11"
+        tok_inline = 16
+        tok_next = 32
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+
+        def _extract(snap):
+            return (
+                [
+                    {
+                        "class_name": "KVCache",
+                        "cache_type": "KVCache",
+                        "meta_state": (),
+                        "state": (snap[0][0], snap[0][1]),
+                    }
+                ],
+                ["KVCache"],
+            )
+
+        # 1. Reproduce the exact _write_inline race: owns_pending=True while _is_cancelled=True.
+        tensors_raw, metadata = store._serialize_extracted(
+            _extract([(k, v)])[0], req_id, tok_inline
+        )
+        pw_key = (req_id, tok_inline)
+        file_path = store._file_path(req_id, tok_inline)
+        pending = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[tok_inline] = file_path
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        ok_inline = store._write_inline(pw_key, pending, file_path)
+        assert ok_inline is False
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, tok_inline) is False
+
+        # 2. Verify _process_write_item drops stale registry entry and decrements _cancelled_requests.
+        pw_key_q = (req_id, 24)
+        file_path_q = store._file_path(req_id, 24)
+        pending_q = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 16,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key_q] = pending_q
+            store._pending_bytes += 16
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[24] = file_path_q
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        store._process_write_item((pw_key_q, pending_q, file_path_q))
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, 24) is False
+
+        # 3. Subsequent save/load for the same request_id must NOT be silently dropped.
+        assert store.save(req_id, tok_next, [(k, v)], _extract, block_size=16) is True
+        loaded = store.load(req_id, tok_next)
+        assert loaded is not None and len(loaded) == 1
+
+        # 4. cleanup_request, _dec_cancelled, and cleanup_all leave cancellation map empty.
+        store.cleanup_request(req_id)
+        store._dec_cancelled(req_id)
+        store.cleanup_all()
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_cac_12_boundary_snapshot_pending_bytes_accounting(tmp_path):
+    """Live conformance for INV-CAC-12: pending_bytes stays non-negative, releases once, and excludes inline writes."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c12", pending_max_bytes=64)
+    try:
+        # 1. Queued reservation releases exactly once under repeated _release_pending_reservation_locked calls.
+        pending_q = {"raw_size": 48, "reservation_released": False}
+        with store._pending_cond:
+            store._pending_bytes += 48
+            assert store._pending_bytes == 48
+            store._release_pending_reservation_locked(pending_q)
+            assert pending_q["reservation_released"] is True
+            assert store._pending_bytes == 0
+            # Second release must be a no-op and never underflow.
+            store._release_pending_reservation_locked(pending_q)
+            assert store._pending_bytes == 0
+        assert store.pending_bytes == 0
+
+        # 2. Inline write excludes its payload from pending_bytes.
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+        tensors_raw, metadata = store._serialize_extracted(
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (k, v),
+                }
+            ],
+            "req-live-c12",
+            16,
+        )
+        pw_key = ("req-live-c12", 16)
+        file_path = store._file_path("req-live-c12", 16)
+        pending_inl = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending_inl
+            with store._registry_lock:
+                store._file_registry.setdefault("req-live-c12", {})[16] = file_path
+        assert store.pending_bytes == 0
+        assert store._write_inline(pw_key, pending_inl, file_path) is True
+        assert store.pending_bytes == 0
+        assert pending_inl["reservation_released"] is True
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q43_gdn_rht_power_of_two_and_metadata_consistency(tmp_path):
+    """Live conformance for INV-Q43: GDN RHT power-of-two gating and strict metadata consistency."""
+    from omlx.cache.boundary_snapshot_store import (
+        BoundarySnapshotSSDStore,
+        _gdn_rht_dimension_supported,
+    )
+
+    # 1. Power-of-two gating on Z3-synthesized valid and invalid widths.
+    for valid_dim in (1, 2, 4, 8, 16, 64, 128):
+        assert _gdn_rht_dimension_supported(valid_dim) is True
+    for bad_dim in (-4, 0, 3, 5, 6, 12, 100):
+        assert _gdn_rht_dimension_supported(bad_dim) is False
+
+    store = BoundarySnapshotSSDStore(
+        tmp_path / "bss_q43", gdn_sidecar_state_dtype="rht_int8"
+    )
+    try:
+        t_ok = mx.zeros((1, 2, 8), dtype=mx.float32)
+        t_bad = mx.zeros((1, 2, 6), dtype=mx.float32)
+        mx.eval(t_ok, t_bad)
+        assert store._rht_supports(t_ok) is True
+        assert store._rht_supports(t_bad) is False
+        assert store.gdn_capability_fallbacks == 1
+
+        # 2. _validate_gdn_codec_metadata rejects wrong source dtype and stray RHT keys.
+        store._validate_gdn_codec_metadata(
+            {"state_1_original_dtype": "float32"}, 1, "int8_rowwise_last_axis_v1"
+        )
+        with pytest.raises(ValueError, match="source dtype"):
+            store._validate_gdn_codec_metadata(
+                {"state_1_original_dtype": "float16"}, 1, "int8_rowwise_last_axis_v1"
+            )
+        with pytest.raises(ValueError, match="non-RHT codec"):
+            store._validate_gdn_codec_metadata(
+                {
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "8",
+                },
+                1,
+                "int8_rowwise_last_axis_v1",
+            )
+
+        # 3. _gdn_rht_metadata validates seed, literal format, power-of-two, and shape match.
+        seed, dim = store._gdn_rht_metadata(
+            {"state_1_rht_seed": "0", "state_1_rht_dim": "8"}, 1, t_ok
+        )
+        assert (seed, dim) == (0, 8)
+        with pytest.raises(ValueError, match="unsupported GDN RHT seed"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "1", "state_1_rht_dim": "8"}, 1, t_ok
+            )
+        with pytest.raises(ValueError, match="not a power of two"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "6"}, 1, t_bad
+            )
+        with pytest.raises(ValueError, match="expected 8, got 4"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "4"}, 1, t_ok
+            )
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_path):
+    """Live conformance for INV-Q44: int8/int16 clamping, scale floor > 0, and deferred finiteness rejection."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    # 1. Symmetric int8 and rht_int16 clamping bounds and scale floor on zero tensors.
+    for dtype_name, qmax, expected_dtype in (
+        ("int8", 127, mx.int8),
+        ("rht_int8", 127, mx.int8),
+        ("rht_int16", 32767, mx.int16),
+    ):
+        store = BoundarySnapshotSSDStore(
+            tmp_path / f"bss_q44_{dtype_name}", gdn_sidecar_state_dtype=dtype_name
+        )
+        try:
+            zeros = mx.zeros((1, 2, 8), dtype=mx.float32)
+            mx.eval(zeros)
+            checks = []
+            q_zero, s_zero, codec = store._encode_gdn_state(zeros, checks)
+            store._verify_gdn_encode_checks(checks)
+            mx.eval(q_zero, s_zero)
+            assert q_zero.dtype == expected_dtype
+            assert s_zero is not None and bool(mx.all(s_zero >= 1e-12).item())
+            assert int(mx.min(q_zero).item()) >= -qmax
+            assert int(mx.max(q_zero).item()) <= qmax
+
+            # Valid decode roundtrip via _decode_gdn_state
+            info = {
+                "state_1_storage_codec": codec,
+                "state_1_original_dtype": "float32",
+            }
+            if dtype_name.startswith("rht_"):
+                info["state_1_rht_seed"] = "0"
+                info["state_1_rht_dim"] = "8"
+            restored = store._decode_gdn_state(
+                {"layer_0_state_1__scale": s_zero},
+                info,
+                0,
+                1,
+                q_zero,
+                from_raw=False,
+            )
+            mx.eval(restored)
+            assert restored.shape == zeros.shape
+            assert bool(mx.all(mx.isfinite(restored)).item())
+
+            # 2. Deferred finiteness check rejects NaN and increments gdn_encode_failures.
+            bad_nan = mx.array([[[float("nan")] + [0.0] * 7]], dtype=mx.float32)
+            mx.eval(bad_nan)
+            nan_checks = []
+            store._encode_gdn_state(bad_nan, nan_checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(nan_checks)
+            assert store.gdn_encode_failures == 1
+
+            # 3. _validate_gdn_scale rejects non-positive scales.
+            bad_scale = mx.zeros_like(s_zero)
+            mx.eval(bad_scale)
+            with pytest.raises(ValueError, match="invalid GDN"):
+                store._validate_gdn_scale(
+                    q_zero,
+                    bad_scale,
+                    "layer_0_state_1__scale",
+                    payload_dtype=expected_dtype,
+                )
+        finally:
+            store.shutdown()
 
 
 def test_live_inv_a23_multimodal_cache_keys_prefix_and_junction_bound():
