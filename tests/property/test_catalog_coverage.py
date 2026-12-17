@@ -256,17 +256,34 @@ def _is_state_machine_class(cls: ast.ClassDef) -> bool:
     return False
 
 
+def _is_state_machine_runner(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        if isinstance(callee, ast.Name) and callee.id == "run_state_machine_as_test":
+            return True
+        if (
+            isinstance(callee, ast.Attribute)
+            and callee.attr == "run_state_machine_as_test"
+        ):
+            return True
+    return False
+
+
 def _validate_hypothesis_function_ast(
     func: ast.FunctionDef | ast.AsyncFunctionDef,
     label: str,
 ) -> list[str]:
     violations: list[str] = []
     given_call = _find_given_decorator(func)
-    if given_call is None:
+    if given_call is None and not _is_state_machine_runner(func):
         violations.append(
             f"{label}:{func.lineno} {func.name} is missing @given decorator"
         )
-    else:
+    elif given_call is not None:
         bound_params = _given_bound_parameters(func, given_call)
         real_loads = _collect_non_throwaway_loads(func)
         for param in bound_params:
@@ -705,6 +722,8 @@ def test_ast_target_verification_rejects_non_hypothesis_targets(tmp_path: Path) 
         "tests/property/test_prop_sample.py::TestPlainClass::runTest",
         repo_root=tmp_path,
     )
+
+
 def test_property_suite_ast_quality_checks() -> None:
     violations: list[str] = []
     for prop_file in sorted(_PROP_DIR.glob("test_prop_*.py")):
