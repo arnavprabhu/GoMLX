@@ -17,6 +17,7 @@ Reference: mlx-lm/mlx_lm/models/cache.py (save_prompt_cache, load_prompt_cache)
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import hashlib
 import heapq
@@ -50,6 +51,18 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import (
+    AFFINE4_CACHE_TYPES as _AFFINE4_CACHE_TYPES,
+)
+from .type_registry import (
+    AFFINE8_CACHE_TYPES as _AFFINE8_CACHE_TYPES,
+)
+from .type_registry import (
+    AFFINE_CACHE_TYPES as _AFFINE_CACHE_TYPES,
+)
+from .type_registry import (
+    PACKED_KV_CACHE_TYPES as _PACKED_CACHE_TYPES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -230,15 +243,7 @@ def _storage_layer_cache_types(
     ]
 
 
-_AFFINE4_CACHE_TYPES = ("Affine4KVCache", "BatchAffine4KVCache")
-_AFFINE8_CACHE_TYPES = ("Affine8KVCache", "BatchAffine8KVCache")
-_AFFINE_CACHE_TYPES = (*_AFFINE4_CACHE_TYPES, *_AFFINE8_CACHE_TYPES)
 _AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0}
-_PACKED_CACHE_TYPES = (
-    "TurboQuantKVCache",
-    "BatchTurboQuantKVCache",
-    *_AFFINE_CACHE_TYPES,
-)
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -1201,6 +1206,59 @@ def _write_safetensors_no_mx(
     return 8 + len(header_json) + offset
 
 
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+
+
+def _read_safetensors_metadata_no_mx(
+    file_path: Path | str,
+) -> tuple[dict[str, str], os.stat_result] | None:
+    """Read and validate safetensors __metadata__ without calling mx.load."""
+    try:
+        with open(file_path, "rb") as f:
+            file_stat = os.fstat(f.fileno())
+            size_bytes = f.read(8)
+            if len(size_bytes) != 8:
+                return None
+            (header_size,) = struct.unpack("<Q", size_bytes)
+            if (
+                header_size == 0
+                or header_size > _MAX_SAFETENSORS_HEADER_BYTES
+                or 8 + header_size > file_stat.st_size
+            ):
+                return None
+            header_bytes = f.read(header_size)
+            if len(header_bytes) != header_size:
+                return None
+        header = json.loads(header_bytes)
+    except (OSError, ValueError, struct.error):
+        return None
+
+    if type(header) is not dict:
+        return None
+
+    metadata = header.pop("__metadata__", None)
+    if type(metadata) is not dict:
+        return None
+    for val in metadata.values():
+        if type(val) is not str:
+            return None
+
+    payload_size = file_stat.st_size - (8 + header_size)
+    try:
+        for info in header.values():
+            start, end = info["data_offsets"]
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or not (0 <= start <= end <= payload_size)
+            ):
+                return None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    return metadata, file_stat
+
+
 @dataclass
 class PagedSSDBlockMetadata:
     """
@@ -1236,6 +1294,24 @@ class PagedSSDBlockMetadata:
     # Chain parent and tail marker; a tail is found through its parent.
     parent_hash: bytes | None = None
     tail_terminal: bool = False
+
+    def __copy__(self) -> PagedSSDBlockMetadata:
+        return PagedSSDBlockMetadata(
+            block_hash=self.block_hash,
+            file_path=self.file_path,
+            file_size=self.file_size,
+            token_count=self.token_count,
+            created_at=self.created_at,
+            last_access=self.last_access,
+            num_layers=self.num_layers,
+            model_name=self.model_name,
+            block_size=self.block_size,
+            cache_signature=self.cache_signature,
+            layer_cache_types=self.layer_cache_types,
+            layer_meta_states=self.layer_meta_states,
+            parent_hash=self.parent_hash,
+            tail_terminal=self.tail_terminal,
+        )
 
     def touch(self) -> None:
         """Update last access time."""
@@ -1324,14 +1400,24 @@ class PagedSSDCacheIndex:
             with self._lock:
                 directory._views.add(self)
 
-    def add(self, metadata: PagedSSDBlockMetadata) -> None:
+    def add(
+        self, metadata: PagedSSDBlockMetadata, *, sync_directory: bool = True
+    ) -> None:
         """
         Add a block to the index.
 
         Args:
             metadata: Block metadata to add.
+            sync_directory: When False, assume the directory index already
+                tracks this block and skip re-adding it if still present.
         """
         with self._lock:
+            if (
+                not sync_directory
+                and self._directory is not None
+                and metadata.block_hash not in self._directory._index
+            ):
+                return
             # Remove existing entry if present
             if metadata.block_hash in self._index:
                 old_meta = self._index[metadata.block_hash]
@@ -1341,9 +1427,9 @@ class PagedSSDCacheIndex:
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
             self._total_size += metadata.file_size
-            if self._directory is not None:
+            if sync_directory and self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
-                self._directory.add(replace(metadata))
+                self._directory.add(copy.copy(metadata))
 
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
@@ -2653,48 +2739,78 @@ class PagedSSDCacheManager(CacheManager):
 
         for subdir in self.SUBDIR_CHARS:
             subdir_path = self._cache_dir / subdir
-            if not subdir_path.exists():
+            try:
+                dir_iter = os.scandir(subdir_path)
+            except OSError:
                 continue
 
-            for file_path in subdir_path.glob("*.safetensors"):
-                scanned += 1
-                try:
-                    metadata = self._read_file_metadata(file_path)
-                    if metadata is None:
-                        # An unreadable tmp file is a torn write. Skip recent
-                        # ones, which another manager may still be writing.
-                        stem = file_path.stem
+            with dir_iter:
+                for entry in dir_iter:
+                    name = entry.name
+                    if not name.endswith(".safetensors"):
+                        continue
+                    scanned += 1
+                    try:
+                        stem = name[:-12]
+                        known: PagedSSDBlockMetadata | None = None
                         try:
-                            tmp_is_stale = (
-                                time.time() - file_path.stat().st_mtime
-                                > _STALE_TMP_CLEANUP_SECONDS
-                            )
-                        except OSError:
-                            tmp_is_stale = False
-                        if ("_tmp_" in stem or stem.endswith("_tmp")) and tmp_is_stale:
-                            with contextlib.suppress(OSError):
-                                file_path.unlink()
-                            orphaned_tmp_cleaned += 1
+                            stem_hash = bytes.fromhex(stem)
+                        except ValueError:
+                            stem_hash = None
+                        if stem_hash is not None:
+                            candidate = self._directory_index.get(stem_hash)
+                            if (
+                                candidate is not None
+                                and str(candidate.file_path) == entry.path
+                            ):
+                                known = candidate
+
+                        if known is not None:
+                            metadata = copy.copy(known)
+                            from_disk = False
                         else:
-                            unreadable_orphans += 1
-                        continue
-                    known = self._directory_index.get(metadata.block_hash)
-                    if known is not None:
-                        # Another manager's reads are newer than the file mtime.
-                        metadata.last_access = known.last_access
-                    if not self._is_compatible_block(metadata):
-                        skipped_incompatible += 1
-                        skipped_incompatible_bytes += metadata.file_size
-                        if known is None:
-                            self._directory_index.add(metadata)
+                            file_path = Path(entry.path)
+                            disk_metadata = self._read_file_metadata(file_path)
+                            if disk_metadata is None:
+                                # An unreadable tmp file is a torn write. Skip recent
+                                # ones, which another manager may still be writing.
+                                try:
+                                    tmp_is_stale = (
+                                        time.time() - file_path.stat().st_mtime
+                                        > _STALE_TMP_CLEANUP_SECONDS
+                                    )
+                                except OSError:
+                                    tmp_is_stale = False
+                                if (
+                                    "_tmp_" in stem or stem.endswith("_tmp")
+                                ) and tmp_is_stale:
+                                    with contextlib.suppress(OSError):
+                                        file_path.unlink()
+                                    orphaned_tmp_cleaned += 1
+                                else:
+                                    unreadable_orphans += 1
+                                continue
+                            metadata = disk_metadata
+                            known = self._directory_index.get(metadata.block_hash)
+                            if known is not None:
+                                # Another manager's reads are newer than the file mtime.
+                                metadata.last_access = known.last_access
+                            from_disk = known is None
+
+                        if not self._is_compatible_block(metadata):
+                            skipped_incompatible += 1
+                            skipped_incompatible_bytes += metadata.file_size
+                            if from_disk:
+                                self._directory_index.add(metadata)
+                                added.append(metadata)
+                            continue
+                        self._index.add(metadata, sync_directory=from_disk)
+                        if from_disk:
                             added.append(metadata)
-                        continue
-                    self._index.add(metadata)
-                    added.append(metadata)
-                    indexed += 1
-                except Exception as e:
-                    logger.warning(f"Failed to read {file_path}: {e}")
-                    errors += 1
+                        indexed += 1
+                    except Exception as e:
+                        logger.warning(f"Failed to read {entry.path}: {e}")
+                        errors += 1
 
         sidecars_indexed, sidecars_skipped, sidecars_bytes = (
             self._scan_existing_gdn_sidecars()
@@ -3373,12 +3489,11 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             PagedSSDBlockMetadata if valid, None otherwise.
         """
-        if not HAS_MLX:
-            return None
-
         try:
-            # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            parsed = _read_safetensors_metadata_no_mx(file_path)
+            if parsed is None:
+                return None
+            metadata, file_stat = parsed
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
@@ -3402,8 +3517,6 @@ class PagedSSDCacheManager(CacheManager):
                     file_path,
                 )
                 return None
-
-            file_stat = file_path.stat()
 
             # Parse cache type information if present
             layer_cache_types = None
@@ -4731,6 +4844,8 @@ class PagedSSDCacheManager(CacheManager):
             )
 
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -5856,7 +5971,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

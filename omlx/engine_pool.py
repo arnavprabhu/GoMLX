@@ -436,6 +436,8 @@ class EngineEntry:
     last_access: float = 0.0  # Latest load/acquire/release for LRU and TTL
     is_loading: bool = False  # Prevent concurrent loads
     loading_started_at: float | None = None  # Timestamp when current load started
+    reserved_load_memory: int = 0  # Bytes reserved for an in-flight load
+    load_done_event: asyncio.Event | None = None  # Wakes callers waiting on this load
     is_pinned: bool = False  # Never evict if True
     abort_loading: bool = False  # Set by memory enforcer to abort in-progress load
     in_use: int = 0  # in-flight acquire/use lease count; never evict while > 0
@@ -495,7 +497,10 @@ class EnginePool:
         """
         self._entries: dict[str, EngineEntry] = {}
         self._lock = asyncio.Lock()
+        self._load_gate = asyncio.Lock()
         self._current_model_memory = 0
+        self._reserved_load_memory = 0
+        self._pre_reserved_loads: dict[str, asyncio.Event] = {}
         # Splash engines between launch and load completion, which the memory
         # guard must count before entry.engine is set.
         self._starting_external: dict[str, SplashEngine] = {}
@@ -880,9 +885,10 @@ class EnginePool:
         # Prompts are admitted under min(headroom, hard watermark).
         ratio = min(headroom, getattr(enforcer, "_hard_threshold", headroom))
         hot_cache = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
-        others = self._current_model_memory
+        others = self._tracked_model_memory() - entry.reserved_load_memory
         if entry.engine is not None:
             others -= self._entry_resident_size(entry)
+        others = max(0, others)
         budget = (
             int((ceiling - hot_cache) * ratio) - others - _MOE_OFFLOAD_PROMPT_RESERVE
         )
@@ -1181,6 +1187,57 @@ class EnginePool:
     def current_model_memory(self) -> int:
         """Current memory used by loaded models in bytes."""
         return self._current_model_memory
+
+    @property
+    def reserved_load_memory(self) -> int:
+        """Current memory reserved by in-flight model loads in bytes."""
+        return self._reserved_load_memory
+
+    def _tracked_model_memory(self) -> int:
+        return self._current_model_memory + self._reserved_load_memory
+
+    def _reserve_load_memory_locked(self, entry: EngineEntry, size: int) -> None:
+        reserved = max(0, int(size))
+        delta = reserved - entry.reserved_load_memory
+        entry.reserved_load_memory = reserved
+        self._reserved_load_memory = max(0, self._reserved_load_memory + delta)
+
+    def _release_load_reservation_locked(self, entry: EngineEntry) -> int:
+        released = entry.reserved_load_memory
+        if released > 0:
+            entry.reserved_load_memory = 0
+            self._reserved_load_memory = max(0, self._reserved_load_memory - released)
+        return released
+
+    def _begin_loading_locked(
+        self, entry: EngineEntry, reserved_bytes: int
+    ) -> asyncio.Event:
+        entry.is_loading = True
+        entry.loading_started_at = time.monotonic()
+        entry.abort_loading = False
+        event = asyncio.Event()
+        entry.load_done_event = event
+        self._reserve_load_memory_locked(entry, reserved_bytes)
+        return event
+
+    def _finish_loading_locked(
+        self,
+        entry: EngineEntry,
+        *,
+        load_completed: bool,
+        load_event: asyncio.Event | None,
+    ) -> None:
+        self._release_load_reservation_locked(entry)
+        entry.is_loading = False
+        entry.loading_started_at = None
+        entry.abort_loading = False
+        if not load_completed:
+            entry.runtime_estimated_size = None
+            entry.runtime_settle_size = None
+        if load_event is not None:
+            if entry.load_done_event is load_event:
+                entry.load_done_event = None
+            load_event.set()
 
     def configure_hot_cache_budget(self) -> None:
         """Ensure loaded schedulers share one process-wide hot cache budget."""
@@ -2056,10 +2113,13 @@ class EnginePool:
             if entry.engine is None:
                 self._clear_load_failure(entry)
                 return
-            await self._unload_engine(
-                model_id, **({"local_only": True} if local_only else {})
-            )
-            self._clear_load_failure(entry)
+        await self._unload_engine(
+            model_id, **({"local_only": True} if local_only else {})
+        )
+        async with self._lock:
+            current = self._entries.get(model_id)
+            if current is not None:
+                self._clear_load_failure(current)
 
     def _clear_load_failure(self, entry: EngineEntry) -> None:
         entry.load_failed = False
@@ -2383,7 +2443,10 @@ class EnginePool:
         limit = self._splash_admission_target()
         if limit <= 0:
             return self._splash_wanted_bytes(entry, model_settings, target, 0)
-        room = limit - self._current_model_memory
+        other_tracked = max(
+            0, self._tracked_model_memory() - entry.reserved_load_memory
+        )
+        room = limit - other_tracked
         if room <= 0:
             raise ModelLoadingError(
                 entry.model_id,
@@ -2403,7 +2466,10 @@ class EnginePool:
         if budget is None:
             return
         limit = self._splash_admission_target()
-        if 0 < limit < self._current_model_memory + budget:
+        other_tracked = max(
+            0, self._tracked_model_memory() - entry.reserved_load_memory
+        )
+        if 0 < limit < other_tracked + budget:
             return
         logger.info(
             "Splash: a %.1fGB budget does not keep the %d-token context of %s in "
@@ -2692,6 +2758,7 @@ class EnginePool:
             if (
                 entry.engine is None
                 or entry.is_loading
+                or mid in self._unloading_models
                 or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
                 or not self._entry_is_quiescent(entry)
             ):
@@ -2702,11 +2769,7 @@ class EnginePool:
         candidates.sort()
         return candidates[0][1]
 
-    async def _unload_pending_if_idle_locked(self, model_id: str) -> bool:
-        """Unload a pending model if all leases and active requests have drained.
-
-        Caller must hold ``self._lock``.
-        """
+    def _claim_pending_unload_locked(self, model_id: str) -> bool:
         entry = self._entries.get(model_id)
         if (
             entry is None
@@ -2728,6 +2791,12 @@ class EnginePool:
             model_id,
             reason,
         )
+        return True
+
+    async def _unload_pending_if_idle_locked(self, model_id: str) -> bool:
+        """Unload a pending model if all leases and active requests have drained."""
+        if not self._claim_pending_unload_locked(model_id):
+            return False
         await self._unload_engine(model_id)
         return True
 
@@ -2771,8 +2840,10 @@ class EnginePool:
                     or not entry.pending_unload_reason
                 ):
                     return
-                if await self._unload_pending_if_idle_locked(model_id):
-                    return
+                claimed = self._claim_pending_unload_locked(model_id)
+            if claimed:
+                await self._unload_engine(model_id)
+                return
             await asyncio.sleep(0.1)
 
     async def request_unload(
@@ -2789,36 +2860,52 @@ class EnginePool:
         pending marker is installed, so the engine can drain deterministically.
         With ``abort_active=False`` in-flight work and leases finish first.
         """
+        unload_now = False
+        abort_entry: EngineEntry | None = None
         async with self._lock:
-            entry = self._entries.get(model_id)
-            if entry is None or entry.engine is None:
-                return True
-            if entry.is_loading:
-                raise ModelLoadingError(
-                    model_id,
-                    f"Model '{model_id}' is still loading and cannot be unloaded yet",
-                )
-            if self._entry_is_quiescent(entry):
-                await self._unload_engine(model_id)
-                return True
+            if model_id in self._unloading_models:
+                unload_now = True
+            else:
+                entry = self._entries.get(model_id)
+                if entry is None or entry.engine is None:
+                    return True
+                if entry.is_loading:
+                    raise ModelLoadingError(
+                        model_id,
+                        f"Model '{model_id}' is still loading and cannot be unloaded yet",
+                    )
+                if self._entry_is_quiescent(entry):
+                    unload_now = True
+                else:
+                    self._mark_pending_unload_locked(
+                        model_id,
+                        reason,
+                        abort_requested=abort_active,
+                        allow_pinned=True,
+                    )
+                    if abort_active:
+                        abort_entry = entry
 
-            self._mark_pending_unload_locked(
-                model_id,
-                reason,
-                abort_requested=abort_active,
-                allow_pinned=True,
-            )
-            if abort_active:
-                await self._abort_requests_for_unload(entry, model_id)
+        if unload_now:
+            await self._unload_engine(model_id)
+            return True
 
-            if await self._unload_pending_if_idle_locked(model_id):
-                return True
-            self._schedule_pending_unload_locked(model_id)
-            logger.warning(
-                "Queued unload for model '%s' until active scheduler work drains",
-                model_id,
-            )
-            return False
+        if abort_entry is not None:
+            await self._abort_requests_for_unload(abort_entry, model_id)
+
+        async with self._lock:
+            claimed = self._claim_pending_unload_locked(model_id)
+            if not claimed:
+                self._schedule_pending_unload_locked(model_id)
+
+        if claimed:
+            await self._unload_engine(model_id)
+            return True
+        logger.warning(
+            "Queued unload for model '%s' until active scheduler work drains",
+            model_id,
+        )
+        return False
 
     async def _abort_requests_for_unload(
         self, entry: EngineEntry, model_id: str
@@ -2971,338 +3058,410 @@ class EnginePool:
         )
         if ready is not None:
             return ready
-        async with self._lock:
-            if model_id in self._unloading_models:
-                await self._unload_engine(model_id)
-            entry = self._entries.get(model_id)
-            if not entry:
-                raise ModelNotFoundError(model_id, list(self._entries.keys()))
-            if entry.pending_unload_reason:
-                raise ModelBusyError(model_id, "start work while unload is pending")
-            expected_signature = self._engine_runtime_signature(
-                model_id,
-                runtime_settings,
-            )
-            ngram_admission_ceiling = None
-            model_type = (entry.config_model_type or "").replace("-", "_").lower()
-            if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
-                candidate = self._current_ceiling()
-                if candidate <= 0:
-                    candidate = self._fallback_admission_ceiling()
-                if candidate > 0:
-                    ngram_admission_ceiling = candidate
-            unloaded_for_admission = False
+        unloaded_for_admission = False
+        ceiling_rechecks = 0
+        while True:
+            unload_target: str | None = None
+            wait_event: asyncio.Event | None = None
+            attach_draft: tuple[EngineEntry, str] | None = None
+            recheck_sleep = False
+            load_event: asyncio.Event | None = None
+            entry = None
+            expected_signature = None
+            ngram_admission_override = False
+            runtime_load_settings = runtime_settings
 
-            if (
-                reload_failed
-                and entry.engine is not None
-                and self._runtime_failed_engine(entry.engine)
-            ):
-                logger.warning(
-                    "Distributed runtime for %s is no longer serviceable (%s); "
-                    "unloading it so this request reloads the deployment",
-                    model_id,
-                    getattr(entry.engine, "runtime_failed_reason", ""),
-                )
-                await self._unload_engine(model_id)
-                unloaded_for_admission = True
-
-            # Already loaded - just update access time
-            if entry.engine is not None:
-                draft = self._wanted_specprefill_draft(entry, runtime_settings)
-                attached = entry.engine.specprefill_draft_path if draft else None
-                if (
-                    (
-                        expected_signature is not None
-                        and entry.runtime_settings_signature is not None
-                        and entry.runtime_settings_signature != expected_signature
-                    )
-                    or (
-                        runtime_settings is not None
-                        and entry.runtime_settings_signature is None
-                    )
-                    or (attached and attached != draft)
-                ):
-                    self._raise_if_reload_busy(
-                        entry,
-                        "reload runtime settings variant",
-                    )
-                    logger.info(
-                        "Runtime settings variant changed for %s; "
-                        "unloading before reload.",
-                        model_id,
-                    )
-                    await self._unload_engine(model_id)
-                    unloaded_for_admission = True
-                # If force_lm requested but current engine is VLM, unload and reload
-                if (
-                    entry.engine is not None
-                    and force_lm
-                    and isinstance(entry.engine, _lazy_import('VLMBatchedEngine'))
-                ):
-                    self._raise_if_reload_busy(entry, "reload as LM")
-                    logger.info(
-                        f"Unloading VLM engine for {model_id} "
-                        f"(force_lm=True, reloading as LM)"
-                    )
-                    await self._unload_engine(model_id)
-                    unloaded_for_admission = True
-                elif entry.engine is not None:
-                    self._validate_llm_engine_ready(model_id, entry.engine)
-                    if draft and not attached:
-                        await self._attach_specprefill_draft(entry, draft)
-                    if entry.runtime_settings_signature is None:
-                        entry.runtime_settings_signature = expected_signature
-                    entry.last_access = time.time()
-                    if _lease:
-                        entry.in_use += 1
-                    return entry.engine
-
-            self._raise_if_model_path_missing_locked(model_id, entry)
-            self._raise_if_load_failed(model_id, entry)
-
-            # Pre-load admission against the memory ceiling from the
-            # process memory enforcer (min of static and dynamic). Try
-            # evicting LRU non-pinned models first; if the model still
-            # cannot fit after evicting everything available, raise.
-            #
-            # Eviction starts at the enforcer's *soft* watermark, not the
-            # ceiling (#2319): the soft..ceiling band is exactly the
-            # hard-pressure zone, and a second model admitted into it kept
-            # both models resident through the load (swapping for minutes)
-            # only to have the first request's prefill guard evict the old
-            # one anyway. Evicting down to the same soft target *before*
-            # the new weights allocate fixes the ordering; refusing a load
-            # still requires exceeding the ceiling.
-            #
-            # ceiling == 0 means the guard is disabled or the enforcer is
-            # not wired up. Eviction on model swap must not die with the
-            # guard (#2290): fall back to the best-effort admission
-            # ceiling (static, guard-independent) and keep evicting, but
-            # never refuse the load under it — with the guard off the
-            # user opted out of hard limits.
-            # A distributed coordinator admits only rank zero's planned shard,
-            # not the complete model. A local VLM-shaped checkpoint served by
-            # the text engine (force_lm or a model_type_override that flipped
-            # engine_type to "batched") loads only its language weights, so
-            # admit that path by the text-only estimate instead of the
-            # vision-inclusive file size (#2385).
-            deployment = self._distributed_deployment_for_entry(entry)
-            admission_size = self._entry_resident_size(entry)
-            if (
-                deployment is None
-                and entry.text_only_size
-                and (force_lm or entry.engine_type == "batched")
-            ):
-                admission_size = entry.text_only_size
-            admission_settings = runtime_settings
-            if admission_settings is None and self._settings_manager is not None:
-                get_settings = getattr(self._settings_manager, "get_settings", None)
-                if callable(get_settings):
-                    admission_settings = get_settings(model_id)
-            load_settings = self._effective_qwen4_model_settings(
-                entry,
-                admission_settings,
-                ceiling=ngram_admission_ceiling,
-            )
-            load_settings = self._effective_deepseek_v41_model_settings(
-                entry, load_settings, ceiling=ngram_admission_ceiling
-            )
-            ngram_admission_override = load_settings is not admission_settings
-            runtime_load_settings = (
-                load_settings if ngram_admission_override else runtime_settings
-            )
-            # Without a Splash target the size below falls back to the files'
-            # in-process footprint, so report why Splash cannot serve first.
-            self._selected_splash_target(entry, load_settings, entry.engine_type)
-            self._uses_transformers(entry, load_settings, entry.engine_type)
-            admission_size = self._entry_runtime_resident_size(
-                entry,
-                load_settings,
-                base_size=admission_size,
-            )
-            admission_kind = "local shard" if deployment is not None else "model"
-
-            if self.single_model_mode:
-                while (victim := self._find_lru_victim()) is not None:
-                    logger.info(
-                        f"Single-model mode: evicting '{victim}' before loading '{model_id}'"
-                    )
-                    await self._unload_engine(victim)
-                    unloaded_for_admission = True
-
-            ceiling = self._current_ceiling()
-            best_effort = False
-            if ceiling <= 0:
-                ceiling = self._fallback_admission_ceiling()
-                best_effort = ceiling > 0
-            if ceiling > 0:
-                soft_target = self._admission_soft_target()
-                evict_target = min(soft_target, ceiling) if soft_target > 0 else ceiling
-                evicted_any = unloaded_for_admission
-                ceiling_rechecks = 0
-                while True:
-                    # Consult the tracked accumulator alongside live memory:
-                    # after a model settles or idles, mx.get_active_memory() and
-                    # the process footprint can read well below the model's true
-                    # resident size, while _current_model_memory still reflects
-                    # the committed total. Using only live memory lets a second
-                    # large model load without evicting the first, over-
-                    # committing past the ceiling (#1623).
-                    current = max(
-                        mx.get_active_memory(),
-                        _settled_phys_footprint(),
-                        self._current_model_memory,
-                    )
-                    projected = current + admission_size
-                    if projected <= evict_target:
-                        break
-                    victim = self._find_lru_victim()
-                    if victim is not None:
-                        logger.info(
-                            f"Evicting '{victim}' to fit '{model_id}' "
-                            f"under the admission soft target "
-                            f"({format_size(projected)} > "
-                            f"{format_size(evict_target)})"
+            async with self._lock:
+                if model_id in self._unloading_models:
+                    unload_target = model_id
+                else:
+                    entry = self._entries.get(model_id)
+                    if not entry:
+                        raise ModelNotFoundError(model_id, list(self._entries.keys()))
+                    if entry.pending_unload_reason:
+                        raise ModelBusyError(
+                            model_id, "start work while unload is pending"
                         )
-                        await self._unload_engine(victim)
-                        evicted_any = True
-                        continue
-                    if projected <= ceiling:
-                        # Above the soft target with nothing left to
-                        # evict, but still under the ceiling: admit. The
-                        # soft target only decides when eviction starts
-                        # (#2319); refusal keeps the ceiling-only
-                        # contract.
-                        if evict_target < ceiling:
-                            logger.info(
-                                f"Admitting '{model_id}' above the "
-                                f"admission soft target with no idle "
-                                f"model left to evict "
-                                f"({format_size(projected)} > "
-                                f"{format_size(evict_target)}, ceiling "
-                                f"{format_size(ceiling)})"
-                            )
-                        break
-                    failure_current = current
-                    failure_projected = projected
-                    failure_label = "current"
-
-                    if evicted_any:
-                        # Nothing else to evict after unloading at least one
-                        # model in this get_engine() call. Before failing,
-                        # re-test against the *tracked committed* baseline.
-                        # The phys_footprint term folded into `current` is the
-                        # macOS kernel ledger, which can still count
-                        # reclaimable residue from models we just evicted.
-                        # Pinned/in-use models that could not be evicted remain
-                        # counted in _current_model_memory, preserving the
-                        # #1623 undercount guard. Without a local eviction,
-                        # keep trusting phys_footprint because it may be
-                        # unrelated process pressure rather than model residue.
-                        committed = max(
-                            mx.get_active_memory(), self._current_model_memory
-                        )
-                        committed_projected = committed + admission_size
-                        if committed_projected <= ceiling:
-                            logger.info(
-                                f"Admitting '{model_id}': committed baseline "
-                                f"{format_size(committed_projected)} fits ceiling "
-                                f"{format_size(ceiling)} "
-                                f"(live footprint {format_size(projected)} included "
-                                "reclaimable residue from evicted models)"
-                            )
-                            break
-                        failure_current = committed
-                        failure_projected = committed_projected
-                        failure_label = "committed"
-
-                    if best_effort:
-                        # Memory guard is off: evicting was all we could
-                        # do. Admit over the static ceiling instead of
-                        # refusing, matching the unguarded no-hard-limit
-                        # contract.
-                        logger.warning(
-                            f"Loading '{model_id}' past the static memory "
-                            f"ceiling with the memory guard disabled "
-                            f"(projected {format_size(failure_projected)} > "
-                            f"ceiling {format_size(ceiling)}, "
-                            f"{failure_label} baseline) and nothing left to "
-                            f"evict; the system may swap heavily."
-                        )
-                        break
-
-                    if (
-                        ceiling_rechecks < _ADMISSION_CEILING_RECHECKS
-                        and self._dynamic_ceiling_binds()
-                    ):
-                        # Pages of a model unloaded just before this load
-                        # reach the free list up to ~0.2s after the process
-                        # footprint drops, so the dynamic ceiling can read
-                        # low for that long. Re-read it before refusing.
-                        ceiling_rechecks += 1
-                        await asyncio.sleep(_ADMISSION_CEILING_RECHECK_S)
-                        ceiling = max(ceiling, self._current_ceiling())
-                        soft_target = max(soft_target, self._admission_soft_target())
-                        evict_target = (
-                            min(soft_target, ceiling) if soft_target > 0 else ceiling
-                        )
-                        continue
-
-                    # Still over budget under the applicable baseline. Use
-                    # ModelTooLargeError when the model alone exceeds the
-                    # ceiling (no chance of fitting), InsufficientMemoryError
-                    # when current usage leaves no room.
-                    if admission_size > ceiling:
-                        binding, advice = self._ceiling_binding_and_advice(
-                            ceiling=ceiling,
-                            current=failure_current,
-                            tail="use a smaller model",
-                        )
-                        raise ModelTooLargeError(
+                    if entry.is_loading:
+                        if entry.load_done_event is not None:
+                            wait_event = entry.load_done_event
+                        else:
+                            raise ModelLoadingError(model_id)
+                    else:
+                        expected_signature = self._engine_runtime_signature(
                             model_id,
-                            admission_size,
-                            ceiling,
-                            binding=binding,
-                            advice=advice,
+                            runtime_settings,
                         )
-                    binding, advice = self._ceiling_binding_and_advice(
-                        ceiling=ceiling,
-                        current=failure_current,
-                        tail="unload another model",
-                    )
-                    label = f"{binding} memory ceiling" if binding else "memory ceiling"
-                    raise InsufficientMemoryError(
-                        required=admission_size,
-                        current=failure_current,
-                        message=(
-                            f"Cannot load {model_id}: projected memory "
-                            f"{format_size(failure_projected)} would exceed "
-                            f"the {label} {format_size(ceiling)} "
-                            f"({failure_label}: {format_size(failure_current)}, "
-                            f"{admission_kind}: {format_size(admission_size)}). "
-                            f"{advice or DEFAULT_CEILING_ADVICE}."
-                            f"{lending_note()}"
-                        ),
-                    )
+                        ngram_admission_ceiling = None
+                        model_type = (
+                            (entry.config_model_type or "").replace("-", "_").lower()
+                        )
+                        if (
+                            is_qwen4_exp_model_type(model_type)
+                            or model_type == "deepseek_v41"
+                        ):
+                            candidate = self._current_ceiling()
+                            if candidate <= 0:
+                                candidate = self._fallback_admission_ceiling()
+                            if candidate > 0:
+                                ngram_admission_ceiling = candidate
 
-            # Now load the model
-            await self._load_engine(
-                model_id,
-                force_lm=force_lm,
-                runtime_settings=runtime_load_settings,
-            )
+                        if (
+                            reload_failed
+                            and entry.engine is not None
+                            and self._runtime_failed_engine(entry.engine)
+                        ):
+                            logger.warning(
+                                "Distributed runtime for %s is no longer serviceable (%s); "
+                                "unloading it so this request reloads the deployment",
+                                model_id,
+                                getattr(entry.engine, "runtime_failed_reason", ""),
+                            )
+                            unload_target = model_id
+                        elif entry.engine is not None:
+                            draft = self._wanted_specprefill_draft(
+                                entry, runtime_settings
+                            )
+                            attached = (
+                                entry.engine.specprefill_draft_path if draft else None
+                            )
+                            if (
+                                (
+                                    expected_signature is not None
+                                    and entry.runtime_settings_signature is not None
+                                    and entry.runtime_settings_signature
+                                    != expected_signature
+                                )
+                                or (
+                                    runtime_settings is not None
+                                    and entry.runtime_settings_signature is None
+                                )
+                                or (attached and attached != draft)
+                            ):
+                                self._raise_if_reload_busy(
+                                    entry,
+                                    "reload runtime settings variant",
+                                )
+                                logger.info(
+                                    "Runtime settings variant changed for %s; "
+                                    "unloading before reload.",
+                                    model_id,
+                                )
+                                unload_target = model_id
+                            elif force_lm and isinstance(
+                                entry.engine, _lazy_import("VLMBatchedEngine")
+                            ):
+                                self._raise_if_reload_busy(entry, "reload as LM")
+                                logger.info(
+                                    f"Unloading VLM engine for {model_id} "
+                                    f"(force_lm=True, reloading as LM)"
+                                )
+                                unload_target = model_id
+                            else:
+                                self._validate_llm_engine_ready(model_id, entry.engine)
+                                if draft and not attached:
+                                    attach_draft = (entry, draft)
+                                else:
+                                    if entry.runtime_settings_signature is None:
+                                        entry.runtime_settings_signature = (
+                                            expected_signature
+                                        )
+                                    entry.last_access = time.time()
+                                    if _lease:
+                                        entry.in_use += 1
+                                    return entry.engine
+                        else:
+                            self._raise_if_model_path_missing_locked(model_id, entry)
+                            self._raise_if_load_failed(model_id, entry)
 
-            loaded = self._entries[model_id]
-            if ngram_admission_override and expected_signature is not None:
-                # Automatic mmap is local to this admission attempt. Keep the
-                # user's requested variant as the reuse key so the next request
-                # does not reload the model merely because pressure recovered.
-                loaded.runtime_settings_signature = expected_signature
-            self._validate_llm_engine_ready(model_id, loaded.engine)
-            if _lease:
-                loaded.in_use += 1
-            return loaded.engine
+                            deployment = self._distributed_deployment_for_entry(entry)
+                            admission_size = self._entry_resident_size(entry)
+                            if (
+                                deployment is None
+                                and entry.text_only_size
+                                and (force_lm or entry.engine_type == "batched")
+                            ):
+                                admission_size = entry.text_only_size
+                            admission_settings = runtime_settings
+                            if (
+                                admission_settings is None
+                                and self._settings_manager is not None
+                            ):
+                                get_settings = getattr(
+                                    self._settings_manager, "get_settings", None
+                                )
+                                if callable(get_settings):
+                                    admission_settings = get_settings(model_id)
+                            load_settings = self._effective_qwen4_model_settings(
+                                entry,
+                                admission_settings,
+                                ceiling=ngram_admission_ceiling,
+                            )
+                            load_settings = self._effective_deepseek_v41_model_settings(
+                                entry, load_settings, ceiling=ngram_admission_ceiling
+                            )
+                            ngram_admission_override = (
+                                load_settings is not admission_settings
+                            )
+                            runtime_load_settings = (
+                                load_settings
+                                if ngram_admission_override
+                                else runtime_settings
+                            )
+                            self._selected_splash_target(
+                                entry, load_settings, entry.engine_type
+                            )
+                            self._uses_transformers(
+                                entry, load_settings, entry.engine_type
+                            )
+                            admission_size = self._entry_runtime_resident_size(
+                                entry,
+                                load_settings,
+                                base_size=admission_size,
+                            )
+                            admission_kind = (
+                                "local shard" if deployment is not None else "model"
+                            )
+
+                            if self.single_model_mode:
+                                victim = self._find_lru_victim()
+                                if victim is not None:
+                                    logger.info(
+                                        f"Single-model mode: evicting '{victim}' "
+                                        f"before loading '{model_id}'"
+                                    )
+                                    unload_target = victim
+                                else:
+                                    for other_id, other_entry in self._entries.items():
+                                        if (
+                                            other_id != model_id
+                                            and other_entry.is_loading
+                                            and other_entry.load_done_event is not None
+                                        ):
+                                            wait_event = other_entry.load_done_event
+                                            break
+
+                            if unload_target is None and wait_event is None:
+                                ceiling = self._current_ceiling()
+                                best_effort = False
+                                if ceiling <= 0:
+                                    ceiling = self._fallback_admission_ceiling()
+                                    best_effort = ceiling > 0
+                                if ceiling > 0:
+                                    soft_target = self._admission_soft_target()
+                                    evict_target = (
+                                        min(soft_target, ceiling)
+                                        if soft_target > 0
+                                        else ceiling
+                                    )
+                                    tracked = self._tracked_model_memory()
+                                    current = max(
+                                        mx.get_active_memory(),
+                                        _settled_phys_footprint(),
+                                        tracked,
+                                    )
+                                    projected = current + admission_size
+                                    if projected > evict_target:
+                                        victim = self._find_lru_victim()
+                                        if victim is not None:
+                                            logger.info(
+                                                f"Evicting '{victim}' to fit "
+                                                f"'{model_id}' under the admission "
+                                                f"soft target "
+                                                f"({format_size(projected)} > "
+                                                f"{format_size(evict_target)})"
+                                            )
+                                            unload_target = victim
+                                        elif projected <= ceiling:
+                                            if evict_target < ceiling:
+                                                logger.info(
+                                                    f"Admitting '{model_id}' above "
+                                                    f"the admission soft target with "
+                                                    f"no idle model left to evict "
+                                                    f"({format_size(projected)} > "
+                                                    f"{format_size(evict_target)}, "
+                                                    f"ceiling {format_size(ceiling)})"
+                                                )
+                                        else:
+                                            failure_current = current
+                                            failure_projected = projected
+                                            failure_label = "current"
+                                            admitted = False
+                                            if unloaded_for_admission:
+                                                committed = max(
+                                                    mx.get_active_memory(),
+                                                    tracked,
+                                                )
+                                                committed_projected = (
+                                                    committed + admission_size
+                                                )
+                                                if committed_projected <= ceiling:
+                                                    logger.info(
+                                                        f"Admitting '{model_id}': "
+                                                        f"committed baseline "
+                                                        f"{format_size(committed_projected)} "
+                                                        f"fits ceiling "
+                                                        f"{format_size(ceiling)} "
+                                                        f"(live footprint "
+                                                        f"{format_size(projected)} "
+                                                        "included reclaimable residue "
+                                                        "from evicted models)"
+                                                    )
+                                                    admitted = True
+                                                else:
+                                                    failure_current = committed
+                                                    failure_projected = (
+                                                        committed_projected
+                                                    )
+                                                    failure_label = "committed"
+
+                                            if not admitted and best_effort:
+                                                logger.warning(
+                                                    f"Loading '{model_id}' past the "
+                                                    f"static memory ceiling with the "
+                                                    f"memory guard disabled "
+                                                    f"(projected "
+                                                    f"{format_size(failure_projected)} "
+                                                    f"> ceiling "
+                                                    f"{format_size(ceiling)}, "
+                                                    f"{failure_label} baseline) and "
+                                                    f"nothing left to evict; the "
+                                                    f"system may swap heavily."
+                                                )
+                                                admitted = True
+
+                                            if not admitted:
+                                                if (
+                                                    ceiling_rechecks
+                                                    < _ADMISSION_CEILING_RECHECKS
+                                                    and self._dynamic_ceiling_binds()
+                                                ):
+                                                    ceiling_rechecks += 1
+                                                    recheck_sleep = True
+                                                elif admission_size > ceiling:
+                                                    binding, advice = (
+                                                        self._ceiling_binding_and_advice(
+                                                            ceiling=ceiling,
+                                                            current=failure_current,
+                                                            tail="use a smaller model",
+                                                        )
+                                                    )
+                                                    raise ModelTooLargeError(
+                                                        model_id,
+                                                        admission_size,
+                                                        ceiling,
+                                                        binding=binding,
+                                                        advice=advice,
+                                                    )
+                                                else:
+                                                    binding, advice = (
+                                                        self._ceiling_binding_and_advice(
+                                                            ceiling=ceiling,
+                                                            current=failure_current,
+                                                            tail="unload another model",
+                                                        )
+                                                    )
+                                                    label = (
+                                                        f"{binding} memory ceiling"
+                                                        if binding
+                                                        else "memory ceiling"
+                                                    )
+                                                    raise InsufficientMemoryError(
+                                                        required=admission_size,
+                                                        current=failure_current,
+                                                        message=(
+                                                            f"Cannot load {model_id}: "
+                                                            f"projected memory "
+                                                            f"{format_size(failure_projected)} "
+                                                            f"would exceed the {label} "
+                                                            f"{format_size(ceiling)} "
+                                                            f"({failure_label}: "
+                                                            f"{format_size(failure_current)}, "
+                                                            f"{admission_kind}: "
+                                                            f"{format_size(admission_size)}). "
+                                                            f"{advice or DEFAULT_CEILING_ADVICE}."
+                                                            f"{lending_note()}"
+                                                        ),
+                                                    )
+
+                            if (
+                                unload_target is None
+                                and wait_event is None
+                                and not recheck_sleep
+                            ):
+                                load_event = self._begin_loading_locked(
+                                    entry, admission_size
+                                )
+                                self._pre_reserved_loads[model_id] = load_event
+
+            if unload_target is not None:
+                await self._unload_engine(unload_target)
+                if unload_target != model_id or not unloaded_for_admission:
+                    unloaded_for_admission = True
+                continue
+            if wait_event is not None:
+                await wait_event.wait()
+                continue
+            if attach_draft is not None:
+                await self._attach_specprefill_draft(*attach_draft)
+                continue
+            if recheck_sleep:
+                await asyncio.sleep(_ADMISSION_CEILING_RECHECK_S)
+                continue
+
+            assert entry is not None and load_event is not None
+            try:
+                await self._load_engine(
+                    model_id,
+                    force_lm=force_lm,
+                    runtime_settings=runtime_load_settings,
+                )
+            except BaseException:
+                if (
+                    self._pre_reserved_loads.get(model_id) is load_event
+                    or entry.load_done_event is load_event
+                ):
+                    cancelled_cleanup = False
+                    while True:
+                        try:
+                            await self._lock.acquire()
+                            break
+                        except asyncio.CancelledError:
+                            cancelled_cleanup = True
+                    try:
+                        if self._pre_reserved_loads.get(model_id) is load_event:
+                            self._pre_reserved_loads.pop(model_id, None)
+                        if entry.load_done_event is load_event:
+                            self._finish_loading_locked(
+                                entry, load_completed=False, load_event=load_event
+                            )
+                    finally:
+                        self._lock.release()
+                    if cancelled_cleanup:
+                        raise asyncio.CancelledError from None
+                raise
+
+            async with self._lock:
+                if self._pre_reserved_loads.get(model_id) is load_event:
+                    self._pre_reserved_loads.pop(model_id, None)
+                if entry.load_done_event is load_event:
+                    self._finish_loading_locked(
+                        entry,
+                        load_completed=entry.engine is not None,
+                        load_event=load_event,
+                    )
+                loaded = self._entries.get(model_id)
+                if loaded is None or loaded.engine is None:
+                    raise ModelLoadingError(
+                        model_id,
+                        f"Model '{model_id}' is no longer loaded after load completed",
+                    )
+                if ngram_admission_override and expected_signature is not None:
+                    loaded.runtime_settings_signature = expected_signature
+                self._validate_llm_engine_ready(model_id, loaded.engine)
+                if _lease:
+                    loaded.in_use += 1
+                return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
         # A normal completed request need not wait behind unrelated teardown.
@@ -3317,7 +3476,9 @@ class EnginePool:
             if e is not None and e.in_use > 0:
                 e.in_use -= 1
                 e.last_access = time.time()
-            await self._unload_pending_if_idle_locked(model_id)
+            claimed = self._claim_pending_unload_locked(model_id)
+        if claimed:
+            await self._unload_engine(model_id)
 
     def _finish_lease_release_task(self, task: asyncio.Task[None]) -> None:
         self._lease_release_tasks.discard(task)
@@ -3350,6 +3511,7 @@ class EnginePool:
 
     async def clear_splash_ssd_cache(self, cache_root: Path) -> int:
         """Stop idle Splash writers before deleting their persistent cache."""
+        reason = "delete Splash SSD cache"
         async with self._lock:
             entries = [
                 entry
@@ -3364,16 +3526,19 @@ class EnginePool:
                 ):
                     raise ModelBusyError(entry.model_id, "delete Splash SSD cache")
             roots = {cache_root}
-            reason = "delete Splash SSD cache"
             for entry in entries:
                 roots.add(entry.engine.ssd_cache_dir.parent)
                 # The ready-engine fast path bypasses the pool lock.
                 entry.pending_unload_reason = reason
-            try:
-                for entry in entries:
-                    await self._unload_engine(entry.model_id)
-                return sum(_lazy_import('scan_splash_ssd_cache')(root, clear=True)[0] for root in roots)
-            finally:
+        try:
+            for entry in entries:
+                await self._unload_engine(entry.model_id)
+            return sum(
+                _lazy_import("scan_splash_ssd_cache")(root, clear=True)[0]
+                for root in roots
+            )
+        finally:
+            async with self._lock:
                 for entry in entries:
                     if entry.pending_unload_reason == reason:
                         entry.pending_unload_reason = None
@@ -3386,6 +3551,7 @@ class EnginePool:
                 entry is None
                 or entry.engine is None
                 or entry.is_loading
+                or model_id in self._unloading_models
                 or entry.effective_is_pinned
                 or entry.in_use > 0
             ):
@@ -3395,8 +3561,8 @@ class EnginePool:
                 entry.last_access = time.time()
                 return False
 
-            await self._unload_engine(model_id)
-            return True
+        await self._unload_engine(model_id)
+        return True
 
     @asynccontextmanager
     async def acquire(self, model_id: str, force_lm: bool = False):
@@ -3424,7 +3590,11 @@ class EnginePool:
         """
         candidates = []
         for mid, e in self._entries.items():
-            if e.engine is None or e.effective_is_pinned:
+            if (
+                e.engine is None
+                or e.effective_is_pinned
+                or mid in self._unloading_models
+            ):
                 continue
             if e.in_use > 0:
                 continue
@@ -3453,6 +3623,7 @@ class EnginePool:
             engine is None
             or entry.effective_is_pinned
             or entry.is_loading
+            or entry.model_id in self._unloading_models
             or entry.in_use > 0
         ):
             return False
@@ -3508,177 +3679,199 @@ class EnginePool:
             self._prefill_headroom_recurring[request_id] = attempt
             while len(self._prefill_headroom_recurring) > 512:
                 self._prefill_headroom_recurring.popitem(last=False)
-            # Count no-op calls too so another attempt prioritizes bank release.
-            recurring = attempt > 1
+        # Count no-op calls too so another attempt prioritizes bank release.
+        recurring = attempt > 1
 
-            def _log_decision(outcome: str) -> None:
-                if ane_release_attempted:
-                    action = "release_ane"
-                elif slots_freed:
-                    action = "release_offload_slots"
-                elif reclaim_attempted:
-                    action = "reclaim_pool"
-                elif evicted_any:
-                    action = "evict_model"
-                elif hot_cache_released:
-                    action = "release_hot_cache"
-                else:
-                    action = "already_fit"
-                logger.info(
-                    "[prefill-eviction] request=%s retry=%d reason=%s "
-                    "action=%s outcome=%s recurring=%s mx_active=%.2fGB "
-                    "phys_footprint=%.2fGB hot_cache=%.2fGB model_memory=%.2fGB "
-                    "predicted=%.2fGB target=%.2fGB evicted=%d",
-                    request_id,
-                    attempt,
-                    reason,
-                    action,
-                    outcome,
-                    recurring,
-                    active / 1024**3,
-                    footprint / 1024**3,
-                    hot_cache / 1024**3,
-                    self._current_model_memory / 1024**3,
-                    predicted / 1024**3,
-                    target / 1024**3,
-                    evicted_count,
-                )
+        def _log_decision(
+            outcome: str,
+            active: int,
+            footprint: int,
+            hot_cache: int,
+            tracked_model_memory: int,
+        ) -> None:
+            if ane_release_attempted:
+                action = "release_ane"
+            elif slots_freed:
+                action = "release_offload_slots"
+            elif reclaim_attempted:
+                action = "reclaim_pool"
+            elif evicted_any:
+                action = "evict_model"
+            elif hot_cache_released:
+                action = "release_hot_cache"
+            else:
+                action = "already_fit"
+            logger.info(
+                "[prefill-eviction] request=%s retry=%d reason=%s "
+                "action=%s outcome=%s recurring=%s mx_active=%.2fGB "
+                "phys_footprint=%.2fGB hot_cache=%.2fGB model_memory=%.2fGB "
+                "predicted=%.2fGB target=%.2fGB evicted=%d",
+                request_id,
+                attempt,
+                reason,
+                action,
+                outcome,
+                recurring,
+                active / 1024**3,
+                footprint / 1024**3,
+                hot_cache / 1024**3,
+                tracked_model_memory / 1024**3,
+                predicted / 1024**3,
+                target / 1024**3,
+                evicted_count,
+            )
 
-            while True:
+        while True:
+            async with self._lock:
                 active = mx.get_active_memory()
                 # Targets subtract the hot-cache reservation, so usage
                 # excludes the hot cache, as in Scheduler._current_usage_bytes.
                 hot_cache = self._hot_cache_bytes()
                 footprint = max(0, _settled_phys_footprint() - hot_cache)
                 # Released offload slots are part of the model's admitted size.
-                model_memory = self._current_model_memory - slots_freed
+                tracked_memory = self._tracked_model_memory()
+                model_memory = max(0, tracked_memory - slots_freed)
                 current = max(active, footprint, model_memory)
-                if current + predicted <= target:
-                    # Use the same sample for admission and its decision log.
-                    _log_decision("headroom_available")
-                    return (
-                        evicted_any
-                        or reclaim_attempted
-                        or slots_freed > 0
-                        or ane_release_attempted
-                        or hot_cache_released
+                fits = current + predicted <= target
+                victim = (
+                    None
+                    if fits
+                    else self._find_lru_prefill_eviction_victim(
+                        exclude_model_id=exclude_model_id
                     )
+                )
 
-                if not recurring and not reclaim_attempted and mx.get_cache_memory():
-                    # Pooled buffers cost nothing to return, so they go first.
+            if fits:
+                # Use the same sample for admission and its decision log.
+                _log_decision(
+                    "headroom_available", active, footprint, hot_cache, tracked_memory
+                )
+                return (
+                    evicted_any
+                    or reclaim_attempted
+                    or slots_freed > 0
+                    or ane_release_attempted
+                    or hot_cache_released
+                )
+
+            if not recurring and not reclaim_attempted and mx.get_cache_memory():
+                # Pooled buffers cost nothing to return, so they go first.
+                reclaim_attempted = True
+                reclaim_freed += await self._reclaim_pooled_buffers_for_prefill(
+                    exclude_model_id, request_id
+                )
+                continue
+
+            if not slots_exhausted:
+                # The requesting model's MoE offload slots return at its next
+                # decode step, so they go before cached prefixes and models.
+                # Sized passes repeat until the step fits or the floor.
+                released = await self._release_offload_slots_for_headroom(
+                    exclude_model_id, request_id, current + predicted - target
+                )
+                if released:
+                    slots_freed += released
+                    continue
+                slots_exhausted = True
+
+            if not hot_cache_attempted:
+                # Cached prefix blocks give way before any model does.
+                hot_cache_attempted = True
+                gain = await self._release_hot_cache_for_prefill(
+                    exclude_model_id,
+                    request_id,
+                    current + predicted - target,
+                    reason,
+                )
+                if gain > 0:
+                    hot_cache_released = True
+                    target += gain
+                    continue
+
+            if victim is None:
+                # Reclaim pooled buffers first, unless this request has
+                # already tried to obtain headroom in a previous callback.
+                if recurring and not ane_release_attempted:
+                    ane_release_attempted = True
+                    ane_freed += await self._release_ane_prefill_for_headroom(
+                        exclude_model_id, request_id
+                    )
+                    # Re-measure regardless of the reported delta: the
+                    # footprint reading is process-wide, so concurrent
+                    # allocation can mask a real release as 0 bytes.
+                    continue
+                if not reclaim_attempted:
+                    # Return MLX's pooled Metal buffers (freed by
+                    # finished requests but still cached, so
+                    # get_phys_footprint stays high) to the OS on the
+                    # requesting engine's own MLX thread, then let the
+                    # loop re-measure.
                     reclaim_attempted = True
                     reclaim_freed += await self._reclaim_pooled_buffers_for_prefill(
                         exclude_model_id, request_id
                     )
+                    # Re-measure regardless of the reported delta: the
+                    # helper reads the process-wide MLX pool, so
+                    # concurrent allocation on another engine can mask a
+                    # real reclaim as 0 bytes freed. The loop re-checks
+                    # the target with a fresh reading; reclaim_attempted
+                    # keeps this branch from running twice.
                     continue
-
-                if not slots_exhausted:
-                    # The requesting model's MoE offload slots return at its next
-                    # decode step, so they go before cached prefixes and models.
-                    # Sized passes repeat until the step fits or the floor.
-                    released = await self._release_offload_slots_for_headroom(
-                        exclude_model_id, request_id, current + predicted - target
+                if not ane_release_attempted:
+                    # Last rung before giving up: shed the requesting
+                    # model's own ANE prefill banks. The ANE driver wires
+                    # their program weights during prefill (~7 GiB for a
+                    # 27B at the default fractions) and they are purely
+                    # an accelerator -- the per-module failure-latch
+                    # fallback serves the same modules on GPU -- so at
+                    # long context the trade is a slower-but-unthrottled
+                    # prefill instead of chunks collapsing to the floor.
+                    # Banks come back at the model's next load.
+                    ane_release_attempted = True
+                    ane_freed += await self._release_ane_prefill_for_headroom(
+                        exclude_model_id, request_id
                     )
-                    if released:
-                        slots_freed += released
-                        continue
-                    slots_exhausted = True
-
-                if not hot_cache_attempted:
-                    # Cached prefix blocks give way before any model does.
-                    hot_cache_attempted = True
-                    gain = await self._release_hot_cache_for_prefill(
-                        exclude_model_id,
+                    # Re-measure regardless of the reported delta, for
+                    # the same reason as the pooled reclaim above.
+                    continue
+                if evicted_any:
+                    logger.info(
+                        "Prefill eviction for request %s stopped with no "
+                        "more idle victims (current=%s, predicted=%s, "
+                        "target=%s)",
                         request_id,
-                        current + predicted - target,
-                        reason,
+                        format_size(current),
+                        format_size(predicted),
+                        format_size(target),
                     )
-                    if gain > 0:
-                        hot_cache_released = True
-                        target += gain
-                        continue
-
-                victim = self._find_lru_prefill_eviction_victim(
-                    exclude_model_id=exclude_model_id
+                # The scheduler may still fit a smaller chunk.
+                _log_decision(
+                    "insufficient_headroom",
+                    active,
+                    footprint,
+                    hot_cache,
+                    tracked_memory,
                 )
-                if victim is None:
-                    # Reclaim pooled buffers first, unless this request has
-                    # already tried to obtain headroom in a previous callback.
-                    if recurring and not ane_release_attempted:
-                        ane_release_attempted = True
-                        ane_freed += await self._release_ane_prefill_for_headroom(
-                            exclude_model_id, request_id
-                        )
-                        # Re-measure regardless of the reported delta: the
-                        # footprint reading is process-wide, so concurrent
-                        # allocation can mask a real release as 0 bytes.
-                        continue
-                    if not reclaim_attempted:
-                        # Return MLX's pooled Metal buffers (freed by
-                        # finished requests but still cached, so
-                        # get_phys_footprint stays high) to the OS on the
-                        # requesting engine's own MLX thread, then let the
-                        # loop re-measure.
-                        reclaim_attempted = True
-                        reclaim_freed += await self._reclaim_pooled_buffers_for_prefill(
-                            exclude_model_id, request_id
-                        )
-                        # Re-measure regardless of the reported delta: the
-                        # helper reads the process-wide MLX pool, so
-                        # concurrent allocation on another engine can mask a
-                        # real reclaim as 0 bytes freed. The loop re-checks
-                        # the target with a fresh reading; reclaim_attempted
-                        # keeps this branch from running twice.
-                        continue
-                    if not ane_release_attempted:
-                        # Last rung before giving up: shed the requesting
-                        # model's own ANE prefill banks. The ANE driver wires
-                        # their program weights during prefill (~7 GiB for a
-                        # 27B at the default fractions) and they are purely
-                        # an accelerator — the per-module failure-latch
-                        # fallback serves the same modules on GPU — so at
-                        # long context the trade is a slower-but-unthrottled
-                        # prefill instead of chunks collapsing to the floor.
-                        # Banks come back at the model's next load.
-                        ane_release_attempted = True
-                        ane_freed += await self._release_ane_prefill_for_headroom(
-                            exclude_model_id, request_id
-                        )
-                        # Re-measure regardless of the reported delta, for
-                        # the same reason as the pooled reclaim above.
-                        continue
-                    if evicted_any:
-                        logger.info(
-                            "Prefill eviction for request %s stopped with no "
-                            "more idle victims (current=%s, predicted=%s, "
-                            "target=%s)",
-                            request_id,
-                            format_size(current),
-                            format_size(predicted),
-                            format_size(target),
-                        )
-                    # The scheduler may still fit a smaller chunk.
-                    _log_decision("insufficient_headroom")
-                    return (
-                        evicted_any
-                        or reclaim_freed > 0
-                        or slots_freed > 0
-                        or ane_freed > 0
-                        or hot_cache_released
-                    )
-
-                logger.info(
-                    "Evicting idle model '%s' for prefill headroom on '%s' "
-                    "(request=%s, projected=%s > target=%s)",
-                    victim,
-                    exclude_model_id,
-                    request_id,
-                    format_size(current + predicted),
-                    format_size(target),
+                return (
+                    evicted_any
+                    or reclaim_freed > 0
+                    or slots_freed > 0
+                    or ane_freed > 0
+                    or hot_cache_released
                 )
-                await self._unload_engine(victim)
-                evicted_any = True
-                evicted_count += 1
+
+            logger.info(
+                "Evicting idle model '%s' for prefill headroom on '%s' "
+                "(request=%s, projected=%s > target=%s)",
+                victim,
+                exclude_model_id,
+                request_id,
+                format_size(current + predicted),
+                format_size(target),
+            )
+            await self._unload_engine(victim)
+            evicted_any = True
+            evicted_count += 1
 
     def _hot_cache_bytes(self) -> int:
         budget = getattr(self._scheduler_config, "hot_cache_budget", None)
@@ -4088,18 +4281,19 @@ class EnginePool:
             await asyncio.sleep(0)
 
         # Clear engine reference before settle barrier
-        entry.engine = None
-        entry.last_access = 0.0
-        entry.actual_size = None
-        entry.abort_requested = False
-        entry.pending_unload_reason = None
-        entry.pending_unload_allow_pinned = False
-        entry.runtime_settings_signature = None
-        entry.runtime_ttl_seconds = None
-        entry.runtime_pin_override = None
-        entry.runtime_max_context_window = None
-        entry.runtime_estimated_size = None
-        entry.runtime_settle_size = None
+        async with self._lock:
+            entry.engine = None
+            entry.last_access = 0.0
+            entry.actual_size = None
+            entry.abort_requested = False
+            entry.pending_unload_reason = None
+            entry.pending_unload_allow_pinned = False
+            entry.runtime_settings_signature = None
+            entry.runtime_ttl_seconds = None
+            entry.runtime_pin_override = None
+            entry.runtime_max_context_window = None
+            entry.runtime_estimated_size = None
+            entry.runtime_settle_size = None
 
         if external:
             # Cluster weights live in supervised rank processes and Splash's
@@ -4108,10 +4302,11 @@ class EnginePool:
             # mx.get_active_memory() here would wait against an unrelated
             # gauge and then run emergency reclaim.
             gc.collect()
-            self._current_model_memory = max(
-                0,
-                self._current_model_memory - resident_size,
-            )
+            async with self._lock:
+                self._current_model_memory = max(
+                    0,
+                    self._current_model_memory - resident_size,
+                )
             kind = "distributed" if distributed else "Splash"
             logger.info(
                 f"Unloaded {kind} model: {model_id}, released its process "
@@ -4209,7 +4404,10 @@ class EnginePool:
             await self._metal_sync_clear_cache(model_id)
 
         # Release memory tracking AFTER barrier
-        self._current_model_memory = max(0, self._current_model_memory - resident_size)
+        async with self._lock:
+            self._current_model_memory = max(
+                0, self._current_model_memory - resident_size
+            )
 
         if settled:
             logger.info(
@@ -4395,24 +4593,53 @@ class EnginePool:
         Raises:
             ModelLoadingError: If model is already being loaded
         """
-        entry = self._entries[model_id]
-        if entry.is_loading:
-            raise ModelLoadingError(model_id)
-        await self._check_splash_launcher(model_id, runtime_settings)
+        async with self._lock:
+            entry = self._entries[model_id]
+            pre_reserved_event = self._pre_reserved_loads.pop(model_id, None)
+            if (
+                pre_reserved_event is not None
+                and entry.load_done_event is pre_reserved_event
+            ):
+                load_event = pre_reserved_event
+            else:
+                if entry.is_loading:
+                    raise ModelLoadingError(model_id)
+                load_event = self._begin_loading_locked(
+                    entry, self._entry_resident_size(entry)
+                )
 
-        entry.is_loading = True
-        entry.loading_started_at = time.monotonic()
         self._wake_process_memory_enforcer(active=True)
         load_started_at = entry.loading_started_at
         load_completed = False
         entry_detached = False
-        entry.abort_loading = False
         resident_size = self._entry_resident_size(entry)
         pre_load_memory = max(mx.get_active_memory(), get_phys_footprint())
         engine = None
         engine_started = False
         engine_stopped = False
+        load_gate_acquired = False
         try:
+            await self._load_gate.acquire()
+            load_gate_acquired = True
+            if self._entries.get(model_id) is not entry:
+                entry_detached = True
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' was removed or replaced while it "
+                    "was loading; retry the request.",
+                )
+            if entry.abort_loading:
+                logger.warning(
+                    f"Model load aborted by memory enforcer before start: {model_id}"
+                )
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' load aborted: process memory limit exceeded",
+                )
+
+            await self._check_splash_launcher(model_id, runtime_settings)
+            pre_load_memory = max(mx.get_active_memory(), get_phys_footprint())
+
             effective_type = entry.engine_type
             if force_lm and effective_type == "vlm":
                 effective_type = "batched"
@@ -4883,9 +5110,7 @@ class EnginePool:
             # place. Recording that effective engine as a different variant
             # makes the next identical concurrent request attempt a reload and
             # fail with ModelBusyError before it reaches the scheduler (#2406).
-            entry.runtime_settings_signature = self._engine_runtime_signature(
-                model_id, model_settings
-            )
+            runtime_sig = self._engine_runtime_signature(model_id, model_settings)
 
             # Release intermediate Metal buffers from model loading.
             # mlx_lm.load() creates large temporaries (weight transforms,
@@ -4901,19 +5126,31 @@ class EnginePool:
 
             post_load_memory = max(mx.get_active_memory(), get_phys_footprint())
             observed_delta = max(0, post_load_memory - pre_load_memory)
-            if isinstance(engine, _lazy_import('SplashEngine')):
+            if isinstance(engine, _lazy_import("SplashEngine")):
                 # The weights live in the Splash process, not this one.
                 observed_delta = 0
-            entry.actual_size = observed_delta or resident_size
 
-            # Registry consistency check: a lockless mutator (a
-            # discover_models() rescan or the runtime model-directory
-            # reload) may have replaced or dropped this model's entry at an
-            # await point above. The engine was then attached to a stale
-            # object unreachable from the pool; keeping it running would
-            # strand the weights until a process restart (#2307).
-            if self._entries.get(model_id) is not entry:
-                entry_detached = True
+            # Re-acquire self._lock to verify entry identity and abort state
+            # before committing the engine and moving reserved bytes into
+            # _current_model_memory.
+            aborted_before_commit = False
+            async with self._lock:
+                if self._entries.get(model_id) is not entry:
+                    entry_detached = True
+                elif entry.abort_loading:
+                    aborted_before_commit = True
+                else:
+                    entry.runtime_settings_signature = runtime_sig
+                    entry.actual_size = observed_delta or resident_size
+                    entry.engine = engine
+                    entry.last_access = time.time()
+                    self._release_load_reservation_locked(entry)
+                    self._current_model_memory += resident_size
+                    load_completed = True
+                    self._clear_load_failure(entry)
+                    self._ensure_gpu_keep_warm_task()
+
+            if entry_detached:
                 logger.warning(
                     f"Registry entry for '{model_id}' changed during load; "
                     f"releasing the freshly loaded engine "
@@ -4928,7 +5165,7 @@ class EnginePool:
                     "the request.",
                 )
 
-            if entry.abort_loading:
+            if aborted_before_commit:
                 logger.warning(f"Model load aborted by memory enforcer: {model_id}")
                 engine_stopped = True
                 await self._stop_uncommitted_engine(engine, model_id, "aborted")
@@ -4937,12 +5174,6 @@ class EnginePool:
                     f"Model '{model_id}' load aborted: process memory limit exceeded",
                 )
 
-            entry.engine = engine
-            entry.last_access = time.time()
-            self._current_model_memory += resident_size
-            load_completed = True
-            self._clear_load_failure(entry)
-            self._ensure_gpu_keep_warm_task()
             if self._process_memory_enforcer is not None:
                 self._process_memory_enforcer._propagate_memory_limit()
 
@@ -5024,13 +5255,26 @@ class EnginePool:
                         f"{format_size(resident_size)} local); "
                         f"EMA={self._load_seconds_per_gb_ema:.2f}s/GB"
                     )
-            entry.is_loading = False
-            entry.loading_started_at = None
-            entry.abort_loading = False
-            if not load_completed:
-                entry.runtime_estimated_size = None
-                entry.runtime_settle_size = None
+            if load_gate_acquired:
+                self._load_gate.release()
+            cancelled_during_cleanup = False
+            while True:
+                try:
+                    await self._lock.acquire()
+                    break
+                except asyncio.CancelledError:
+                    cancelled_during_cleanup = True
+            try:
+                self._finish_loading_locked(
+                    entry,
+                    load_completed=load_completed,
+                    load_event=load_event,
+                )
+            finally:
+                self._lock.release()
             self._wake_process_memory_enforcer()
+            if cancelled_during_cleanup:
+                raise asyncio.CancelledError
 
     async def preload_pinned_models(self) -> None:
         """
@@ -5065,13 +5309,16 @@ class EnginePool:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         await self._drain_lease_release_tasks()
         async with self._lock:
-            for model_id in list(self._entries.keys()):
-                entry = self._entries.get(model_id)
-                if entry and entry.engine is not None:
-                    try:
-                        await self._unload_engine(model_id)
-                    except Exception as e:
-                        logger.error(f"Error unloading {model_id} during shutdown: {e}")
+            loaded_ids = [
+                model_id
+                for model_id, entry in self._entries.items()
+                if entry.engine is not None
+            ]
+        for model_id in loaded_ids:
+            try:
+                await self._unload_engine(model_id)
+            except Exception as e:
+                logger.error(f"Error unloading {model_id} during shutdown: {e}")
 
         shutdown_mlx_executor()
         logger.info("Engine pool shutdown complete")
@@ -5191,12 +5438,17 @@ class EnginePool:
         expired: list[str] = []
 
         async with self._lock:
-            # _unload_engine awaits, and cluster registration mutates _entries
-            # without this lock.
-            for model_id, entry in list(self._entries.items()):
+            candidate_ids = list(self._entries.keys())
+
+        for model_id in candidate_ids:
+            should_unload = False
+            async with self._lock:
+                entry = self._entries.get(model_id)
                 if (
-                    entry.engine is None
+                    entry is None
+                    or entry.engine is None
                     or entry.is_loading
+                    or model_id in self._unloading_models
                     or entry.effective_is_pinned
                 ):
                     continue
@@ -5226,6 +5478,9 @@ class EnginePool:
                     f"TTL expired for model '{model_id}' "
                     f"(idle {idle_time:.0f}s > ttl {effective_ttl}s)"
                 )
+                should_unload = True
+
+            if should_unload:
                 await self._unload_engine(model_id)
                 expired.append(model_id)
 

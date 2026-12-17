@@ -349,12 +349,17 @@ class BatchedEngine(_BatchedEngineBase):
             prefill_eviction_callback=self._prefill_eviction_callback,
         )
 
-        # Create async engine
-        self._engine = AsyncEngineCore(
-            model=self._model,
-            tokenizer=self._tokenizer,
-            config=engine_config,
+        # Create async engine off the event loop so SSD cache startup scan does
+        # not stall active streams while preserving the MLX executor contract.
+        engine_core = await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: AsyncEngineCore(
+                model=self._model,
+                tokenizer=self._tokenizer,
+                config=engine_config,
+            ),
         )
+        self._engine = engine_core
 
         await self._engine.engine.start()
 
