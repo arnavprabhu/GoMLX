@@ -5,18 +5,18 @@ Type definitions for MCP client support.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Dict, List, Optional
 
 
-class MCPTransport(str, Enum):
+class MCPTransport(StrEnum):
     """Supported MCP transport types."""
     STDIO = "stdio"
     SSE = "sse"
     STREAMABLE_HTTP = "streamable-http"
 
 
-class MCPServerState(str, Enum):
+class MCPServerState(StrEnum):
     """MCP server connection states."""
     DISCONNECTED = "disconnected"
     CONNECTING = "connecting"

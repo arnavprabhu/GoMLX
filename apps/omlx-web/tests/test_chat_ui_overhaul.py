@@ -81,17 +81,17 @@ def test_wheel_listener_is_registered_only_during_scroll_setup():
     assert "addEventListener('wheel'" not in scroll
 
 
-def test_chat_history_is_sorted_before_it_is_trimmed():
+def test_chat_history_is_sorted_before_persisting_without_size_cap():
     save = _section(
         _template(),
         "    saveCurrentChat(",
         "    startRenamingChat(chat)",
     )
 
+    assert "MAX_CHAT_HISTORY_SIZE" not in _template()
     assert save.index("this.sortChatHistory()") < save.index(
-        "this.chatHistory.slice(0, MAX_CHAT_HISTORY_SIZE)"
+        "this.persistChatToServer(chatData, messagesToSave)"
     )
-    assert "this.saveChatHistory()" in save
 
 
 def test_chat_navigation_preserves_the_previous_chat_timestamp():
