@@ -1517,3 +1517,161 @@ class TestStreamLifecycleProtocolFraming:
             assert frames[1] == "data: [DONE]\n\n"
             payload = json.loads(frames[0].removeprefix("data: ").strip())
             assert payload["error"]["message"] == "Model unloading"
+
+    def test_format_error_helpers_preserve_invalid_request_and_queue_full(self):
+        from omlx.api.stream_lifecycle import (
+            StreamProtocol,
+            format_json_error_body,
+            format_openai_sse_error_body,
+            format_sse_error_frames,
+        )
+        from omlx.exceptions import InvalidRequestError, SchedulerQueueFullError
+
+        invalid_err = InvalidRequestError("bad bias", field="logit_bias")
+        queue_err = SchedulerQueueFullError(current_depth=8, max_depth=8)
+        rate_err = HTTPException(status_code=429, detail="Too many requests")
+        rate_err.code = "rate_limit_exceeded"
+
+        invalid_body = format_openai_sse_error_body(invalid_err)
+        assert invalid_body == {
+            "error": {
+                "message": "bad bias",
+                "type": "invalid_request_error",
+                "param": "logit_bias",
+                "code": None,
+            }
+        }
+        queue_body = format_openai_sse_error_body(queue_err)
+        assert queue_body["error"]["type"] == "server_error"
+        assert queue_body["error"]["code"] == "scheduler_queue_full"
+        assert "8 >= 8" in queue_body["error"]["message"]
+
+        rate_body = format_openai_sse_error_body(rate_err)
+        assert rate_body == {
+            "error": {
+                "message": "Too many requests",
+                "type": "rate_limit_error",
+                "param": None,
+                "code": "rate_limit_exceeded",
+            }
+        }
+        assert format_openai_sse_error_body(RuntimeError("boom")) == {
+            "error": {"message": "boom", "type": "server_error"}
+        }
+
+        json_invalid = format_json_error_body(StreamProtocol.OPENAI_CHAT, invalid_err)
+        assert json_invalid["error"]["type"] == "invalid_request_error"
+        assert json_invalid["error"]["param"] == "logit_bias"
+        json_queue = format_json_error_body(StreamProtocol.ANTHROPIC, queue_err)
+        assert json_queue["type"] == "error"
+        assert json_queue["error"]["type"] == "api_error"
+        assert json_queue["error"]["code"] == "scheduler_queue_full"
+
+        anth_invalid = format_sse_error_frames(StreamProtocol.ANTHROPIC, invalid_err)
+        assert json.loads(anth_invalid[0].split("data: ", 1)[1])["error"]["type"] == (
+            "invalid_request_error"
+        )
+        anth_queue = format_sse_error_frames(StreamProtocol.ANTHROPIC, queue_err)
+        assert json.loads(anth_queue[0].split("data: ", 1)[1])["error"]["type"] == (
+            "api_error"
+        )
+
+        resp_state = _ResponsesStreamState(sequence_number=0)
+        resp_invalid = _event(
+            format_sse_error_frames(
+                StreamProtocol.OPENAI_RESPONSES,
+                invalid_err,
+                responses_state=resp_state,
+            )[0]
+        )
+        assert resp_invalid["response"]["error"]["code"] == "invalid_request_error"
+        resp_queue = _event(
+            format_sse_error_frames(
+                StreamProtocol.OPENAI_RESPONSES,
+                queue_err,
+                responses_state=resp_state,
+            )[0]
+        )
+        assert resp_queue["response"]["error"]["code"] == "scheduler_queue_full"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["chat", "completion"])
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_type", "expected_param", "expected_code"),
+        [
+            (
+                lambda: RequestAbortedError("Model unloading", request_id="r-abort"),
+                "invalid_request_error",
+                None,
+                None,
+            ),
+            (
+                lambda: HTTPException(status_code=429, detail="Rate limited"),
+                "rate_limit_error",
+                None,
+                None,
+            ),
+            (
+                lambda: __import__(
+                    "omlx.exceptions", fromlist=["InvalidRequestError"]
+                ).InvalidRequestError("Invalid bias", field="logit_bias"),
+                "invalid_request_error",
+                "logit_bias",
+                None,
+            ),
+            (
+                lambda: __import__(
+                    "omlx.exceptions", fromlist=["SchedulerQueueFullError"]
+                ).SchedulerQueueFullError(current_depth=4, max_depth=4),
+                "server_error",
+                None,
+                "scheduler_queue_full",
+            ),
+        ],
+    )
+    async def test_openai_stream_generators_emit_typed_sse_errors(
+        self,
+        endpoint,
+        exc_factory,
+        expected_type,
+        expected_param,
+        expected_code,
+    ):
+        from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+
+        exc = exc_factory()
+
+        class _FailingEngine:
+            tokenizer = None
+
+            async def stream_chat(self, *args, **kwargs):
+                if False:
+                    yield None
+                raise exc
+
+            async def stream_generate(self, *args, **kwargs):
+                if False:
+                    yield None
+                raise exc
+
+        engine = _FailingEngine()
+        if endpoint == "chat":
+            req = ChatCompletionRequest(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+            chunks = await _collect(
+                server.stream_chat_completion(
+                    engine, [{"role": "user", "content": "hi"}], req
+                )
+            )
+        else:
+            req = CompletionRequest(model="test-model", prompt="hi", stream=True)
+            chunks = await _collect(server.stream_completion(engine, "hi", req))
+
+        assert chunks[-1] == "data: [DONE]\n\n"
+        payload = json.loads(chunks[-2].removeprefix("data: ").strip())
+        assert payload["error"]["type"] == expected_type
+        assert payload["error"]["param"] == expected_param
+        assert payload["error"]["code"] == expected_code
