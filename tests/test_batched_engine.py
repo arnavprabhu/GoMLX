@@ -13,6 +13,7 @@ Tests cover:
 Note: mlx_lm.load() is mocked to avoid loading real models.
 """
 
+import asyncio
 import threading
 import time
 from abc import ABC
@@ -1392,6 +1393,7 @@ class TestBatchedEnginePreparedPrompt:
         assert engine._apply_chat_template.call_args.args[0] == messages[1:]
         engine._tokenizer.encode.assert_called_once_with("USER_ONLY")
 
+
 class TestBatchedEngineMoeOffloadWiring:
     """The text engine's offload call must carry the Lightning MTP residency flag.
 
@@ -1558,3 +1560,199 @@ class TestGrammarCompilerLazyInit:
             "stop_token_ids": stop_tokens,
             "cache_limit_bytes": limit,
         }
+
+    def test_vlm_concurrent_first_access_shares_one_compiler(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine = VLMBatchedEngine(model_name="test-vlm")
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(model_type="qwen3_vl")
+        )
+        engine._tokenizer = object()
+        engine._engine = MagicMock()
+        sentinel = object()
+        barrier = threading.Barrier(8)
+        calls: list[int] = []
+
+        def fake_create(_tok, _model, **_kw):
+            calls.append(1)
+            time.sleep(0.05)
+            return sentinel
+
+        def access(_idx: int) -> Any:
+            barrier.wait(timeout=5)
+            return engine.grammar_compiler
+
+        with (
+            patch("omlx.api.grammar.create_grammar_compiler", side_effect=fake_create),
+            ThreadPoolExecutor(max_workers=8) as pool,
+        ):
+            results = list(pool.map(access, range(8)))
+
+        assert results == [sentinel] * 8
+        assert len(calls) == 1
+
+
+class TestK2ToolGrammarOffload:
+    @pytest.mark.asyncio
+    async def test_off_loop_keeps_event_loop_responsive(self):
+        import asyncio
+
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="k2-test")
+        engine._model = SimpleNamespace(config={"model_type": "k2_horizon"})
+        loop_thread = threading.get_ident()
+        compile_threads: list[int] = []
+        compiled_sentinel = SimpleNamespace()
+
+        def slow_compile(_spec):
+            compile_threads.append(threading.get_ident())
+            time.sleep(0.1)
+            return compiled_sentinel
+
+        engine._grammar_compiler = SimpleNamespace(compile_structural_tag=slow_compile)
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "read_file", "parameters": {"type": "object"}},
+            }
+        ]
+        kwargs: dict[str, Any] = {}
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            await engine._prepare_k2_tool_grammar_off_loop(tools, kwargs)
+        finally:
+            done.set()
+            await hb
+
+        assert ticks >= 10
+        assert compile_threads and compile_threads[0] != loop_thread
+        assert kwargs["compiled_grammar"] is compiled_sentinel
+
+    @pytest.mark.asyncio
+    async def test_off_loop_raises_invalid_request_on_conflict(self):
+        from omlx.engine.batched import BatchedEngine
+        from omlx.exceptions import InvalidRequestError
+
+        engine = BatchedEngine(model_name="k2-test")
+        engine._model = SimpleNamespace(config={"model_type": "k2_horizon"})
+        engine._grammar_compiler = MagicMock()
+        tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+        with pytest.raises(InvalidRequestError, match="together"):
+            await engine._prepare_k2_tool_grammar_off_loop(
+                tools, {"compiled_grammar": object()}
+            )
+
+    @pytest.mark.asyncio
+    async def test_off_loop_skips_to_thread_for_non_k2_or_empty_tools(self):
+        from omlx.engine.batched import BatchedEngine
+
+        non_k2 = BatchedEngine(model_name="qwen-test")
+        non_k2._model = SimpleNamespace(config={"model_type": "qwen3"})
+        k2 = BatchedEngine(model_name="k2-test")
+        k2._model = SimpleNamespace(config={"model_type": "k2_horizon"})
+        tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+        with patch(
+            "omlx.engine.base.asyncio.to_thread", new_callable=AsyncMock
+        ) as mock_to_thread:
+            await non_k2._prepare_k2_tool_grammar_off_loop(tools, {})
+            await k2._prepare_k2_tool_grammar_off_loop([], {})
+            await k2._prepare_k2_tool_grammar_off_loop(None, {})
+
+        mock_to_thread.assert_not_called()
+
+
+class TestBatchedEngineStartupOffload:
+    @pytest.mark.asyncio
+    async def test_start_offloads_async_engine_core_off_event_loop(self):
+        from omlx.engine.batched import BatchedEngine
+        from omlx.model_settings import ModelSettings
+
+        loop_tid = threading.get_ident()
+        init_tids: list[int] = []
+        start_tids: list[int] = []
+
+        class SlowAsyncEngineCore:
+            def __init__(self, model, tokenizer, config):
+                init_tids.append(threading.get_ident())
+                time.sleep(0.12)
+                self.engine = SimpleNamespace(
+                    start=self._start_core,
+                    scheduler=SimpleNamespace(
+                        refresh_ssd_layer_signature=lambda: None,
+                    ),
+                )
+
+            async def _start_core(self) -> None:
+                start_tids.append(threading.get_ident())
+
+        tokenizer = SimpleNamespace(
+            chat_template=None,
+            encode=lambda text, **kwargs: list(text.encode()),
+        )
+        engine = BatchedEngine(model_name="test-model", model_settings=ModelSettings())
+
+        stop_hb = asyncio.Event()
+        max_lag_ms = 0.0
+
+        async def heartbeat() -> None:
+            nonlocal max_lag_ms
+            while not stop_hb.is_set():
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.01)
+                lag = (time.perf_counter() - t0 - 0.01) * 1000.0
+                if lag > max_lag_ms:
+                    max_lag_ms = lag
+
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            with (
+                patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+                patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+                patch(
+                    "omlx.utils.model_loading.maybe_load_custom_quantization",
+                    return_value=(MagicMock(), SimpleNamespace(tokenizer=tokenizer)),
+                ),
+                patch(
+                    "omlx.utils.model_loading.apply_post_load_transforms",
+                    side_effect=lambda m, s: m,
+                ),
+                patch(
+                    "omlx.engine.batched.BatchedEngine._apply_moe_expert_offload",
+                    new=AsyncMock(return_value=(False, None, None)),
+                ),
+                patch(
+                    "omlx.engine.batched.BatchedEngine._apply_post_offload_weight_transforms",
+                    new=AsyncMock(),
+                ),
+                patch(
+                    "omlx.engine.batched.BatchedEngine._apply_common_attention_and_moe_patches"
+                ),
+                patch(
+                    "omlx.engine.batched.BatchedEngine._wire_scheduler_offload_and_tq"
+                ),
+                patch("omlx.engine_core.AsyncEngineCore", SlowAsyncEngineCore),
+            ):
+                await engine.start()
+        finally:
+            stop_hb.set()
+            await hb_task
+
+        assert len(init_tids) == 1
+        assert init_tids[0] != loop_tid
+        assert start_tids == [loop_tid]
+        assert max_lag_ms < 50.0, f"Event loop stalled for {max_lag_ms:.1f}ms"
