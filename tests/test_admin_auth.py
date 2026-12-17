@@ -1250,4 +1250,3 @@ class TestSameOriginCsrfValidation:
             },
         )
         assert resp.status_code == 403
-

@@ -690,6 +690,7 @@ async def require_admin(request: Request) -> bool:
         and is_loopback_bind(_active_bind_host(gs))
         and is_local_origin(request)
     ):
+        verify_same_origin_request(request)
         return True
 
     if verify_session(request):
@@ -733,6 +734,7 @@ async def require_admin(request: Request) -> bool:
             and is_loopback_bind_host(peer_host)
             and is_local_origin(request)
         ):
+            verify_same_origin_request(request)
             return True
 
     if is_html_request and _web_ui_enabled:
