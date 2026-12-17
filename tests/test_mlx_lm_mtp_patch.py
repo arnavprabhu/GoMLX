@@ -2834,6 +2834,60 @@ class TestRotatingCacheMtpUndo:
         assert cache.trim(1) == 1
         assert cache.offset == 3
 
+    @pytest.mark.parametrize("use_vlm", [False, True])
+    def test_prefill_rotating_kv_cache_writes_verify_block_in_place(self, use_vlm):
+        import mlx.core as mx
+
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        if use_vlm:
+            vlm_cache = pytest.importorskip("mlx_vlm.models.cache")
+            cls = vlm_cache.RotatingKVCache
+        else:
+            from mlx_lm.models.cache import RotatingKVCache
+
+            cls = RotatingKVCache
+
+        cache_rollback.apply()
+        cache = cls(max_size=300)
+        ref = cls(max_size=300)
+        seed_k = mx.arange(1 * 1 * 10 * 4, dtype=mx.float32).reshape(1, 1, 10, 4)
+        seed_v = seed_k + 100.0
+        cache.update_and_fetch(seed_k, seed_v)
+        ref.update_and_fetch(seed_k, seed_v)
+
+        verify_k = mx.arange(1 * 1 * 4 * 4, dtype=mx.float32).reshape(1, 1, 4, 4) + 50.0
+        verify_v = verify_k + 100.0
+        cache_rollback.set_undo_armed(True)
+        try:
+            got_k, got_v = cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        exp_k, exp_v = ref.update_and_fetch(verify_k, verify_v)
+
+        assert cache._mtp_undo is None
+        assert cache.offset == 14
+        assert cache._idx == 14
+        assert cache.keys.shape[2] == min(10 + cls.step, 300)
+        assert mx.array_equal(got_k, exp_k).item()
+        assert mx.array_equal(got_v, exp_v).item()
+
+        # Second verify block fits inside existing capacity without growing again.
+        cap_before = cache.keys.shape[2]
+        assert cache.trim(2) == 2
+        assert ref.trim(2) == 2
+        assert cache.offset == 12
+        cache_rollback.set_undo_armed(True)
+        try:
+            got_k2, got_v2 = cache.update_and_fetch(verify_k, verify_v)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        exp_k2, exp_v2 = ref.update_and_fetch(verify_k, verify_v)
+        assert cache._mtp_undo is None
+        assert cache.keys.shape[2] == cap_before
+        assert mx.array_equal(got_k2, exp_k2).item()
+        assert mx.array_equal(got_v2, exp_v2).item()
+
 
 class TestReversiblePerformancePark:
     """Performance parking must be scoped and reversible for one sequence.

@@ -175,6 +175,178 @@
         ['settings-advanced', 'server', 'max_audio_upload_size', 'max_audio_upload_size'],
         ['settings-advanced', 'server', 'sse_keepalive_mode', 'sse_keepalive_mode'],
     ];
+
+    const ALL_GLOBAL_SETTINGS_SECTIONS = [
+        'settings-language',
+        'settings-appearance',
+        'settings-auth',
+        'settings-server',
+        'settings-tls',
+        'settings-model',
+        'settings-resource',
+        'settings-cache',
+        'settings-generation',
+        'settings-mcp',
+        'settings-usage',
+        'settings-network',
+        'settings-advanced',
+    ];
+
+    const ALL_GLOBAL_SETTINGS_SECTION_LABELS = {
+        'settings-language': 'settings.language.section_label',
+        'settings-appearance': 'settings.sections.appearance',
+        ...GLOBAL_SETTINGS_SECTION_LABEL_KEYS,
+    };
+
+    // Modeled on apps/omlx-mac/Sources/AppView/SettingsSearch.swift:
+    // matches localized labels, helper text, English fallback labels, and keyword aliases.
+    function normalizeSettingsSearchText(str) {
+        if (str == null) return '';
+        return String(str)
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase();
+    }
+
+    function tokenizeSettingsSearchQuery(query) {
+        const normalized = normalizeSettingsSearchText(query).trim();
+        return normalized ? normalized.split(/\s+/).filter(Boolean) : [];
+    }
+
+    function matchesSettingsSearchTerms(haystack, terms) {
+        if (!terms.length) return true;
+        const norm = normalizeSettingsSearchText(haystack);
+        return terms.every((term) => norm.includes(term));
+    }
+
+    function buildSearchEntryText(entry, sectionLabelKey) {
+        const t = typeof window !== 'undefined' && typeof window.t === 'function' ? window.t : (k) => k;
+        const parts = [];
+        if (sectionLabelKey) parts.push(t(sectionLabelKey));
+        for (const key of entry.labelKeys || []) parts.push(t(key));
+        for (const key of entry.hintKeys || []) parts.push(t(key));
+        if (entry.en) parts.push(entry.en);
+        if (entry.aliases) parts.push(entry.aliases);
+        return parts.join(' ');
+    }
+
+    const GLOBAL_SETTINGS_SEARCH_INDEX = [
+        // Browser & UI Preferences (immediate-save)
+        { section: 'settings-language', id: 'settings-ui-language', labelKeys: ['settings.language.label'], en: 'Language UI locale', aliases: 'i18n translation locale chinese english japanese korean german' },
+        { section: 'settings-appearance', id: 'settings-appearance-theme', labelKeys: ['chat.theme_label'], en: 'Theme appearance light dark auto', aliases: 'dark mode light mode color scheme ui browser' },
+        { section: 'settings-appearance', id: 'settings-appearance-number-scale', labelKeys: ['settings.appearance.number_scale'], en: 'Number format compact exact', aliases: 'digits units count scale statistics' },
+        { section: 'settings-appearance', id: 'settings-enhanced-readability', labelKeys: ['chat.enhanced_readability'], hintKeys: ['chat.enhanced_readability_desc'], en: 'Enhanced readability', aliases: 'contrast accessibility text font high contrast' },
+        // Auth
+        { section: 'settings-auth', id: 'settings-auth-base-path', labelKeys: ['settings.auth.base_path'], hintKeys: ['settings.auth.base_path_hint'], en: 'Base path data directory', aliases: 'folder storage settings logs ~/.omlx' },
+        { section: 'settings-auth', id: 'settings-auth-api-key', labelKeys: ['settings.auth.api_key'], hintKeys: ['settings.auth.api_key_hint'], en: 'API Key authentication', aliases: 'token credential secret bearer auth security' },
+        { section: 'settings-auth', id: 'settings-auth-skip-verification', labelKeys: ['settings.auth.skip_verification'], hintKeys: ['settings.auth.skip_verification_hint'], en: 'Skip API key verification', aliases: 'disable auth localhost loopback' },
+        { section: 'settings-auth', id: 'settings-auth-keyless-inference', labelKeys: ['settings.auth.keyless_inference'], hintKeys: ['settings.auth.keyless_inference_hint'], en: 'Allow unauthenticated inference', aliases: 'public keyless open api' },
+        { section: 'settings-auth', id: 'settings-auth-sub-keys', labelKeys: ['settings.auth.sub_keys_label'], hintKeys: ['settings.auth.sub_keys_hint'], en: 'Sub keys scoped API keys', aliases: 'manage revoke create delete token immediate' },
+        // Server
+        { section: 'settings-server', id: 'settings-server-host-mode', labelKeys: ['settings.server.host'], en: 'Listen address host bind', aliases: 'localhost 127.0.0.1 0.0.0.0 ipv4 ipv6 lan network' },
+        { section: 'settings-server', id: 'settings-server-port', labelKeys: ['settings.server.port'], en: 'Server port', aliases: 'tcp http listen 8000' },
+        { section: 'settings-server', id: 'setting-settings-server-log_level', labelKeys: ['settings.server.log_level'], en: 'Log level', aliases: 'debug trace info warning error verbosity logging' },
+        { section: 'settings-server', id: 'setting-settings-server-save_logs', labelKeys: ['settings.server.save_logs'], hintKeys: ['settings.server.save_logs_hint'], en: 'Save logs to disk', aliases: 'logging file privacy persist' },
+        // TLS
+        { section: 'settings-tls', id: 'setting-settings-tls-enabled', labelKeys: ['settings.tls.enabled'], hintKeys: ['settings.tls.enabled_hint'], en: 'Enable HTTPS TLS', aliases: 'ssl security encryption certificate' },
+        { section: 'settings-tls', id: 'setting-settings-tls-port', labelKeys: ['settings.tls.port'], hintKeys: ['settings.tls.port_hint'], en: 'HTTPS TLS port', aliases: 'ssl 8443' },
+        { section: 'settings-tls', id: 'setting-settings-tls-cert_file', labelKeys: ['settings.tls.cert_file'], hintKeys: ['settings.tls.cert_file_hint'], en: 'TLS certificate file', aliases: 'ssl pem cert x509' },
+        { section: 'settings-tls', id: 'setting-settings-tls-key_file', labelKeys: ['settings.tls.key_file'], hintKeys: ['settings.tls.key_file_hint'], en: 'TLS private key file', aliases: 'ssl key pem' },
+        // Model
+        { section: 'settings-model', id: 'setting-settings-model-model_fallback', labelKeys: ['settings.model.model_fallback'], hintKeys: ['settings.model.model_fallback_desc'], en: 'Model fallback', aliases: 'default model missing unknown' },
+        { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
+        { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
+        { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
+        // Resource Management
+        { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
+        { section: 'settings-resource', id: 'settings-hot-cache-slider', labelKeys: ['settings.resource.hot_cache_limit'], hintKeys: ['settings.resource.hot_cache_description'], en: 'Hot cache limit RAM', aliases: 'memory kv prefix cache ram gb' },
+        { section: 'settings-resource', id: 'settings-cold-cache-slider', labelKeys: ['settings.resource.cold_cache_limit'], hintKeys: ['settings.resource.cold_cache_description'], en: 'SSD cache limit cold cache', aliases: 'disk storage kv prefix cache gb auto fixed' },
+        { section: 'settings-resource', id: 'settings-max-concurrent-requests', labelKeys: ['settings.resource.max_concurrent_requests'], hintKeys: ['settings.resource.max_concurrent_requests_hint'], en: 'Max concurrent requests', aliases: 'parallel batch concurrency scheduler' },
+        { section: 'settings-resource', id: 'setting-settings-resource-embedding_batch_size', labelKeys: ['settings.resource.embedding_batch_size'], hintKeys: ['settings.resource.embedding_batch_size_hint'], en: 'Embedding batch size', aliases: 'embeddings batch scheduler' },
+        { section: 'settings-resource', id: 'setting-settings-resource-chunked_prefill', labelKeys: ['settings.resource.chunked_prefill'], hintKeys: ['settings.resource.chunked_prefill_description'], en: 'Chunked prefill', aliases: 'prompt processing chunk size scheduler' },
+        { section: 'settings-resource', id: 'setting-settings-resource-concurrent_priority-label', labelKeys: ['settings.resource.concurrent_priority.label'], hintKeys: ['settings.resource.concurrent_priority.description'], en: 'Concurrent request priority', aliases: 'prefill decode balanced scheduler' },
+        { section: 'settings-resource', id: 'setting-settings-resource-prefill_priority-label', labelKeys: ['settings.resource.prefill_priority.label'], hintKeys: ['settings.resource.prefill_priority.description'], en: 'Prefill priority', aliases: 'max context speed prompt processing' },
+        { section: 'settings-resource', id: 'setting-settings-model-idle_timeout', labelKeys: ['settings.model.idle_timeout'], hintKeys: ['settings.model.idle_timeout_desc'], en: 'Idle timeout', aliases: 'unload ttl eviction seconds memory' },
+        // Cache
+        { section: 'settings-cache', id: 'setting-settings-cache-enabled', labelKeys: ['settings.cache.enabled'], en: 'Enable KV cache', aliases: 'kv prefix caching prompt cache' },
+        { section: 'settings-cache', id: 'settings-hot-cache-only', labelKeys: ['settings.cache.hot_cache_only'], hintKeys: ['settings.cache.hot_cache_only_hint'], en: 'Hot cache only', aliases: 'ram memory ssd spillover disk' },
+        { section: 'settings-cache', id: 'settings-ssd-cache-dir', labelKeys: ['settings.cache.ssd_directory'], en: 'SSD cache directory', aliases: 'disk folder path storage kv cache' },
+        // Sampling Defaults (Generation)
+        { section: 'settings-generation', id: 'setting-settings-generation-max_context_window_policy', labelKeys: ['settings.generation.max_context_window_policy'], hintKeys: ['settings.generation.max_context_window_policy_hint'], en: 'Max context window policy', aliases: 'context length cap tokens limit' },
+        { section: 'settings-generation', id: 'setting-settings-generation-max_context_window', labelKeys: ['settings.generation.max_context_window'], hintKeys: ['settings.generation.max_context_window_hint'], en: 'Max context window', aliases: 'context length tokens sampling' },
+        { section: 'settings-generation', id: 'setting-settings-generation-max_tokens', labelKeys: ['settings.generation.max_tokens'], en: 'Max tokens', aliases: 'output length response sampling' },
+        { section: 'settings-generation', id: 'setting-settings-generation-temperature', labelKeys: ['settings.generation.temperature'], hintKeys: ['settings.generation.temperature_hint'], en: 'Temperature', aliases: 'sampling randomness creativity' },
+        { section: 'settings-generation', id: 'setting-settings-generation-top_p', labelKeys: ['settings.generation.top_p'], hintKeys: ['settings.generation.top_p_hint'], en: 'Top P', aliases: 'sampling nucleus probability' },
+        { section: 'settings-generation', id: 'setting-settings-generation-top_k', labelKeys: ['settings.generation.top_k'], hintKeys: ['settings.generation.top_k_hint'], en: 'Top K', aliases: 'sampling tokens' },
+        { section: 'settings-generation', id: 'setting-settings-generation-repetition_penalty', labelKeys: ['settings.generation.repetition_penalty'], hintKeys: ['settings.generation.repetition_penalty_hint'], en: 'Repetition penalty', aliases: 'sampling repeat penalty' },
+        // MCP
+        { section: 'settings-mcp', id: 'setting-settings-mcp-config_path', labelKeys: ['settings.mcp.config_path'], en: 'MCP config path', aliases: 'model context protocol configuration file json tools' },
+        { section: 'settings-mcp', id: 'setting-settings-mcp-expose_tools', labelKeys: ['settings.mcp.expose_tools'], hintKeys: ['settings.mcp.expose_tools_hint'], en: 'Expose MCP tools', aliases: 'model context protocol functions tools' },
+        // Usage
+        { section: 'settings-usage', id: 'setting-settings-usage-history', labelKeys: ['settings.usage.history'], hintKeys: ['settings.usage.history_hint'], en: 'Usage history', aliases: 'statistics metrics requests analytics' },
+        // Network
+        { section: 'settings-network', id: 'settings-network-http_proxy', labelKeys: ['settings.network.http_proxy'], en: 'HTTP proxy', aliases: 'proxy connection endpoint network' },
+        { section: 'settings-network', id: 'settings-network-https_proxy', labelKeys: ['settings.network.https_proxy'], en: 'HTTPS proxy', aliases: 'proxy ssl connection endpoint network' },
+        { section: 'settings-network', id: 'setting-settings-network-no_proxy', labelKeys: ['settings.network.no_proxy'], hintKeys: ['settings.network.no_proxy_hint'], en: 'No proxy', aliases: 'bypass exclusions hosts network' },
+        { section: 'settings-network', id: 'setting-settings-network-ca_bundle', labelKeys: ['settings.network.ca_bundle'], hintKeys: ['settings.network.ca_bundle_hint'], en: 'CA bundle', aliases: 'ssl tls certificate trust root' },
+        // Advanced (6 subsections)
+        { section: 'settings-advanced', subsection: 'distributed_inference', id: 'settings-distributed-inference', labelKeys: ['settings.advanced.distributed_inference_enabled', 'settings.advanced.distributed_inference'], hintKeys: ['settings.advanced.distributed_inference_hint'], en: 'Distributed inference cluster', aliases: 'cluster multi-mac tensor parallel pipeline' },
+        { section: 'settings-advanced', subsection: 'performance', id: 'settings-burst-decode-mode', labelKeys: ['settings.advanced.burst_decode', 'settings.advanced.performance'], hintKeys: ['settings.advanced.burst_decode_hint'], en: 'Burst decode mode', aliases: 'performance decode speed throughput' },
+        { section: 'settings-advanced', subsection: 'performance', id: 'setting-settings-advanced-preserve_mid_system_cache', labelKeys: ['settings.advanced.preserve_mid_system_cache', 'settings.advanced.performance'], hintKeys: ['settings.advanced.preserve_mid_system_cache_hint'], en: 'Preserve mid-system cache', aliases: 'prompt cache system message prefix' },
+        { section: 'settings-advanced', subsection: 'performance', id: 'settings-gpu-keep-warm-window', labelKeys: ['settings.advanced.gpu_keep_warm_idle_window', 'settings.advanced.performance'], hintKeys: ['settings.advanced.gpu_keep_warm_idle_window_hint'], en: 'GPU keep warm idle window', aliases: 'metal gpu warm latency cold start' },
+        { section: 'settings-advanced', subsection: 'cache', id: 'setting-settings-advanced-initial_cache_blocks', labelKeys: ['settings.advanced.initial_cache_blocks', 'settings.advanced.cache'], hintKeys: ['settings.advanced.initial_cache_blocks_hint'], en: 'Initial cache blocks', aliases: 'preallocation startup kv cache blocks' },
+        { section: 'settings-advanced', subsection: 'cache', id: 'setting-settings-advanced-hot_cache_write_through', labelKeys: ['settings.advanced.hot_cache_write_through', 'settings.advanced.cache'], hintKeys: ['settings.advanced.hot_cache_write_through_hint'], en: 'Hot cache write-through', aliases: 'ssd persist kv blocks cache' },
+        { section: 'settings-advanced', subsection: 'cache', id: 'setting-settings-advanced-ane_compile_cache', labelKeys: ['settings.advanced.ane_compile_cache', 'settings.advanced.cache'], hintKeys: ['settings.advanced.ane_compile_cache_hint'], en: 'ANE compile cache', aliases: 'neural engine apple silicon cache' },
+        { section: 'settings-advanced', subsection: 'gdn_cache_policy', id: 'settings-gdn-snapshot-storage', labelKeys: ['settings.advanced.gdn_snapshot_storage', 'settings.advanced.gdn_cache_policy'], hintKeys: ['settings.advanced.gdn_snapshot_storage_hint'], en: 'GDN snapshot storage', aliases: 'gated delta network sidecar embedded ssd cache snapshot' },
+        { section: 'settings-advanced', subsection: 'gdn_cache_policy', id: 'settings-gdn-pending-write-limit', labelKeys: ['settings.advanced.gdn_pending_write_limit', 'settings.advanced.gdn_cache_policy'], hintKeys: ['settings.advanced.gdn_pending_write_limit_hint'], en: 'GDN pending write limit', aliases: 'gated delta network ssd queue cache' },
+        { section: 'settings-advanced', subsection: 'gdn_cache_policy', id: 'settings-gdn-sidecar-precision', labelKeys: ['settings.advanced.gdn_sidecar_state_precision', 'settings.advanced.gdn_cache_policy'], hintKeys: ['settings.advanced.gdn_sidecar_state_precision_hint'], en: 'GDN sidecar state precision', aliases: 'gated delta network fp32 bf16 int8 rht quantization cache' },
+        { section: 'settings-advanced', subsection: 'uploads', id: 'settings-max-audio-upload-size', labelKeys: ['settings.advanced.max_audio_upload_size', 'settings.advanced.uploads'], hintKeys: ['settings.advanced.max_audio_upload_size_hint'], en: 'Max audio upload size', aliases: 'file limit mb speech whisper stt' },
+        { section: 'settings-advanced', subsection: 'streaming', id: 'settings-sse-keepalive-mode', labelKeys: ['settings.advanced.sse_keepalive_mode', 'settings.advanced.streaming'], hintKeys: ['settings.advanced.sse_keepalive_mode_hint'], en: 'SSE keepalive mode', aliases: 'streaming heartbeat timeout server sent events' },
+    ];
+
+    const MODEL_SETTINGS_SEARCH_INDEX = [
+        // Essentials
+        { tab: 'essentials', section: 'ms-basic', labelKeys: ['modal.model_settings.model_alias'], hintKeys: ['modal.model_settings.model_alias_hint'], en: 'Model alias', aliases: 'name api id nickname' },
+        { tab: 'essentials', section: 'ms-basic', labelKeys: ['modal.model_settings.model_type'], en: 'Model type override', aliases: 'llm vlm embedding reranker audio stt tts' },
+        { tab: 'essentials', section: 'ms-basic', labelKeys: ['modal.model_settings.max_context_window'], hintKeys: ['modal.model_settings.embedding_context_window_hint'], en: 'Max context window', aliases: 'context length tokens' },
+        { tab: 'essentials', section: 'ms-basic', labelKeys: ['modal.model_settings.ttl_seconds'], hintKeys: ['modal.model_settings.ttl_seconds_hint'], en: 'Idle timeout TTL seconds', aliases: 'unload eviction memory' },
+        { tab: 'essentials', section: 'ms-basic', labelKeys: ['modal.model_settings.enable_thinking'], hintKeys: ['modal.model_settings.enable_thinking_hint'], en: 'Enable thinking reasoning', aliases: 'chain of thought cot think' },
+        { tab: 'essentials', section: 'ms-state', labelKeys: ['modal.model_settings.state_favorite'], hintKeys: ['modal.model_settings.state_favorite_hint'], en: 'Favorite model', aliases: 'star bookmark' },
+        { tab: 'essentials', section: 'ms-state', labelKeys: ['modal.model_settings.state_pin'], hintKeys: ['modal.model_settings.state_pin_hint'], en: 'Pin model', aliases: 'preload keep loaded memory' },
+        { tab: 'essentials', section: 'ms-state', labelKeys: ['modal.model_settings.state_default'], hintKeys: ['modal.model_settings.state_default_hint'], en: 'Set as default model', aliases: 'fallback api default' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_temperature'], en: 'Temperature', aliases: 'sampling randomness' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_top_p'], en: 'Top P', aliases: 'sampling nucleus' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_top_k'], en: 'Top K', aliases: 'sampling' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_min_p'], en: 'Min P', aliases: 'sampling' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_repetition_penalty'], en: 'Repetition penalty', aliases: 'sampling repeat' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_presence_penalty'], en: 'Presence penalty', aliases: 'sampling penalty' },
+        { tab: 'essentials', section: 'ms-generation', labelKeys: ['modal.model_settings.default_max_tokens'], en: 'Max tokens', aliases: 'output length response' },
+        // Performance
+        { tab: 'performance', section: 'ms-acceleration', labelKeys: ['modal.model_settings.mtp_enabled'], en: 'MTP multi-token prediction', aliases: 'speculative decoding draft speed' },
+        { tab: 'performance', section: 'ms-acceleration', labelKeys: ['modal.model_settings.dflash_enabled'], en: 'DFlash speculative decoding', aliases: 'draft assistant helper speed' },
+        { tab: 'performance', section: 'ms-acceleration', labelKeys: ['modal.model_settings.a8_prefill_enabled'], en: 'A8 prefill quantization', aliases: 'int8 activation prompt speed' },
+        { tab: 'performance', section: 'ms-acceleration', labelKeys: ['modal.model_settings.prefill_helper_label'], en: 'Prefill accelerator helper', aliases: 'distributed cluster lan node' },
+        { tab: 'performance', section: 'ms-memory', labelKeys: ['modal.model_settings.kv_cache_quantization'], en: 'KV cache quantization bits', aliases: 'kv cache fp8 int8 q8 q4 memory compression' },
+        { tab: 'performance', section: 'ms-memory', labelKeys: ['modal.model_settings.turboquant_kv_enabled'], en: 'TurboQuant KV cache', aliases: 'kv cache quantization polar compression memory' },
+        { tab: 'performance', section: 'ms-memory', labelKeys: ['modal.model_settings.moe_expert_offload_enabled'], en: 'MoE expert offload', aliases: 'mixture of experts ssd disk ram memory' },
+        { tab: 'performance', section: 'ms-memory', labelKeys: ['modal.model_settings.gpu_power_limit'], en: 'GPU power limit watts', aliases: 'energy battery thermal cap' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.chat_template'], en: 'Chat template', aliases: 'jinja prompt format' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.reasoning_parser'], en: 'Reasoning parser', aliases: 'thinking parser think tags' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.tool_call_parser'], en: 'Tool call parser', aliases: 'function calling tools' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.lora_adapter'], en: 'LoRA adapter', aliases: 'fine-tune adapter weights' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.external_engine'], en: 'External engine Splash Transformers', aliases: 'backend engine' },
+        { tab: 'performance', section: 'ms-advanced', labelKeys: ['modal.model_settings.embedding_audio'], en: 'Embedding audio input', aliases: 'speech audio gemma' },
+        // Experimental
+        { tab: 'experimental', section: 'ms-experimental', labelKeys: ['modal.model_settings.qwen35_ane_prefill'], en: 'ANE prefill neural engine', aliases: 'apple neural engine qwen k2 experimental' },
+        { tab: 'experimental', section: 'ms-experimental', labelKeys: ['modal.model_settings.specprefill_enabled'], en: 'SpecPrefill sparse prefill', aliases: 'kv sparse context acceleration experimental' },
+        { tab: 'experimental', section: 'ms-experimental', labelKeys: ['modal.model_settings.kv_cache_pruning'], en: 'KV cache pruning eviction', aliases: 'kv memory compression experimental' },
+        // Presets Drawer
+        { tab: 'presets', section: 'ms-presets-drawer', labelKeys: ['modal.model_settings.profiles.section_label'], en: 'Presets templates profiles', aliases: 'preset template profile scope' },
+        { tab: 'presets', section: 'ms-presets-drawer', labelKeys: ['modal.model_settings.actions.optimal'], hintKeys: ['modal.model_settings.actions.optimal_subtitle'], en: 'Apply optimal settings benchmark', aliases: 'preset benchmark optimal snapshot' },
+        { tab: 'presets', section: 'ms-presets-drawer', labelKeys: ['modal.model_settings.actions.recipe'], en: 'Apply recipe JSON', aliases: 'import recipe snapshot preset' },
+        { tab: 'presets', section: 'ms-presets-drawer', labelKeys: ['modal.model_settings.actions.reset'], en: 'Reset defaults', aliases: 'restore clear model settings' },
+    ];
     // Log rows mounted above and below the visible ones.
     const LOG_OVERSCAN = 8;
     // Serving Stats tiles by id (see DashboardLayout.SERVING_TILE_IDS).
@@ -203,6 +375,33 @@
         let dashObserver = null;
         let dashRefitFrame = null;
         let dashRefitTimer = null;
+        // Cached id->model index stays outside Alpine state while storing reactive elements.
+        let cachedModelsRef = null;
+        let cachedModelsLen = -1;
+        let cachedModelsMap = new Map();
+        const getModelsById = (models) => {
+            if (!Array.isArray(models) || models.length === 0) {
+                if (cachedModelsRef !== models || cachedModelsLen !== 0) {
+                    cachedModelsRef = models;
+                    cachedModelsLen = 0;
+                    cachedModelsMap = new Map();
+                }
+                return cachedModelsMap;
+            }
+            if (models !== cachedModelsRef || models.length !== cachedModelsLen) {
+                const map = new Map();
+                for (let i = 0; i < models.length; i += 1) {
+                    const m = models[i];
+                    if (m && m.id && !map.has(m.id)) {
+                        map.set(m.id, m);
+                    }
+                }
+                cachedModelsRef = models;
+                cachedModelsLen = models.length;
+                cachedModelsMap = map;
+            }
+            return cachedModelsMap;
+        };
         return {
             // Theme
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
@@ -228,13 +427,22 @@
             _customThemeJsonCopiedTimer: null,
             _customThemeReady: false,
 
-            // Global settings section rail
+            // Global settings section rail & live search
             settingsActiveSection: 'settings-language',
             settingsCopiedAnchor: null,
+            settingsAdvancedOpen: false,
+            _settingsAdvancedOpenBeforeSearch: null,
+            globalSettingsSearch: '',
+            globalSettingsSearchMatches: {},
+            globalSettingsSearchTotalMatches: 0,
             _settingsSyncPausedUntil: 0,
             _settingsScrollWatched: false,
-            // Model settings modal navigation, drawer, validation, and banners
+            _settingsKeyboardBound: false,
+            // Model settings modal navigation, search, drawer, validation, and banners
             modelSettingsTab: 'essentials',
+            modelSettingsSearch: '',
+            modelSettingsSearchCounts: { essentials: 0, performance: 0, experimental: 0, presets: 0 },
+            modelSettingsSearchTotalMatches: 0,
             presetsDrawerOpen: false,
             presetsDrawerOverlay: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
                 ? window.matchMedia('(max-width: 900px)').matches
@@ -352,6 +560,10 @@
             models: [],
             modelActionErrors: {},
             reloading: false,
+            managerModelsLoadState: 'loading',
+            managerModelsRefreshing: false,
+            managerModelsError: '',
+            _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
@@ -619,7 +831,6 @@
             hfDiskReserved: 0,
             queueRemoveMenuTaskId: null,
             hfModels: [],
-            hfModelsLoaded: false,
             hfError: '',
             hfSuccess: '',
             hfTokenInvalid: false,
@@ -965,6 +1176,7 @@
 
                 await this.handleMainTabChange(this.mainTab);
                 this.settingsScrollToHash();
+                this.bindSettingsSearchShortcuts();
 
                 // Watch for main tab changes to manage refresh timers
                 this.$watch('mainTab', (value) => {
@@ -1061,7 +1273,11 @@
                     this.stopLogRefresh();
                 }
                 if (value === 'models') {
-                    const loads = [this.loadModels(), this.loadHFModels(), this.loadHFTasks(), this.loadOQTasks()];
+                    const loads = [
+                        this.refreshManagerModels({ silent: this.unifiedManagerModels.length > 0 }),
+                        this.loadHFTasks(),
+                        this.loadOQTasks(),
+                    ];
                     this.startManagerStatusRefresh();
                     if (this.modelsTab === 'downloader' && !this.hfRecommendedLoaded) {
                         loads.push(this.loadRecommendedModels());
@@ -1544,6 +1760,347 @@
                 }
             },
 
+            get globalSettingsSearchActive() {
+                return tokenizeSettingsSearchQuery(this.globalSettingsSearch).length > 0;
+            },
+
+            get modelSettingsSearchActive() {
+                return tokenizeSettingsSearchQuery(this.modelSettingsSearch).length > 0;
+            },
+
+            bindSettingsSearchShortcuts() {
+                if (this._settingsKeyboardBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+                this._settingsKeyboardBound = true;
+                window.addEventListener('keydown', (event) => {
+                    this.handleSettingsSearchKeydown(event);
+                });
+            },
+
+            handleSettingsSearchKeydown(event) {
+                if (!event) return;
+                if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                    const target = event.target;
+                    const tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
+                    const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target && target.isContentEditable);
+                    if (isEditable) return;
+                    if (this.showModelSettingsModal) {
+                        event.preventDefault?.();
+                        const input = typeof document !== 'undefined' ? document.getElementById('ms-settings-search') : null;
+                        input?.focus?.();
+                        input?.select?.();
+                        return;
+                    }
+                    if (this.mainTab === 'settings' && this.activeTab === 'global') {
+                        event.preventDefault?.();
+                        const input = typeof document !== 'undefined' ? document.getElementById('global-settings-search') : null;
+                        input?.focus?.();
+                        input?.select?.();
+                        return;
+                    }
+                }
+                if (event.key === 'Escape' && !this.showModelSettingsModal) {
+                    if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsSearchActive) {
+                        event.preventDefault?.();
+                        this.clearGlobalSettingsSearch();
+                    }
+                }
+            },
+
+            searchGlobalSettingsIndex(query) {
+                const terms = tokenizeSettingsSearchQuery(query);
+                if (!terms.length) return GLOBAL_SETTINGS_SEARCH_INDEX.slice();
+                return GLOBAL_SETTINGS_SEARCH_INDEX.filter((entry) => {
+                    const text = buildSearchEntryText(entry, ALL_GLOBAL_SETTINGS_SECTION_LABELS[entry.section]);
+                    return matchesSettingsSearchTerms(text, terms);
+                });
+            },
+
+            searchModelSettingsIndex(query) {
+                const terms = tokenizeSettingsSearchQuery(query);
+                if (!terms.length) return MODEL_SETTINGS_SEARCH_INDEX.slice();
+                return MODEL_SETTINGS_SEARCH_INDEX.filter((entry) => {
+                    const text = buildSearchEntryText(entry, null);
+                    return matchesSettingsSearchTerms(text, terms);
+                });
+            },
+
+            isGlobalSettingsSectionVisible(sectionId) {
+                if (!this.globalSettingsSearchActive) return true;
+                return (this.globalSettingsSearchMatches[sectionId] || 0) > 0;
+            },
+
+            get hasVisiblePreferencesGroup() {
+                return this.isGlobalSettingsSectionVisible('settings-language')
+                    || this.isGlobalSettingsSectionVisible('settings-appearance');
+            },
+
+            get hasVisibleServerConfigGroup() {
+                if (!this.globalSettingsSearchActive) return true;
+                return ALL_GLOBAL_SETTINGS_SECTIONS.some(
+                    (sid) => sid !== 'settings-language' && sid !== 'settings-appearance' && (this.globalSettingsSearchMatches[sid] || 0) > 0
+                );
+            },
+
+            globalSettingsSectionMatchCount(sectionId) {
+                return this.globalSettingsSearchMatches[sectionId] || 0;
+            },
+
+            _isElementHiddenByAlpine(el, stopAt) {
+                let node = el;
+                while (node && node !== stopAt) {
+                    if (node.style && node.style.display === 'none') return true;
+                    node = node.parentElement;
+                }
+                return false;
+            },
+
+            _globalSettingsRowMetadata(sectionId, rowEl) {
+                const entries = GLOBAL_SETTINGS_SEARCH_INDEX.filter((e) => e.section === sectionId);
+                const matched = [];
+                for (const entry of entries) {
+                    if (entry.id && typeof rowEl.querySelector === 'function') {
+                        if (rowEl.id === entry.id || rowEl.querySelector('#' + entry.id) || rowEl.querySelector(`[for="${entry.id}"]`)) {
+                            matched.push(entry);
+                        }
+                    }
+                }
+                if (matched.length) {
+                    return matched.map((e) => buildSearchEntryText(e, ALL_GLOBAL_SETTINGS_SECTION_LABELS[sectionId])).join(' ');
+                }
+                // Fallback for rows without an explicit control id (e.g. appearance segmented rows, sub-keys, model dirs)
+                const rowNorm = normalizeSettingsSearchText(rowEl.textContent || '');
+                const t = typeof window !== 'undefined' && typeof window.t === 'function' ? window.t : (k) => k;
+                const extra = [];
+                for (const entry of entries) {
+                    const primaryLabel = entry.labelKeys && entry.labelKeys[0] ? normalizeSettingsSearchText(t(entry.labelKeys[0])) : '';
+                    if (primaryLabel && rowNorm.includes(primaryLabel)) {
+                        extra.push(buildSearchEntryText(entry, ALL_GLOBAL_SETTINGS_SECTION_LABELS[sectionId]));
+                    }
+                }
+                return extra.join(' ');
+            },
+
+            applyGlobalSettingsSearch() {
+                const terms = tokenizeSettingsSearchQuery(this.globalSettingsSearch);
+                const hasDom = typeof document !== 'undefined' && typeof document.getElementById === 'function' && Boolean(document.getElementById('settings-server'));
+
+                if (!terms.length) {
+                    this.globalSettingsSearchMatches = {};
+                    this.globalSettingsSearchTotalMatches = 0;
+                    if (this._settingsAdvancedOpenBeforeSearch !== null) {
+                        this.settingsAdvancedOpen = this._settingsAdvancedOpenBeforeSearch;
+                        this._settingsAdvancedOpenBeforeSearch = null;
+                    }
+                    if (hasDom) {
+                        for (const sid of ALL_GLOBAL_SETTINGS_SECTIONS) {
+                            const sec = document.getElementById(sid);
+                            if (!sec) continue;
+                            sec.classList?.remove('settings-search-hidden');
+                            sec.querySelectorAll?.('.settings-search-hidden').forEach((el) => el?.classList?.remove('settings-search-hidden'));
+                        }
+                    }
+                    return;
+                }
+
+                if (this._settingsAdvancedOpenBeforeSearch === null) {
+                    this._settingsAdvancedOpenBeforeSearch = Boolean(this.settingsAdvancedOpen);
+                }
+
+                const counts = {};
+                let total = 0;
+
+                if (hasDom) {
+                    const t = typeof window !== 'undefined' && typeof window.t === 'function' ? window.t : (k) => k;
+                    for (const sid of ALL_GLOBAL_SETTINGS_SECTIONS) {
+                        const sec = document.getElementById(sid);
+                        if (!sec) continue;
+                        const sectionTitle = t(ALL_GLOBAL_SETTINGS_SECTION_LABELS[sid] || '');
+                        let secMatches = 0;
+
+                        if (sid === 'settings-advanced') {
+                            const subsections = Array.from(sec.querySelectorAll?.('.settings-advanced-subsection') || []);
+                            for (const sub of subsections) {
+                                const subName = sub.getAttribute?.('data-subsection') || '';
+                                const subHeaderText = sub.firstElementChild ? (sub.firstElementChild.textContent || '') : '';
+                                const rowsContainer = sub.querySelector?.('.divide-y');
+                                const rows = rowsContainer ? Array.from(rowsContainer.children || []) : [];
+                                let subMatches = 0;
+                                for (const row of rows) {
+                                    const meta = this._globalSettingsRowMetadata(sid, row);
+                                    const haystack = `${sectionTitle} ${subName} ${subHeaderText} ${row.textContent || ''} ${meta}`;
+                                    const ok = matchesSettingsSearchTerms(haystack, terms);
+                                    row.classList?.toggle('settings-search-hidden', !ok);
+                                    if (ok) subMatches++;
+                                }
+                                sub.classList?.toggle('settings-search-hidden', subMatches === 0);
+                                secMatches += subMatches;
+                            }
+                        } else {
+                            const rowsContainer = sec.querySelector?.('.divide-y');
+                            const rows = rowsContainer ? Array.from(rowsContainer.children || []) : [];
+                            for (const row of rows) {
+                                const meta = this._globalSettingsRowMetadata(sid, row);
+                                const haystack = `${sectionTitle} ${row.textContent || ''} ${meta}`;
+                                const ok = matchesSettingsSearchTerms(haystack, terms);
+                                row.classList?.toggle('settings-search-hidden', !ok);
+                                if (ok) secMatches++;
+                            }
+                        }
+
+                        sec.classList?.toggle('settings-search-hidden', secMatches === 0);
+                        counts[sid] = secMatches;
+                        total += secMatches;
+                    }
+                } else {
+                    const matchedEntries = this.searchGlobalSettingsIndex(this.globalSettingsSearch);
+                    for (const entry of matchedEntries) {
+                        counts[entry.section] = (counts[entry.section] || 0) + 1;
+                        total++;
+                    }
+                }
+
+                this.globalSettingsSearchMatches = counts;
+                this.globalSettingsSearchTotalMatches = total;
+                if ((counts['settings-advanced'] || 0) > 0) {
+                    this.settingsAdvancedOpen = true;
+                }
+                if (total > 0 && !this.isGlobalSettingsSectionVisible(this.settingsActiveSection)) {
+                    const firstVisible = ALL_GLOBAL_SETTINGS_SECTIONS.find((sid) => (counts[sid] || 0) > 0);
+                    if (firstVisible) this.settingsActiveSection = firstVisible;
+                }
+            },
+
+            clearGlobalSettingsSearch() {
+                this.globalSettingsSearch = '';
+                this.applyGlobalSettingsSearch();
+            },
+
+            _modelSettingsRowMetadata(tab, sectionId, rowEl) {
+                const entries = MODEL_SETTINGS_SEARCH_INDEX.filter((e) => e.tab === tab && (!sectionId || e.section === sectionId));
+                const rowNorm = normalizeSettingsSearchText(rowEl.textContent || '');
+                const t = typeof window !== 'undefined' && typeof window.t === 'function' ? window.t : (k) => k;
+                const extra = [];
+                for (const entry of entries) {
+                    const matchedLabel = (entry.labelKeys || []).some((k) => {
+                        const localized = normalizeSettingsSearchText(t(k));
+                        return localized && rowNorm.includes(localized);
+                    });
+                    const matchedEn = entry.en && normalizeSettingsSearchText(entry.en).split(/\s+/).slice(0, 2).every((w) => w.length > 2 && rowNorm.includes(w));
+                    if (matchedLabel || matchedEn) {
+                        extra.push(buildSearchEntryText(entry, null));
+                    }
+                }
+                return extra.join(' ');
+            },
+
+            applyModelSettingsSearch() {
+                const terms = tokenizeSettingsSearchQuery(this.modelSettingsSearch);
+                const essentialsPanel = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+                    ? document.getElementById('ms-panel-essentials')
+                    : null;
+                const hasDom = Boolean(essentialsPanel && essentialsPanel.classList && typeof essentialsPanel.querySelectorAll === 'function');
+                const tabs = ['essentials', 'performance', 'experimental'];
+
+                if (!terms.length) {
+                    this.modelSettingsSearchCounts = { essentials: 0, performance: 0, experimental: 0, presets: 0 };
+                    this.modelSettingsSearchTotalMatches = 0;
+                    if (hasDom) {
+                        for (const tab of tabs) {
+                            const panel = document.getElementById('ms-panel-' + tab);
+                            panel?.querySelectorAll?.('.settings-search-hidden').forEach((el) => el?.classList?.remove('settings-search-hidden'));
+                        }
+                        const drawer = document.getElementById('ms-presets-drawer');
+                        drawer?.querySelectorAll?.('.settings-search-hidden').forEach((el) => el?.classList?.remove('settings-search-hidden'));
+                    }
+                    return;
+                }
+
+                const counts = { essentials: 0, performance: 0, experimental: 0, presets: 0 };
+
+                if (hasDom) {
+                    for (const tab of tabs) {
+                        const panel = document.getElementById('ms-panel-' + tab);
+                        if (!panel) continue;
+                        const sections = Array.from(panel.querySelectorAll('section.model-settings-section'));
+                        let tabMatches = 0;
+                        for (const sec of sections) {
+                            if (this._isElementHiddenByAlpine(sec, panel)) continue;
+                            const secHeading = sec.querySelector('h3')?.textContent || '';
+                            const rowContainers = Array.from(sec.querySelectorAll('.settings-rows'));
+                            let secMatches = 0;
+                            for (const container of rowContainers) {
+                                if (this._isElementHiddenByAlpine(container, panel)) continue;
+                                const rows = Array.from(container.children).filter((child) => child.tagName !== 'TEMPLATE');
+                                let containerMatches = 0;
+                                for (const row of rows) {
+                                    if (this._isElementHiddenByAlpine(row, panel)) continue;
+                                    const meta = this._modelSettingsRowMetadata(tab, sec.id, row);
+                                    const visibleText = (typeof row.innerText === 'string' && row.innerText.trim()) ? row.innerText : (row.textContent || '');
+                                    const haystack = `${secHeading} ${visibleText} ${meta}`;
+                                    const ok = matchesSettingsSearchTerms(haystack, terms);
+                                    row.classList?.toggle('settings-search-hidden', !ok);
+                                    if (ok) containerMatches++;
+                                }
+                                container.classList?.toggle('settings-search-hidden', containerMatches === 0);
+                                secMatches += containerMatches;
+                            }
+                            sec.classList?.toggle('settings-search-hidden', secMatches === 0);
+                            tabMatches += secMatches;
+                        }
+                        counts[tab] = tabMatches;
+                    }
+
+                    const drawer = document.getElementById('ms-presets-drawer');
+                    if (drawer) {
+                        let presetMatches = 0;
+                        const presetItems = Array.from(drawer.querySelectorAll?.('[data-ms-preset-item]') || []);
+                        for (const item of presetItems) {
+                            const haystack = `preset template profile ${item.textContent || ''}`;
+                            const ok = matchesSettingsSearchTerms(haystack, terms);
+                            item.classList?.toggle('settings-search-hidden', !ok);
+                            if (ok) presetMatches++;
+                        }
+                        const actionItems = Array.from(drawer.querySelectorAll?.('[data-ms-snapshot-action]') || []);
+                        for (const item of actionItems) {
+                            const actionName = item.getAttribute?.('data-ms-snapshot-action') || '';
+                            const haystack = `preset snapshot action ${actionName} ${item.textContent || ''}`;
+                            const ok = matchesSettingsSearchTerms(haystack, terms);
+                            item.classList?.toggle('settings-search-hidden', !ok);
+                            if (ok) presetMatches++;
+                        }
+                        counts.presets = presetMatches;
+                    }
+                } else {
+                    const matchedEntries = this.searchModelSettingsIndex(this.modelSettingsSearch);
+                    for (const entry of matchedEntries) {
+                        if (entry.tab in counts) counts[entry.tab]++;
+                    }
+                }
+
+                this.modelSettingsSearchCounts = counts;
+                this.modelSettingsSearchTotalMatches = counts.essentials + counts.performance + counts.experimental + counts.presets;
+
+                // If the active tab has 0 matches, switch to the first visible tab with matches.
+                if (counts[this.modelSettingsTab] === 0) {
+                    const firstMatchingTab = tabs.find((tab) => {
+                        if (counts[tab] <= 0) return false;
+                        if (hasDom) {
+                            const tabBtn = document.getElementById('ms-tab-' + tab);
+                            if (tabBtn && tabBtn.style && tabBtn.style.display === 'none') return false;
+                        }
+                        return true;
+                    });
+                    if (firstMatchingTab) {
+                        this.modelSettingsTab = firstMatchingTab;
+                    }
+                }
+            },
+
+            clearModelSettingsSearch() {
+                this.modelSettingsSearch = '';
+                this.applyModelSettingsSearch();
+            },
+
             handleModelSettingsEscape() {
                 if (this.tip?.visible) {
                     this.hideTip(true);
@@ -1552,6 +2109,10 @@
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
+                    return;
+                }
+                if (this.modelSettingsSearchActive) {
+                    this.clearModelSettingsSearch();
                     return;
                 }
                 if (this.presetsDrawerOpen) {
@@ -2215,8 +2776,45 @@
             },
 
             async loadModels() {
-                const res = await this._apiJson('/admin/api/models');
+                const res = await this._apiJson('/admin/api/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
                 if (res.ok) this.models = res.data.models || [];
+                return res;
+            },
+
+            async refreshManagerModels({ silent = false } = {}) {
+                if (this.managerModelsRefreshing) return;
+                const seq = (this._managerRefreshSeq || 0) + 1;
+                this._managerRefreshSeq = seq;
+                if (!silent) {
+                    this.managerModelsRefreshing = true;
+                    if (this.unifiedManagerModels.length === 0) {
+                        this.managerModelsLoadState = 'loading';
+                        this.managerModelsError = '';
+                    }
+                }
+                try {
+                    const [modelsRes, hfRes] = await Promise.all([
+                        this.loadModels(),
+                        this.loadHFModels(),
+                    ]);
+                    if (seq !== this._managerRefreshSeq) return;
+                    if (modelsRes?.redirected || hfRes?.redirected) return;
+                    const failedRes = (modelsRes && modelsRes.ok === false ? modelsRes : null)
+                        || (hfRes && hfRes.ok === false ? hfRes : null);
+                    if (failedRes) {
+                        this.managerModelsError = failedRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    if (!silent) this.managerModelsRefreshing = false;
+                }
             },
 
             async reloadModels() {
@@ -2226,7 +2824,7 @@
                     const res = await this._apiJson('/admin/api/reload', {
                         method: 'POST', fallbackErrorKey: 'js.error.reload_failed', alertError: true,
                     });
-                    if (res.ok) await Promise.all([this.loadModels(), this.loadHFModels()]);
+                    if (res.ok) await this.refreshManagerModels({ silent: true });
                 } finally {
                     this.reloading = false;
                 }
@@ -3704,6 +4302,7 @@
                 this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                 if (!preservingEdits) {
                     this.modelSettingsTab = 'essentials';
+                    this.clearModelSettingsSearch();
                     this.presetsDrawerOpen = false;
                     this.settingsApply.open = false;
                     this.modelSettingsValidation = { tab: null, field: null, message: '', elementId: null };
@@ -3877,6 +4476,7 @@
             // Cancel undoes an applied helper choice; Save keeps it.
             closeModelSettings() {
                 this.showModelSettingsModal = false;
+                this.clearModelSettingsSearch();
                 this.presetsDrawerOpen = false;
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
@@ -5387,9 +5987,29 @@
             dashRemoveBlock(id) {
                 const el = this._dashBlockEl(id);
                 if (!dashGrid || !this.dashEditing || !el?.gridstackNode) return;
+                if (id === 'serving_stats') this.dashTilePickerOpen = false;
                 this._dashPark(el);
                 this.dashPlacedIds = this.dashPlacedIds.filter(placed => placed !== id);
                 dashGrid.compact();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_removed')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const trayBtn = document.querySelector(
+                            `.dash-tray-pill[data-block="${id}"] button.dash-tray-add`,
+                        );
+                        if (trayBtn && !trayBtn.disabled) {
+                            trayBtn.focus();
+                            return;
+                        }
+                        const fallback = this.$refs.dashGrid?.querySelector(
+                            '.dash-block:not(.dash-block-parked) .dash-block-actions button:not([disabled])',
+                        );
+                        fallback?.focus?.();
+                    });
+                }
             },
             _dashAfterLayoutChange() {
                 this.$nextTick(() => {
@@ -7723,12 +8343,7 @@
                 }
 
                 const blob = new Blob([content], { type: mime });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                window.omlxCommon.downloadBlob(blob, filename);
             },
 
             // Log viewer functions
@@ -7877,12 +8492,7 @@
                         response.headers.get('Content-Disposition'),
                         this.logFile || 'server.log'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to download log:', err);
                     this.logError = window.t('js.error.download_log_failed');
@@ -7911,12 +8521,7 @@
                         response.headers.get('Content-Disposition'),
                         'omlx-diagnostics.zip'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to export diagnostics:', err);
                     this.logError = window.t('js.error.export_diagnostics_failed');
@@ -8386,10 +8991,7 @@
             // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
             // (runtime state, settings, virtual models) into a single list.
             get unifiedManagerModels() {
-                const modelsById = new Map();
-                for (const m of this.models || []) {
-                    if (m && m.id) modelsById.set(m.id, m);
-                }
+                const modelsById = getModelsById(this.models);
                 const seen = new Set();
                 const merged = [];
                 for (const hf of this.hfModels || []) {
@@ -8441,7 +9043,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.loadModels();
+                        this.refreshManagerModels({ silent: true });
                     }
                 }, 5000);
             },
@@ -8454,7 +9056,7 @@
             },
 
             managerModelInfo(name) {
-                return this.models.find(m => m.id === name);
+                return getModelsById(this.models).get(name);
             },
 
             filterModelsByName(list, query) {
@@ -8462,64 +9064,73 @@
                 if (!q) return list;
                 return list.filter(m => {
                     const id = (m.id || m.name || '').toLowerCase();
+                    if (id.includes(q)) return true;
                     const display = (m.display_name || '').toLowerCase();
-                    const alias = (
-                        (m.settings && m.settings.model_alias)
-                        || (this.managerModelInfo(m.name) && this.managerModelInfo(m.name).settings
-                            && this.managerModelInfo(m.name).settings.model_alias)
-                        || ''
-                    ).toLowerCase();
-                    return id.includes(q) || display.includes(q) || alias.includes(q);
+                    if (display.includes(q)) return true;
+                    let rawAlias = m.settings && m.settings.model_alias;
+                    if (!rawAlias) {
+                        const info = this.managerModelInfo(m.name);
+                        rawAlias = info && info.settings && info.settings.model_alias;
+                    }
+                    const alias = (rawAlias || '').toLowerCase();
+                    return alias.includes(q);
                 });
             },
 
             get sortedManagerModels() {
                 const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
-                return [...list].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
-                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
-                    if (aFav !== bFav) return bFav - aFav;
-
-                    let aVal, bVal;
-                    switch (this.managerSortBy) {
+                const sortBy = this.managerSortBy;
+                const dir = this.managerSortOrder === 'asc' ? 1 : -1;
+                const statusRank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
+                const knownSort = (
+                    sortBy === 'name'
+                    || sortBy === 'type'
+                    || sortBy === 'size'
+                    || sortBy === 'status'
+                    || sortBy === 'pinned'
+                    || sortBy === 'is_hidden'
+                    || sortBy === 'is_default'
+                );
+                const decorated = list.map(item => {
+                    const info = this.managerModelInfo(item.name);
+                    const fav = (item.is_favorite || info?.is_favorite) ? 1 : 0;
+                    let key = 0;
+                    switch (sortBy) {
                         case 'name':
-                            aVal = (a.display_name || a.name || '').toLowerCase();
-                            bVal = (b.display_name || b.name || '').toLowerCase();
+                            key = (item.display_name || item.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
-                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
+                            key = (item.model_format === 'lora' ? 'lora' : (item.model_type || info?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || a.estimated_size || 0;
-                            bVal = b.size || b.estimated_size || 0;
+                            key = item.size || item.estimated_size || 0;
                             break;
-                        case 'status': {
-                            const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
-                            aVal = rank(this.managerModelStatus(a.name));
-                            bVal = rank(this.managerModelStatus(b.name));
+                        case 'status':
+                            key = statusRank(this.managerModelStatus(item.name));
                             break;
-                        }
                         case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
+                            key = item.pinned ? 1 : 0;
                             break;
                         case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
+                            key = item.is_hidden ? 1 : 0;
                             break;
                         case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
+                            key = item.is_default ? 1 : 0;
                             break;
                         default:
-                            return 0;
+                            break;
                     }
-                    if (aVal < bVal) return this.managerSortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.managerSortOrder === 'asc' ? 1 : -1;
+                    return { item, fav, key };
+                });
+                decorated.sort((a, b) => {
+                    // Favorites always sort first, regardless of the active column.
+                    if (a.fav !== b.fav) return b.fav - a.fav;
+                    if (!knownSort) return 0;
+                    if (a.key < b.key) return -dir;
+                    if (a.key > b.key) return dir;
                     return 0;
                 });
+                return decorated.map(entry => entry.item);
             },
 
             toggleManagerSort(column) {
@@ -8888,16 +9499,10 @@
                         groups: window.OmlxCustomTheme.GROUPS,
                         version,
                     });
-                    const link = document.createElement('a');
                     const now = new Date();
                     const pad = value => String(value).padStart(2, '0');
                     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`;
-                    link.href = URL.createObjectURL(blob);
-                    link.download = `omlx-theme-${stamp}.png`;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    window.omlxCommon.downloadBlob(blob, `omlx-theme-${stamp}.png`, { revokeDelayMs: 1000 });
                 } catch (error) {
                     console.error('Failed to save the theme image:', error);
                     this.themeImageError = window.t('settings.theme.image_failed');
@@ -9115,8 +9720,7 @@
                 if (!hasActive) {
                     this[stopFn]();
                     if (this[tasksKey].some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     }
                 }
             },
@@ -9144,11 +9748,14 @@
             },
 
             async loadHFModels() {
-                const { ok, data } = await this._apiJson('/admin/api/hf/models');
-                if (ok) {
-                    this.hfModels = data.models || [];
-                    this.hfModelsLoaded = true;
+                const res = await this._apiJson('/admin/api/hf/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
+                if (res.ok) {
+                    this.hfModels = res.data.models || [];
                 }
+                return res;
             },
 
             // Folders the downloader writes, which an update check can compare.
@@ -9227,8 +9834,7 @@
                         method: 'DELETE',
                     });
                     if (response.ok) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     } else {
                         const data = await response.json();
                         this.hfError = data.detail || window.t('js.error.delete_model_failed');
@@ -9507,8 +10113,7 @@
                 if (!hasActive) {
                     this.stopOQRefresh();
                     if (this.oqTasks.some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                         await this.loadOQModels();
                     }
                 }

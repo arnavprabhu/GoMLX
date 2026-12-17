@@ -66,13 +66,13 @@
 </button>
 {%- endmacro %}
 
-{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='', aria_label_expr='', attrs='', size='md', inactive_class='switch-off') -%}
+{% macro switch(expr, click_expr, disabled_expr='', active_class='bg-black', focus_ring='', extra_cls='', aria_label='', aria_labelledby='', id_attr='', title_expr='', aria_label_expr='', attrs='', size='md', inactive_class='switch-off', click_stop=False, invalid_expr='', error_expr='', error_id='') -%}
 {%- set track_cls = 'w-9 h-5' if size == 'sm' else 'w-11 h-6' -%}
 {%- set thumb_cls = 'w-4 h-4' if size == 'sm' else 'w-5 h-5' -%}
 {%- set thumb_on = 'translate-x-4' if size == 'sm' else 'translate-x-5' -%}
 <button type="button"
         {% if id_attr %}id="{{ id_attr }}"{% endif %}
-        @click="{{ click_expr }}"
+        @click{% if click_stop %}.stop{% endif %}="{{ click_expr }}"
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
         {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
         {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% endif %}
@@ -81,6 +81,7 @@
         {% if disabled_expr %}:class="[({{ expr }}) ? '{{ active_class }}' : '{{ inactive_class }}', ({{ disabled_expr }}) ? 'opacity-40 cursor-not-allowed' : '']"{% else %}:class="({{ expr }}) ? '{{ active_class }}' : '{{ inactive_class }}'"{% endif %}
         role="switch"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
+        {% if invalid_expr or error_id %}{{ error_attrs(invalid_expr, error_id, error_expr=error_expr) }}{% endif %}
         class="relative {{ track_cls }} rounded-full transition-colors duration-300 {{ extra_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <span :class="({{ expr }}) ? '{{ thumb_on }}' : 'translate-x-0'"
           class="block {{ thumb_cls }} bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
@@ -89,9 +90,10 @@
 
 {#- Inline button row with a decorative .composer-switch track. Exposes
     role="switch" and :aria-checked on the interactive button. -#}
-{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='') -%}
+{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='', role='switch', track_cls='composer-switch', knob_cls='') -%}
+{%- set btn_cls = cls or (track_cls if knob_cls else '') -%}
 <button type="button"
-        role="switch"
+        role="{{ role }}"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
         @click="{{ click_expr }}"
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
@@ -101,9 +103,14 @@
         {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
         {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
         {% if style %}style="{{ style }}"{% endif %}
-        {% if cls %}class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
-    {{ caller() }}
-    <span class="composer-switch" :class="{ 'is-on': {{ expr }} }" aria-hidden="true"></span>
+        {% if knob_cls %}:class="{ 'is-on': {{ expr }} }"{% endif %}
+        {% if btn_cls %}class="{{ btn_cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {% if caller is defined %}{{ caller() }}{% endif %}
+    {% if knob_cls -%}
+    <span class="{{ knob_cls }}" aria-hidden="true"></span>
+    {%- else -%}
+    <span class="{{ track_cls }}" :class="{ 'is-on': {{ expr }} }" aria-hidden="true"></span>
+    {%- endif %}
 </button>
 {%- endmacro %}
 
@@ -160,22 +167,22 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='') -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='', hover_bridge=False, id_expr='', aria_labelledby_expr='', trigger_ref_expr='', panel_cls='') -%}
 <div
-    {% if id_attr %}id="{{ id_attr }}"{% endif %}
+    {% if id_attr %}id="{{ id_attr }}"{% elif id_expr %}:id="{{ id_expr }}"{% endif %}
     role="menu"
-    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
+    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif aria_labelledby_expr %}:aria-labelledby="{{ aria_labelledby_expr }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
     x-show="{{ show_expr }}"
-    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ ("'" ~ trigger_id ~ "'") if trigger_id else 'null' }})"
+    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ trigger_ref_expr or (("'" ~ trigger_id ~ "'") if trigger_id else 'null') }})"
     x-transition:enter="transition ease-out duration-150"
     x-transition:enter-start="opacity-0 translate-y-1"
     x-transition:enter-end="opacity-100 translate-y-0"
     x-transition:leave="transition ease-in duration-100"
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
-    class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"
+    {% if panel_cls %}class="{{ panel_cls }}"{% elif hover_bridge %}class="absolute {{ extra_cls }} pt-1.5 z-[60]"{% else %}class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"{% endif %}
     x-cloak{% if attrs %} {{ attrs | safe }}{% endif %}
->{{ caller() }}</div>
+>{% if hover_bridge %}<div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">{{ caller() }}</div>{% else %}{{ caller() }}{% endif %}</div>
 {%- endmacro %}
 
 {% macro tooltip(tip_id='', text_expr='', text='', panel_cls='left-1/2 -translate-x-1/2 top-full mt-1 px-2 py-1 text-caption text-white bg-neutral-800 rounded whitespace-nowrap z-50', panel_style='', wrapper_cls='relative inline-flex items-center') -%}
@@ -193,6 +200,20 @@
           class="absolute {{ panel_cls }}"{% if panel_style %} style="{{ panel_style }}"{% endif %}{% if text_expr %}
           x-text="{{ text_expr }}"{% endif %}>{% if text %}{{ text }}{% endif %}</span>
 </span>
+{%- endmacro %}
+
+{#- Accessible tooltip trigger button with a 24x24px minimum target. Requires `aria_label` or `aria_label_expr`. -#}
+{% macro tooltip_button(aria_label='', aria_label_expr='', describedby='', icon='info', icon_cls='w-3.5 h-3.5', cls='text-neutral-400 hover:text-neutral-600 cursor-help rounded', attrs='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_tooltip_button() }}
+{%- endif -%}
+<button type="button"
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if describedby %}aria-describedby="{{ describedby }}"{% endif %}
+        class="target-min-24 {{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caller is defined %}{{ caller() }}{% else %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}" aria-hidden="true"></i>{% endif -%}
+</button>
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
@@ -336,6 +357,19 @@
 </{{ tag }}>
 {%- endmacro %}
 
+{#- Accessible ARIA error bindings (:aria-invalid and :aria-describedby) for validated controls. -#}
+{% macro error_attrs(invalid_expr, error_id, error_expr='', hint_id='', dynamic_error_id=False) -%}
+{%- set desc_error_expr = error_expr or invalid_expr -%}
+{%- if invalid_expr %}:aria-invalid="{{ invalid_expr }} ? 'true' : 'false'"{% endif -%}
+{%- if hint_id and error_id and desc_error_expr -%}
+{% if invalid_expr %} {% endif %}:aria-describedby="{% if dynamic_error_id %}{{ desc_error_expr }} ? ('{{ hint_id }} ' + ({{ error_id }})) : '{{ hint_id }}'{% else %}{{ desc_error_expr }} ? '{{ hint_id }} {{ error_id }}' : '{{ hint_id }}'{% endif %}"
+{%- elif error_id and desc_error_expr -%}
+{% if invalid_expr %} {% endif %}:aria-describedby="{% if dynamic_error_id %}{{ desc_error_expr }} ? ({{ error_id }}) : null{% else %}{{ desc_error_expr }} ? '{{ error_id }}' : null{% endif %}"
+{%- elif hint_id -%}
+{% if invalid_expr %} {% endif %}aria-describedby="{{ hint_id }}"
+{%- endif -%}
+{%- endmacro %}
+
 {#- Accessible credential password input with autocomplete, aria-invalid, and aria-describedby bindings. -#}
 {% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='') -%}
 {%- if not (id | trim) or not (model_expr | trim) -%}
@@ -365,9 +399,9 @@
 
 {#- Accessible progress bar with ARIA range attributes.
     Pass valuenow_expr evaluating to a 0-100 number or null for indeterminate bars. -#}
-{% macro progress_bar(width_expr, aria_label='', aria_label_expr='', valuenow_expr='', track_cls='w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden', fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500', fill_class_expr='', track_attrs='', show_expr='') -%}
+{% macro progress_bar(width_expr, aria_label='', aria_label_expr='', valuenow_expr='', track_cls='w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden', fill_cls='h-full bg-neutral-900 rounded-full transition-all duration-500', fill_class_expr='', track_attrs='', show_expr='', fill_attrs='') -%}
 <div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %} class="{{ track_cls }}" role="progressbar" aria-valuemin="0" aria-valuemax="100"{% if valuenow_expr %} :aria-valuenow="{{ valuenow_expr }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% elif aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
-    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"{% if fill_attrs %} {{ fill_attrs | safe }}{% endif %}></div>
 </div>
 {%- endmacro %}
 
@@ -431,6 +465,32 @@
 </div>
 {%- endmacro %}
 
+{#- Accessible horizontal meter bar with ARIA range attributes.
+    Requires a non-empty `aria_label` or `aria_label_expr`.
+    Pass `width_expr` or `fill_style_expr` for a single fill bar, and optional caller() slot markup
+    for threshold markers or custom multi-segment fills. -#}
+{% macro meter_bar(valuenow_expr, aria_label='', aria_label_expr='', width_expr='', valuetext_expr='', min_value=0, max_value=100, track_cls='h-1.5 rounded-full bg-neutral-100 overflow-hidden', fill_cls='h-full', fill_class_expr='', fill_style_expr='', track_attrs='', show_expr='') -%}
+{%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
+    {{ missing_aria_label_on_meter_bar() }}
+{%- endif -%}
+<div{% if show_expr %} x-show="{{ show_expr }}" x-cloak{% endif %}
+     class="{{ track_cls }}"
+     role="meter"
+     aria-valuemin="{{ min_value }}"
+     aria-valuemax="{{ max_value }}"
+     :aria-valuenow="{{ valuenow_expr }}"{% if valuetext_expr %}
+     :aria-valuetext="{{ valuetext_expr }}"{% endif %}{% if aria_label_expr %}
+     :aria-label="{{ aria_label_expr }}"{% elif aria_label %}
+     aria-label="{{ aria_label }}"{% endif %}{% if track_attrs %} {{ track_attrs | safe }}{% endif %}>
+    {%- if fill_style_expr %}
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="{{ fill_style_expr }}"></div>
+    {%- elif width_expr %}
+    <div class="{{ fill_cls }}"{% if fill_class_expr %} :class="{{ fill_class_expr }}"{% endif %} :style="'width: ' + ({{ width_expr }}) + '%'"></div>
+    {%- endif %}
+    {%- if caller is defined %}{{ caller() }}{% endif %}
+</div>
+{%- endmacro %}
+
 {#- Semantic form group using native <fieldset> and <legend> with optional hint text. -#}
 {% macro fieldset_group(legend_key, hint_key='', cls='', legend_cls='block text-sm font-medium text-neutral-700 mb-2', hint_cls='text-xs text-neutral-400 mt-1.5', hint_position='below', attrs='') -%}
 <fieldset{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
@@ -450,4 +510,13 @@
            @change="{{ change_expr }}">
     {% if text_expr %}<span x-text="{{ text_expr }}"></span>{% else %}<span>{{ label_text }}</span>{% endif %}
 </label>
+{%- endmacro %}
+
+{#- Keyboard-focusable scrollable region with required accessible name.
+    Fails fast if `aria_label`, `aria_labelledby`, and `aria_label_expr` are all omitted. -#}
+{% macro scrollable_region(aria_label='', aria_labelledby='', aria_label_expr='', role='region', tag='div', id_attr='', cls='', style='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) -%}
+    {{ missing_aria_label_on_scrollable_region() }}
+{%- endif -%}
+<{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
 {%- endmacro %}

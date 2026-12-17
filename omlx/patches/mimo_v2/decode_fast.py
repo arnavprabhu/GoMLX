@@ -60,7 +60,7 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.patches._shared_metal import nax_available
+from omlx.patches._shared_metal import RMS_INV_HEADER, nax_available
 from omlx.patches.mimo_v2 import moe_decode, sdpa_flash
 from omlx.patches.mlx_lm_mtp import drafter_target
 
@@ -84,30 +84,6 @@ def enabled() -> bool:
 _FLASH_MIN_KEYS = 4096
 
 
-# ---------------------------------------------------------------------------
-# RMSNorm reduction (transcribed from MLX rms_norm.metal ``rms_single_row``:
-# RMS_N_READS = 4 values per thread, simd_sum, one threadgroup per row).
-# ---------------------------------------------------------------------------
-
-_RMS_TAIL = r"""
-  acc = simd_sum(acc);
-  if (simd_group_id == 0) {
-    local_sums[simd_lane_id] = 0;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_lane_id == 0) {
-    local_sums[simd_group_id] = acc;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group_id == 0) {
-    acc = simd_sum(local_sums[simd_lane_id]);
-    if (simd_lane_id == 0) {
-      local_inv_mean[0] = metal::precise::rsqrt(acc / axis_size + eps);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
-
 def _build_rms_source(*, combine: bool) -> str:
     extra_ptrs = (
         "\n  size_t ybase = size_t(gid) * TOPK * axis_size + lid * N_READS;" if combine else ""
@@ -120,10 +96,10 @@ def _build_rms_source(*, combine: bool) -> str:
         total = p + total;
       }
       T hv = h[base + i] + static_cast<T>(total);"""
-        out_store = "n_out[base + i] = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);"
+        out_store = "n_out[base + i] = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * inv);"
     else:
         step = "      T hv = x[base + i] + y[base + i];"
-        out_store = """T nv = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+        out_store = """T nv = w[lid * N_READS + i] * static_cast<T>(thread_x[i] * inv);
       n_out[base + i] = nv;
       F32_STORE"""
     return f"""
@@ -150,7 +126,8 @@ def _build_rms_source(*, combine: bool) -> str:
     }}
     acc += thread_x[i] * thread_x[i];
   }}
-""" + _RMS_TAIL + f"""
+  const float inv = omlx_rms_inv(
+      acc, local_sums, local_inv_mean, simd_lane_id, simd_group_id, float(axis_size), eps);
   for (int i = 0; i < N_READS; i++) {{
     if (lid * N_READS + i < axis_size) {{
       {out_store}
@@ -392,6 +369,7 @@ def _add_rms_kernel(want_f32: bool):
         name="omlx_mimo_add_rms" + ("_f32" if want_f32 else ""),
         input_names=["x", "y", "w", "eps_in"],
         output_names=["h_out", "n_out", "f_out"] if want_f32 else ["h_out", "n_out"],
+        header=RMS_INV_HEADER,
         source=_ADD_RMS_SOURCE.replace(
             "F32_STORE",
             "f_out[base + i] = static_cast<float>(nv);" if want_f32 else "",
@@ -405,6 +383,7 @@ def _combine_rms_kernel():
         name="omlx_mimo_combine_rms",
         input_names=["h", "y", "scores", "w", "eps_in"],
         output_names=["h_out", "n_out"],
+        header=RMS_INV_HEADER,
         source=_COMBINE_RMS_SOURCE,
     )
 

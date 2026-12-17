@@ -35,7 +35,7 @@ from typing import Any, Literal, Optional
 
 import requests
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
     BaseModel,
@@ -137,6 +137,7 @@ from ..settings import (
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
+from ..utils.formatting import format_bytes
 from ..utils.hardware import (
     compute_owner_hash,
     get_apple_gpu_generation,
@@ -160,7 +161,10 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
-from ._path_confinement import resolve_confined_model_path
+from ._path_confinement import (
+    resolve_confined_imatrix_cache_path,
+    resolve_confined_model_path,
+)
 from .auth import (
     AUTO_LOGIN_CODE_TTL_SECONDS,
     REMEMBER_ME_MAX_AGE,
@@ -179,6 +183,7 @@ from .auth import (
     set_session_cookie,
     validate_api_key,
     verify_api_key,
+    verify_same_origin_request,
     verify_session,
     web_ui_enabled,
 )
@@ -194,7 +199,7 @@ from .benchmark import (
 )
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
-from .oq_manager import QUANT_DEFAULTS, default_hadamard_for_format
+from .oq_manager import QUANT_DEFAULTS, QuantOptions, default_hadamard_for_format
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -373,8 +378,20 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
     fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+    dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
+    gdn = settings.get("qwen35_ane_prefill_gdn", True)
+    if causal_pipeline:
+        if fused_down:
+            return "Causal 2-chunk ANE pipeline cannot be combined with fused MLP/down offload."
+        if cpu_enabled:
+            return "Causal 2-chunk ANE pipeline cannot be combined with CPU prefill sharing."
+        if not dual_ane:
+            return "Causal 2-chunk ANE pipeline requires dual ANE."
+        if not gdn:
+            return "Causal 2-chunk ANE pipeline requires ANE GDN offload."
     if fused_down and fraction > 0.50:
         # The fused loader reuses the MLP fraction for the down projection and
         # rejects anything above 0.50.
@@ -385,7 +402,6 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
             if fused_down
             else "MLP ANE and CPU fractions must total less than 1.0."
         )
-    gdn = settings.get("qwen35_ane_prefill_gdn", True)
     gdn_fraction = settings.get("qwen35_ane_prefill_gdn_fraction", 0.5) or 0.0
     cpu_gdn_fraction = settings.get("qwen35_ane_prefill_cpu_gdn_fraction", 0.0) or 0.0
     if cpu_enabled and gdn and gdn_fraction + cpu_gdn_fraction >= 1.0:
@@ -574,6 +590,9 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_cpu_gdn_fraction: float | None = None
     qwen35_ane_prefill_cpu_threads: int | None = None
     qwen35_ane_prefill_cpu_shared_resource: bool | None = None
+    qwen35_ane_prefill_causal_pipeline: bool | None = None
+    qwen35_ane_prefill_attn_mlp_fraction: float | None = None
+    qwen35_ane_prefill_attn_q_gate: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -1076,32 +1095,11 @@ class MSRetryRequest(BaseModel):
     ms_token: str = ""
 
 
-class OQStartRequest(BaseModel):
+class OQStartRequest(QuantOptions):
     """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    quant_format: str = QUANT_DEFAULTS.quant_format
-    oq_level: float = QUANT_DEFAULTS.oq_level
-    group_size: int = QUANT_DEFAULTS.group_size
-    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
-    text_only: bool = QUANT_DEFAULTS.text_only
-    dtype: str = QUANT_DEFAULTS.dtype
-    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
-    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
-    enhanced: bool = QUANT_DEFAULTS.enhanced
-    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
-    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
-    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
-    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
-    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
-    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
-    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
     hadamard: bool | None = None
-    sym_preset: str = QUANT_DEFAULTS.sym_preset
-    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
-    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
-    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
-    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
     allow_low_memory: bool = False
 
 
@@ -2095,8 +2093,6 @@ async def _apply_cache_settings_runtime(
         old_hot = pool._scheduler_config.hot_cache_max_size
         pool._scheduler_config.hot_cache_max_size = hot_bytes
         if hot_bytes != old_hot:
-            from ..utils.formatting import format_bytes
-
             old_str = "Off" if old_hot == 0 else format_bytes(old_hot)
             new_str = "Off" if hot_bytes == 0 else format_bytes(hot_bytes)
             logger.info(f"Hot cache max size changed: {old_str} -> {new_str}")
@@ -2181,6 +2177,8 @@ _hf_downloader = None
 _ms_downloader = None
 _oq_manager = None
 _hf_uploader = None
+_chat_store = None
+_chat_store_lock = threading.Lock()
 
 # One save at a time: _save_data writes through a pid-named temp file.
 _settings_save_lock = asyncio.Lock()
@@ -2267,6 +2265,47 @@ def set_hf_uploader(uploader):
     _hf_uploader = uploader
 
 
+def set_chat_store(store):
+    """Set or reset the ChatStore instance used by admin chat routes."""
+    global _chat_store
+    with _chat_store_lock:
+        _chat_store = store
+
+
+def _get_chat_store():
+    """Return the lazily initialized ChatStore backed by the server base path."""
+    global _chat_store
+    with _chat_store_lock:
+        if _chat_store is None:
+            from ..chat_store import ChatStore
+            from ..settings import resolve_default_base_path
+
+            global_settings = _get_global_settings() if _get_global_settings else None
+            base_path = (
+                global_settings.base_path
+                if global_settings is not None
+                and getattr(global_settings, "base_path", None)
+                else resolve_default_base_path()
+            )
+            _chat_store = ChatStore(base_path)
+        return _chat_store
+
+
+def _chat_attachment_limits() -> tuple[int, int, int]:
+    """Return ``(max_image_bytes, max_document_bytes, max_documents_per_message)``."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is not None:
+        max_image_bytes = global_settings.server.max_image_upload_bytes()
+        max_doc_bytes = (
+            int(global_settings.integrations.markitdown_max_file_size_mb) * 1024 * 1024
+        )
+        max_docs_per_msg = int(
+            global_settings.integrations.markitdown_max_files_per_request
+        )
+        return max_image_bytes, max_doc_bytes, max_docs_per_msg
+    return 50 * 1024 * 1024, 25 * 1024 * 1024, 5
+
+
 # =============================================================================
 # Helper Functions
 # =============================================================================
@@ -2349,16 +2388,7 @@ def format_size(size_bytes: int) -> str:
     Returns:
         Human-readable string (e.g., "1.5 GB").
     """
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    elif size_bytes < 1024**4:
-        return f"{size_bytes / 1024**3:.2f} GB"
-    else:
-        return f"{size_bytes / 1024**4:.2f} TB"
+    return format_bytes(size_bytes, max_unit="TB", unit_decimals={"KB": 1, "MB": 1})
 
 
 def get_ssd_disk_info(cache_dir: str) -> dict:
@@ -2503,8 +2533,10 @@ async def login(request: LoginRequest, response: Response, http_request: Request
 
     Raises:
         HTTPException: 400 if no API key configured, 401 if invalid,
-            429 while the client is locked out.
+            403 if cross-origin, 429 while the client is locked out.
     """
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     server_api_key = global_settings.auth.api_key if global_settings else None
 
@@ -2559,6 +2591,8 @@ async def setup_api_key(
     """
     from ..server import _server_state
 
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2606,6 +2640,7 @@ async def setup_api_key(
 @router.post("/api/setup-keyless-local")
 async def setup_keyless_local(http_request: Request):
     """Enable loopback-only keyless access during initial setup."""
+    verify_same_origin_request(http_request)
     global_settings = _get_global_settings() if _get_global_settings else None
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2658,6 +2693,7 @@ async def logout(response: Response, http_request: Request):
     Returns:
         JSON response with success status.
     """
+    verify_same_origin_request(http_request)
     clear_session_cookie(response, http_request)
     return {"success": True}
 
@@ -3322,7 +3358,16 @@ async def list_lora_adapters(model_id: str, is_admin: AdminDep):
     return {"adapters": await asyncio.to_thread(_rows)}
 
 
-@router.post("/api/models/{model_id}/unload")
+def _resolve_model_id(engine_pool, model_id: str) -> str:
+    resolver = getattr(engine_pool, "resolve_model_id", None)
+    if not callable(resolver):
+        return model_id
+    settings_manager = _get_settings_manager() if _get_settings_manager else None
+    resolved = resolver(model_id, settings_manager)
+    return resolved if isinstance(resolved, str) else model_id
+
+
+@router.post("/api/models/{model_id:path}/unload")
 async def unload_model(
     model_id: str,
     is_admin: AdminDep,
@@ -3332,28 +3377,37 @@ async def unload_model(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {resolved_id}")
     if entry.is_loading:
-        raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+        raise HTTPException(
+            status_code=409, detail=f"Model still loading: {resolved_id}"
+        )
 
-    unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
+    unloaded = await engine_pool.request_unload(
+        resolved_id, reason="manual admin unload"
+    )
     if not unloaded:
-        logger.info("Queued manual unload for active model: %s", model_id)
+        logger.info("Queued manual unload for active model: %s", resolved_id)
         return JSONResponse(
             status_code=202,
             content={
                 "status": "unloading",
-                "model_id": model_id,
-                "message": f"Aborting active requests before unloading {model_id}",
+                "model_id": resolved_id,
+                "message": f"Aborting active requests before unloading {resolved_id}",
             },
         )
 
-    logger.info("Manually unloaded model: %s", model_id)
-    return {"status": "ok", "model_id": model_id, "message": f"Unloaded {model_id}"}
+    logger.info("Manually unloaded model: %s", resolved_id)
+    return {
+        "status": "ok",
+        "model_id": resolved_id,
+        "message": f"Unloaded {resolved_id}",
+    }
 
 
 @router.post("/api/models/{model_id}/requests/{request_id}/abort")
@@ -3452,7 +3506,7 @@ async def unload_all_models(
     }
 
 
-@router.post("/api/models/{model_id}/load")
+@router.post("/api/models/{model_id:path}/load")
 async def load_model(
     model_id: str,
     request: LoadModelRequest | None = None,
@@ -3464,7 +3518,8 @@ async def load_model(
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
@@ -3482,12 +3537,12 @@ async def load_model(
     ):
         return {
             "status": "ok",
-            "model_id": model_id,
-            "message": f"Already loaded: {model_id}",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
         }
     if entry.is_loading:
         raise HTTPException(
-            status_code=409, detail=f"Model is already loading: {model_id}"
+            status_code=409, detail=f"Model is already loading: {resolved_id}"
         )
 
     runtime_settings: ModelSettings | None = None
@@ -3504,7 +3559,7 @@ async def load_model(
             )
         settings_manager = _get_settings_manager() if _get_settings_manager else None
         base_settings = (
-            settings_manager.get_settings(model_id)
+            settings_manager.get_settings(resolved_id)
             if settings_manager is not None
             else ModelSettings()
         )
@@ -3530,9 +3585,9 @@ async def load_model(
 
     try:
         if runtime_settings is not None:
-            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+            await engine_pool.get_engine(resolved_id, runtime_settings=runtime_settings)
         else:
-            await engine_pool.get_engine(model_id)
+            await engine_pool.get_engine(resolved_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3546,7 +3601,7 @@ async def load_model(
         raise HTTPException(status_code=500, detail=str(e))
 
     if has_overrides and request is not None:
-        loaded_entry = engine_pool.get_entry(model_id) or entry
+        loaded_entry = engine_pool.get_entry(resolved_id) or entry
         if request.ttl_seconds is not None:
             loaded_entry.runtime_ttl_seconds = request.ttl_seconds
         if request.is_pinned is not None:
@@ -3554,8 +3609,8 @@ async def load_model(
         if request.max_context_window is not None:
             loaded_entry.runtime_max_context_window = request.max_context_window
 
-    logger.info(f"Manually loaded model: {model_id}")
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    logger.info(f"Manually loaded model: {resolved_id}")
+    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 @router.get("/api/models/{model_id}/moe-offload-fit")
@@ -3675,6 +3730,8 @@ _MODEL_BOOL_FIELDS = (
     "qwen35_ane_prefill_cpu_enabled",
     "qwen35_ane_prefill_fused_down",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_q_gate",
     "moe_expert_offload_enabled",
     "specprefill_enabled",
     "loopcd_skip_thinking",
@@ -3779,6 +3836,14 @@ _MODEL_BOUNDED_FIELDS: tuple[tuple[str, float, float | None, Any, str, bool], ..
         int,
         "CPU worker count must be between 0 and 64.",
         False,
+    ),
+    (
+        "qwen35_ane_prefill_attn_mlp_fraction",
+        0.05,
+        1.0,
+        float,
+        "Full-Attention MLP ANE fraction must be between 0.05 and 1.0.",
+        True,
     ),
     (
         "a8_prefill_min_tokens",
@@ -10394,10 +10459,10 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
                 "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
                 "supports_experts": not is_dense_only,
                 "defaults": {
-                    "hadamard": True,
-                    "mse_clip": True,
+                    "hadamard": QUANT_DEFAULTS.sym_hadamard,
+                    "mse_clip": QUANT_DEFAULTS.sym_mse_clip,
                     "quantize_experts": is_moe_preset,
-                    "hessian_refine": False,
+                    "hessian_refine": QUANT_DEFAULTS.sym_hessian_refine,
                     "include_quantized": is_dense_only,
                 },
             }
@@ -10408,9 +10473,7 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
 @router.get("/api/oq/models")
 async def list_oq_models(is_admin: AdminDep):
     """List non-quantized models available for oQ quantization."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    source_models, all_models = await _oq_manager.list_quantizable_models()
+    source_models, all_models = await _require_oq().list_quantizable_models()
     return {
         "models": source_models,
         "all_models": all_models,
@@ -10449,6 +10512,7 @@ def _get_configured_model_dirs() -> list[Path]:
 async def estimate_oq(
     model_path: str,
     oq_level: float = QUANT_DEFAULTS.oq_level,
+    group_size: int = QUANT_DEFAULTS.group_size,
     quant_format: str = QUANT_DEFAULTS.quant_format,
     sym_preset: str = QUANT_DEFAULTS.sym_preset,
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
@@ -10526,6 +10590,7 @@ async def estimate_oq(
             estimate_bpw_and_size,
             str(resolved_model),
             oq_level,
+            group_size=group_size,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
@@ -10551,9 +10616,7 @@ async def start_oq_quantization(
     is_admin: AdminDep,
 ):
     """Start an oQ or GoMLX SymBlock quantization task."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-
+    oq_manager = _require_oq()
     hadamard = (
         default_hadamard_for_format(request.quant_format)
         if request.hadamard is None
@@ -10561,23 +10624,12 @@ async def start_oq_quantization(
     )
 
     if request.quant_format == "gomlx_sym":
-        from ..sym_block_int import PRESETS
-
-        if request.sym_preset not in PRESETS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid GoMLX preset. Must be one of {sorted(PRESETS)}",
-            )
         try:
-            task = await _oq_manager.start_sym_quantization(
+            task = await oq_manager.start_sym_quantization(
                 model_path=request.model_path,
-                preset=request.sym_preset,
                 hadamard=hadamard,
-                mse_clip=request.sym_mse_clip,
-                quantize_experts=request.sym_quantize_experts,
-                hessian_refine=request.sym_hessian_refine,
-                include_quantized=request.sym_include_quantized,
                 allow_low_memory=request.allow_low_memory,
+                **request.sym_kwargs(),
             )
             return {"success": True, "task": task.to_dict()}
         except ValueError as e:
@@ -10589,44 +10641,30 @@ async def start_oq_quantization(
             detail="Invalid quant_format. Must be 'oq' or 'gomlx_sym'",
         )
 
-    from ..oq import OQ_LEVELS
-
-    if request.oq_level not in OQ_LEVELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid oQ level. Must be one of {sorted(OQ_LEVELS)}",
-        )
-    if request.dtype not in ("bfloat16", "float16"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid dtype. Must be 'bfloat16' or 'float16'",
-        )
-    if request.enhanced:
-        if not 1 <= request.imatrix_num_samples <= 4096:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_num_samples. Must be between 1 and 4096.",
-            )
-        if not 64 <= request.imatrix_seq_length <= 8192:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
-            )
     try:
         source = resolve_confined_model_path(
-            request.model_path, _oq_manager._model_dirs, label="Model path"
+            request.model_path, oq_manager._model_dirs, label="Model path"
         )
         if request.sensitivity_model_path:
             resolve_confined_model_path(
                 request.sensitivity_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Sensitivity model path",
             )
         if request.mtp_assistant_model_path:
             resolve_confined_model_path(
                 request.mtp_assistant_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Assistant model path",
+            )
+        resolved_imatrix_cache_path = ""
+        if request.imatrix_cache_path:
+            resolved_imatrix_cache_path = str(
+                resolve_confined_imatrix_cache_path(
+                    request.imatrix_cache_path,
+                    oq_manager._model_dirs,
+                    label="Imatrix cache path",
+                )
             )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10640,33 +10678,31 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
-    settings_manager = _get_settings_manager()
-    trust_remote_code = any(
-        settings_manager.get_settings(model_id).trust_remote_code
-        for model_id, entry in _get_engine_pool()._entries.items()
-        if Path(entry.model_path).resolve() == source
-    )
+    trust_remote_code = False
+    if callable(_get_settings_manager) and callable(_get_engine_pool):
+        try:
+            settings_manager = _get_settings_manager()
+            engine_pool = _get_engine_pool()
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+        else:
+            entries = getattr(engine_pool, "_entries", None) or {}
+            if settings_manager is not None and entries:
+                trust_remote_code = any(
+                    settings_manager.get_settings(model_id).trust_remote_code
+                    for model_id, entry in entries.items()
+                    if Path(entry.model_path).resolve() == source
+                )
+    oq_kwargs = request.oq_kwargs()
+    oq_kwargs["imatrix_cache_path"] = resolved_imatrix_cache_path
     try:
-        task = await _oq_manager.start_quantization(
+        task = await oq_manager.start_quantization(
             model_path=request.model_path,
-            oq_level=request.oq_level,
-            group_size=request.group_size,
-            sensitivity_model_path=request.sensitivity_model_path,
-            text_only=request.text_only,
-            dtype=request.dtype,
-            preserve_mtp=request.preserve_mtp,
-            auto_proxy_sensitivity=request.auto_proxy_sensitivity,
-            enhanced=request.enhanced,
-            imatrix_cache_path=request.imatrix_cache_path,
-            imatrix_reuse_cache=request.imatrix_reuse_cache,
-            imatrix_strict=request.imatrix_strict,
-            imatrix_num_samples=request.imatrix_num_samples,
-            imatrix_seq_length=request.imatrix_seq_length,
-            mtp_assistant_model_path=request.mtp_assistant_model_path,
-            preserve_ngram_table=request.preserve_ngram_table,
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
             allow_low_memory=request.allow_low_memory,
+            **oq_kwargs,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
@@ -10774,3 +10810,306 @@ async def remove_upload_task(task_id: str, is_admin: AdminDep):
     if not _require_uploader().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
+
+
+# =============================================================================
+# Chat History and Attachment Persistence Endpoints
+# =============================================================================
+
+
+class ChatPayloadRequest(BaseModel):
+    """Full chat payload for create/update."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: str | None = None
+    title: str = ""
+    manual_title: bool = Field(default=False, alias="manualTitle")
+    pinned: bool = False
+    model: str | None = None
+    system_prompt: str = Field(default="", alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] = Field(
+        default_factory=dict, alias="modelSettingsByModel"
+    )
+    context_tokens: int = Field(default=0, alias="contextTokens")
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatPatchRequest(BaseModel):
+    """Partial metadata update for an existing chat."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    title: str | None = None
+    manual_title: bool | None = Field(default=None, alias="manualTitle")
+    pinned: bool | None = None
+    model: str | None = None
+    system_prompt: str | None = Field(default=None, alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] | None = Field(
+        default=None, alias="modelSettingsByModel"
+    )
+    context_tokens: int | None = Field(default=None, alias="contextTokens")
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatImportRequest(BaseModel):
+    """Batch chat import or localStorage migration request."""
+
+    chats: list[dict[str, Any]]
+    only_missing: bool = False
+    skip_ids: list[str] = Field(default_factory=list)
+
+
+class ChatAttachmentUploadRequest(BaseModel):
+    """Attachment upload request carrying a base64 data URL."""
+
+    data: str
+    filename: str = ""
+    mime_type: str = ""
+    kind: Literal["image", "document", "tool_image"] = "image"
+
+
+@router.get("/api/chats")
+def list_chats(is_admin: AdminDep):
+    """List persisted chat metadata without message arrays. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"chats": _get_chat_store().list_chats()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/export")
+def export_chats(
+    is_admin: AdminDep,
+    include_attachments: bool = True,
+):
+    """Export all persisted chats with intact attachment payloads."""
+    try:
+        chats = _get_chat_store().export_chats(include_attachments=include_attachments)
+        return JSONResponse(
+            content=chats,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-chats.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/import")
+def import_chats(
+    payload: ChatImportRequest,
+    is_admin: AdminDep,
+):
+    """Import chats or migrate localStorage history without duplicating existing entries."""
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        store = _get_chat_store()
+        imported = store.import_chats(
+            payload.chats,
+            only_missing=payload.only_missing,
+            skip_ids=set(payload.skip_ids) if payload.skip_ids else None,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+        return {"imported": imported, "chats": store.list_chats()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/attachments")
+def upload_chat_attachment(
+    payload: ChatAttachmentUploadRequest,
+    is_admin: AdminDep,
+):
+    """Upload a chat image, document, or tool image into content-addressed disk storage."""
+    from ..chat_store import normalize_mime_type, parse_data_url
+
+    parsed = parse_data_url(payload.data)
+    if parsed is None:
+        raise HTTPException(
+            status_code=400, detail="Attachment data must be a valid base64 data URL"
+        )
+    parsed_mime, raw = parsed
+    try:
+        if payload.mime_type:
+            declared_mime = normalize_mime_type(payload.mime_type)
+            if (
+                parsed_mime != "application/octet-stream"
+                and declared_mime != parsed_mime
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Attachment MIME type does not match data URL",
+                )
+            mime_type = declared_mime
+        else:
+            mime_type = parsed_mime
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    max_image_bytes, max_doc_bytes, _ = _chat_attachment_limits()
+    limit = max_doc_bytes if payload.kind == "document" else max_image_bytes
+    if len(raw) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Attachment exceeds maximum allowed size ({limit} bytes)",
+        )
+    try:
+        return _get_chat_store().save_attachment(
+            raw,
+            mime_type=mime_type,
+            filename=payload.filename,
+            kind=payload.kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/attachments/{attachment_id}")
+def get_chat_attachment(
+    attachment_id: str,
+    is_admin: AdminDep,
+):
+    """Serve a stored chat attachment with XSS-safe headers and strict path confinement."""
+    from ..chat_store import (
+        INLINE_SAFE_IMAGE_MIME_TYPES,
+        UNSAFE_ACTIVE_MIME_TYPES,
+        is_valid_attachment_id,
+    )
+
+    if not is_valid_attachment_id(attachment_id):
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    try:
+        loaded = _get_chat_store().get_attachment(attachment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    meta, path = loaded
+    raw_mime = (
+        str(meta.get("mime_type") or "application/octet-stream")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    filename = str(meta.get("filename") or attachment_id)
+
+    is_safe_inline = raw_mime in INLINE_SAFE_IMAGE_MIME_TYPES and meta.get("kind") in (
+        "image",
+        "tool_image",
+    )
+    if is_safe_inline:
+        media_type = raw_mime
+        disposition = "inline"
+    else:
+        media_type = (
+            "application/octet-stream"
+            if raw_mime in UNSAFE_ACTIVE_MIME_TYPES or not raw_mime
+            else raw_mime
+        )
+        disposition = f'attachment; filename="{filename}"'
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": disposition,
+        "Cache-Control": "private, max-age=31536000, immutable",
+    }
+    return FileResponse(path=path, media_type=media_type, headers=headers)
+
+
+@router.delete("/api/chats")
+def clear_all_chats(is_admin: AdminDep):
+    """Delete all persisted chats and remove all stored attachment blobs."""
+    try:
+        deleted_attachments = _get_chat_store().clear_all_chats()
+        return {"success": True, "deleted_attachments": deleted_attachments}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str, is_admin: AdminDep):
+    """Return a single persisted chat including its full messages array."""
+    try:
+        chat = _get_chat_store().get_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return chat
+
+
+@router.put("/api/chats/{chat_id}")
+def upsert_chat(
+    chat_id: str,
+    payload: ChatPayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create or update a persisted chat and reconcile its attachment references."""
+    data = payload.model_dump(by_alias=True)
+    data["id"] = chat_id
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        return _get_chat_store().upsert_chat(
+            data,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+    except ValueError as exc:
+        status = 413 if "exceeds limit" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.patch("/api/chats/{chat_id}")
+def patch_chat(
+    chat_id: str,
+    payload: ChatPatchRequest,
+    is_admin: AdminDep,
+):
+    """Update metadata on an existing persisted chat without rewriting messages."""
+    updates = payload.model_dump(by_alias=True, exclude_unset=True)
+    try:
+        updated = _get_chat_store().patch_chat(chat_id, updates)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return updated
+
+
+@router.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str, is_admin: AdminDep):
+    """Delete a persisted chat and garbage-collect unreferenced attachment blobs."""
+    try:
+        deleted, deleted_attachments = _get_chat_store().delete_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return {"success": True, "deleted_attachments": deleted_attachments}

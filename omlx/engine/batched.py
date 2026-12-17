@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import copy
 import logging
-import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -101,7 +100,6 @@ class BatchedEngine(_BatchedEngineBase):
             prefill_eviction_callback=prefill_eviction_callback,
         )
         self._model = None
-        self._grammar_compiler_lock = threading.Lock()
 
     def _grammar_cache_limit_bytes(self) -> int | None:
         if self.model_type == "k2_horizon":
@@ -351,12 +349,17 @@ class BatchedEngine(_BatchedEngineBase):
             prefill_eviction_callback=self._prefill_eviction_callback,
         )
 
-        # Create async engine
-        self._engine = AsyncEngineCore(
-            model=self._model,
-            tokenizer=self._tokenizer,
-            config=engine_config,
+        # Create async engine off the event loop so SSD cache startup scan does
+        # not stall active streams while preserving the MLX executor contract.
+        engine_core = await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: AsyncEngineCore(
+                model=self._model,
+                tokenizer=self._tokenizer,
+                config=engine_config,
+            ),
         )
+        self._engine = engine_core
 
         await self._engine.engine.start()
 
@@ -369,6 +372,10 @@ class BatchedEngine(_BatchedEngineBase):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         self._wire_scheduler_offload_and_tq(scheduler, offload_rest)
         scheduler.refresh_ssd_layer_signature()
@@ -470,6 +477,37 @@ class BatchedEngine(_BatchedEngineBase):
             non_system, template_tools, chat_template_kwargs=ct_kwargs
         )
 
+    async def _prepare_generation_inputs(
+        self,
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        repetition_penalty: float,
+        presence_penalty: float,
+        stop: list[str] | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[Any, dict[str, Any], Any]:
+        if not self._loaded:
+            await self.start()
+        await self._prepare_k2_tool_grammar_off_loop(kwargs.get("tools"), kwargs)
+        sampling_params = self._build_sampling_params(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            stop=stop,
+            kwargs=kwargs,
+        )
+        specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
+        tools = kwargs.pop("tools", None)
+        return sampling_params, specprefill_kwargs, tools
+
     async def generate(
         self,
         prompt: str | list[int],
@@ -484,24 +522,19 @@ class BatchedEngine(_BatchedEngineBase):
         **kwargs,
     ) -> GenerationOutput:
         """Generate a complete response (non-streaming)."""
-        if not self._loaded:
-            await self.start()
-
-        self._prepare_k2_tool_grammar(kwargs.get("tools"), kwargs)
-        sampling_params = self._build_sampling_params(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            kwargs=kwargs,
+        sampling_params, specprefill_kwargs, tools = (
+            await self._prepare_generation_inputs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
+                kwargs=kwargs,
+            )
         )
-
-        specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
-        tools = kwargs.pop("tools", None)
 
         output = await self._engine.generate(
             prompt=prompt,
@@ -509,6 +542,7 @@ class BatchedEngine(_BatchedEngineBase):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -528,24 +562,19 @@ class BatchedEngine(_BatchedEngineBase):
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream generation token by token."""
-        if not self._loaded:
-            await self.start()
-
-        self._prepare_k2_tool_grammar(kwargs.get("tools"), kwargs)
-        sampling_params = self._build_sampling_params(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            stop=stop,
-            kwargs=kwargs,
+        sampling_params, specprefill_kwargs, tools = (
+            await self._prepare_generation_inputs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                stop=stop,
+                kwargs=kwargs,
+            )
         )
-
-        specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
-        tools = kwargs.pop("tools", None)
 
         async with contextlib.aclosing(
             self._stream_core_outputs(
@@ -635,7 +664,7 @@ class BatchedEngine(_BatchedEngineBase):
         """Early prefill memory check for chat completions."""
         if not self._loaded:
             await self.start()
-        self._prepare_k2_tool_grammar(tools, kwargs)
+        await self._prepare_k2_tool_grammar_off_loop(tools, kwargs)
         prepared = kwargs.get("_prepared_prompt")
         if prepared is not None:
             num_tokens = len(prepared[1])
