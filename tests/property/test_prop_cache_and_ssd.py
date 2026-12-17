@@ -28,7 +28,12 @@ from hypothesis.stateful import (
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
+from omlx.cache.paged_cache import (
+    _TAIL_INDEX_PER_PARENT,
+    BlockHash,
+    PagedCacheManager,
+    compute_block_hash,
+)
 from omlx.cache.paged_ssd_cache import (
     GDNCheckpointIndex,
     GDNCheckpointMetadata,
@@ -1219,3 +1224,121 @@ class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
 
 
 TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.TestCase
+
+
+class PagedCacheManagerStateMachine(RuleBasedStateMachine):
+    """Stateful fuzzing of PagedCacheManager pool, refcount, tail cap, and eviction invariants."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mgr = PagedCacheManager(
+            block_size=4,
+            max_blocks=8,
+            initial_blocks=4,
+            model_name="prop-paged-sm",
+        )
+        self.hash_seq = 0
+        self.tail_seq = 0
+
+    @rule(
+        token_count=st.integers(min_value=0, max_value=4), register_hash=st.booleans()
+    )
+    def allocate(self, token_count: int, register_hash: bool) -> None:
+        block = self.mgr.allocate_block()
+        if block is None:
+            return
+        block.token_count = token_count
+        self.mgr.stats.total_tokens_cached += token_count
+        if register_hash:
+            self.hash_seq += 1
+            tokens = [
+                self.hash_seq,
+                self.hash_seq + 1,
+                self.hash_seq + 2,
+                self.hash_seq + 3,
+            ]
+            self.mgr.register_block_hash(block, tokens)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def increment_ref(self, idx: int) -> None:
+        self.mgr.increment_ref(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def free_block(self, idx: int) -> None:
+        self.mgr.free_block(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def release_for_eviction(self, idx: int) -> None:
+        self.mgr.release_for_eviction([idx])
+
+    @rule(idx=st.integers(min_value=0, max_value=7))
+    def touch_block(self, idx: int) -> None:
+        if idx < len(self.mgr.blocks):
+            self.mgr.touch([self.mgr.blocks[idx]])
+
+    @rule(idx=st.integers(min_value=-5, max_value=9))
+    def evict_permanently(self, idx: int) -> None:
+        evicted = self.mgr.evict_block_permanently(idx)
+        if idx < 0 or idx >= len(self.mgr.blocks):
+            assert evicted is False
+
+    @rule(
+        parent_idx=st.integers(min_value=0, max_value=2),
+        count=st.integers(min_value=1, max_value=8),
+        shared=st.booleans(),
+    )
+    def register_tail_blocks(self, parent_idx: int, count: int, shared: bool) -> None:
+        parent_hash = (
+            None if parent_idx == 0 else BlockHash(f"parent-{parent_idx}".encode())
+        )
+        for _ in range(count):
+            self.tail_seq += 1
+            tail_hash = BlockHash(f"tail-{self.tail_seq:06d}".encode())
+            self.mgr.register_tail_block(
+                parent_hash, tail_hash, token_count=2, shared=shared
+            )
+
+    @invariant()
+    def check_paged_cache_invariants(self) -> None:
+        stats = self.mgr.get_stats()
+        total = len(self.mgr.blocks)
+        assert stats.total_blocks == total
+        assert stats.allocated_blocks == len(self.mgr.allocated_blocks)
+        assert stats.free_blocks == self.mgr.free_block_queue.num_free_blocks
+        assert stats.allocated_blocks + stats.free_blocks == total
+
+        free_ids: set[int] = set()
+        node = self.mgr.free_block_queue.fake_head.next_free_block
+        while node is not None and node is not self.mgr.free_block_queue.fake_tail:
+            assert node.block_id not in free_ids
+            free_ids.add(node.block_id)
+            assert node.prev_free_block is not None
+            assert node.next_free_block is not None
+            node = node.next_free_block
+        assert len(free_ids) == self.mgr.free_block_queue.num_free_blocks
+
+        expected_tokens = 0
+        for block in self.mgr.blocks:
+            in_alloc = block.block_id in self.mgr.allocated_blocks
+            in_free = block.block_id in free_ids
+            assert in_alloc != in_free
+            assert (block.next_free_block is not None) == in_free
+            assert (block.prev_free_block is not None) == in_free
+            assert block.ref_count >= 0
+            if block.ref_count > 0:
+                assert in_alloc
+            if in_free:
+                assert block.ref_count == 0
+                assert block.token_count == 0
+                assert block.block_hash is None
+            else:
+                expected_tokens += block.token_count
+
+        assert stats.total_tokens_cached >= 0
+        assert stats.total_tokens_cached == expected_tokens
+
+        for tails in self.mgr._tail_index.values():
+            assert len(tails) <= _TAIL_INDEX_PER_PARENT
+
+
+TestPagedCacheManagerStateMachine = PagedCacheManagerStateMachine.TestCase

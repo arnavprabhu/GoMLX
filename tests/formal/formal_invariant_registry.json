@@ -145,7 +145,11 @@
         "PagedCacheManager",
         "allocate_block",
         "increment_ref",
-        "free_block"
+        "free_block",
+        "release_for_eviction",
+        "touch",
+        "register_tail_block",
+        "evict_block_permanently"
       ]
     },
     "INV-CAC-04": {
