@@ -230,12 +230,16 @@ class RealtimeVoiceSession:
         if max_output_tokens is not None:
             self.max_output_tokens = max_output_tokens or None
 
-    def append(self, pcm16: bytes) -> None:
-        if len(self._buffer) + len(pcm16) > MAX_INPUT_SECONDS * SAMPLE_RATE * 2:
+    def _check_audio_cap(self, staged_bytes: int) -> None:
+        pending_bytes = 0 if self._pending is None else self._pending.size * 2
+        if pending_bytes + staged_bytes > MAX_INPUT_SECONDS * SAMPLE_RATE * 2:
             raise RealtimeVoiceError(
                 "input_audio_buffer_too_large",
                 f"a turn holds at most {MAX_INPUT_SECONDS} s of audio",
             )
+
+    def append(self, pcm16: bytes) -> None:
+        self._check_audio_cap(len(self._buffer) + len(pcm16))
         self._buffer += pcm16
 
     def clear(self) -> None:
@@ -271,6 +275,7 @@ class RealtimeVoiceSession:
                 f"commit needs at least {int(MIN_COMMIT_SECONDS * 1000)} ms of audio",
             )
         usable = len(self._buffer) - len(self._buffer) % 2
+        self._check_audio_cap(usable)
         audio = np.frombuffer(bytes(self._buffer[:usable]), dtype="<i2")
         audio = audio.astype(np.float32) / 32768
         self._buffer.clear()

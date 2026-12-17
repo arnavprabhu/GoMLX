@@ -102,20 +102,15 @@ def test_each_state_section_is_guarded_by_its_state_machine_value():
 
     for state in WIZARD_STATES:
         assert f'data-cluster-state="{state}"' in template, state
-    # Each guarded state marker sits on an element whose x-show pins exactly
-    # the state it names.
-    for match in re.finditer(
-        r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-        template,
-    ):
+    # Each guarded state marker sits on an element whose x-show (or shared
+    # ui.status_banner show_expr) pins exactly the state it names.
+    guard_pattern = (
+        r'(?:x-show=|ui\.status_banner\()"wizardState\(\) === \'(\w+)\'"'
+        r'[^>)]*data-cluster-state="(\w+)"'
+    )
+    for match in re.finditer(guard_pattern, template):
         assert match.group(1) == match.group(2)
-    guarded = {
-        m.group(2)
-        for m in re.finditer(
-            r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-            template,
-        )
-    }
+    guarded = {m.group(2) for m in re.finditer(guard_pattern, template)}
     # device_card shares its section guard with later states, so it is checked
     # separately; every other state must be guarded 1:1.
     assert guarded >= {
@@ -2575,7 +2570,7 @@ def test_staging_progress_rows_render_per_node_file_counts():
     assert "node.files_completed || 0" in template
     assert "Math.max(node.files_total || 0, 1)" in template
     # The bar is hidden for already-staged nodes (files_total === 0).
-    assert 'x-show="(node.files_total || 0) > 0"' in template
+    assert "show_expr='(node.files_total || 0) > 0'" in template
     # The activate button narrates the phase.
     assert "stagingButtonLabel()" in template
 

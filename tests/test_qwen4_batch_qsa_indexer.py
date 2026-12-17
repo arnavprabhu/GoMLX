@@ -224,3 +224,30 @@ def test_qsa_filter_lands_indexer_on_ladder(mrope):
     for step in range(6):
         append(2, 600 + 4 * step)
         assert int(batch._index_keys.shape[1]) == width
+
+
+def test_update_indexer_return_reflects_deferred_tail_overwrite():
+    batch = BatchQSAKVCache([0, 2])
+    kv = mx.ones((2, 1, 4, D), dtype=mx.float32)
+    batch.update_and_fetch(kv, kv)
+    batch.update_indexer(
+        mx.zeros((2, 4, DI), dtype=mx.float32),
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32)[None], (2, 4)),
+    )
+    batch.trim_right(mx.array([2, 0]))
+    assert batch.ragged_tails() == [2, 0]
+
+    keys = mx.full((2, 1, DI), 9.0, dtype=mx.float32)
+    positions = mx.array([[10], [11]], dtype=mx.int32)
+    got_k, got_p = batch.update_indexer(keys, positions)
+    mx.eval(got_k, got_p)
+    _assert_same(got_k, batch.index_keys)
+    _assert_same(got_p, batch.index_position_ids)
+    np.testing.assert_array_equal(
+        np.array(got_p),
+        np.array([[0, 1, 10, 3, 10], [0, 1, 2, 3, 11]], dtype=np.int32),
+    )
+    np.testing.assert_array_equal(
+        np.array(got_k)[0, 2],
+        np.full((DI,), 9.0, dtype=np.float32),
+    )
