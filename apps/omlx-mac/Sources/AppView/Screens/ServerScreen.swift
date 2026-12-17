@@ -861,5 +861,3 @@ private struct ServerAdvancedSection: View {
         }
     }
 }
-
-
