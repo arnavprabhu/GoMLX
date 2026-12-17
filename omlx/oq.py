@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time as _time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1389,8 +1390,6 @@ def _build_quant_plan(
     )
 
     if boost_map:
-        from collections import Counter
-
         bits_dist = Counter(v["bits"] for v in boost_map.values())
         route_dist = Counter()
         layer_bits: dict[str, int] = {}
@@ -5133,6 +5132,21 @@ def _imatrix_expert_coverage_sufficient(
     )
 
 
+def _imatrix_coverage_stalled(rounds: list[dict[str, Any]]) -> bool:
+    if len(rounds) < 2:
+        return False
+    previous = rounds[-2].get("coverage") or {}
+    current = rounds[-1].get("coverage") or {}
+    if int(current.get("zero_count_experts", 0)) != int(
+        previous.get("zero_count_experts", 0)
+    ):
+        return False
+    return _imatrix_expert_coverage_sufficient(
+        {**current, "zero_count_experts": 0},
+        require_expert_counts=True,
+    )
+
+
 def _lookup_imatrix_importance(
     imatrix: OQImatrixData | None,
     tensor_name: str,
@@ -8438,7 +8452,7 @@ def _collect_imatrix_from_model(
                 collector, processed_samples, max_samples, num_samples,
                 require_expert_counts, rounds, "oQe imatrix",
             )
-            if collection_sufficient:
+            if collection_sufficient or _imatrix_coverage_stalled(rounds):
                 break
             mx.synchronize()
             mx.clear_cache()
@@ -9528,7 +9542,7 @@ def _collect_imatrix_streaming(
             collector, processed_samples, max_samples, num_samples,
             require_expert_counts, rounds, "oQe imatrix streaming", f"round {round_index} done",
         )
-        if collection_sufficient:
+        if collection_sufficient or _imatrix_coverage_stalled(rounds):
             break
 
     _warn_missing_expert_counts("oQe imatrix streaming", require_expert_counts, coverage)
@@ -9896,6 +9910,7 @@ def _refine_slots(block, prefix, layer_idx, run_slots, writer, stats) -> None:
     else:
         logger.warning("oQe refine: layer %d forward failed, layer skipped", layer_idx)
         stats["skipped_layers"] += 1
+    collector.begin_forward()
     collector.switch_rows.clear()
     collector.grams.clear()
     del collector
@@ -9920,7 +9935,12 @@ def _refine_oqe_resident(
     if calib is None or embed_fn is None or layers is None:
         logger.warning("oQe refine: no calibration data or decoder layers, skipped")
         return
-    paths = {id(module): path for path, module in model.named_modules()}
+    paths: dict[int, str] = {}
+    references: Counter[int] = Counter()
+    for path, module in model.named_modules():
+        paths[id(module)] = path
+        references[id(module)] += 1
+    visits_left = Counter(map(id, layers))
     plan = _oqe_calibration_batch_plan(
         config,
         requested_samples=int(calib.shape[0]),
@@ -9966,6 +9986,19 @@ def _refine_oqe_resident(
         _refine_slots(
             block, f"{paths[id(block)]}.", layer_idx, run_slots, writer, stats
         )
+        visits_left[id(block)] -= 1
+        if visits_left[id(block)] == 0:
+            block_refs = references[id(block)]
+            for module in block.modules():
+                references[id(module)] -= block_refs
+
+            def releasable(module, key, value):
+                return references[id(module)] == 0 and nn.Module.valid_parameter_filter(
+                    module, key, value
+                )
+
+            block.apply(lambda _: mx.array([]), releasable)
+            mx.clear_cache()
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.

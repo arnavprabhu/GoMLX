@@ -695,6 +695,7 @@ def test_stage_route_runs_a_model_by_node_job_with_live_progress(
     from omlx.cluster.staging import StagingResult
 
     root = _model(tmp_path / "source", layers=4, per_file=2)
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path])
     app = FastAPI()
     app.include_router(routes.router)
     monkeypatch.setattr(routes, "remote_file_sizes", lambda _host, _path: {})
