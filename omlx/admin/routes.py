@@ -160,7 +160,10 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
-from ._path_confinement import resolve_confined_model_path
+from ._path_confinement import (
+    resolve_confined_imatrix_cache_path,
+    resolve_confined_model_path,
+)
 from .auth import (
     AUTO_LOGIN_CODE_TTL_SECONDS,
     REMEMBER_ME_MAX_AGE,
@@ -10647,6 +10650,15 @@ async def start_oq_quantization(
                 _oq_manager._model_dirs,
                 label="Assistant model path",
             )
+        resolved_imatrix_cache_path = ""
+        if request.imatrix_cache_path:
+            resolved_imatrix_cache_path = str(
+                resolve_confined_imatrix_cache_path(
+                    request.imatrix_cache_path,
+                    _oq_manager._model_dirs,
+                    label="Imatrix cache path",
+                )
+            )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -10676,7 +10688,7 @@ async def start_oq_quantization(
             preserve_mtp=request.preserve_mtp,
             auto_proxy_sensitivity=request.auto_proxy_sensitivity,
             enhanced=request.enhanced,
-            imatrix_cache_path=request.imatrix_cache_path,
+            imatrix_cache_path=resolved_imatrix_cache_path,
             imatrix_reuse_cache=request.imatrix_reuse_cache,
             imatrix_strict=request.imatrix_strict,
             imatrix_num_samples=request.imatrix_num_samples,
