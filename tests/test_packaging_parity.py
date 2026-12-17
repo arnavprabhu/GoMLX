@@ -60,8 +60,8 @@ def _copy_packaging_fixture(tmp_path: Path) -> Path:
 
 def test_repo_passes_packaging_parity() -> None:
     checker = _load_checker()
-    assert checker.run_checks(REPO_ROOT) == []
-    assert checker.main(["--repo-root", str(REPO_ROOT)]) == 0
+    assert checker.run_checks(REPO_ROOT, offline=True) == []
+    assert checker.main(["--repo-root", str(REPO_ROOT), "--offline"]) == 0
 
 
 def test_fails_when_build_wheels_hardcodes_nanobind_or_mlx(tmp_path: Path) -> None:
@@ -151,6 +151,115 @@ def test_fails_when_venvstacks_template_cannot_render(tmp_path: Path) -> None:
     )
     errors = checker.check_venvstacks_rendering(repo)
     assert any("_generate_venvstacks_toml()" in err for err in errors)
+
+
+def test_exclude_newer_resolution_invokes_uv_without_git_urls(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    captured: dict[str, object] = {}
+
+    def fake_runner(
+        cmd: list[str], env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(env)
+        captured["reqs"] = Path(cmd[-1]).read_text(encoding="utf-8").splitlines()
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    errors = checker.check_exclude_newer_resolution(
+        repo, offline=False, runner=fake_runner
+    )
+    assert errors == []
+
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[1:6] == ["pip", "compile", "--no-config", "--quiet", "--python-platform"]
+    assert cmd[6] == "aarch64-apple-darwin"
+    assert cmd[7:9] == ["--python-version", "3.11"]
+    assert cmd[9] == "--exclude-newer"
+    assert cmd[10] == "2026-12-14T00:00:00Z"
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["MACOSX_DEPLOYMENT_TARGET"] == "15.0"
+
+    reqs = captured["reqs"]
+    assert isinstance(reqs, list)
+    assert "mlx==0.32.5" in reqs
+    assert "ddgs==9.16.1" in reqs
+    assert "wsproto==1.3.2" in reqs
+    assert "zeroconf==0.154.1" in reqs
+    assert not any("git+https://" in req for req in reqs)
+
+
+def test_fails_when_exclude_newer_cutoff_is_stale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    template = repo / "packaging" / "venvstacks.toml"
+    stale_cutoff = "2026-04-23T00:00:00Z"
+    template.write_text(
+        template.read_text(encoding="utf-8").replace(
+            'exclude-newer = "2026-12-14T00:00:00Z"',
+            f'exclude-newer = "{stale_cutoff}"',
+        ),
+        encoding="utf-8",
+    )
+
+    uv_stderr = (
+        "error: No solution found when resolving dependencies\n"
+        "  cause: Because there is no version of ddgs==9.16.1 and you require ddgs==9.16.1, "
+        "we can conclude that your requirements are unsatisfiable.\n"
+        f"hint: `ddgs` was filtered by `exclude-newer` to only include packages uploaded before {stale_cutoff}."
+    )
+
+    def failing_runner(
+        cmd: list[str], env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        assert stale_cutoff in cmd
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=uv_stderr)
+
+    monkeypatch.setattr(checker, "_run_uv_compile", failing_runner)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/uv")
+
+    exit_code = checker.main(["--repo-root", str(repo)])
+    assert exit_code == 1
+    captured_err = capsys.readouterr().err
+    assert stale_cutoff in captured_err
+    assert "packaging/venvstacks.toml" in captured_err
+    assert "pyproject.toml" in captured_err
+    assert "ddgs==9.16.1" in captured_err
+
+
+def test_fails_when_exclude_newer_is_invalid_even_offline(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    template = repo / "packaging" / "venvstacks.toml"
+    template.write_text(
+        template.read_text(encoding="utf-8").replace(
+            'exclude-newer = "2026-12-14T00:00:00Z"',
+            'exclude-newer = "not-a-date"',
+        ),
+        encoding="utf-8",
+    )
+    errors = checker.run_checks(repo, offline=True)
+    assert len(errors) == 1
+    assert "[tool.uv].exclude-newer" in errors[0]
+
+
+def test_fails_when_uv_is_missing_in_online_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    errors = checker.check_exclude_newer_resolution(repo, offline=False)
+    assert len(errors) == 1
+    assert "uv executable not found" in errors[0]
+    assert "--offline" in errors[0]
 
 
 def _load_build_module(repo_root: Path) -> ModuleType:
