@@ -28,6 +28,10 @@ _MANIFEST_PATH = _PROP_DIR / "bug_catalog_manifest.json"
 _FORMAL_CONFORMANCE_PATH = (
     _REPO_ROOT / "tests" / "formal" / "test_formal_live_conformance.py"
 )
+_FORMAL_REGISTRY_PATH = (
+    _REPO_ROOT / "tests" / "formal" / "formal_invariant_registry.json"
+)
+_SYM_BLOCK_INT_NATIVE_ALLOWLIST = frozenset({"INV-Q25"})
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
 _PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
@@ -870,10 +874,47 @@ def _node_calls_skip(node: ast.AST) -> bool:
     return False
 
 
-def _find_pure_python_sym_int_skips(source: str, filename: str) -> list[str]:
-    """Return violations for tests that skip on sym_int_available() without native kernel calls."""
+def _collect_ast_symbol_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name):
+                names.add(sub.func.id)
+            elif isinstance(sub.func, ast.Attribute):
+                names.add(sub.func.attr)
+        elif isinstance(sub, ast.Attribute):
+            names.add(sub.attr)
+    return names
+
+
+def _find_pure_python_sym_int_skips(
+    source: str,
+    filename: str,
+    registry: dict[str, dict[str, object]] | None = None,
+) -> list[str]:
+    """Return violations for pure-Python tests or silent branches gated on sym_int_available()."""
     tree = ast.parse(source, filename=filename)
     violations: list[str] = []
+
+    sym_block_invariants_by_fn: dict[str, list[tuple[str, set[str]]]] = {}
+    if registry is not None:
+        for inv_id, spec in registry.items():
+            if (
+                spec.get("production_target") == "omlx/sym_block_int.py"
+                and inv_id not in _SYM_BLOCK_INT_NATIVE_ALLOWLIST
+            ):
+                live_node = spec.get("live_test_node")
+                prod_syms = spec.get("production_symbols")
+                if (
+                    isinstance(live_node, str)
+                    and "::" in live_node
+                    and isinstance(prod_syms, list)
+                ):
+                    fn_name = live_node.split("::", 1)[1]
+                    sym_block_invariants_by_fn.setdefault(fn_name, []).append(
+                        (inv_id, {s for s in prod_syms if isinstance(s, str)})
+                    )
+
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
@@ -892,6 +933,46 @@ def _find_pure_python_sym_int_skips(source: str, filename: str) -> list[str]:
             and any(_node_calls_skip(body_stmt) for body_stmt in stmt.body)
             for stmt in ast.walk(node)
         )
+
+        for stmt in ast.walk(node):
+            if (
+                isinstance(stmt, ast.If)
+                and _node_references_sym_int_available(stmt.test)
+                and not stmt.orelse
+                and not any(_node_calls_skip(body_stmt) for body_stmt in stmt.body)
+            ):
+                violations.append(
+                    f"{filename}:{stmt.lineno}: {node.name} has silent "
+                    "sym_int_available() if-block without an else branch"
+                )
+
+        if node.name in sym_block_invariants_by_fn:
+            for inv_id, prod_syms in sym_block_invariants_by_fn[node.name]:
+                if has_decorator_skip or has_body_skip:
+                    violations.append(
+                        f"{filename}:{node.lineno}: {node.name} ({inv_id}) targets "
+                        "omlx/sym_block_int.py but skips on sym_int_available()"
+                    )
+                    continue
+                for stmt in ast.walk(node):
+                    if (
+                        isinstance(stmt, ast.If)
+                        and _node_references_sym_int_available(stmt.test)
+                        and not any(
+                            _node_calls_skip(body_stmt) for body_stmt in stmt.body
+                        )
+                    ):
+                        body_syms = _collect_ast_symbol_names(
+                            ast.Module(body=stmt.body, type_ignores=[])
+                        )
+                        gated = sorted(body_syms & prod_syms)
+                        if gated:
+                            violations.append(
+                                f"{filename}:{stmt.lineno}: {node.name} ({inv_id}) "
+                                f"gates omlx/sym_block_int.py symbol(s) {gated} on "
+                                "sym_int_available()"
+                            )
+
         if not (has_decorator_skip or has_body_skip):
             continue
 
@@ -926,8 +1007,12 @@ def test_property_tests_have_no_hardcoded_max_examples_overrides() -> None:
 
 def test_formal_conformance_has_no_pure_python_sym_int_skips() -> None:
     rel = str(_FORMAL_CONFORMANCE_PATH.relative_to(_REPO_ROOT))
+    registry_raw = json.loads(_FORMAL_REGISTRY_PATH.read_text(encoding="utf-8"))
+    invariants = registry_raw["invariants"]
     violations = _find_pure_python_sym_int_skips(
-        _FORMAL_CONFORMANCE_PATH.read_text(encoding="utf-8"), rel
+        _FORMAL_CONFORMANCE_PATH.read_text(encoding="utf-8"),
+        rel,
+        registry=invariants,
     )
     assert not violations, "Pure-Python sym_int_available() skips found:\n" + "\n".join(
         f"  {v}" for v in violations
@@ -967,6 +1052,52 @@ def test_ast_guardrails_reject_hardcoded_settings_and_pure_python_skips() -> Non
         "    fast.sym_dequant(pw, sc, 4)\n"
     )
     assert _find_pure_python_sym_int_skips(good_skip, "synthetic_formal.py") == []
+
+    silent_if = (
+        "def test_silent_sym_int_if():\n"
+        "    if fast.sym_int_available():\n"
+        "        fast.sym_fwht_128(x)\n"
+    )
+    silent_hits = _find_pure_python_sym_int_skips(silent_if, "synthetic_formal.py")
+    assert len(silent_hits) == 1 and "without an else branch" in silent_hits[0]
+
+    bundled_skip = (
+        "def test_live_bundled_sym_block():\n"
+        "    if not fast.sym_int_available():\n"
+        "        pytest.skip('unavailable')\n"
+        "    fast.sym_gather_qmv(x, W, S, idx, 6)\n"
+        "    compute_block_hessian(x)\n"
+    )
+    synthetic_registry: dict[str, dict[str, object]] = {
+        "INV-Q20": {
+            "production_target": "omlx/sym_block_int.py",
+            "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bundled_sym_block",
+            "production_symbols": ["compute_block_hessian", "pack_sym_weights"],
+        },
+        "INV-Q25": {
+            "production_target": "omlx/sym_block_int.py",
+            "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_allowlisted_q25",
+            "production_symbols": ["pack_sym_weights"],
+        },
+    }
+    bundled_hits = _find_pure_python_sym_int_skips(
+        bundled_skip, "synthetic_formal.py", registry=synthetic_registry
+    )
+    assert len(bundled_hits) == 1 and "INV-Q20" in bundled_hits[0]
+
+    allowlisted_q25 = (
+        "def test_live_allowlisted_q25():\n"
+        "    if not fast.sym_int_available():\n"
+        "        pytest.skip('unavailable')\n"
+        "    fast.sym_dequant(pw, sc, 2)\n"
+        "    pack_sym_weights(w, 2)\n"
+    )
+    assert (
+        _find_pure_python_sym_int_skips(
+            allowlisted_q25, "synthetic_formal.py", registry=synthetic_registry
+        )
+        == []
+    )
 
 
 def test_profile_settings_scales_with_deep_profile() -> None:
