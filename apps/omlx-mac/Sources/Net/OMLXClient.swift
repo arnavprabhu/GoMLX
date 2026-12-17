@@ -700,6 +700,85 @@ final class OMLXClient {
         try await postEmpty(AdminAPI.contextBenchCancel(benchId))
     }
 
+    // MARK: - Distributed Cluster
+
+    func clusterAutoconfigure(_ body: ClusterAutoconfigureRequest) async throws -> ClusterAutoconfigureResponse {
+        try await post(AdminAPI.clusterAutoconfigure, body: body, timeout: 120)
+    }
+
+    func clusterStartStage(_ body: ClusterStageRequest) async throws -> ClusterStageJobDTO {
+        try await post(AdminAPI.clusterStage, body: body, timeout: 60)
+    }
+
+    func clusterStageStatus(jobId: String) async throws -> ClusterStageJobDTO {
+        try await get(AdminAPI.clusterStageStatus(jobId))
+    }
+
+    func clusterRuntime() async throws -> ClusterRuntimeResponse {
+        try await get(AdminAPI.clusterRuntime)
+    }
+
+    func clusterPeerProbe(_ body: ClusterPeerProbeRequest) async throws -> ClusterPeerProbeResponse {
+        try await post(AdminAPI.clusterPeerProbe, body: body, timeout: 45)
+    }
+
+    func clusterNodeRoles() async throws -> ClusterNodeRolesResponse {
+        try await get(AdminAPI.clusterNodeRoles)
+    }
+
+    func clusterNodeBudgets(_ body: ClusterNodeBudgetRequest) async throws -> ClusterNodeBudgetsResponse {
+        try await post(AdminAPI.clusterNodeBudgets, body: body, timeout: 45)
+    }
+
+    func clusterModels(_ body: ClusterModelInventoryRequest) async throws -> ClusterModelsResponse {
+        try await post(AdminAPI.clusterModels, body: body, timeout: 60)
+    }
+
+    func clusterCatalogue(_ body: ClusterCatalogueRequest) async throws -> ClusterCatalogueResponse {
+        try await post(AdminAPI.clusterCatalogue, body: body, timeout: 60)
+    }
+
+    func clusterListDeployments() async throws -> ClusterDeploymentsResponse {
+        try await get(AdminAPI.clusterDeployments)
+    }
+
+    @discardableResult
+    func clusterActivateDeployment(_ body: ClusterDeploymentRequest) async throws -> ClusterActivationResponse {
+        try await post(AdminAPI.clusterDeployments, body: body, timeout: 300)
+    }
+
+    func clusterReplan(_ body: ClusterReplanRequest) async throws -> ClusterReplanResponse {
+        try await post(AdminAPI.clusterReplan, body: body, timeout: 300)
+    }
+
+    @discardableResult
+    func clusterForget(nodeId: String? = nil) async throws -> ClusterForgetResponse {
+        var query: [URLQueryItem] = []
+        if let nodeId, !nodeId.isEmpty {
+            query.append(URLQueryItem(name: "node_id", value: nodeId))
+        }
+        return try await delete(AdminAPI.clusterForget, query: query)
+    }
+
+    @discardableResult
+    func clusterDeactivateDeployment(id: String, localOnly: Bool = false) async throws -> ClusterDeactivateResponse {
+        var query: [URLQueryItem] = []
+        if localOnly {
+            query.append(URLQueryItem(name: "local_only", value: "true"))
+        }
+        return try await delete(AdminAPI.clusterDeployment(id), query: query)
+    }
+
+    @discardableResult
+    func clusterUnloadDeployment(id: String) async throws -> ClusterUnloadResponse {
+        try await postEmpty(AdminAPI.clusterDeploymentUnload(id), timeout: 60)
+    }
+
+    @discardableResult
+    func clusterLoadDeployment(id: String) async throws -> ClusterLoadResponse {
+        try await postEmpty(AdminAPI.clusterDeploymentLoad(id), timeout: 300)
+    }
+
     // MARK: - Core request
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
@@ -718,12 +797,12 @@ final class OMLXClient {
         return try await request("PUT", path: path, body: data)
     }
 
-    private func postEmpty<T: Decodable>(_ path: String) async throws -> T {
-        try await request("POST", path: path, body: nil)
+    private func postEmpty<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
+        try await request("POST", path: path, body: nil, timeout: timeout)
     }
 
-    private func delete<T: Decodable>(_ path: String) async throws -> T {
-        try await request("DELETE", path: path, body: nil)
+    private func delete<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
+        try await request("DELETE", path: path, query: query, body: nil)
     }
 
     /// DELETE with a JSON body. The /admin/api/sub-keys endpoint is the

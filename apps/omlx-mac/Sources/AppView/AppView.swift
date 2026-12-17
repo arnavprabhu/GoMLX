@@ -178,6 +178,7 @@ struct AppView: View {
     private func screen(for section: AppSection) -> some View {
         switch section {
         case .server:       ServerScreen()
+        case .cluster:      ClusterScreen()
         case .appearance:   AppearanceScreen()
         case .network:      NetworkScreen()
         case .performance:  PerformanceScreen()
@@ -541,6 +542,7 @@ private struct SettingsSidebar: View {
             Section {
                 SidebarRow(section: .status)
                 SidebarRow(section: .server)
+                SidebarRow(section: .cluster)
                 SidebarRow(section: .network)
                 SidebarRow(section: .performance)
                 SidebarRow(section: .logs)

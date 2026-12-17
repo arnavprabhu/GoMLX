@@ -35,6 +35,14 @@ final class SettingsSearchTests: XCTestCase {
         }
     }
 
+    func testClusterSettingsSearchRoutesToClusterSection() throws {
+        let match = try XCTUnwrap(SettingsSearch.results(for: "Paired Macs", bundle: english).first)
+        XCTAssertEqual(match.section, .cluster)
+
+        let rdmaMatches = SettingsSearch.results(for: "RDMA", bundle: english)
+        XCTAssertTrue(rdmaMatches.contains { $0.section == .cluster })
+    }
+
     private func languageBundle(_ language: String) throws -> Bundle {
         let url = try XCTUnwrap(Bundle.main.url(forResource: language, withExtension: "lproj"))
         return try XCTUnwrap(Bundle(url: url))

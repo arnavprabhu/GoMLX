@@ -9,7 +9,7 @@
 import SwiftUI
 
 enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
-    case server, status, appearance, network, performance, askAI, logs
+    case server, cluster, status, appearance, network, performance, askAI, logs
     case models, downloads, integrations, quantization
     case throughputBench, accuracyBench, contextBench
     case security, about
@@ -22,6 +22,10 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
             return String(localized: "sidebar.server",
                           defaultValue: "Server",
                           comment: "Sidebar row label / navigation title for the Server section")
+        case .cluster:
+            return String(localized: "sidebar.cluster",
+                          defaultValue: "Cluster",
+                          comment: "Sidebar row label / navigation title for the Cluster section")
         case .network:
             return String(localized: "sidebar.network",
                           defaultValue: "Network",
@@ -88,6 +92,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
     var symbol: String {
         switch self {
         case .server:          return "server.rack"
+        case .cluster:         return "point.3.connected.trianglepath.dotted"
         case .network:         return "network"
         case .performance:     return "bolt.fill"
         case .askAI:           return "text.bubble"

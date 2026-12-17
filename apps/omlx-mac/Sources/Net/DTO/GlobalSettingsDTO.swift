@@ -62,6 +62,8 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let sseKeepaliveMode: String?
         let autoStartOnLaunch: Bool?
         let maxAudioUploadSize: String?
+        var distributedInferenceEnabled: Bool? = nil
+        var distributedInferenceActive: Bool? = nil
     }
 
     struct ModelSettings: Codable, Equatable, Sendable {
@@ -345,6 +347,8 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var autoStartOnLaunch: Bool? = nil
     /// Human-readable cap such as `100MB` or `1GB`. Applied immediately.
     var maxAudioUploadSize: String? = nil
+    /// Enable multi-Mac distributed inference and cluster routes. Requires server restart.
+    var distributedInferenceEnabled: Bool? = nil
 
     // Claude Code (PR 9)
     var claudeCodeMode: String? = nil
