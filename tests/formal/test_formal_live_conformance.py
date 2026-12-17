@@ -36,7 +36,14 @@ from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import PrefillTransientTracker, Scheduler
 from omlx.sym_block_int import pack_sym_weights
-from omlx.turboquant_kv import TurboQuantMSEState, _infer_head_dim
+from omlx.turboquant_kv import (
+    BatchTurboQuantKVCache,
+    TurboQuantKVCache,
+    TurboQuantMSEState,
+    _infer_head_dim,
+    _infer_packed_head_dim,
+    _rebuild_codecs,
+)
 from scripts.repack_ternary_t5 import pack_t5
 
 from ._z3_helpers import (
@@ -474,21 +481,94 @@ def test_live_bug_q1_sym_dequant_noncontiguous():
 
 
 def test_live_bug_q2_turboquant_infer_head_dim():
-    """BUG-Q2 live: _infer_head_dim on bits=2, head_dim=72 (packed_width=5) must be 72, not 80."""
-    s = z3.Solver()
-    hd, bits = z3.Ints("hd bits")
-    s.add(hd == 72, bits == 2)
-    pw = z3_ceil_div(hd * bits, 32)
-    s.add((pw * 32) / bits != hd)
-    m = assert_sat_counterexample(s, "BUG-Q2-live-synth")
-    packed_width = (eval_int(m, hd) * eval_int(m, bits) + 31) // 32  # 5
+    """BUG-Q2 / INV-Q9 live: ambiguous packed widths reject without explicit head_dim, exact with it."""
+    # Synthesize colliding pairs at 2-bit (72 vs 80), 1-bit (40 vs 48), and 3-bit (56 vs 64).
+    collision_cases = [
+        (2, 72, 80),
+        (1, 40, 48),
+        (3, 56, 64),
+    ]
+    for bits_val, hd_a, hd_b in collision_cases:
+        s = z3.Solver()
+        a, b = z3.Ints("a b")
+        s.add(a == hd_a, b == hd_b)
+        s.add(z3_ceil_div(a * bits_val, 32) == z3_ceil_div(b * bits_val, 32))
+        m = assert_sat_counterexample(s, f"BUG-Q2-collision-{bits_val}b")
+        pw = (eval_int(m, a) * bits_val + 31) // 32
 
-    state = TurboQuantMSEState(
+        with pytest.raises(ValueError, match="Ambiguous"):
+            _infer_packed_head_dim(pw, bits_val)
+
+        state = TurboQuantMSEState(
+            norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
+            indices=mx.zeros((1, 1, 1, pw), dtype=mx.uint32),
+        )
+        with pytest.raises(ValueError, match="Ambiguous"):
+            _infer_head_dim(state, bits_val)
+
+        for expected_hd in (hd_a, hd_b):
+            assert _infer_head_dim(state, bits_val, head_dim=expected_hd) == expected_hd
+
+    # Unambiguous widths (all 4-bit and unique 3-bit like head_dim=72 -> pw=7) infer cleanly.
+    for hd in (72, 80, 128):
+        pw4 = (hd * 4 + 31) // 32
+        state4 = TurboQuantMSEState(
+            norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
+            indices=mx.zeros((1, 1, 1, pw4), dtype=mx.uint32),
+        )
+        assert _infer_head_dim(state4, 4) == hd
+
+    state3_72 = TurboQuantMSEState(
         norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
-        indices=mx.zeros((1, 1, 1, packed_width), dtype=mx.uint32),
+        indices=mx.zeros((1, 1, 1, (72 * 3 + 31) // 32), dtype=mx.uint32),
     )
-    inferred = _infer_head_dim(state, 2)
-    assert inferred == 72, f"BUG-Q2 unfixed: _infer_head_dim returned {inferred} != 72"
+    assert _infer_head_dim(state3_72, 3) == 72
+
+    # Single-request TurboQuantKVCache persists head_dim in meta_state[5] and _rebuild_codecs uses it.
+    tq = TurboQuantKVCache(bits=2.0, seed=0)
+    k80 = mx.ones((1, 1, 4, 80), dtype=mx.float32)
+    v80 = mx.ones((1, 1, 4, 80), dtype=mx.float32)
+    tq.update_and_fetch(k80, v80)
+    ms = tq.meta_state
+    assert len(ms) >= 6 and int(ms[5]) == 80
+    ks, vs = tq.state
+
+    tq_no_dim = TurboQuantKVCache(bits=2.0, seed=0)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        _rebuild_codecs(tq_no_dim, ks, vs)
+
+    tq_restored = TurboQuantKVCache(bits=2.0, seed=0)
+    tq_restored.meta_state = ms
+    _rebuild_codecs(tq_restored, ks, vs)
+    assert tq_restored._head_dim == 80
+    assert tq_restored.key_codec.dim == 80
+
+    # BatchTurboQuantKVCache lifecycle conformance at colliding head_dim=80, bits=2.0.
+    batch = BatchTurboQuantKVCache(left_padding=[0, 2], bits=2.0, seed=0)
+    batch.prepare(right_padding=[0, 1])
+    out_k, out_v = batch.update_and_fetch(
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(out_k, out_v)
+    batch.finalize()
+    batch.trim_rows([1, 0])
+    batch._align_row_ends()
+    other = BatchTurboQuantKVCache(left_padding=[0], bits=2.0, seed=0)
+    ok, ov = other.update_and_fetch(
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+    )
+    mx.eval(ok, ov)
+    batch.extend(other)
+    singles = [batch.extract(i) for i in range(3)]
+    assert all(s._head_dim == 80 for s in singles)
+    merged = BatchTurboQuantKVCache.merge(singles)
+    assert merged._head_dim == 80
+    assert merged._ends() == [
+        int(merged.left_padding[i].item()) + int(merged.offset[i].item())
+        for i in range(3)
+    ]
 
 
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")

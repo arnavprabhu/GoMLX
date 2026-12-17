@@ -665,74 +665,215 @@ def test_affine4_and_affine8_codec_roundtrip_bounds(
     assert deq_rmse < tol
 
 
+@profile_settings(ci_max_examples=20, ci_stateful_step_count=12)
 class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self.left_padding = [0, 2, 1]
         self.cache: BatchTurboQuantKVCache
-        self.row_added = [0, 0, 0]
-        self.row_trimmed = [0, 0, 0]
+        self.row_ends = [0, 0, 0]
+        self.offsets = [0, -2, -1]
+        self.has_stepped = False
+        self.bits = 4.0
         self.dim = 32
+        self.seed = 0
         self.heads = 1
 
-    @initialize(seed=st.integers(min_value=0, max_value=2**31 - 1))
-    def init_cache(self, seed: int) -> None:
-        self.cache = BatchTurboQuantKVCache(left_padding=list(self.left_padding), bits=4.0, seed=seed)
+    @initialize(
+        bits=st.sampled_from([2.0, 3.0, 4.0]),
+        dim=st.sampled_from([32, 72, 80]),
+        seed=st.integers(min_value=0, max_value=2**31 - 1),
+    )
+    def init_cache(self, bits: float, dim: int, seed: int) -> None:
+        self.bits = bits
+        self.dim = dim
+        self.seed = seed
+        self.left_padding = [0, 2, 1]
+        self.row_ends = [0, 0, 0]
+        self.offsets = [-p for p in self.left_padding]
+        self.has_stepped = False
+        self.cache = BatchTurboQuantKVCache(
+            left_padding=list(self.left_padding), bits=bits, seed=seed
+        )
+
+    @precondition(lambda self: not self.has_stepped and len(self.row_ends) > 0)
+    @rule(
+        extra_pad=st.lists(
+            st.integers(min_value=0, max_value=2), min_size=3, max_size=3
+        )
+    )
+    def prepare_left_padding(self, extra_pad: list[int]) -> None:
+        b = len(self.row_ends)
+        lp_add = extra_pad[:b]
+        self.cache.prepare(left_padding=lp_add)
+        for i in range(b):
+            self.left_padding[i] += lp_add[i]
+            self.offsets[i] -= lp_add[i]
 
     @rule(n_new=st.integers(min_value=1, max_value=6))
     def step(self, n_new: int) -> None:
-        b = len(self.row_added)
+        b = len(self.row_ends)
         if b == 0:
             return
         k = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
         v = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
         out_k, out_v = self.cache.update_and_fetch(k, v)
         mx.eval(out_k, out_v)
+        self.has_stepped = True
         for i in range(b):
-            self.row_added[i] += n_new
+            self.row_ends[i] += n_new
+            self.offsets[i] += n_new
 
-    @rule(trim_fracs=st.lists(st.integers(min_value=0, max_value=4), min_size=3, max_size=3))
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(
+        n_new=st.integers(min_value=2, max_value=5),
+        rp_raw=st.lists(st.integers(min_value=0, max_value=3), min_size=6, max_size=6),
+    )
+    def prepare_and_finalize_right_padding(self, n_new: int, rp_raw: list[int]) -> None:
+        b = len(self.row_ends)
+        rp = [min(rp_raw[i], n_new - 1) for i in range(b)]
+        self.cache.prepare(right_padding=rp)
+        k = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        v = mx.ones((b, self.heads, n_new, self.dim), dtype=mx.float32)
+        out_k, out_v = self.cache.update_and_fetch(k, v)
+        mx.eval(out_k, out_v)
+        self.has_stepped = True
+        for i in range(b):
+            self.row_ends[i] += n_new
+            self.offsets[i] += n_new
+        self.cache.finalize()
+        if max(rp) > 0:
+            phys = max(self.row_ends)
+            for i in range(b):
+                shift = phys - self.row_ends[i]
+                self.left_padding[i] += shift + rp[i]
+                self.offsets[i] -= rp[i]
+                self.row_ends[i] = phys
+
+    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
+    @rule(
+        trim_fracs=st.lists(
+            st.integers(min_value=0, max_value=4), min_size=6, max_size=6
+        )
+    )
     def trim_rows(self, trim_fracs: list[int]) -> None:
-        b = len(self.row_added)
-        if b == 0:
-            return
-        counts = [
-            min(
-                trim_fracs[i],
-                max(0, self.row_added[i] - self.row_trimmed[i] - self.left_padding[i]),
-            )
-            for i in range(b)
-        ]
+        b = len(self.row_ends)
+        counts = [min(trim_fracs[i], max(0, self.offsets[i])) for i in range(b)]
         if any(c > 0 for c in counts):
             self.cache.trim_rows(counts)
             for i in range(b):
-                self.row_trimmed[i] += counts[i]
+                self.row_ends[i] -= counts[i]
+                self.offsets[i] -= counts[i]
 
-    @precondition(lambda self: max(self.row_added) > max(self.left_padding, default=0))
-    @rule(keep_mask=st.lists(st.booleans(), min_size=3, max_size=3))
+    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
+    @rule()
+    def align_row_ends(self) -> None:
+        self.cache._align_row_ends()
+        phys = max(self.row_ends)
+        for i in range(len(self.row_ends)):
+            shift = phys - self.row_ends[i]
+            self.left_padding[i] += shift
+            self.row_ends[i] = phys
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 1
+        and max(self.row_ends) > max(self.left_padding, default=0)
+    )
+    @rule(keep_mask=st.lists(st.booleans(), min_size=6, max_size=6))
     def filter_rows(self, keep_mask: list[bool]) -> None:
-        b = len(self.row_added)
-        if b <= 1:
-            return
+        b = len(self.row_ends)
         keep_indices = [i for i in range(b) if keep_mask[i]]
         assume(len(keep_indices) >= 1)
         old_min = min(self.left_padding[i] for i in keep_indices)
         self.cache.filter(keep_indices)
-        self.row_added = [self.row_added[i] - old_min for i in keep_indices]
-        self.row_trimmed = [self.row_trimmed[i] for i in keep_indices]
+        self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
+        self.offsets = [self.offsets[i] for i in keep_indices]
         self.left_padding = [self.left_padding[i] - old_min for i in keep_indices]
+
+    @precondition(lambda self: len(self.row_ends) <= 4)
+    @rule(
+        other_pad=st.integers(min_value=0, max_value=2),
+        other_len=st.integers(min_value=1, max_value=4),
+    )
+    def extend_batch(self, other_pad: int, other_len: int) -> None:
+        other_lp = [0, other_pad]
+        other = BatchTurboQuantKVCache(
+            left_padding=list(other_lp), bits=self.bits, seed=self.seed
+        )
+        n_tok = other_pad + other_len
+        ok, ov = other.update_and_fetch(
+            mx.ones((2, self.heads, n_tok, self.dim), dtype=mx.float32),
+            mx.ones((2, self.heads, n_tok, self.dim), dtype=mx.float32),
+        )
+        mx.eval(ok, ov)
+        other_ends = [n_tok, n_tok]
+        other_offsets = [n_tok - p for p in other_lp]
+
+        s_idx = max(self.row_ends) if self.has_stepped else 0
+        o_idx = max(other_ends)
+        if self.has_stepped:
+            self_lp_a = [
+                lp + (s_idx - re) for lp, re in zip(self.left_padding, self.row_ends)
+            ]
+        else:
+            self_lp_a = list(self.left_padding)
+        max_idx = max(s_idx, o_idx)
+
+        self.cache.extend(other)
+        self.left_padding = [p + (max_idx - s_idx) for p in self_lp_a] + [
+            p + (max_idx - o_idx) for p in other_lp
+        ]
+        self.offsets = self.offsets + other_offsets
+        self.row_ends = [max_idx] * len(self.offsets)
+        self.has_stepped = True
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 0
+        and all(o >= 0 for o in self.offsets)
+    )
+    @rule(idx_raw=st.integers(min_value=0, max_value=5))
+    def extract_row(self, idx_raw: int) -> None:
+        i = idx_raw % len(self.row_ends)
+        single = self.cache.extract(i)
+        assert single.offset == self.offsets[i]
+        assert single._head_dim == self.dim
+        assert len(single.meta_state) >= 6 and int(single.meta_state[5]) == self.dim
+
+    @precondition(
+        lambda self: self.has_stepped
+        and len(self.row_ends) > 0
+        and all(o > 0 for o in self.offsets)
+    )
+    @rule()
+    def merge_roundtrip(self) -> None:
+        singles = [self.cache.extract(i) for i in range(len(self.row_ends))]
+        self.cache = BatchTurboQuantKVCache.merge(singles)
+        max_len = max(self.offsets)
+        self.left_padding = [max_len - o for o in self.offsets]
+        self.row_ends = [max_len] * len(self.offsets)
 
     @invariant()
     def check_ends_and_mask(self) -> None:
-        b = len(self.row_added)
+        b = len(self.row_ends)
         ends = self.cache._ends()
         assert len(ends) == b
+        if self.has_stepped:
+            assert self.cache._head_dim == self.dim
         for i in range(b):
-            logical = self.row_added[i] - self.row_trimmed[i]
-            assert int(self.cache.offset[i].item()) == logical - self.left_padding[i]
-            if max(self.row_added) > 0:
-                assert ends[i] == logical
-        if b > 0 and max(self.row_added) > 0:
+            lp_val = int(self.cache.left_padding[i].item())
+            assert lp_val == self.left_padding[i]
+            off_val = (
+                int(self.cache.offset)
+                if isinstance(self.cache.offset, int)
+                else int(self.cache.offset[i].item())
+            )
+            assert off_val == self.offsets[i]
+            if self.has_stepped:
+                assert ends[i] == self.row_ends[i]
+                assert lp_val + off_val == ends[i]
+        if b > 0 and self.has_stepped and max(self.row_ends) > 0:
             mask = self.cache.make_mask(N=1, return_array=True)
             if any(p > 0 for p in self.left_padding) or len(set(ends)) > 1:
                 assert mask is not None
