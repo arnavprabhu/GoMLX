@@ -8,7 +8,6 @@ settings.json so a restart resumes interrupted downloads.
 """
 
 import asyncio
-import enum
 import errno
 import fcntl
 import functools
@@ -26,6 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -46,6 +46,7 @@ from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
 from ..model_discovery import discover_models
+from ..utils.formatting import format_bytes
 from ._disk_preflight import (
     InsufficientDiskSpaceError,
     check_disk_space,
@@ -434,7 +435,7 @@ def _list_models_stale_token_fallback(api: HfApi, kwargs: dict) -> tuple[list, b
         return list(api.list_models(token=False, **kwargs)), True
 
 
-class DownloadStatus(str, enum.Enum):
+class DownloadStatus(StrEnum):
     """Status of a download task."""
 
     PENDING = "pending"
@@ -1169,12 +1170,7 @@ def _calc_safetensors_disk_size(safetensors: dict) -> int:
 
 def _format_model_size(size_bytes: int) -> str:
     """Format model size in bytes to a human-readable string."""
-    if size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    else:
-        return f"{size_bytes / 1024**3:.1f} GB"
+    return format_bytes(size_bytes, decimals=1, min_unit="KB")
 
 
 def _format_param_count(total_params: int) -> str:

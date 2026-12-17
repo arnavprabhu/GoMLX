@@ -547,13 +547,53 @@
         color: var(--text-primary);
     }
 
+    .markdown-content pre code .hljs-built_in,
+    .markdown-content pre code .hljs-symbol {
+        color: var(--syntax-built-in);
+    }
+
+    .markdown-content pre code .hljs-doctag,
+    .markdown-content pre code .hljs-keyword,
+    .markdown-content pre code .hljs-meta .hljs-keyword,
+    .markdown-content pre code .hljs-template-tag,
+    .markdown-content pre code .hljs-template-variable,
+    .markdown-content pre code .hljs-type,
+    .markdown-content pre code .hljs-variable.language_ {
+        color: var(--syntax-keyword);
+    }
+
+    .markdown-content pre code .hljs-name,
+    .markdown-content pre code .hljs-quote,
+    .markdown-content pre code .hljs-selector-pseudo,
+    .markdown-content pre code .hljs-selector-tag {
+        color: var(--syntax-name);
+    }
+
+    .markdown-content pre code .hljs-code,
+    .markdown-content pre code .hljs-comment,
+    .markdown-content pre code .hljs-formula {
+        color: var(--syntax-comment);
+    }
+
+    .markdown-content pre code .hljs-section {
+        color: var(--syntax-section);
+    }
+
+    .markdown-table-scroll {
+        overflow-x: auto;
+        max-width: 100%;
+        margin: 1em 0;
+    }
+
     .markdown-content table {
         border-collapse: collapse;
         margin: 1em 0;
         font-size: 0.875em;
-        display: block;
-        overflow-x: auto;
-        max-width: 100%;
+        min-width: 100%;
+    }
+
+    .markdown-content .markdown-table-scroll > table {
+        margin: 0;
     }
 
     .markdown-content th,
@@ -905,7 +945,6 @@
 
     .input-container textarea:focus {
         box-shadow: none !important;
-        outline: none !important;
     }
 
     .input-container textarea::placeholder {
@@ -1032,8 +1071,9 @@
         height: 1rem;
         flex-shrink: 0;
         border-radius: 9999px;
-        background-color: var(--border-normal);
-        transition: background-color 0.15s;
+        background-color: var(--switch-off-track);
+        box-shadow: inset 0 0 0 1px var(--switch-off-border);
+        transition: background-color 0.15s, box-shadow 0.15s;
     }
 
     .composer-switch::after {
@@ -1044,16 +1084,18 @@
         width: 0.75rem;
         height: 0.75rem;
         border-radius: 9999px;
-        background-color: rgb(var(--palette-white));
-        transition: transform 0.15s;
+        background-color: var(--switch-knob-off);
+        transition: transform 0.15s, background-color 0.15s;
     }
 
     .composer-switch.is-on {
         background-color: var(--timeline-accent);
+        box-shadow: none;
     }
 
     .composer-switch.is-on::after {
         transform: translateX(0.75rem);
+        background-color: var(--switch-knob-on);
     }
 
     /* Reasoning level slider. --t thumb size, --p inset, --n last stop index,
@@ -1066,7 +1108,8 @@
 
     .reasoning-slider {
         position: relative;
-        height: calc(var(--t) + 2 * var(--p));
+        height: calc(var(--t) + 2 * var(--p) + 2px);
+        border: 1px solid var(--border-control);
         border-radius: 9999px;
         background-color: var(--bg-tertiary);
     }
@@ -1104,14 +1147,10 @@
         width: calc(100% - 2 * var(--p));
         height: var(--t);
         margin: 0;
-        background: transparent;
+        background: transparent !important;
         cursor: pointer;
         -webkit-appearance: none;
         appearance: none;
-    }
-
-    .reasoning-slider input[type="range"]:focus {
-        outline: none !important;
     }
 
     .reasoning-slider input[type="range"]::-webkit-slider-runnable-track {
@@ -1128,7 +1167,7 @@
         width: var(--t);
         height: var(--t);
         border-radius: 9999px;
-        background-color: rgb(var(--palette-white));
+        background-color: var(--switch-knob-on);
         box-shadow: 0 1px 4px rgb(var(--palette-black) / 0.3);
         transition: opacity 0.15s;
         -webkit-appearance: none;
@@ -1140,7 +1179,7 @@
         height: var(--t);
         border: none;
         border-radius: 9999px;
-        background-color: rgb(var(--palette-white));
+        background-color: var(--switch-knob-on);
         box-shadow: 0 1px 4px rgb(var(--palette-black) / 0.3);
     }
 
@@ -1154,7 +1193,7 @@
 
     /* Auto is the model default, not a level; keep its fill neutral. */
     .reasoning-slider.is-auto .reasoning-slider-fill {
-        background-color: var(--border-normal);
+        background-color: var(--border-control);
     }
 
     .reasoning-slider-labels {
@@ -1385,34 +1424,26 @@
 {% endblock %}
 
 {% block content %}
-<script>
-    // Apply theme immediately before render to prevent flash (match applyTheme / Alpine default)
-    // Literal key on purpose: THEME_STORAGE_KEY is declared in the later app script block
-    (function () {
-        const stored = localStorage.getItem('omlx-chat-theme');
-        let theme = stored || 'auto';
-        if (theme === 'auto') {
-            theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        }
-        document.documentElement.setAttribute('data-theme', theme);
-    })();
-</script>
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
+    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'if (!apiKeyVerifying) apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
+                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 flex items-start gap-2 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true"></i>
+                    <span x-text="apiKeyError"></span>
+                {% endcall %}
                 {{ ui.credential_input(
                     id='chat_api_key',
                     model_expr='apiKeyInput',
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
+                    disabled_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1420,9 +1451,15 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="!apiKeyInput.trim()">
-                    {{ t('chat.api_key_continue') }}
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    :aria-busy="apiKeyVerifying ? 'true' : 'false'">
+                    <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                        <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"></path>
+                    </svg>
+                    <span x-show="!apiKeyVerifying">{{ t('chat.api_key_continue') }}</span>
+                    <span x-show="apiKeyVerifying" x-cloak>{{ t('chat.api_key_verifying') }}</span>
                 </button>
             </div>
         </div>
@@ -1495,11 +1532,10 @@
 
         <!-- Chat History -->
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
-            <div x-show="chatSearchQuery && filteredChatHistory().length === 0"
-                class="px-3 py-4 text-center text-xs" style="color: var(--text-tertiary);">
+            {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
-            </div>
+            {% endcall %}
             <template x-for="chat in filteredChatHistory()" :key="chat.id">
                 <div class="group flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-surface-muted mb-0.5"
                     :class="{ 'bg-surface-muted': currentChatId === chat.id }">
@@ -1553,38 +1589,48 @@
                                 <i x-show="chat.pinned" data-lucide="pin-off" class="w-3 h-3" style="color: var(--text-muted);"></i>
                             </button>
                             <div class="relative flex-shrink-0"
-                                @click.outside="if (chatMenuId === chat.id) chatMenuId = null"
-                                @keydown.escape="if (chatMenuId === chat.id) { chatMenuId = null; $event.stopPropagation(); }">
-                                <button type="button" @click.stop="toggleChatMenu(chat.id, $el)"
+                                @click.outside="if (chatMenuId === chat.id) closeChatMenu(false)"
+                                @focusout="if (chatMenuId === chat.id && !$el.contains($event.relatedTarget)) closeChatMenu(false)">
+                                <button type="button"
+                                    :id="'chat-history-menu-trigger-' + chat.id"
+                                    @click.stop="toggleChatMenu(chat.id, $el)"
+                                    @keydown.stop="handleChatMenuTriggerKeydown($event, chat.id, $el)"
+                                    aria-haspopup="menu"
+                                    :aria-controls="'chat-history-menu-' + chat.id"
                                     class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                     title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}"
                                     :aria-expanded="chatMenuId === chat.id ? 'true' : 'false'">
                                     <i data-lucide="ellipsis" class="w-3 h-3" style="color: var(--text-muted);"></i>
                                 </button>
-                                <div x-show="chatMenuId === chat.id" x-transition.opacity x-cloak
-                                    class="absolute right-0 z-50 bg-surface border border-line rounded-lg shadow-lg py-1"
-                                    :style="chatMenuUp ? { bottom: '100%', marginBottom: '4px' } : { top: '100%', marginTop: '4px' }"
-                                    style="min-width: 176px; border-color: var(--border-normal);">
-                                    <button type="button" @click.stop="chatMenuId = null; exportChatAsMarkdown(chat)"
+                                {% call ui.dropdown_panel(
+                                    "chatMenuId === chat.id",
+                                    id_expr="'chat-history-menu-' + chat.id",
+                                    close_expr="closeChatMenu(false)",
+                                    aria_labelledby_expr="'chat-history-menu-trigger-' + chat.id",
+                                    trigger_ref_expr="'chat-history-menu-trigger-' + chat.id",
+                                    panel_cls="absolute right-0 z-50 bg-surface border border-line rounded-lg shadow-lg py-1",
+                                    attrs=':style="chatMenuUp ? { bottom: \'100%\', marginBottom: \'4px\' } : { top: \'100%\', marginTop: \'4px\' }" style="min-width: 176px; border-color: var(--border-normal);"'
+                                ) %}
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); exportChatAsMarkdown(chat)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap hover:bg-surface-muted"
                                         style="color: var(--text-primary);">
                                         <i data-lucide="file-text" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.export_markdown') }}
                                     </button>
-                                    <button type="button" @click.stop="chatMenuId = null; startRenamingChat(chat)"
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); startRenamingChat(chat)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap hover:bg-surface-muted"
                                         style="color: var(--text-primary);">
                                         <i data-lucide="pencil" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.rename_tooltip') }}
                                     </button>
-                                    <div class="my-1 border-t border-line"></div>
-                                    <button type="button" @click.stop="chatMenuId = null; deleteChat(chat.id)"
+                                    <div role="separator" class="my-1 border-t border-line"></div>
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); deleteChat(chat.id)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap text-danger hover:bg-danger-bg">
                                         <i data-lucide="trash-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.delete_tooltip') }}
                                     </button>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
                     </template>
@@ -1645,7 +1691,7 @@
             {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
-                 role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
+                 tabindex="0" role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
                 <div class="text-center max-w-lg w-full px-4">
@@ -1699,8 +1745,7 @@
                         <div x-show="msg.role === 'user'" class="flex justify-end">
                             <div class="user-message" :class="{ 'is-editing': editingIndex === index }">
                                 <div x-show="editingIndex !== index" class="user-message-actions"
-                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }"
-                                    x-data="{ contextOpen: false }">
+                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }">
                                     <button x-show="canResendUserMessage(index)"
                                         @click="resendUserMessage(index)"
                                         type="button"
@@ -1717,24 +1762,33 @@
                                         title="{{ t('chat.edit_tooltip') }}" aria-label="{{ t('chat.edit_tooltip') }}">
                                         <i data-lucide="pencil" class="w-4 h-4"></i>
                                     </button>
-                                    <div class="relative">
-                                        <button type="button" @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
+                                    <div class="relative" x-data="omlxMenu()"
+                                        @click.outside="closeMenu(false)"
+                                        @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                                        <button type="button"
+                                            x-ref="trigger"
+                                            :id="'user-msg-menu-trigger-' + index"
+                                            @click="toggle()"
+                                            @keydown="onTriggerKeydown($event)"
+                                            aria-haspopup="menu"
+                                            :aria-controls="'user-msg-menu-' + index"
+                                            :aria-expanded="open ? 'true' : 'false'"
                                             class="user-message-action-btn" title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}">
                                             <i data-lucide="more-vertical" class="w-4 h-4"></i>
                                         </button>
 {% macro msg_menu_common() -%}
-<button x-show="!isTemporaryChat()" @click="branchChat(index); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" x-show="!isTemporaryChat()" @click="branchChat(index); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
     {{ t('chat.branch_here') }}
 </button>
-<button @click="deleteMessage(index); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" @click="deleteMessage(index); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
     {{ t('chat.delete_message') }}
 </button>
-<button @click="copyMarkdown(msg); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" @click="copyMarkdown(msg); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
@@ -1765,6 +1819,9 @@
             </svg>
         </button>
         <div class="thinking-content markdown-content thinking-markdown"
+            tabindex="0"
+            role="region"
+            aria-label="{{ t('chat.thinking_region_label') }}"
             :class="{ collapsed: !{{ open_expr }} }"
             {% if incremental %}x-ref="streamingThinkingOutput"
             aria-live="off"
@@ -1865,11 +1922,17 @@
     x-text="window.t(samplingMode() === 'model' ? 'chat.sampling.model_hint' : 'chat.sampling.readonly_hint')"></p>
 {% endif %}
 {%- endmacro %}
-                                        <div x-show="contextOpen" x-transition
-                                            class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
-                                            style="min-width: 160px; border-color: var(--border-normal);">
+                                        {% call ui.dropdown_panel(
+                                            "open",
+                                            id_expr="'user-msg-menu-' + index",
+                                            close_expr="closeMenu(false)",
+                                            aria_labelledby_expr="'user-msg-menu-trigger-' + index",
+                                            trigger_ref_expr="$refs.trigger",
+                                            panel_cls="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]",
+                                            attrs='x-ref="panel" style="min-width: 160px; border-color: var(--border-normal);"'
+                                        ) %}
                                             {{ msg_menu_common() }}
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <template x-if="editingIndex !== index">
@@ -2083,7 +2146,7 @@
 
                         <!-- Assistant Message -->
                         <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && (!msg._error || hasPartialAssistantContent(msg))" class="assistant-message">
-                            {% call assistant_message_header('variantModelLabel(msg)', 'variantProfileLabel(msg)', 'variantProfileLabel(msg)', 'x-data="{ contextOpen: false }"') %}
+                            {% call assistant_message_header('variantModelLabel(msg)', 'variantProfileLabel(msg)', 'variantProfileLabel(msg)') %}
                                 <!-- Timeline toggle: only visible when timeline data is attached -->
                                 {% call ui.disclosure_button(
                                     'msg._perfVisible',
@@ -2111,21 +2174,29 @@
                                     show_expr='!msg._transcription',
                                     cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary'
                                 ) }}
-                                <div class="relative flex-shrink-0">
+                                <div class="relative flex-shrink-0" x-data="omlxMenu()"
+                                    @click.outside="closeMenu(false)"
+                                    @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
                                     {{ ui.icon_button(
                                         'more-vertical',
-                                        'contextOpen = !contextOpen',
+                                        'toggle()',
                                         aria_label=t('chat.more_actions_tooltip'),
                                         title=t('chat.more_actions_tooltip'),
                                         cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary',
-                                        attrs='@click.outside="contextOpen = false"'
+                                        attrs='x-ref="trigger" :id="\'assistant-msg-menu-trigger-\' + index" @keydown="onTriggerKeydown($event)" aria-haspopup="menu" :aria-controls="\'assistant-msg-menu-\' + index" :aria-expanded="open ? \'true\' : \'false\'"'
                                     ) }}
-                                    <div x-show="contextOpen" x-transition
-                                        class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
-                                        style="min-width: 160px; border-color: var(--border-normal);">
+                                    {% call ui.dropdown_panel(
+                                        "open",
+                                        id_expr="'assistant-msg-menu-' + index",
+                                        close_expr="closeMenu(false)",
+                                        aria_labelledby_expr="'assistant-msg-menu-trigger-' + index",
+                                        trigger_ref_expr="$refs.trigger",
+                                        panel_cls="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]",
+                                        attrs='x-ref="panel" style="min-width: 160px; border-color: var(--border-normal);"'
+                                    ) %}
                                         {{ msg_menu_common() }}
-                                        <div class="my-1 border-t" style="border-color: var(--border-normal);"></div>
-                                        <button @click="regenerateMessage(index, { creative: true }); contextOpen = false"
+                                        <div role="separator" class="my-1 border-t" style="border-color: var(--border-normal);"></div>
+                                        <button type="button" role="menuitem" tabindex="-1" @click="regenerateMessage(index, { creative: true }); closeMenu(false)"
                                             class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                             style="color: var(--text-primary);">
                                             <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
@@ -2137,8 +2208,8 @@
                                                     style="color: var(--text-tertiary);"
                                                     x-text="window.t('chat.regenerate_with')"></div>
                                                 <template x-for="m in availableModels" :key="m.id">
-                                                    <button x-show="m.id !== currentModel"
-                                                        @click="regenerateMessage(index, { model: m.id }); contextOpen = false"
+                                                    <button type="button" role="menuitem" tabindex="-1" x-show="m.id !== currentModel"
+                                                        @click="regenerateMessage(index, { model: m.id }); closeMenu(false)"
                                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                                         style="color: var(--text-primary);">
                                                         <i data-lucide="refresh-cw" class="w-3.5 h-3.5 flex-shrink-0"></i>
@@ -2147,7 +2218,7 @@
                                                 </template>
                                             </div>
                                         </template>
-                                    </div>
+                                    {% endcall %}
                                 </div>
                             {% endcall %}
                             <!-- Collapsible performance timeline -->
@@ -2179,7 +2250,7 @@
                                     </div>
                                 </div>
                                 <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
-                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
+                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" tabindex="0" role="region" aria-label="{{ t('chat.error_card.details_region_label') }}" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
                                 <div class="chat-error-card-actions">
                                     <button type="button"
                                         class="chat-error-btn-retry"
@@ -2375,6 +2446,26 @@
                         </button>
                     </div>
                 {% endcall %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.model_settings_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="modelSwitchError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="_adminModelsList = null; selectModel(currentModel)"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                        <button type="button" @click="modelSwitchError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                {% endcall %}
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2472,31 +2563,43 @@
                         @input="autoResize($event.target)" @paste="handlePaste($event)"
                         :placeholder="hasAsrSupport() ? window.t('chat.input_placeholder_asr') : (isMobile ? window.t('chat.input_placeholder_mobile') : window.t('chat.input_placeholder'))"
                         :disabled="!apiKeySet || !currentModel || isCurrentChatStreaming() || hasAsrSupport()" rows="1"
-                        class="block w-full px-4 pt-3.5 pb-1 bg-transparent resize-none outline-none text-sm max-h-32"
+                        class="block w-full px-4 pt-3.5 pb-1 bg-transparent resize-none text-sm max-h-32"
                         style="color: var(--text-primary);"></textarea>
 
                     <!-- Composer toolbar -->
                     <div class="composer-toolbar flex flex-wrap items-center gap-1 px-2 pb-2 pt-1">
                         <!-- Attach / tools menu -->
-                        <div class="composer-menu flex-shrink-0" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-icon-btn" :class="{ 'is-open': open }"
+                        <div class="composer-menu flex-shrink-0" x-data="omlxMenu()"
+                            @click.outside="closeMenu(false)"
+                            @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                            <button type="button" id="chat-attach-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                @keydown="onTriggerKeydown($event)"
+                                aria-haspopup="menu"
+                                aria-controls="chat-attach-menu"
+                                class="composer-icon-btn" :class="{ 'is-open': open }"
                                 :disabled="!apiKeySet || !currentModel"
                                 :title="window.t('chat.composer.attach')" :aria-label="window.t('chat.composer.attach')"
-                                :aria-expanded="open">
+                                :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="plus" class="w-5 h-5"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-1.5"
-                                style="--popover-w: 15rem;">
-                                <button x-show="hasVisionSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.imageInput.click()"
+                            {% call ui.dropdown_panel(
+                                "open",
+                                id_attr="chat-attach-menu",
+                                close_expr="closeMenu(false)",
+                                trigger_id="chat-attach-trigger",
+                                trigger_ref_expr="$refs.trigger",
+                                panel_cls="composer-popover left-0 p-1.5",
+                                attrs='x-ref="panel" style="--popover-w: 15rem;"'
+                            ) %}
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasVisionSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.imageInput.click()"
                                     :disabled="isCurrentChatStreaming() || imageLimitReached()">
                                     <i data-lucide="image" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_image') }}</span>
                                 </button>
-                                <button x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.documentInput.click()"
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.documentInput.click()"
                                     :disabled="isCurrentChatStreaming() || uploadDocuments.length >= markitdownSettings.max_files_per_request">
                                     <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_document') }}</span>
@@ -2506,13 +2609,13 @@
                                     style="color: var(--text-tertiary);">
                                     {{ t('chat.attach_hint') }}
                                 </div>
-                                <button x-show="hasAsrSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.audioInput.click()"
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasAsrSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.audioInput.click()"
                                     :disabled="isCurrentChatStreaming() || micActive() || uploadAudio">
                                     <i data-lucide="audio-lines" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_audio') }}</span>
                                 </button>
-                                <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
+                                <div role="separator" x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
                                 {% call ui.inline_switch(
                                     'chatSettings.webSearchEnabled',
@@ -2520,12 +2623,14 @@
                                     cls='composer-menu-item',
                                     show_expr='!hasAsrSupport()',
                                     aria_label=t('chat.composer.web_search'),
-                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')"
+                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')",
+                                    role='menuitemcheckbox',
+                                    attrs='tabindex="-1"'
                                 ) %}
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
                                 {% endcall %}
-                            </div>
+                            {% endcall %}
                         </div>
 
                         <!-- Web search chip (visible while enabled) -->
@@ -2538,23 +2643,28 @@
                         </button>
 
                         <!-- Sampling / profile settings -->
-                        <div class="composer-menu flex-shrink-0" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-icon-btn" :class="{ 'is-open': open }"
+                        <div class="composer-menu flex-shrink-0" x-data="omlxPopover()"
+                            @click.outside="closePopover(false)"
+                            @keydown="onKeydown($event)">
+                            <button type="button" id="chat-settings-popover-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                aria-haspopup="dialog"
+                                aria-controls="chat-settings-popover"
+                                class="composer-icon-btn" :class="{ 'is-open': open }"
                                 :disabled="!apiKeySet || !currentModel"
                                 :title="window.t('chat.composer.settings')" :aria-label="window.t('chat.composer.settings')"
-                                :aria-expanded="open">
+                                :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-3 space-y-3"
+                            <div id="chat-settings-popover" role="dialog" aria-label="{{ t('chat.composer.settings') }}"
+                                x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-3 space-y-3"
                                 style="--popover-w: 20rem;">
                                 <!-- Active profile -->
                                 <div class="space-y-1">
                                     <div class="flex items-center justify-between">
                                         <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
                                             style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
-                                        <button @click="open = false; rightSidebarTab = 'profile'; openRightDrawer()"
+                                        <button type="button" @click="closePopover(false); rightSidebarTab = 'profile'; openRightDrawer()"
                                             class="text-caption hover:underline" style="color: var(--text-tertiary);">
                                             {{ t('chat.composer.edit_profile') }}
                                         </button>
@@ -2579,7 +2689,7 @@
                                 {{ sampling_grid(editable_profile=false) }}
 
                                 <div class="flex items-center justify-end pt-2 border-t border-line">
-                                    <button @click="open = false; rightSidebarTab = 'chat'; openRightDrawer()"
+                                    <button type="button" @click="closePopover(false); rightSidebarTab = 'chat'; openRightDrawer()"
                                         class="flex items-center gap-1 text-xs hover:underline" style="color: var(--text-secondary);">
                                         <span>{{ t('chat.composer.all_settings') }}</span>
                                         <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
@@ -2592,20 +2702,33 @@
 
                         <!-- Model picker -->
                         <div x-show="apiKeySet && currentModel && availableModels.length > 0" x-cloak
-                            class="composer-menu min-w-0" style="max-width: 15rem;" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :title="window.t('chat.switch_model')" :aria-expanded="open" style="max-width: 100%;">
+                            class="composer-menu min-w-0" style="max-width: 15rem;" x-data="omlxMenu()"
+                            @click.outside="closeMenu(false)"
+                            @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                            <button type="button" id="chat-model-picker-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                @keydown="onTriggerKeydown($event)"
+                                aria-haspopup="menu"
+                                aria-controls="chat-model-picker-menu"
+                                class="composer-pill" :class="{ 'is-open': open }"
+                                :title="window.t('chat.switch_model')" :aria-expanded="open ? 'true' : 'false'" style="max-width: 100%;">
                                 <i data-lucide="box" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="truncate min-w-0" :title="(availableModels.find(m => m.id === currentModel)?.name) || currentModel" x-text="(availableModels.find(m => m.id === currentModel)?.name) || currentModel"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak
-                                class="composer-popover right-0 p-1.5 overflow-y-auto"
-                                style="--popover-w: 17rem; max-height: 20rem;">
+                            {% call ui.dropdown_panel(
+                                "open",
+                                id_attr="chat-model-picker-menu",
+                                close_expr="closeMenu(false)",
+                                trigger_id="chat-model-picker-trigger",
+                                trigger_ref_expr="$refs.trigger",
+                                panel_cls="composer-popover right-0 p-1.5 overflow-y-auto",
+                                attrs='x-ref="panel" style="--popover-w: 17rem; max-height: 20rem;"'
+                            ) %}
                                 <template x-for="model in availableModels" :key="model.id">
-                                    <button @click="selectModel(model.id); open = false" :title="model.name"
+                                    <button type="button" role="menuitemradio" tabindex="-1"
+                                        :aria-checked="model.id === currentModel ? 'true' : 'false'"
+                                        @click="selectModel(model.id); closeMenu(true)" :title="model.name"
                                         class="composer-menu-item" :class="model.id === currentModel ? 'font-semibold' : ''">
                                         <span class="w-3.5 h-3.5 flex-shrink-0 flex items-center justify-center"
                                             :style="'color: var(--timeline-accent); visibility:' + (model.id === currentModel ? 'visible' : 'hidden')">
@@ -2617,7 +2740,7 @@
                                         </span>
                                     </button>
                                 </template>
-                            </div>
+                            {% endcall %}
                         </div>
 
                         <!-- Interactive recovery pill when API key is missing or model loading failed -->
@@ -2640,20 +2763,25 @@
 
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
-                            class="composer-menu flex-shrink-0" x-data="{ open: false, advanced: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :title="window.t('chat.reasoning.label')" :aria-expanded="open">
+                            class="composer-menu flex-shrink-0" x-data="{ ...omlxPopover(), advanced: false }"
+                            @click.outside="closePopover(false)"
+                            @keydown="onKeydown($event)">
+                            <button type="button" id="chat-reasoning-popover-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                aria-haspopup="dialog"
+                                aria-controls="chat-reasoning-popover"
+                                class="composer-pill" :class="{ 'is-open': open }"
+                                :title="window.t('chat.reasoning.label')" :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="brain" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span x-text="reasoningPillLabel()"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover right-0 px-4 pt-3 pb-4"
+                            <div id="chat-reasoning-popover" role="dialog" aria-label="{{ t('chat.reasoning.label') }}"
+                                x-show="open" x-transition.opacity x-cloak class="composer-popover right-0 px-4 pt-3 pb-4"
                                 style="--popover-w: 19rem;">
-                                <button @click="advanced = !advanced"
+                                <button type="button" @click="advanced = !advanced"
                                     class="w-full flex items-center justify-center gap-1 py-1 text-sm font-medium"
-                                    style="color: var(--text-primary);" :aria-expanded="advanced">
+                                    style="color: var(--text-primary);" :aria-expanded="advanced ? 'true' : 'false'">
                                     <span x-text="reasoningLevelLabel(reasoningLevel())"></span>
                                     <span class="inline-flex transition-transform"
                                         :style="advanced ? 'color: var(--text-tertiary); transform: rotate(90deg);' : 'color: var(--text-tertiary);'">
@@ -3037,13 +3165,13 @@
                                     <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
                                         x-text="window.t('chat.allow_svg')"></span>
                                 </div>
-                                <button type="button" role="switch" class="svg-allow-switch"
-                                    :class="{ 'is-on': allowSvg }"
-                                    :aria-checked="allowSvg ? 'true' : 'false'"
-                                    :aria-label="window.t('chat.allow_svg')"
-                                    @click="setAllowSvg(!allowSvg)">
-                                    <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                                </button>
+                                {{ ui.inline_switch(
+                                    'allowSvg',
+                                    'setAllowSvg(!allowSvg)',
+                                    track_cls='svg-allow-switch',
+                                    knob_cls='svg-allow-switch-knob',
+                                    aria_label_expr="window.t('chat.allow_svg')",
+                                ) }}
                             </div>
                             <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
                         </div>
@@ -3060,13 +3188,13 @@
                                 <i data-lucide="arrow-down-to-line" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')"></span>
                             </div>
-                            <button type="button" role="switch" class="svg-allow-switch"
-                                :class="{ 'is-on': chatSettings.showScrollButton }"
-                                :aria-checked="chatSettings.showScrollButton ? 'true' : 'false'"
-                                aria-label="{{ t('chat.show_jump_button') }}"
-                                @click="chatSettings.showScrollButton = !chatSettings.showScrollButton; saveChatSettings()">
-                                <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                            </button>
+                            {{ ui.inline_switch(
+                                'chatSettings.showScrollButton',
+                                'chatSettings.showScrollButton = !chatSettings.showScrollButton; saveChatSettings()',
+                                track_cls='svg-allow-switch',
+                                knob_cls='svg-allow-switch-knob',
+                                aria_label=t('chat.show_jump_button'),
+                            ) }}
                         </div>
                         <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')"></p>
                         <div class="pt-3 border-t border-line space-y-1.5">
@@ -3219,8 +3347,8 @@
     }
 
     const CHAT_UNTITLED_I18N_KEY = 'chat.untitled_title';
-    const MAX_CHAT_HISTORY_SIZE = 100;
     const CHAT_HISTORY_STORAGE_KEY = 'omlx_chat_history';
+    const CHAT_ATTACHMENT_URL_PREFIX = '/admin/api/chats/attachments/';
     const API_KEY_STORAGE_KEY = 'omlx_chat_api_key';
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ALLOW_SVG_STORAGE_KEY = 'omlx-chat-allow-svg';
@@ -3249,6 +3377,7 @@
             // API Key
             apiKeySet: Boolean({{ keyless_allowed | default(false) | tojson }} || {{ api_key | default('') | tojson }} || localStorage.getItem(API_KEY_STORAGE_KEY)),
             apiKeyDismissed: false,
+            apiKeyVerifying: false,
             apiKeyInput: '',
             apiKeyError: '',
 
@@ -3256,6 +3385,7 @@
             modelsLoadState: 'idle',
             modelsLoadError: '',
             modelsRefreshError: '',
+            modelSwitchError: '',
             hasOnlyNonChatModels: false,
 
             // UI State
@@ -3297,6 +3427,8 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            _attachmentDataUrlCache: {},
+            _chatSaveChains: {},
             _thinkingDomSeq: 0,
             _adminModelsList: null,
             _adminModelsListPromise: null,
@@ -3680,7 +3812,17 @@
                     speculativeDraftModel: snap.speculativeDraftModel,
                     modelSettingsByModel: this.cloneData(session.modelSettingsByModel || {}),
                 };
-                this.saveChatHistory();
+                if (!this.isTemporaryChat(chatId)) {
+                    this.patchChatMetadataOnServer(chatId, {
+                        model: this.chatHistory[existingIndex].model,
+                        systemPrompt: this.chatHistory[existingIndex].systemPrompt,
+                        activeProfile: this.chatHistory[existingIndex].activeProfile,
+                        modelSettings: snap.modelSettings,
+                        speculativeEngine: snap.speculativeEngine,
+                        speculativeDraftModel: snap.speculativeDraftModel,
+                        modelSettingsByModel: this.chatHistory[existingIndex].modelSettingsByModel,
+                    });
+                }
             },
 
             emptyStats() {
@@ -4439,20 +4581,126 @@
                 return { ...(this.snapshotGenerationSettings() || {}) };
             },
 
+            extractAttachmentId(value) {
+                if (typeof value !== 'string') return null;
+                const trimmed = value.trim();
+                if (/^[0-9a-f]{64}$/.test(trimmed)) return trimmed;
+                if (trimmed.startsWith(CHAT_ATTACHMENT_URL_PREFIX)) {
+                    const rest = trimmed.slice(CHAT_ATTACHMENT_URL_PREFIX.length).split(/[/?#]/, 1)[0];
+                    if (/^[0-9a-f]{64}$/.test(rest)) return rest;
+                }
+                return null;
+            },
+
+            async blobToDataUrl(blob, fallbackMime = 'application/octet-stream') {
+                if (typeof FileReader !== 'undefined') {
+                    return await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result);
+                        reader.onerror = () => reject(reader.error || new Error('Failed to read attachment'));
+                        reader.readAsDataURL(blob);
+                    });
+                }
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                let binary = '';
+                for (let i = 0; i < bytes.length; i += 0x8000) {
+                    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                }
+                const mime = (blob.type || fallbackMime || 'application/octet-stream').split(';')[0].trim();
+                return `data:${mime};base64,${btoa(binary)}`;
+            },
+
+            async fetchAttachmentDataUrl(attachmentId, fallbackMime = '') {
+                const attId = this.extractAttachmentId(attachmentId);
+                if (!attId) return null;
+                if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+                if (this._attachmentDataUrlCache[attId]) {
+                    return this._attachmentDataUrlCache[attId];
+                }
+                if (typeof fetch !== 'function') return null;
+                const resp = await fetch(`${CHAT_ATTACHMENT_URL_PREFIX}${attId}`, {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) return null;
+                const blob = await resp.blob();
+                const mime = fallbackMime || resp.headers?.get?.('content-type') || blob.type || 'application/octet-stream';
+                const dataUrl = await this.blobToDataUrl(blob, mime);
+                this._attachmentDataUrlCache[attId] = dataUrl;
+                return dataUrl;
+            },
+
+            async hydrateMessagesAttachments(messages) {
+                if (!Array.isArray(messages) || !messages.length) return;
+                if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+                const needed = new Map();
+                for (const msg of messages) {
+                    if (!msg || !Array.isArray(msg.content)) continue;
+                    for (const part of msg.content) {
+                        if (!part || typeof part !== 'object') continue;
+                        if (part.type === 'image_url') {
+                            const img = part.image_url || {};
+                            if (typeof img.url === 'string' && img.url.startsWith('data:')) continue;
+                            const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                            if (attId && !this._attachmentDataUrlCache[attId]) {
+                                needed.set(attId, img.mime_type || '');
+                            }
+                        } else if (part.type === 'file') {
+                            const file = part.file || {};
+                            const inlineData = file.file_data || file.data;
+                            if (typeof inlineData === 'string' && inlineData.trim()) continue;
+                            const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                            if (attId && !this._attachmentDataUrlCache[attId]) {
+                                needed.set(attId, file.mime_type || '');
+                            }
+                        }
+                    }
+                }
+                if (!needed.size) return;
+                await Promise.all(
+                    [...needed.entries()].map(([attId, mime]) =>
+                        this.fetchAttachmentDataUrl(attId, mime).catch(() => null)
+                    )
+                );
+            },
+
             buildContentForApi(content) {
                 if (!Array.isArray(content)) return content ?? null;
+                const cache = this._attachmentDataUrlCache || {};
                 const parts = [];
                 for (const part of content) {
+                    if (part?.type === 'image_url') {
+                        const img = part.image_url || {};
+                        const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                        if (attId && cache[attId]) {
+                            parts.push({ type: 'image_url', image_url: { url: cache[attId] } });
+                            continue;
+                        }
+                        if (typeof img.url === 'string' && img.url.trim()) {
+                            parts.push(part);
+                        }
+                        continue;
+                    }
                     if (part?.type !== 'file') {
                         parts.push(part);
                         continue;
                     }
                     const file = part.file || {};
                     const data = file.file_data || file.data;
-                    if (typeof data !== 'string' || !data.trim()) {
+                    if (typeof data === 'string' && data.trim()) {
+                        parts.push(part);
                         continue;
                     }
-                    parts.push(part);
+                    const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                    if (attId && cache[attId]) {
+                        parts.push({
+                            type: 'file',
+                            file: {
+                                filename: file.filename || '',
+                                file_data: cache[attId],
+                            },
+                        });
+                    }
                 }
                 return parts.length ? parts : '';
             },
@@ -4876,7 +5124,7 @@
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
-            this.loadChatHistory();
+            await this.loadChatHistory();
             this.fetchMcpTools();
         }
 
@@ -5711,7 +5959,9 @@
             .filter(p => p.type === 'file' && p.file)
             .map(p => ({
                 filename: p.file.filename || window.t('chat.document_not_available'),
-                hasData: Boolean(p.file.file_data || p.file.data),
+                hasData: Boolean(
+                    p.file.file_data || p.file.data || p.file.attachment_id || p.file.attachment_url
+                ),
             }));
     },
 
@@ -5803,17 +6053,37 @@
     },
 
     downloadBlob(blob, filename) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        window.omlxCommon.downloadBlob(blob, filename);
     },
 
     exportChatAsMarkdown(chat) {
+        if (!chat) {
+            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_messages_to_export'));
+            return;
+        }
+        if (!Array.isArray(chat.messages) && chat.id) {
+            const session = this.chatSessions?.[chat.id];
+            if (session && Array.isArray(session.messages)) {
+                chat = { ...chat, messages: session.messages };
+            } else if (typeof fetch === 'function') {
+                return fetch(`/admin/api/chats/${encodeURIComponent(chat.id)}`, {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                })
+                    .then(r => (r.ok ? r.json() : null))
+                    .then(full => {
+                        if (!full) {
+                            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
+                            return;
+                        }
+                        this.exportChatAsMarkdown(full);
+                    })
+                    .catch(e => {
+                        console.error('Failed to fetch chat for Markdown export:', e);
+                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
+                    });
+            }
+        }
         const markdown = this.formatChatAsMarkdown(chat);
         if (!markdown) {
             if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_messages_to_export'));
@@ -5830,13 +6100,24 @@
     },
 
     async downloadChats() {
-        // localStorage can hold an older snapshot after a quota failure.
-        const chats = this.chatHistory || [];
-        if (!chats.length) {
-            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
-            return;
-        }
         try {
+            let chats = null;
+            if (typeof fetch === 'function') {
+                const resp = await fetch('/admin/api/chats/export', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Export failed (${resp.status})`);
+                }
+                chats = await resp.json();
+            } else {
+                chats = this.chatHistory || [];
+            }
+            if (!Array.isArray(chats) || !chats.length) {
+                if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
+                return;
+            }
             const json = JSON.stringify(chats, null, 2);
             const blob = new Blob([json], { type: 'application/json' });
             this.downloadBlob(blob, 'omlx-chats.json');
@@ -5852,7 +6133,7 @@
         event.target.value = '';
         if (!file) return;
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = async (e) => {
             let imported;
             try {
                 imported = JSON.parse(e.target.result);
@@ -5867,28 +6148,41 @@
                 window.omlxToast?.('error', window.t('chat.error.import_invalid'));
                 return;
             }
-            const ts = (c) => {
-                const t = c?.updatedAt ? Date.parse(c.updatedAt) : 0;
-                return Number.isNaN(t) ? 0 : t;
-            };
-            const byId = new Map(this.chatHistory.map(c => [c.id, c]));
-            const changed = new Set();
+            const skipIds = [];
             for (const entry of valid) {
-                const existing = byId.get(entry.id);
-                if (existing) {
-                    // Never overwrite the open or streaming chat; its live state is the truth
-                    if (entry.id === this.currentChatId || this.isChatStreaming(entry.id)) continue;
-                    if (ts(entry) <= ts(existing)) continue;
-                    delete this.chatSessions[entry.id];
+                if (entry.id === this.currentChatId || this.isChatStreaming(entry.id)) {
+                    skipIds.push(entry.id);
                 }
-                byId.set(entry.id, entry);
-                changed.add(entry.id);
             }
-            this.chatHistory = [...byId.values()]
-                .sort((a, b) => ts(b) - ts(a))
-                .slice(0, MAX_CHAT_HISTORY_SIZE);
-            this.saveChatHistory();
-            window.omlxToast?.('success', window.t('chat.import_success').replace('{count}', changed.size));
+            try {
+                const resp = await fetch('/admin/api/chats/import', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        chats: valid,
+                        only_missing: false,
+                        skip_ids: skipIds,
+                    }),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Import failed (${resp.status})`);
+                }
+                const data = await resp.json();
+                for (const entry of valid) {
+                    if (!skipIds.includes(entry.id)) {
+                        delete this.chatSessions[entry.id];
+                    }
+                }
+                if (Array.isArray(data.chats)) {
+                    this.chatHistory = data.chats;
+                    this.sortChatHistory();
+                }
+                window.omlxToast?.('success', window.t('chat.import_success').replace('{count}', data.imported ?? 0));
+            } catch (err) {
+                console.error('Failed to import chats:', err);
+                window.omlxToast?.('error', window.t('chat.error.import_invalid'));
+            }
         };
         reader.onerror = () => window.omlxToast?.('error', window.t('chat.error.import_invalid'));
         reader.readAsText(file);
@@ -5901,32 +6195,54 @@
         });
     },
 
-    handleUnauthorized(message) {
+    handleUnauthorized(message, { silentToast = false } = {}) {
         const errorMessage = message || window.t('chat.error.incorrect_api_key');
-        window.omlxToast?.('error', errorMessage);
+        if (!silentToast) {
+            window.omlxToast?.('error', errorMessage);
+        }
         localStorage.removeItem(API_KEY_STORAGE_KEY);
         this.apiKeySet = false;
         this.apiKeyDismissed = false;
         this.apiKeyError = errorMessage;
         this.modelsRefreshError = '';
+        this.modelSwitchError = '';
     },
 
     async saveApiKey() {
-        if (!this.apiKeyInput.trim()) return;
+        if (this.apiKeyVerifying) return;
+        const trimmedKey = this.apiKeyInput.trim();
+        if (!trimmedKey) return;
+        this.apiKeyVerifying = true;
         this.apiKeyError = '';
-        localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKeyInput.trim());
-        this.apiKeySet = true;
-        this.apiKeyInput = '';
+        localStorage.setItem(API_KEY_STORAGE_KEY, trimmedKey);
         try {
-            await this.loadModels();
+            const status = await this.loadModels({ silentUnauthorizedToast: true });
+            if (status !== 'ok') {
+                if (status !== 'unauthorized') {
+                    localStorage.removeItem(API_KEY_STORAGE_KEY);
+                    this.apiKeySet = false;
+                    this.apiKeyDismissed = false;
+                    this.apiKeyError = this.modelsLoadError || window.t('chat.models_error_description');
+                }
+                return;
+            }
+            this.apiKeySet = true;
+            this.apiKeyDismissed = false;
+            this.apiKeyInput = '';
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
         } catch (e) {
             console.error('Failed to load models after saving API key:', e);
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
+            this.apiKeySet = false;
+            this.apiKeyDismissed = false;
+            this.apiKeyError = e?.message || window.t('chat.models_error_description');
+        } finally {
+            this.apiKeyVerifying = false;
         }
         if (this.apiKeySet) {
-            this.loadChatHistory();
+            await this.loadChatHistory();
             this.fetchMcpTools();
         }
     },
@@ -5983,7 +6299,7 @@
         return { signal: controller.signal, dispose };
     },
 
-            async loadModels({ background = false } = {}) {
+            async loadModels({ background = false, silentUnauthorizedToast = false } = {}) {
         if (!background) {
             this.modelsLoadState = 'loading';
             this.modelsLoadError = '';
@@ -6014,12 +6330,12 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    this.handleUnauthorized();
+                    this.handleUnauthorized(null, { silentToast: silentUnauthorizedToast });
                     if (!background) {
                         this.modelsLoadState = 'idle';
                         this.modelsLoadError = '';
                     }
-                    return;
+                    return 'unauthorized';
                 }
                 throw new Error(
                     window.t('chat.models_error_status').replace('{status}', String(modelsResponse.status))
@@ -6116,18 +6432,20 @@
             this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
             this.modelsLoadError = '';
             this.modelsRefreshError = '';
+            return 'ok';
         } catch (error) {
             console.error('Error loading models:', error);
             const errorMessage = error?.message || window.t('chat.models_error_description');
             if (background && this.availableModels.length > 0 && this.currentModel) {
                 this.modelsRefreshError = errorMessage;
-                return;
+                return 'error';
             }
             this.availableModels = [];
             this.reconcileCurrentModelAfterLoad(null);
             this.modelsLoadState = 'error';
             this.modelsLoadError = errorMessage;
             this.modelsRefreshError = '';
+            return 'error';
         }
     },
 
@@ -6153,25 +6471,27 @@
     },
 
     async loadModelCapabilities(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
+            return true;
         } catch (e) {
             console.error('Failed to load model capabilities:', e);
+            return false;
         }
     },
 
     /** One-time defaults from admin when a chat session has no saved settings yet. */
     async loadAdminModelDefaults(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
 
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
@@ -6195,29 +6515,39 @@
             this.speculativeEngine = 'none';
             this.speculativeDraftModel = '';
             this.modelSettingsDirty = false;
+            return true;
         } catch (e) {
             console.error('Failed to load admin model defaults:', e);
+            return false;
         }
     },
 
     async ensureSessionModelSettings(session, modelId) {
-        if (!session || !modelId) return;
+        if (!session || !modelId) return false;
         const gatewayId = this.resolveGatewayModelId(modelId);
         if (this.loadModelSettingsForModel(session, gatewayId)) {
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         const legacyFlat = session.model === gatewayId && session.modelSettings;
         if (legacyFlat) {
             this.applySessionModelSettings(session);
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         session.modelSettings = null;
         session.speculativeEngine = null;
         session.speculativeDraftModel = null;
-        await this.loadAdminModelDefaults(gatewayId);
+        const loaded = await this.loadAdminModelDefaults(gatewayId);
+        if (!loaded) {
+            this.modelSettings = this.defaultModelSettings();
+            this.speculativeEngine = 'none';
+            this.speculativeDraftModel = '';
+            this.modelSettingsDirty = false;
+            this.isVlm = false;
+            this.isMtpCompatible = false;
+            return false;
+        }
         this.syncSessionModelSettingsFromUi(session);
+        return true;
     },
 
     onModelSettingsChange() {
@@ -6473,6 +6803,12 @@
                 session.systemPrompt = this.systemPrompt;
                 session.activeProfile = this.activePromptProfile;
             }
+            if (window.omlxAnnounce) {
+                window.omlxAnnounce(
+                    window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
+                    'polite'
+                );
+            }
         }
     },
 
@@ -6484,6 +6820,12 @@
         }
         this._persistPromptProfiles();
         this.profileDeleteConfirm = null;
+        if (window.omlxAnnounce) {
+            window.omlxAnnounce(
+                window.t('chat.status.prompt_profile_deleted').replace('{name}', name),
+                'polite'
+            );
+        }
     },
 
     startRenamingPromptProfile() {
@@ -6546,6 +6888,8 @@
     async selectModel(modelId) {
         const session = this.getChatSession(this.currentChatId, true);
         const gatewayId = this.resolveGatewayModelId(modelId);
+        const displayModel = this.availableModels.find(m => m.id === gatewayId)?.name || gatewayId;
+        this.modelSwitchError = '';
         try {
             if (session?.model && session.model !== gatewayId) {
                 this.syncSessionModelSettingsFromUi(session);
@@ -6560,102 +6904,306 @@
                 this.uploadAudio = null;
                 this.stopMicTranscription({ discard: true });
             }
+            let metadataLoaded = true;
             if (session) {
                 session.model = gatewayId;
                 if (!this.loadModelSettingsForModel(session, gatewayId)) {
                     session.modelSettings = null;
                     session.speculativeEngine = null;
                     session.speculativeDraftModel = null;
-                    await this.ensureSessionModelSettings(session, gatewayId);
-                    this.saveModelSettingsForModel(session, gatewayId);
+                    metadataLoaded = await this.ensureSessionModelSettings(session, gatewayId);
+                    if (metadataLoaded) {
+                        this.saveModelSettingsForModel(session, gatewayId);
+                        this.persistChatSettingsToHistory(this.currentChatId);
+                    }
                 } else {
-                    await this.loadModelCapabilities(gatewayId);
+                    metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                    if (!metadataLoaded) {
+                        this.isVlm = false;
+                        this.isMtpCompatible = false;
+                    }
+                    this.persistChatSettingsToHistory(this.currentChatId);
                 }
-                this.persistChatSettingsToHistory(this.currentChatId);
             } else {
-                await this.loadModelCapabilities(gatewayId);
+                metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                if (!metadataLoaded) {
+                    this.isVlm = false;
+                    this.isMtpCompatible = false;
+                }
+            }
+            if (!metadataLoaded) {
+                this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                    .replace('{model}', displayModel);
             }
         } catch (e) {
             console.error('Failed to switch model:', e);
+            this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                .replace('{model}', displayModel);
         }
     },
 
-    loadChatHistory() {
+    async uploadAttachmentDataUrl(dataUrl, { filename = '', mimeType = '', kind = 'image' } = {}) {
+        if (typeof fetch !== 'function' || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
+            return null;
+        }
+        const resp = await fetch('/admin/api/chats/attachments', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+                data: dataUrl,
+                filename,
+                mime_type: mimeType,
+                kind,
+            }),
+        });
+        if (!resp.ok) {
+            throw new Error(`Attachment upload failed (${resp.status})`);
+        }
+        const saved = await resp.json();
+        if (saved?.id) {
+            if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+            this._attachmentDataUrlCache[saved.id] = dataUrl;
+        }
+        return saved;
+    },
+
+    async uploadMessageAttachments(messages) {
+        if (!Array.isArray(messages) || typeof fetch !== 'function') return;
+        for (const msg of messages) {
+            if (!msg || typeof msg !== 'object') continue;
+            if (Array.isArray(msg.content)) {
+                for (let i = 0; i < msg.content.length; i += 1) {
+                    const part = msg.content[i];
+                    if (!part || typeof part !== 'object') continue;
+                    if (part.type === 'image_url' && typeof part.image_url?.url === 'string' && part.image_url.url.startsWith('data:')) {
+                        const saved = await this.uploadAttachmentDataUrl(part.image_url.url, { kind: 'image' });
+                        if (saved?.id) {
+                            msg.content[i] = {
+                                type: 'image_url',
+                                image_url: {
+                                    url: saved.url,
+                                    attachment_id: saved.id,
+                                    mime_type: saved.mime_type,
+                                },
+                            };
+                        }
+                    } else if (part.type === 'file' && part.file) {
+                        const raw = part.file.file_data || part.file.data;
+                        if (typeof raw === 'string' && raw.startsWith('data:')) {
+                            const saved = await this.uploadAttachmentDataUrl(raw, {
+                                filename: part.file.filename || '',
+                                mimeType: part.file.mime_type || '',
+                                kind: 'document',
+                            });
+                            if (saved?.id) {
+                                msg.content[i] = {
+                                    type: 'file',
+                                    file: {
+                                        filename: part.file.filename || saved.filename || '',
+                                        mime_type: saved.mime_type || part.file.mime_type || '',
+                                        attachment_id: saved.id,
+                                        attachment_url: saved.url,
+                                    },
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(msg._images) && msg._images.length) {
+                for (let i = 0; i < msg._images.length; i += 1) {
+                    const url = msg._images[i];
+                    if (typeof url === 'string' && url.startsWith('data:')) {
+                        const saved = await this.uploadAttachmentDataUrl(url, { kind: 'tool_image' });
+                        if (saved?.url) {
+                            msg._images[i] = saved.url;
+                        }
+                    }
+                }
+                delete msg._imagesStripped;
+            }
+        }
+    },
+
+    persistChatToServer(chatData, liveMessages = null) {
+        if (!chatData?.id || this.chatHistoryPending || this.isTemporaryChat(chatData.id)) {
+            return Promise.resolve(null);
+        }
+        if (typeof fetch !== 'function') return Promise.resolve(null);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const chatId = chatData.id;
+        const snapshot = this.cloneData(chatData);
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                if (this.isTemporaryChat(chatId)) return null;
+                if (Array.isArray(liveMessages)) {
+                    await this.uploadMessageAttachments(liveMessages);
+                    snapshot.messages = liveMessages.map(m => this.messageForStorage(m));
+                }
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(snapshot),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Chat save failed (${resp.status})`);
+                }
+                return await resp.json();
+            })
+            .catch(e => {
+                console.error('Failed to save chat history:', e);
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), {
+                        dedupeKey: 'chat-history-save-error',
+                    });
+                }
+                return null;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    patchChatMetadataOnServer(chatId, patch) {
+        if (!chatId || this.chatHistoryPending || this.isTemporaryChat(chatId)) {
+            return Promise.resolve(null);
+        }
+        if (typeof fetch !== 'function') return Promise.resolve(null);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                if (this.isTemporaryChat(chatId)) return null;
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'PATCH',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(patch),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Chat metadata update failed (${resp.status})`);
+                }
+                return await resp.json();
+            })
+            .catch(e => {
+                console.error('Failed to update chat metadata:', e);
+                return null;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    deleteChatFromServer(chatId) {
+        if (!chatId || typeof fetch !== 'function') return Promise.resolve(false);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                return resp.ok || resp.status === 404;
+            })
+            .catch(e => {
+                console.error('Failed to delete chat from server:', e);
+                return false;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    async loadChatHistory() {
         // init() awaits the model list first, so a chat can start before this runs.
         const early = this.chatHistoryPending ? this.chatHistory.splice(0) : [];
         this.chatHistoryPending = false;
-        const history = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
-        if (history) {
+
+        // One-time migration of legacy localStorage chats to server SQLite.
+        const legacyRaw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
+            : null;
+        if (legacyRaw && typeof fetch === 'function') {
             try {
-                this.chatHistory = JSON.parse(history);
-                this.sortChatHistory();
-                let migrated = false;
-                for (const chat of this.chatHistory) {
-                    if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
-                        chat.title = this.untitledChatTitle();
-                        migrated = true;
+                const legacyParsed = JSON.parse(legacyRaw);
+                const legacyValid = Array.isArray(legacyParsed)
+                    ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
+                    : [];
+                if (legacyValid.length) {
+                    const migrateResp = await fetch('/admin/api/chats/import', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ chats: legacyValid, only_missing: true }),
+                    });
+                    if (migrateResp.ok) {
+                        localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                     }
-                    const gatewayId = this.resolveGatewayModelId(chat.model);
-                    if (gatewayId && gatewayId !== chat.model) {
-                        if (
-                            chat.modelSettingsByModel?.[chat.model]
-                            && !chat.modelSettingsByModel[gatewayId]
-                        ) {
-                            chat.modelSettingsByModel[gatewayId] =
-                                chat.modelSettingsByModel[chat.model];
-                        }
-                        chat.model = gatewayId;
-                        migrated = true;
-                    }
-                }
-                if (migrated) {
-                    this.saveChatHistory();
+                } else {
+                    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                 }
             } catch (e) {
+                console.error('Failed to migrate localStorage chat history:', e);
+            }
+        }
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch('/admin/api/chats', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (resp.ok) {
+                    const payload = await resp.json();
+                    this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
+                } else {
+                    this.chatHistory = [];
+                }
+            } catch (e) {
+                console.error('Failed to load chat history from server:', e);
                 this.chatHistory = [];
             }
         }
+
+        this.sortChatHistory();
+        for (const chat of this.chatHistory) {
+            const patch = {};
+            if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
+                chat.title = this.untitledChatTitle();
+                patch.title = chat.title;
+            }
+            const gatewayId = this.resolveGatewayModelId(chat.model);
+            if (gatewayId && gatewayId !== chat.model) {
+                if (
+                    chat.modelSettingsByModel?.[chat.model]
+                    && !chat.modelSettingsByModel[gatewayId]
+                ) {
+                    chat.modelSettingsByModel[gatewayId] =
+                        chat.modelSettingsByModel[chat.model];
+                    patch.modelSettingsByModel = chat.modelSettingsByModel;
+                }
+                chat.model = gatewayId;
+                patch.model = gatewayId;
+            }
+            if (Object.keys(patch).length) {
+                this.patchChatMetadataOnServer(chat.id, patch);
+            }
+        }
+
         const ids = new Set(this.chatHistory.map(c => c.id));
         const unsaved = early.filter(c => !ids.has(c.id));
         if (unsaved.length) {
             this.chatHistory.unshift(...unsaved);
             this.sortChatHistory();
-            this.saveChatHistory();
-        }
-    },
-
-    saveChatHistory() {
-        // Writing before the history is loaded would replace it.
-        if (this.chatHistoryPending) return;
-        const key = CHAT_HISTORY_STORAGE_KEY;
-        // Trim only the stored copy; the sidebar and export keep every chat.
-        const toStore = this.chatHistory.slice();
-        const persist = () => localStorage.setItem(key, JSON.stringify(toStore));
-        try {
-            persist();
-        } catch (e) {
-            if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
-                console.error('Failed to save chat history:', e);
-                if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
-                return;
+            for (const entry of unsaved) {
+                const session = this.getChatSession(entry.id, false);
+                await this.persistChatToServer(entry, session?.messages || null);
             }
-            while (toStore.length > 1) {
-                toStore.pop();
-                try {
-                    persist();
-                    console.warn('Chat history trimmed to fit localStorage quota');
-                    if (typeof window !== 'undefined') window.omlxToast?.('warning', window.t('chat.toast.history_trimmed'), { dedupeKey: 'chat-history-trimmed' });
-                    return;
-                } catch (retryErr) {
-                    if (retryErr?.name !== 'QuotaExceededError' && !/quota/i.test(String(retryErr?.message || ''))) {
-                        console.error('Failed to save trimmed chat history:', retryErr);
-                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
-                        return;
-                    }
-                }
-            }
-            console.error('Chat history too large for localStorage even after trimming');
-            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_quota_exceeded'), { dedupeKey: 'chat-history-quota' });
         }
     },
 
@@ -6691,8 +7239,9 @@
         const session = this.getChatSession(this.currentChatId, true);
         session.temporary = !session.temporary;
         if (session.temporary) {
-            this.chatHistory = this.chatHistory.filter(c => c.id !== this.currentChatId);
-            this.saveChatHistory();
+            const chatId = this.currentChatId;
+            this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
+            await this.deleteChatFromServer(chatId);
         } else {
             this.saveCurrentChat(this.currentChatId);
         }
@@ -6803,6 +7352,38 @@
             }
         }
 
+        if (!this.chatSessions[chatId] && typeof fetch === 'function') {
+            const existingMeta = this.chatHistory.find(c => c.id === chatId);
+            if (!Array.isArray(existingMeta?.messages)) {
+                try {
+                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (resp.ok) {
+                        const fullChat = await resp.json();
+                        const loadedMessages = this.cloneData(fullChat.messages || []) || [];
+                        this.ensureMessageIds(loadedMessages);
+                        this.chatSessions[chatId] = {
+                            messages: loadedMessages,
+                            model: fullChat.model || null,
+                            systemPrompt: fullChat.systemPrompt ?? '',
+                            activeProfile: fullChat.activeProfile ?? null,
+                            modelSettings: fullChat.modelSettings
+                                ? this.cloneData(fullChat.modelSettings) : null,
+                            speculativeEngine: fullChat.speculativeEngine ?? null,
+                            speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
+                            modelSettingsByModel: fullChat.modelSettingsByModel
+                                ? this.cloneData(fullChat.modelSettingsByModel) : {},
+                            contextTokens: fullChat.contextTokens ?? 0,
+                        };
+                    }
+                } catch (e) {
+                    console.error('Failed to load chat from server:', e);
+                }
+            }
+        }
+
         const session = this.getChatSession(chatId, true);
         if (session) {
             this.ensureMessageIds(session.messages);
@@ -6846,34 +7427,49 @@
         this.sidebarOpen = window.innerWidth >= 768;
     },
 
-    // Payloads too large for localStorage: base64 uploads inside content
-    // arrays, and images an MCP tool returned (~1MB each as a data URL). The
-    // image count survives so a reloaded chat can say one was there.
+    // Preserve server attachment references instead of stripping media payloads.
+    // Inline data URLs are uploaded to /admin/api/chats/attachments and replaced
+    // with content-addressed URLs/IDs; once referenced, redundant base64 file
+    // payloads are omitted from SQLite message JSON.
     messageForStorage(msg) {
-        let out = msg;
-        if (out._images?.length) {
-            const { _images, ...rest } = out;
-            out = { ...rest, _imagesStripped: _images.length };
-        }
-        if (!Array.isArray(out.content)) return out;
+        if (!msg || typeof msg !== 'object') return msg;
+        if (!Array.isArray(msg.content)) return msg;
         return {
-            ...out,
-            content: out.content.map(part => {
-                if (part.type === 'image_url') {
-                    return { type: 'image_url', image_url: { url: '' } };
+            ...msg,
+            content: msg.content.map(part => {
+                if (part?.type === 'image_url') {
+                    const img = part.image_url || {};
+                    const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                    if (attId) {
+                        return {
+                            type: 'image_url',
+                            image_url: {
+                                url: `${CHAT_ATTACHMENT_URL_PREFIX}${attId}`,
+                                attachment_id: attId,
+                                ...(img.mime_type ? { mime_type: img.mime_type } : {}),
+                            },
+                        };
+                    }
+                    return part;
                 }
-                if (part.type === 'file') {
-                    return {
-                        type: 'file',
-                        file: {
-                            filename: part.file?.filename || '',
-                            mime_type: part.file?.mime_type || '',
-                            data: '',
-                        },
-                    };
+                if (part?.type === 'file') {
+                    const file = part.file || {};
+                    const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                    if (attId) {
+                        return {
+                            type: 'file',
+                            file: {
+                                filename: file.filename || '',
+                                mime_type: file.mime_type || '',
+                                attachment_id: attId,
+                                attachment_url: `${CHAT_ATTACHMENT_URL_PREFIX}${attId}`,
+                            },
+                        };
+                    }
+                    return part;
                 }
                 return part;
-            })
+            }),
         };
     },
 
@@ -6949,9 +7545,7 @@
         }
 
         this.sortChatHistory();
-        // Keep only last MAX_CHAT_HISTORY_SIZE chats
-        this.chatHistory = this.chatHistory.slice(0, MAX_CHAT_HISTORY_SIZE);
-        this.saveChatHistory();
+        this.persistChatToServer(chatData, messagesToSave);
     },
 
     startRenamingChat(chat) {
@@ -6971,15 +7565,42 @@
         this.renameDraft = '';
     },
 
-    toggleChatMenu(chatId, button) {
-        if (this.chatMenuId === chatId) {
-            this.chatMenuId = null;
-            return;
-        }
+    openChatMenu(chatId, button, focusPos = false) {
         // Open upward when the menu would be clipped by the bottom of the scrolling list.
         const list = this.$refs.chatList;
-        this.chatMenuUp = !!list && button.getBoundingClientRect().bottom + 80 > list.getBoundingClientRect().bottom;
+        this.chatMenuUp = !!list && !!button && button.getBoundingClientRect().bottom + 80 > list.getBoundingClientRect().bottom;
         this.chatMenuId = chatId;
+        if (focusPos) {
+            const position = focusPos === 'last' ? 'last' : 'first';
+            this.$nextTick(() => {
+                window.omlxMenuTooltip?.focusMenuItem('chat-history-menu-' + chatId, position);
+            });
+        }
+    },
+
+    closeChatMenu(restoreFocus = false) {
+        const prevId = this.chatMenuId;
+        this.chatMenuId = null;
+        if (restoreFocus && prevId) {
+            const trigger = document.getElementById('chat-history-menu-trigger-' + prevId);
+            if (trigger) trigger.focus();
+        }
+    },
+
+    toggleChatMenu(chatId, button) {
+        if (this.chatMenuId === chatId) {
+            this.closeChatMenu(false);
+            return;
+        }
+        this.openChatMenu(chatId, button, false);
+    },
+
+    handleChatMenuTriggerKeydown(event, chatId, button) {
+        window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+            isOpen: () => this.chatMenuId === chatId,
+            open: (focusPos) => this.openChatMenu(chatId, button, focusPos),
+            close: (restoreFocus) => this.closeChatMenu(restoreFocus),
+        });
     },
 
     saveRenamedChat(chatId) {
@@ -6989,7 +7610,11 @@
         chat.title = this.renameDraft.trim() || this.untitledChatTitle();
         chat.manualTitle = true;
         chat.updatedAt = new Date().toISOString();
-        this.saveChatHistory();
+        this.patchChatMetadataOnServer(chatId, {
+            title: chat.title,
+            manualTitle: true,
+            updatedAt: chat.updatedAt,
+        });
         this.cancelRenamingChat();
     },
 
@@ -7661,11 +8286,12 @@
         this.resetStreamRenderState(stream);
         stream.abortController = new AbortController();
         this.autoScrollEnabled = true;
-              
+
         if (stream.targetMessageId) {
             context._apiVariantChainId = stream.targetMessageId;
         }
-        
+
+        await this.hydrateMessagesAttachments(chatSession.messages);
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';
         this.setEngineStatus(context.chatId, { text: window.t('chat.status.starting') });
@@ -8439,7 +9065,8 @@
         };
 
         this.chatHistory.unshift(branchData);
-        this.saveChatHistory();
+        this.sortChatHistory();
+        this.persistChatToServer(branchData, branchMessages);
         this.loadChat(branchId);
     },
 
@@ -8644,7 +9271,7 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
-        this.saveChatHistory();
+        await this.deleteChatFromServer(chatId);
 
         if (!wasCurrent) return;
 
@@ -8692,7 +9319,17 @@
         this.chatHistory = [];
         this.chatSessions = {};
         this.streamSessions = {};
-        this.saveChatHistory();
+        if (typeof fetch === 'function') {
+            try {
+                await fetch('/admin/api/chats', {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+            } catch (e) {
+                console.error('Failed to clear chat history on server:', e);
+            }
+        }
         await this.startNewChat();
 
     },
@@ -8766,7 +9403,7 @@
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
                         </button>
-                        <div class="thinking-content collapsed" id="thinking-content-${id}"${styleAttr}>
+                        <div class="thinking-content collapsed" id="thinking-content-${id}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t('chat.thinking_region_label'))}"${styleAttr}>
                             ${bodyHtml}
                         </div>
                     </div>
@@ -8836,6 +9473,7 @@
         chunkEl.innerHTML = html;
         stableRoot.appendChild(chunkEl);
         this.addCodeCopyButtons(chunkEl);
+        this.wrapMarkdownTables(chunkEl);
         this.renderMathInRoot(chunkEl);
         return chunkEl;
     },
@@ -8853,7 +9491,7 @@
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
                         </button>
-                        <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" style="white-space: pre-wrap;">${this.escapeHtml(thinkingContent)}</div>
+                        <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t('chat.thinking_region_label'))}" style="white-space: pre-wrap;">${this.escapeHtml(thinkingContent)}</div>
                     </div>
                 `;
     },
@@ -9251,7 +9889,7 @@
         if (!chat) return;
         chat.pinned = !chat.pinned;
         this.sortChatHistory();
-        this.saveChatHistory();
+        this.patchChatMetadataOnServer(chatId, { pinned: chat.pinned });
     },
 
     imageLimitReached() {
@@ -9343,8 +9981,12 @@
         if (!container) return;
 
         const codeBlocks = container.querySelectorAll('pre code');
+        const codeRegionLabel = window.t('chat.code_block_region_label') || 'Code block';
         codeBlocks.forEach(codeBlock => {
             const pre = codeBlock.parentElement;
+            if (!pre) return;
+
+            window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
 
             // Wrap in container if not already
             if (!pre.parentElement.classList.contains('code-block-wrapper')) {
@@ -9422,6 +10064,34 @@
         });
     },
 
+    wrapMarkdownTables(root = null) {
+        const container = root || document.getElementById('messagesContainer');
+        if (!container) return;
+
+        const isScoped = Boolean(
+            root && (
+                root.classList?.contains('streaming-stable-chunk')
+                || root.classList?.contains('markdown-content')
+                || root.closest?.('.markdown-content')
+            )
+        );
+        const tables = container.querySelectorAll(isScoped ? 'table' : '.markdown-content table');
+        const tableRegionLabel = window.t('chat.table_region_label') || 'Data table';
+        tables.forEach(table => {
+            const parent = table.parentElement;
+            if (!parent) return;
+            if (parent.classList?.contains('markdown-table-scroll')) {
+                window.omlxCommon?.makeScrollableRegion(parent, tableRegionLabel, 'region');
+                return;
+            }
+            const wrapper = document.createElement('div');
+            wrapper.className = 'markdown-table-scroll';
+            window.omlxCommon?.makeScrollableRegion(wrapper, tableRegionLabel, 'region');
+            parent.insertBefore(wrapper, table);
+            wrapper.appendChild(table);
+        });
+    },
+
     renderMathInRoot(root, retries = 0) {
         if (!root) return;
         if (typeof renderMathInElement === 'undefined') {
@@ -9467,6 +10137,7 @@
             const container = document.getElementById('messagesContainer');
             if (!container) return;
             this.addCodeCopyButtons(container);
+            this.wrapMarkdownTables(container);
             this.renderPendingMath(container);
             this.computeTimelineDots();
             this.computeTimelineActive();

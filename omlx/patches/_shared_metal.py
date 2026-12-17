@@ -638,6 +638,68 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 }
 """
 
+RMS_INV_HEADER = r"""
+inline float omlx_rms_inv(
+    float acc,
+    threadgroup float* local_sums,
+    threadgroup float* inv_mean,
+    uint lane,
+    uint sg,
+    float width,
+    float eps) {
+    acc = simd_sum(acc);
+    if (sg == 0) {
+        local_sums[lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        local_sums[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        acc = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            inv_mean[0] = metal::precise::rsqrt(acc / width + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return inv_mean[0];
+}
+
+template <uint KV, bool ZERO = true>
+inline float omlx_rms_inv(
+    thread float (&acc)[KV],
+    uint stride,
+    threadgroup float* local_sums,
+    threadgroup float* inv_mean,
+    uint lane,
+    uint sg,
+    float width,
+    float eps) {
+    if (ZERO) {
+        if (sg == 0) {
+            local_sums[lane] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k = 0; k < KV; ++k) {
+        const float s = simd_sum(acc[k]);
+        if (lane == 0) {
+            local_sums[k * stride + sg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float t = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            inv_mean[0] = metal::precise::rsqrt(t / width + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return inv_mean[0];
+}
+"""
+
 
 def build_sdpa_pass2_source(*, gated: bool = False, rows_indexed: bool = False) -> str:
     """Build MLX-compatible 2-pass FlashDecoding combine kernel source."""

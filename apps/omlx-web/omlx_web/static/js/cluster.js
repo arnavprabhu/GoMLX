@@ -261,6 +261,7 @@ function clusterWizard() {
 
         pollTimer: null,
         tickBusy: false,
+        devicesRevision: 0,
         runtimeRevision: 0,
         choosingModel: false,
         stagingPurpose: 'plan',
@@ -288,18 +289,21 @@ function clusterWizard() {
             if (!this.wizardVisible() || this.tickBusy) return;
             this.tickBusy = true;
             try {
-                await this.refreshDevices();
-                await this.refreshHelperRole();
-                await this.refreshJoinState();
-                await this.refreshInvite();
-                await this.refreshRuntime();
                 this.tickCount += 1;
+                const refreshes = [
+                    this.refreshDevices(),
+                    this.refreshHelperRole(),
+                    this.refreshJoinState(),
+                    this.refreshInvite(),
+                    this.refreshRuntime(),
+                ];
                 if (
                     !this.deploymentsLoaded ||
                     this.tickCount % CLUSTER_DEPLOYMENTS_EVERY_TICKS === 0
                 ) {
-                    await this.refreshDeployments();
+                    refreshes.push(this.refreshDeployments());
                 }
+                await Promise.allSettled(refreshes);
                 await this.restoreAccelerator();
             } finally {
                 this.tickBusy = false;
@@ -309,6 +313,7 @@ function clusterWizard() {
         destroy() {
             if (this.pollTimer !== null) clearInterval(this.pollTimer);
             this.pollTimer = null;
+            this.devicesRevision += 1;
             this.runtimeRevision += 1;
             this.dismissStaging();
         },
@@ -347,14 +352,17 @@ function clusterWizard() {
         },
 
         async refreshDevices() {
+            const revision = ++this.devicesRevision;
             try {
                 const payload = await this.apiFetch(CLUSTER_API.devices);
+                if (revision !== this.devicesRevision) return;
                 this.devicesPayload = payload || {};
                 this.devicesLoaded = true;
                 this.devicesError = '';
                 this.devicesFailureCount = 0;
                 this.devicesUnreachable = false;
             } catch (error) {
+                if (revision !== this.devicesRevision) return;
                 this.devicesFailureCount += 1;
                 this.devicesError = error?.message || window.t('cluster.err.api_unreachable');
                 // 404 means the discovery backend is not serving — that is
@@ -3896,7 +3904,8 @@ function clusterWizard() {
         },
 
         cudaGuideSteps() {
-            const image = 'jundot/omlx-cuda-helper';
+            const image = (window._distribution && window._distribution.cuda_helper_image)
+                || 'ghcr.io/arnavprabhu/omlx-cuda-helper';
             const run = 'sudo docker run -d --name omlx-helper --restart unless-stopped --gpus all '
                 + `--network host -v omlx-helper:/data ${image}\nsudo docker logs -f omlx-helper`;
             if (this.cudaGuideOs === 'windows') {
@@ -3954,7 +3963,8 @@ function clusterWizard() {
         },
 
         copyInstallCommand() {
-            const command = 'brew install arnavprabhu/GoMLX/omlx';
+            const command = (window._distribution && window._distribution.homebrew_install_command)
+                || 'brew install --HEAD arnavprabhu/GoMLX/omlx';
             return window.omlxCommon.copyText(command, {
                 announceKey: 'cluster.common.copied',
             }).then(() => {
