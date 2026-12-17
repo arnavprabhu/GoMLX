@@ -1644,6 +1644,131 @@ class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
 TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.TestCase
 
 
+@given(
+    token_count=st.integers(min_value=4, max_value=256),
+    use_copy_fallback=st.booleans(),
+    keep=st.booleans(),
+)
+def test_prop_boundary_snapshot_take_staged_file_keep_semantics(
+    token_count: int,
+    use_copy_fallback: bool,
+    keep: bool,
+) -> None:
+    """take_staged_file(keep=True) preserves staged file and registry under link or copy fallback."""
+    import tempfile
+    from pathlib import Path
+
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = BoundarySnapshotSSDStore(Path(tmp) / "cache")
+        try:
+            tensor = mx.ones((1, 2, 4), dtype=mx.float16)
+            mx.eval(tensor)
+            extracted = [
+                {
+                    "state": (tensor,),
+                    "cache_type": "ArraysCache",
+                    "class_name": "ArraysCache",
+                    "meta_state": (),
+                }
+            ]
+            store.save(
+                "req-prop", token_count, [object()], lambda _c: (extracted, None)
+            )
+
+            if use_copy_fallback:
+                with patch("os.link", side_effect=OSError("no hard links")):
+                    detached = store.take_staged_file(
+                        "req-prop", token_count, keep=keep
+                    )
+            else:
+                detached = store.take_staged_file("req-prop", token_count, keep=keep)
+
+            assert detached is not None and detached.is_file()
+            assert store.has("req-prop", token_count) is keep
+            if keep:
+                assert store._file_path("req-prop", token_count).is_file()
+            detached.unlink(missing_ok=True)
+        finally:
+            store.shutdown()
+
+
+@given(
+    num_blocks=st.integers(min_value=1, max_value=6),
+    stop_at=st.integers(min_value=0, max_value=6),
+)
+def test_prop_store_cache_should_stop_bounds_blocks_and_conserves_pool(
+    num_blocks: int,
+    stop_at: int,
+) -> None:
+    """store_cache(should_stop=...) stops before the stop_at block and conserves pool blocks."""
+    import tempfile
+    from pathlib import Path
+
+    block_size = 4
+    total_tokens = num_blocks * block_size
+    tokens = list(range(10, 10 + total_tokens))
+    with tempfile.TemporaryDirectory() as tmp:
+        paged = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="prop-stop",
+        )
+        ssd = PagedSSDCacheManager(
+            cache_dir=Path(tmp) / "ssd",
+            max_size_bytes=16 * 1024**2,
+            hot_cache_max_bytes=4 * 1024**2,
+            hot_cache_only=True,
+        )
+        cache = BlockAwarePrefixCache(
+            model=SimpleNamespace(layers=[object()]),
+            paged_cache_manager=paged,
+            paged_ssd_cache_manager=ssd,
+        )
+        try:
+            k = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+            v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
+            mx.eval(k, v)
+            checks = 0
+
+            def should_stop() -> bool:
+                nonlocal checks
+                should = checks >= stop_at
+                checks += 1
+                return should
+
+            table = cache.store_cache(
+                "req-stop",
+                tokens,
+                [
+                    {
+                        "state": (k, v),
+                        "cache_type": "KVCache",
+                        "class_name": "KVCache",
+                        "meta_state": (total_tokens,),
+                    }
+                ],
+                should_stop=should_stop,
+            )
+            expected_blocks = min(num_blocks, stop_at)
+            if expected_blocks == 0:
+                assert table is None or len(table.block_ids) == 0
+            else:
+                assert table is not None
+                assert len(table.block_ids) == expected_blocks
+                assert table.num_tokens == expected_blocks * block_size
+                paged.release_for_eviction(table.block_ids)
+            cache.clear_request_entry("req-stop")
+            st_pool = paged.get_stats()
+            assert (
+                st_pool.allocated_blocks + st_pool.free_blocks == st_pool.total_blocks
+            )
+        finally:
+            ssd.close()
+
+
 class PagedCacheManagerStateMachine(RuleBasedStateMachine):
     """Stateful fuzzing of PagedCacheManager pool, refcount, tail cap, and eviction invariants."""
 
