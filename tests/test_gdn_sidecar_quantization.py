@@ -1606,6 +1606,7 @@ def test_decode_scale_checks_batch_into_single_sync(tmp_path, monkeypatch, mode)
         orig_eval = mx.eval
         stack_lengths: list[int] = []
         eval_calls = 0
+        eval_shapes: list[tuple[int, ...]] = []
 
         def counted_stack(seq, *args, **kwargs):
             stack_lengths.append(len(seq))
@@ -1614,6 +1615,7 @@ def test_decode_scale_checks_batch_into_single_sync(tmp_path, monkeypatch, mode)
         def counted_eval(*args, **kwargs):
             nonlocal eval_calls
             eval_calls += 1
+            eval_shapes.extend(arg.shape for arg in args)
             return orig_eval(*args, **kwargs)
 
         monkeypatch.setattr(mx, "stack", counted_stack)
@@ -1624,16 +1626,19 @@ def test_decode_scale_checks_batch_into_single_sync(tmp_path, monkeypatch, mode)
         assert len(restored_raw) == num_layers
         assert stack_lengths == [num_layers]
         assert eval_calls == 1
+        assert eval_shapes == [()]
         assert store.gdn_state_dequantizations == num_layers
         assert store.gdn_decode_failures == 0
 
         stack_lengths.clear()
         eval_calls = 0
+        eval_shapes.clear()
         restored_arrays = store._reconstruct_from_safetensors(arrays, metadata)
         assert restored_arrays is not None
         assert len(restored_arrays) == num_layers
         assert stack_lengths == [num_layers]
         assert eval_calls == 1
+        assert eval_shapes == [()]
         assert store.gdn_state_dequantizations == 2 * num_layers
         assert store.gdn_decode_failures == 0
     finally:
@@ -1651,6 +1656,7 @@ def test_48_layer_decode_scale_checks_single_sync(tmp_path, monkeypatch):
         orig_eval = mx.eval
         stack_lengths: list[int] = []
         eval_calls = 0
+        eval_shapes: list[tuple[int, ...]] = []
 
         def counted_stack(seq, *args, **kwargs):
             stack_lengths.append(len(seq))
@@ -1659,6 +1665,7 @@ def test_48_layer_decode_scale_checks_single_sync(tmp_path, monkeypatch):
         def counted_eval(*args, **kwargs):
             nonlocal eval_calls
             eval_calls += 1
+            eval_shapes.extend(arg.shape for arg in args)
             return orig_eval(*args, **kwargs)
 
         monkeypatch.setattr(mx, "stack", counted_stack)
@@ -1669,6 +1676,7 @@ def test_48_layer_decode_scale_checks_single_sync(tmp_path, monkeypatch):
         assert len(restored) == num_layers
         assert stack_lengths == [num_layers]
         assert eval_calls == 1
+        assert eval_shapes == [()]
         assert store.gdn_state_dequantizations == num_layers
         assert store.gdn_decode_failures == 0
     finally:

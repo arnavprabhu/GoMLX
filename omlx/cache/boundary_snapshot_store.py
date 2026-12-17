@@ -1624,11 +1624,16 @@ class BoundarySnapshotSSDStore:
         if not checks:
             return
         flags = mx.stack([flag for _codec, _kind, _scale_key, flag in checks])
-        mx.eval(flags)
-        if bool(mx.all(flags)):
+        all_valid = mx.all(flags)
+        mx.eval(all_valid)
+        if bool(all_valid):
             return
+        import numpy as np
+
         codec, kind, scale_key, _flag = next(
-            check for check, ok in zip(checks, flags.tolist()) if not ok
+            check
+            for check, ok in zip(checks, np.asarray(flags).ravel())
+            if not bool(ok)
         )
         with self._gdn_decode_guard(codec):
             raise ValueError(f"invalid GDN {kind} scale values for {scale_key}")
