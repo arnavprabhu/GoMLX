@@ -1920,6 +1920,8 @@ class ProcessMemoryEnforcer:
             async with self._engine_pool._lock:
                 pending = self._engine_pool._find_pending_unload_ready_locked()
                 if pending is not None:
+                    if not self._engine_pool._claim_pending_unload_locked(pending):
+                        continue
                     pending_target = pending
                 else:
                     victim = self._engine_pool._find_lru_victim()
@@ -1930,8 +1932,15 @@ class ProcessMemoryEnforcer:
                             if e.engine is not None and not e.effective_is_pinned
                         ]
                         if new_level == "hard" or len(loaded_non_pinned) > 1:
-                            victim_target = victim
-                            victim_entry = self._engine_pool._entries.get(victim)
+                            if self._engine_pool._mark_pending_unload_locked(
+                                victim,
+                                "memory pressure eviction",
+                                abort_requested=True,
+                            ):
+                                victim_target = victim
+                                victim_entry = self._engine_pool._entries.get(victim)
+                            else:
+                                done_loop = True
                         else:
                             # soft: leave in-flight alone -- admission pause already
                             # signaled, eviction can't help further without aborts.
@@ -2022,7 +2031,7 @@ class ProcessMemoryEnforcer:
                 break
 
             if pending_target is not None:
-                await self._engine_pool._unload_pending_if_idle_locked(pending_target)
+                await self._engine_pool._unload_engine(pending_target)
                 continue
 
             if victim_target is not None:
@@ -2067,10 +2076,12 @@ class ProcessMemoryEnforcer:
                             "hard memory pressure",
                             abort_requested=True,
                         )
-                    unloaded = await self._engine_pool._unload_pending_if_idle_locked(
-                        busy_target
-                    )
-                    if not unloaded:
+                        claimed = self._engine_pool._claim_pending_unload_locked(
+                            busy_target
+                        )
+                    if claimed:
+                        await self._engine_pool._unload_engine(busy_target)
+                    else:
                         async with self._engine_pool._lock:
                             self._engine_pool._schedule_pending_unload_locked(
                                 busy_target

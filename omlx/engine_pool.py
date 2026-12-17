@@ -2746,6 +2746,7 @@ class EnginePool:
             if (
                 entry.engine is None
                 or entry.is_loading
+                or mid in self._unloading_models
                 or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
                 or not self._entry_is_quiescent(entry)
             ):

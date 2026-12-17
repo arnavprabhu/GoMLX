@@ -671,6 +671,7 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
         pool._lock = asyncio.Lock()
         pool._prefill_headroom_recurring = OrderedDict()
         pool._current_model_memory = 45 * gb
+        pool._reserved_load_memory = 0
         pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
         pool._hot_cache_bytes = lambda: 0
         pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)

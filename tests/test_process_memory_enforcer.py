@@ -236,7 +236,7 @@ def mock_engine_pool():
         candidates.sort()
         return candidates[0][1]
 
-    async def _unload_pending_if_idle_locked(model_id):
+    def _claim_pending_unload_locked(model_id):
         entry = pool._entries.get(model_id)
         if (
             entry is None
@@ -249,6 +249,11 @@ def mock_engine_pool():
             return False
         entry.pending_unload_reason = None
         entry.abort_requested = False
+        return True
+
+    async def _unload_pending_if_idle_locked(model_id):
+        if not _claim_pending_unload_locked(model_id):
+            return False
         await pool._unload_engine(model_id)
         return True
 
@@ -268,6 +273,9 @@ def mock_engine_pool():
 
     pool._find_pending_unload_ready_locked = MagicMock(
         side_effect=_find_pending_unload_ready_locked
+    )
+    pool._claim_pending_unload_locked = MagicMock(
+        side_effect=_claim_pending_unload_locked
     )
     pool._unload_pending_if_idle_locked = AsyncMock(
         side_effect=_unload_pending_if_idle_locked
@@ -2515,6 +2523,7 @@ class TestTwoWatermarkPressureLevels:
         p._find_lru_victim = MagicMock(return_value=None)
         p._unload_engine = AsyncMock()
         p._find_pending_unload_ready_locked = MagicMock(return_value=None)
+        p._claim_pending_unload_locked = MagicMock(return_value=False)
         p._unload_pending_if_idle_locked = AsyncMock(return_value=False)
         p._mark_pending_unload_locked = MagicMock(return_value=False)
         p._entries = {}
