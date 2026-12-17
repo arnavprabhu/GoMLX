@@ -14,10 +14,12 @@ struct TextInput: View {
     var suffix: String?
     var width: CGFloat?
     var onStep: (() -> Void)?
+    var onBlur: (() -> Void)?
 
     @Environment(\.omlxTheme) private var theme
+    @FocusState private var isFocused: Bool
 
-    init(_ titleKey: LocalizedStringKey = "", text: Binding<String>, placeholder: String = "", isSecure: Bool = false, mono: Bool = false, isNumeric: Bool = false, range: ClosedRange<Double>? = nil, step: Double? = nil, suffix: String? = nil, width: CGFloat? = nil, onStep: (() -> Void)? = nil) {
+    init(_ titleKey: LocalizedStringKey = "", text: Binding<String>, placeholder: String = "", isSecure: Bool = false, mono: Bool = false, isNumeric: Bool = false, range: ClosedRange<Double>? = nil, step: Double? = nil, suffix: String? = nil, width: CGFloat? = nil, onStep: (() -> Void)? = nil, onBlur: (() -> Void)? = nil) {
         self._text = text
         self.titleKey = titleKey
         self.placeholder = placeholder
@@ -29,6 +31,7 @@ struct TextInput: View {
         self.suffix = suffix
         self.width = width
         self.onStep = onStep
+        self.onBlur = onBlur
     }
 
     private var textAsDouble: Binding<Double> {
@@ -74,6 +77,12 @@ struct TextInput: View {
                 SecureField(titleKey, text: $text, prompt: Text(placeholder))
             } else {
                 TextField(titleKey, text: $text, prompt: Text(placeholder))
+            }
+        }
+        .focused($isFocused)
+        .onChange(of: isFocused) { wasFocused, focused in
+            if wasFocused && !focused {
+                onBlur?()
             }
         }
     }

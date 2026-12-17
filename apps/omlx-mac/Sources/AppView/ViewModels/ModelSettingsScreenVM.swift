@@ -34,7 +34,7 @@ enum ModelSettingsPage: Hashable, Sendable {
 @MainActor
 @Observable
 final class ModelSettingsScreenVM {
-    enum Field: Sendable {
+    enum Field: Hashable, Sendable {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
@@ -434,17 +434,48 @@ final class ModelSettingsScreenVM {
     /// Profile values at the last load; nil before the first one.
     private var loadedSettings: [String: AnyCodable]?
 
+    /// Per-model text fields with unsaved edits. Never sets `profileDirty`.
+    var perModelDirtyFields: Set<Field> = []
+    /// Baseline values for per-model text fields at the last load or save.
+    private var loadedPerModelValues: [Field: String] = [:]
+
     /// Pause after the last edit before profile fields save, so typing in a
     /// number field does not write every keystroke.
     @ObservationIgnored var autoSaveDelay: Duration = .milliseconds(800)
     @ObservationIgnored private var autoSaveClient: OMLXClient?
     @ObservationIgnored private var autoSaveTimer: Task<Void, Never>?
     @ObservationIgnored private var autoSaveWrite: Task<Void, Never>?
+    @ObservationIgnored private var perModelAutoSaveTimers: [Field: Task<Void, Never>] = [:]
+    @ObservationIgnored private var perModelAutoSaveWrites: [Field: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightPerModelValues: [Field: String] = [:]
 
     /// Record the current values as the clean, loaded state.
     func resetWorkingBaseline() {
         loadedSettings = currentSettingsDict()
         profileDirty = false
+        loadedPerModelValues = currentPerModelValues()
+        perModelDirtyFields.removeAll()
+    }
+
+    private func perModelValue(for field: Field) -> String? {
+        switch field {
+        case .alias: return alias
+        case .ttl: return ttlSeconds
+        case .embeddingAudioMaxSeconds: return embeddingAudioMaxSeconds
+        default: return nil
+        }
+    }
+
+    private func currentPerModelValues() -> [Field: String] {
+        [
+            .alias: alias,
+            .ttl: ttlSeconds,
+            .embeddingAudioMaxSeconds: embeddingAudioMaxSeconds,
+        ]
+    }
+
+    private var hasPendingEdits: Bool {
+        profileDirty || !perModelDirtyFields.isEmpty
     }
 
     /// State machine the banner and ProfileDetailCard render against.
@@ -703,6 +734,97 @@ final class ModelSettingsScreenVM {
         }
     }
 
+    /// Binding helper for per-model text fields. Marks the field dirty and
+    /// schedules a debounced save without setting `profileDirty`.
+    func bindPerModel(_ binding: Binding<String>, field: Field) -> Binding<String> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { newValue in
+                let changed = binding.wrappedValue != newValue
+                binding.wrappedValue = newValue
+                if changed { self.refreshPerModelDirty(for: field) }
+            }
+        )
+    }
+
+    private func refreshPerModelDirty(for field: Field) {
+        guard let current = perModelValue(for: field) else { return }
+        let isDirty = loadedPerModelValues[field].map { current != $0 } ?? true
+        if isDirty {
+            perModelDirtyFields.insert(field)
+            schedulePerModelAutoSave(for: field)
+        } else {
+            perModelDirtyFields.remove(field)
+            perModelAutoSaveTimers.removeValue(forKey: field)?.cancel()
+        }
+    }
+
+    private func schedulePerModelAutoSave(for field: Field) {
+        guard let client = autoSaveClient else { return }
+        perModelAutoSaveTimers.removeValue(forKey: field)?.cancel()
+        perModelAutoSaveTimers[field] = Task {
+            try? await Task.sleep(for: autoSaveDelay)
+            guard !Task.isCancelled else { return }
+            enqueuePerModelSave(for: field, client: client)
+            await perModelAutoSaveWrites[field]?.value
+        }
+    }
+
+    private func enqueuePerModelSave(for field: Field, client: OMLXClient) {
+        guard perModelDirtyFields.contains(field),
+              let currentValue = perModelValue(for: field) else { return }
+        if inFlightPerModelValues[field] == currentValue { return }
+        let targetModelID = modelID
+        inFlightPerModelValues[field] = currentValue
+        let previousWrite = perModelAutoSaveWrites[field]
+        let write = Task {
+            await previousWrite?.value
+            defer {
+                if inFlightPerModelValues[field] == currentValue {
+                    inFlightPerModelValues.removeValue(forKey: field)
+                }
+            }
+            guard modelID == targetModelID,
+                  perModelDirtyFields.contains(field),
+                  perModelValue(for: field) == currentValue else { return }
+            await save(field, client: client)
+        }
+        perModelAutoSaveWrites[field] = write
+    }
+
+    /// Cancel any pending debounce timer for `field` and commit immediately if dirty.
+    func flushPerModelField(_ field: Field, client: OMLXClient) {
+        autoSaveClient = client
+        perModelAutoSaveTimers.removeValue(forKey: field)?.cancel()
+        enqueuePerModelSave(for: field, client: client)
+    }
+
+    /// Cancel pending per-model timers and commit all dirty per-model text fields.
+    func flushPendingPerModelEdits(client: OMLXClient) {
+        autoSaveClient = client
+        for field in Array(perModelDirtyFields) {
+            flushPerModelField(field, client: client)
+        }
+    }
+
+    private func cancelPerModelAutoSaves() {
+        for timer in perModelAutoSaveTimers.values {
+            timer.cancel()
+        }
+        perModelAutoSaveTimers.removeAll()
+        inFlightPerModelValues.removeAll()
+    }
+
+    /// Wait for any scheduled or in-flight per-model auto-saves.
+    func waitForPerModelAutoSave() async {
+        for timer in Array(perModelAutoSaveTimers.values) {
+            await timer.value
+        }
+        for write in Array(perModelAutoSaveWrites.values) {
+            await write.value
+        }
+    }
+
     /// Wait for a scheduled auto-save, including its write.
     func waitForAutoSave() async {
         await autoSaveTimer?.value
@@ -712,13 +834,14 @@ final class ModelSettingsScreenVM {
 
     func load(modelID: String, client: OMLXClient, preservingEdits: Bool = false) async {
         autoSaveClient = client
-        if preservingEdits && profileDirty { return }
+        if preservingEdits && hasPendingEdits { return }
         loadSequence += 1
         let sequence = loadSequence
         if self.modelID != modelID {
             aneTuningID = nil
             aneTuningIsRunning = false
             aneTuningStatus = nil
+            cancelPerModelAutoSaves()
         }
         self.modelID = modelID
         do {
@@ -729,7 +852,7 @@ final class ModelSettingsScreenVM {
             // Optional: a server without the endpoint lists no adapters.
             let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
             guard sequence == loadSequence else { return }
-            if preservingEdits && profileDirty { return }
+            if preservingEdits && hasPendingEdits { return }
             self.allModels = models
             if let m = models.first(where: { $0.id == modelID }) {
                 self.model = m
@@ -1109,8 +1232,15 @@ final class ModelSettingsScreenVM {
         }
         if thinkingForced { patch.enableThinking = .some(nil) }
         let targetModelID = modelID
+        let savedPerModelValue = perModelValue(for: field)
         do {
             _ = try await client.updateModelSettings(id: targetModelID, patch: patch)
+            if let savedPerModelValue, modelID == targetModelID {
+                loadedPerModelValues[field] = savedPerModelValue
+                if perModelValue(for: field) == savedPerModelValue {
+                    perModelDirtyFields.remove(field)
+                }
+            }
             self.lastError = nil
         } catch {
             // Keep pending profile edits; their auto-save reloads afterwards.
