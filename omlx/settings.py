@@ -26,7 +26,7 @@ import logging
 import math
 import os
 import shutil
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -1241,6 +1241,23 @@ class GlobalSettings:
     )
 
     @classmethod
+    def _section_fields(cls) -> tuple[tuple[str, type[Any]], ...]:
+        sections: list[tuple[str, type[Any]]] = []
+        for section_field in fields(cls):
+            if section_field.name == "base_path":
+                continue
+            factory = section_field.default_factory
+            if isinstance(factory, type):
+                sections.append((section_field.name, factory))
+        return tuple(sections)
+
+    def _sections_to_dict(self) -> dict[str, dict[str, Any]]:
+        return {
+            section_name: getattr(self, section_name).to_dict()
+            for section_name, _ in self._section_fields()
+        }
+
+    @classmethod
     def load(
         cls,
         base_path: str | Path | None = None,
@@ -1302,44 +1319,11 @@ class GlobalSettings:
                 )
 
             # Load each section
-            if "server" in data:
-                self.server = ServerSettings.from_dict(data["server"])
-            if "model" in data:
-                self.model = ModelSettings.from_dict(data["model"])
-            if "memory" in data:
-                self.memory = MemorySettings.from_dict(data["memory"])
-            if "scheduler" in data:
-                self.scheduler = SchedulerSettings.from_dict(data["scheduler"])
-            if "cache" in data:
-                self.cache = CacheSettings.from_dict(data["cache"])
-            if "auth" in data:
-                self.auth = AuthSettings.from_dict(data["auth"])
-            if "mcp" in data:
-                self.mcp = MCPSettings.from_dict(data["mcp"])
-            if "huggingface" in data:
-                self.huggingface = HuggingFaceSettings.from_dict(data["huggingface"])
-            if "modelscope" in data:
-                self.modelscope = ModelScopeSettings.from_dict(data["modelscope"])
-            if "network" in data:
-                self.network = NetworkSettings.from_dict(data["network"])
-            if "tls" in data:
-                self.tls = TLSSettings.from_dict(data["tls"])
-            if "sampling" in data:
-                self.sampling = SamplingSettings.from_dict(data["sampling"])
-            if "logging" in data:
-                self.logging = LoggingSettings.from_dict(data["logging"])
-            if "claude_code" in data:
-                self.claude_code = ClaudeCodeSettings.from_dict(data["claude_code"])
-            if "integrations" in data:
-                self.integrations = IntegrationSettings.from_dict(data["integrations"])
-            if "ui" in data:
-                self.ui = UISettings.from_dict(data["ui"])
-            if "usage" in data:
-                self.usage = UsageSettings.from_dict(data["usage"])
-            if "idle_timeout" in data:
-                self.idle_timeout = ModelIdleTimeoutSettings.from_dict(
-                    data["idle_timeout"]
-                )
+            for section_name, section_cls in self._section_fields():
+                if section_name in data:
+                    setattr(
+                        self, section_name, section_cls.from_dict(data[section_name])
+                    )
 
         except json.JSONDecodeError as e:
             # A corrupt settings file silently reverting the server to
@@ -1711,24 +1695,7 @@ class GlobalSettings:
 
         data = {
             "version": SETTINGS_VERSION,
-            "server": self.server.to_dict(),
-            "model": self.model.to_dict(),
-            "memory": self.memory.to_dict(),
-            "scheduler": self.scheduler.to_dict(),
-            "cache": self.cache.to_dict(),
-            "auth": self.auth.to_dict(),
-            "mcp": self.mcp.to_dict(),
-            "huggingface": self.huggingface.to_dict(),
-            "modelscope": self.modelscope.to_dict(),
-            "network": self.network.to_dict(),
-            "tls": self.tls.to_dict(),
-            "sampling": self.sampling.to_dict(),
-            "logging": self.logging.to_dict(),
-            "claude_code": self.claude_code.to_dict(),
-            "integrations": self.integrations.to_dict(),
-            "ui": self.ui.to_dict(),
-            "usage": self.usage.to_dict(),
-            "idle_timeout": self.idle_timeout.to_dict(),
+            **self._sections_to_dict(),
         }
 
         self._save_data(data)
@@ -2207,24 +2174,7 @@ class GlobalSettings:
         return {
             "version": SETTINGS_VERSION,
             "base_path": str(self.base_path),
-            "server": self.server.to_dict(),
-            "model": self.model.to_dict(),
-            "memory": self.memory.to_dict(),
-            "scheduler": self.scheduler.to_dict(),
-            "cache": self.cache.to_dict(),
-            "auth": self.auth.to_dict(),
-            "mcp": self.mcp.to_dict(),
-            "huggingface": self.huggingface.to_dict(),
-            "modelscope": self.modelscope.to_dict(),
-            "network": self.network.to_dict(),
-            "tls": self.tls.to_dict(),
-            "sampling": self.sampling.to_dict(),
-            "logging": self.logging.to_dict(),
-            "claude_code": self.claude_code.to_dict(),
-            "integrations": self.integrations.to_dict(),
-            "ui": self.ui.to_dict(),
-            "usage": self.usage.to_dict(),
-            "idle_timeout": self.idle_timeout.to_dict(),
+            **self._sections_to_dict(),
         }
 
 

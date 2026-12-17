@@ -2,39 +2,39 @@
 
 Status: experimental
 
-A Prefill Accelerator helper for oMLX on Linux with NVIDIA GPUs.
+A Prefill Accelerator helper for GoMLX on Linux with NVIDIA GPUs.
 
-The Mac that runs oMLX keeps the whole model, the KV cache and the API. This helper holds the first layers of a model on its GPUs, runs them for each long prompt and sends the result to the Mac, which runs the remaining layers. The helper has no UI and no settings of its own: oMLX finds it, pairs with it, copies the model files it needs, and starts and stops it.
+The Mac that runs GoMLX keeps the whole model, the KV cache and the API. This helper holds the first layers of a model on its GPUs, runs them for each long prompt and sends the result to the Mac, which runs the remaining layers. The helper has no UI and no settings of its own: GoMLX finds it, pairs with it, copies the model files it needs, and starts and stops it.
 
 See `docs/experimental/prefill-accelerator.md` for the feature as a whole.
 
 ## Run with Docker
 
-`jundot/omlx-cuda-helper` has images for linux/amd64 (Linux, and Docker Desktop on Windows) and linux/arm64 (DGX Spark); Docker picks the one for the machine. They need an NVIDIA driver of version 580 or later (CUDA 13) and GPU access for containers: the NVIDIA Container Toolkit on Linux (DGX OS has it), the WSL 2 backend on Windows.
+`ghcr.io/arnavprabhu/omlx-cuda-helper` has images for linux/amd64 (Linux, and Docker Desktop on Windows) and linux/arm64 (DGX Spark); Docker picks the one for the machine. They need an NVIDIA driver of version 580 or later (CUDA 13) and GPU access for containers: the NVIDIA Container Toolkit on Linux (DGX OS has it), the WSL 2 backend on Windows.
 
 Linux and DGX Spark:
 
 ```bash
 docker run -d --name omlx-helper --restart unless-stopped --gpus all --network host \
-  -v omlx-helper:/data jundot/omlx-cuda-helper
+  -v omlx-helper:/data ghcr.io/arnavprabhu/omlx-cuda-helper
 docker logs -f omlx-helper
 ```
 
-Host networking lets the oMLX Cluster tab find the helper. Arguments after the image name go to `serve` (see the options below), for example `--name gpu-box`.
+Host networking lets the GoMLX Cluster tab find the helper. Arguments after the image name go to `serve` (see the options below), for example `--name gpu-box`.
 
 Windows (Docker Desktop):
 
 ```powershell
 docker run -d --name omlx-helper --restart unless-stopped --gpus all `
-  -p 8850-8852:8850-8852 -v omlx-helper:/data jundot/omlx-cuda-helper `
+  -p 8850-8852:8850-8852 -v omlx-helper:/data ghcr.io/arnavprabhu/omlx-cuda-helper `
   --name gpu-box --no-mdns --pair MAC_ADDRESS
 ```
 
-Docker Desktop does not pass discovery through to the container, so the helper asks the Mac to pair (`MAC_ADDRESS` is the Mac's address, with `:PORT` when oMLX does not listen on 8000). Type the code from `docker logs omlx-helper` in the Cluster tab. The Mac then reaches the helper at the Windows machine's address on the published ports, which the Windows firewall must let in.
+Docker Desktop does not pass discovery through to the container, so the helper asks the Mac to pair (`MAC_ADDRESS` is the Mac's address, with `:PORT` when GoMLX does not listen on 8000). Type the code from `docker logs omlx-helper` in the Cluster tab. The Mac then reaches the helper at the Windows machine's address on the published ports, which the Windows firewall must let in.
 
-The volume holds the helper's identity, its pairings, the model files oMLX copies to it and the compiled kernels. To use model folders already on the machine, mount them at `/data/models`. Other commands run in the container, for example `docker exec omlx-helper omlx-cuda-helper --state-dir /data status`.
+The volume holds the helper's identity, its pairings, the model files GoMLX copies to it and the compiled kernels. To use model folders already on the machine, mount them at `/data/models`. Other commands run in the container, for example `docker exec omlx-helper omlx-cuda-helper --state-dir /data status`.
 
-To update, run `docker pull jundot/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's oMLX comes with.
+To update, run `docker pull ghcr.io/arnavprabhu/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's GoMLX comes with.
 
 The amd64 image runs on GPUs from the Ampere generation on (RTX 30, 40 and 50, RTX A and Ada, A100, H100), the arm64 image on GB10. Only 2x RTX A6000 on Linux has been tested so far, not Windows or DGX Spark.
 
@@ -46,7 +46,7 @@ To build the image yourself, run `docker buildx build --platform linux/amd64 -t 
 - Without Docker: Python 3.11 or later (tested with 3.12) and the patched MLX CUDA wheel built by `mlx-build/` (tested with the CUDA 12.9 toolchain; MLX refuses CUDA 13.1).
 - The Mac and the helper on the same network. The link carries each chunk's hidden state and cache rows back to the Mac, so it limits the speedup on short prompts and on models that send a lot per token.
 - Optional: a direct Ethernet cable between the Mac and the helper. When it is faster than the shared network, the Mac moves the helper's traffic to it. The cable needs no addresses: without them the Mac reaches the helper at its IPv6 link-local address, and static IPv4 addresses work too. Discovery and pairing still run on the shared network, so keep both machines on it.
-- On the Mac: an oMLX version with helper support, with **Global Settings > Advanced > Enable Distributed Inference** turned on.
+- On the Mac: a GoMLX version with helper support, with **Global Settings > Advanced > Enable Distributed Inference** turned on.
 
 ## Build the MLX wheel
 
@@ -79,17 +79,17 @@ omlx-cuda-helper serve --name gpu-box --models-dir /data/omlx-models
 |---|---|---|
 | `--state-dir` | `~/.omlx-cuda-helper` | Identity, pairing keys and runtime files |
 | `--models-dir` | `<state-dir>/models` | Where model files are looked up and copied to |
-| `--name` | host name | Name shown in the oMLX Cluster tab |
+| `--name` | host name | Name shown in the GoMLX Cluster tab |
 | `--gpus` | all | GPU indices to use, for example `0,1` |
 | `--bind` | all addresses | Address to listen on |
 | `--http-port` | 8850 | Discovery and pairing invites |
 | `--control-port` | 8851 | Control channel |
 | `--data-port` | 8852 | Prefill data while a model is in use |
 | `--no-mdns` | off | Do not announce on the network |
-| `--allow-pair [SECONDS]` | off | Accept pairing invites from the oMLX Cluster tab for a bounded window (default 300 s) |
-| `--pair HOST[:PORT]` | none | Ask this oMLX to pair at start, for networks without mDNS |
+| `--allow-pair [SECONDS]` | off | Accept pairing invites from the GoMLX Cluster tab for a bounded window (default 300 s) |
+| `--pair HOST[:PORT]` | none | Ask this GoMLX to pair at start, for networks without mDNS |
 
-A model folder you put in the models folder yourself is used in place. oMLX lists and deletes only the copies it made there.
+A model folder you put in the models folder yourself is used in place. GoMLX lists and deletes only the copies it made there.
 
 `omlx-cuda-helper status` lists the paired Macs and `omlx-cuda-helper unpair NODE_ID` forgets one.
 
@@ -97,7 +97,7 @@ Compiled CUDA kernels are cached under `<state-dir>/cache`, one folder per MLX b
 
 ## Pair and use
 
-1. Start the helper with `--allow-pair` (or `--pair HOST[:PORT]` to initiate pairing directly). It appears under discovered devices in the Cluster tab of oMLX.
+1. Start the helper with `--allow-pair` (or `--pair HOST[:PORT]` to initiate pairing directly). It appears under discovered devices in the Cluster tab of GoMLX.
 2. Press **Pair** on it while the pairing window is open. The helper prints a line like `PAIRING CODE 123456` in its log; type the code on the Mac. The code expires after 5 minutes.
 3. Run the Prefill Accelerator checks for the helper in the Cluster tab (control channel, link, model families, GPU memory, free disk).
 4. In a model's settings, under **Acceleration**, choose the helper as **Prefill Accelerator**. Missing model files are copied to the helper's models folder over the control channel; a stopped copy resumes.
@@ -107,7 +107,7 @@ No SSH is involved: pairing gives both sides a key, and the Mac proves that key 
 
 ## Supported models
 
-The same families as the Mac helper. A helper and a Mac work together when they agree on the family's contract version, not on the oMLX version.
+The same families as the Mac helper. A helper and a Mac work together when they agree on the family's contract version, not on the GoMLX version.
 
 | Family | `model_type` | Layers that fit on 2x 48 GB |
 |---|---|---|
