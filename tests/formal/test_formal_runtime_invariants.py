@@ -3100,7 +3100,7 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
     premises, violation = build_model(enforce_finish_only_skip=True)
     mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
     assert_proven_invariant(
-        name="INV-SCH-10",
+        name="INV-SCH-15",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -3295,4 +3295,144 @@ def test_inv_sch_14_prefix_cache_bypass_isolation():
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment():
+    """INV-SCH-16: Active causal 2-chunk ANE pipeline raises prefill floor and block alignment to 2 * sequence_length."""
+
+    def build_model(*, double_floor: bool):
+        seq_len = z3.Int("seq_len")
+        active = z3.Bool("active")
+        cfg_step = z3.Int("cfg_step")
+        cfg_block = z3.Int("cfg_block")
+        qwen4_step = z3.Int("qwen4_step")
+
+        premises = [
+            seq_len >= 64,
+            seq_len <= 16384,
+            seq_len % 64 == 0,
+            cfg_step >= 64,
+            cfg_step <= 16384,
+            cfg_block >= 64,
+            cfg_block <= 32768,
+            qwen4_step >= 0,
+            qwen4_step <= 16384,
+            active,
+        ]
+        pair_len = 2 * seq_len
+        causal_floor = z3.If(active, pair_len if double_floor else seq_len, 0)
+        effective_step = z3.If(cfg_step < causal_floor, causal_floor, cfg_step)
+        arrays_floor = z3.If(causal_floor >= qwen4_step, causal_floor, qwen4_step)
+        # Align paged_cache_block_size upward to at least arrays_floor and a multiple of causal_floor.
+        rem = cfg_block % arrays_floor
+        aligned_block = z3.If(
+            cfg_block < arrays_floor,
+            arrays_floor,
+            z3.If(rem == 0, cfg_block, cfg_block + (arrays_floor - rem)),
+        )
+        violation = z3.Or(
+            causal_floor != pair_len,
+            effective_step < pair_len,
+            aligned_block < pair_len,
+            z3.And(qwen4_step <= causal_floor, aligned_block % pair_len != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(double_floor=True)
+    mut_premises, mut_violation = build_model(double_floor=False)
+    assert_proven_invariant(
+        name="INV-SCH-16",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
+    """INV-ANE-01: kAneAsyncSlots=4 ring-slot indexing in staggered 2-chunk pipeline stays in bounds and never overwrites an in-flight slot."""
+
+    def build_ring_bmc(*, num_slots: int, mlp_t1_slot: int):
+        # Model the staggered 2-chunk pipeline launch/consume sequence across:
+        # Prologue: L(3), L(1), C(3), L(0), C(1)
+        # Phase 1:  L(mlp_t1_slot), C(0), L(3), C(3)
+        # Phase 2:  L(0), C(mlp_t1_slot), L(1), C(1)
+        # Epilogue: L(mlp_t1_slot), C(0), C(mlp_t1_slot)
+        events = [
+            ("launch", 3),
+            ("launch", 1),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", 1),
+            # Layer step 0 -> 1
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("launch", 3),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", mlp_t1_slot),
+            ("launch", 1),
+            ("consume", 1),
+            # Layer step 1 -> 2
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("launch", 3),
+            ("consume", 3),
+            ("launch", 0),
+            ("consume", mlp_t1_slot),
+            ("launch", 1),
+            ("consume", 1),
+            # Epilogue
+            ("launch", mlp_t1_slot),
+            ("consume", 0),
+            ("consume", mlp_t1_slot),
+        ]
+        n_steps = len(events)
+        ring_size = z3.Int("kAneAsyncSlots")
+        in_flight = [
+            [z3.Bool(f"inflight_{t}_{s}") for s in range(4)] for t in range(n_steps + 1)
+        ]
+        premises = [ring_size == num_slots]
+        for s in range(4):
+            premises.append(z3.Not(in_flight[0][s]))
+
+        bad = []
+        for t, (kind, raw_slot) in enumerate(events):
+            slot_idx = z3.Int(f"slot_{t}")
+            premises.append(slot_idx == raw_slot % ring_size)
+            bad.append(z3.Or(slot_idx < 0, slot_idx >= ring_size))
+
+            for s in range(4):
+                is_target = slot_idx == s
+                if kind == "launch":
+                    # Launching onto an already in-flight slot violates reuse order.
+                    bad.append(z3.And(is_target, in_flight[t][s]))
+                    premises.append(
+                        in_flight[t + 1][s] == z3.If(is_target, True, in_flight[t][s])
+                    )
+                else:
+                    # Consuming a slot that is not in-flight violates ordering.
+                    bad.append(z3.And(is_target, z3.Not(in_flight[t][s])))
+                    premises.append(
+                        in_flight[t + 1][s] == z3.If(is_target, False, in_flight[t][s])
+                    )
+            # At most 2 slots are simultaneously in-flight in the 4-slot ring.
+            active_sum = z3.Sum([z3.If(in_flight[t + 1][s], 1, 0) for s in range(4)])
+            bad.append(active_sum > 2)
+
+        # After epilogue, all 4 ring slots must be drained.
+        for s in range(4):
+            bad.append(in_flight[n_steps][s])
+
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_ring_bmc(num_slots=4, mlp_t1_slot=2)
+    mut_premises, mut_violation = build_ring_bmc(num_slots=2, mlp_t1_slot=2)
+    assert_proven_invariant(
+        name="INV-ANE-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
     )

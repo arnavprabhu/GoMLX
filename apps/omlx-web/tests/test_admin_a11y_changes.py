@@ -1426,13 +1426,17 @@ def test_dashboard_meters_usage_bars_and_status_indicators_markup():
         not parser.color_only_dots
     ), f"Color-only dots remain: {parser.color_only_dots}"
 
-    # Smarts and Speed meters in _recommendations.html
+    # Smarts/Speed rating meters (0-5) and memory/pressure meter bars (0-100)
     valuenow_exprs = {m.get(":aria-valuenow", "") for m in parser.meters}
     assert any("smarts_level" in expr for expr in valuenow_exprs), valuenow_exprs
     assert any("speed_level" in expr for expr in valuenow_exprs), valuenow_exprs
     for meter in parser.meters:
+        valuenow = meter.get(":aria-valuenow", "")
         assert meter.get("aria-valuemin") == "0"
-        assert meter.get("aria-valuemax") == "5"
+        if "smarts_level" in valuenow or "speed_level" in valuenow:
+            assert meter.get("aria-valuemax") == "5"
+        else:
+            assert meter.get("aria-valuemax") == "100"
         assert meter.get("aria-label") or meter.get(":aria-label")
         assert meter.get(":aria-valuetext")
 
@@ -1550,7 +1554,16 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     _assert_rendered_svgs_hidden(page)
     _assert_visible_icon_buttons_named(page)
 
+    # Block bodies are inert during edit mode so keyboard focus skips dimmed controls.
+    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
+    serving_body = serving_block.locator(".dash-block-body")
+    assert serving_body.evaluate("el => el.inert") is True
+    assert serving_body.get_attribute("inert") is not None
+
     # Remove Engine Versions block so it appears in the Available blocks tray, then add it back via keyboard.
+    live_region = page.locator(
+        '#panel-status [role="status"][aria-live="polite"].sr-only'
+    )
     engine_block = page.locator('.dash-block[data-block="engine_versions"]')
     engine_block.locator('[data-dash-action="remove"]').click()
     tray_add = page.locator(
@@ -1558,14 +1571,13 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     )
     expect(tray_add).to_be_visible()
     expect(tray_add).to_have_attribute("aria-label", "Add Engine Versions to dashboard")
-    tray_add.focus()
     expect(tray_add).to_be_focused()
+    expect(live_region).to_have_text("Engine Versions removed from dashboard")
     page.keyboard.press("Enter")
     expect(engine_block).to_be_visible()
     expect(tray_add).not_to_be_visible()
 
     # Resize and move Serving Stats using native buttons.
-    serving_block = page.locator('.dash-block[data-block="serving_stats"]')
     expect(serving_block.locator('[data-dash-action="wider"]')).to_be_disabled()
     narrower = serving_block.locator('[data-dash-action="narrower"]')
     narrower.focus()
@@ -1599,7 +1611,19 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     expect(
         picker.locator('[data-dash-tile-move="prefill_tokens:down"]')
     ).to_be_focused()
-    live_text = page.locator(
-        '#panel-status [role="status"][aria-live="polite"].sr-only'
-    ).inner_text()
+    live_text = live_region.inner_text()
     assert "Prefill Tokens" in live_text
+
+    # Pressing Escape inside the tile picker closes it and returns focus to the trigger button.
+    page.keyboard.press("Escape")
+    expect(picker).to_have_count(0)
+    expect(tiles_btn).to_be_focused()
+
+    # Exiting edit mode clears inert on block bodies so normal view controls remain operable.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.cancelDashboardEdit();
+    }""")
+    expect(page.locator(".dash-tray")).not_to_be_visible()
+    assert serving_body.evaluate("el => el.inert") is False
+    assert serving_body.get_attribute("inert") is None

@@ -252,7 +252,7 @@ def test_chat_structured_error_card_retry_and_toasts():
                     'data: [DONE]\n\n'
                 )
                 route.fulfill(status=200, content_type="text/event-stream", body=sse)
-        elif path == "/admin/api/chats/c-save-fail":
+        elif path == "/admin/api/chats/fail-save" and route.request.method == "PUT":
             route.fulfill(status=500, json={"detail": "disk full"})
         elif path.startswith("/admin/api/") or path.startswith("/v1/"):
             route.fulfill(status=200, json={})
@@ -342,11 +342,11 @@ def test_chat_structured_error_card_retry_and_toasts():
             page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
         ).to_be_visible()
 
-        # Failed server save in persistChatToServer triggers error toast
-        page.evaluate("""async () => {
+        # Server save failure in persistChatToServer triggers error toast
+        page.evaluate("""() => {
             const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
             app.chatHistoryPending = false;
-            await app.persistChatToServer({ id: 'c-save-fail', title: 'Test', messages: [] });
+            return app.persistChatToServer({ id: 'fail-save', messages: [] });
         }""")
         playwright.expect(
             page.locator(

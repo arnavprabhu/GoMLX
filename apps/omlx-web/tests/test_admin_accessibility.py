@@ -897,8 +897,24 @@ def test_shared_progress_bar_macro_and_async_progress_bars():
     settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
         encoding="utf-8"
     )
+    cluster = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    modal_settings = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    recommendations = (
+        ROOT / "omlx_web/templates/dashboard/_recommendations.html"
+    ).read_text(encoding="utf-8")
+    active_models = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_active_models.html"
+    ).read_text(encoding="utf-8")
     assert models.count("ui.progress_bar(") >= 3
     assert settings.count("ui.progress_bar(") >= 2
+    assert cluster.count("ui.progress_bar(") >= 1
+    assert modal_settings.count("ui.progress_bar(") >= 2
+    assert recommendations.count("ui.progress_bar(") >= 1
+    assert active_models.count("ui.progress_bar(") >= 1
 
     class _RenderedProgressParser(HTMLParser):
         def __init__(self):
@@ -912,10 +928,82 @@ def test_shared_progress_bar_macro_and_async_progress_bars():
 
     parser = _RenderedProgressParser()
     parser.feed(_render_template("dashboard.html"))
-    assert len(parser.bars) >= 9
+    assert len(parser.bars) >= 14
     for attrs in parser.bars:
         assert attrs.get("aria-valuemin") == "0"
         assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert attrs.get("aria-label") or attrs.get(":aria-label")
+
+
+def test_shared_meter_bar_macro_and_memory_gauges():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro meter_bar\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'role="meter"' in body
+    assert 'aria-valuemin="{{ min_value }}"' in body
+    assert 'aria-valuemax="{{ max_value }}"' in body
+    assert ":aria-valuenow=" in body
+    assert "missing_aria_label_on_meter_bar()" in body
+
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_meter_bar"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.meter_bar('50', width_expr='50') }}"
+        ).render()
+
+    direct_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.meter_bar('50', aria_label='Memory', width_expr='50', valuetext_expr=\"'50%'\") }}"
+    ).render()
+    assert 'role="meter"' in direct_html
+    assert 'aria-label="Memory"' in direct_html
+    assert ':aria-valuenow="50"' in direct_html
+    assert ":aria-valuetext=\"'50%'\"" in direct_html
+
+    slot_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.meter_bar('75', aria_label='Pressure', fill_style_expr='barStyle') %}"
+        "<div data-threshold-marker></div>"
+        "{% endcall %}"
+    ).render()
+    assert 'role="meter"' in slot_html
+    assert "data-threshold-marker" in slot_html
+
+    recommendations = (
+        ROOT / "omlx_web/templates/dashboard/_recommendations.html"
+    ).read_text(encoding="utf-8")
+    active_models = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_active_models.html"
+    ).read_text(encoding="utf-8")
+    assert recommendations.count("ui.meter_bar(") >= 3
+    assert active_models.count("ui.meter_bar(") >= 2
+
+    class _RenderedMeterParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.meters = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "meter":
+                self.meters.append(attr_map)
+
+    parser = _RenderedMeterParser()
+    parser.feed(_render_template("dashboard.html"))
+    assert len(parser.meters) >= 5
+    for attrs in parser.meters:
+        assert attrs.get("aria-valuemin") is not None
+        assert attrs.get("aria-valuemax") is not None
         assert ":aria-valuenow" in attrs
         assert attrs.get("aria-label") or attrs.get(":aria-label")
 
@@ -951,6 +1039,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/dashboard/_usage.html": [
             "ui.status_banner('error'",
             "ui.status_banner('disabled'",
+            "ui.status_banner('loading && !data && !disabled'",
+            "ui.status_banner('data.totals.requests === 0'",
         ],
         "omlx_web/templates/dashboard/_logs.html": [
             "ui.status_banner('logError'",
@@ -961,15 +1051,23 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('recommendationsError && !recommendations'",
         ],
         "omlx_web/templates/dashboard/_cluster.html": [
+            "ui.status_banner(\"wizardState() === 'error'\"",
+            "ui.status_banner(\"versionMismatches().length && wizardState() !== 'error'\"",
             "ui.status_banner('manualError'",
             "ui.status_banner(\"join.state === 'error'\"",
             "ui.status_banner(\"join.state === 'awaiting_approval' && join.error\"",
             "ui.status_banner('pairing.error'",
+            "ui.status_banner('planLoading'",
+            "ui.status_banner('planError'",
+            "ui.status_banner('planFitFailure'",
+            "ui.status_banner('stagingError'",
+            "ui.status_banner('membershipError'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
             "ui.status_banner('saveSuccess'",
             "ui.status_banner('saveError'",
+            "ui.status_banner('globalSettingsDirty || saveError'",
             "ui.status_banner('restartServer.message'",
             "ui.status_banner('splashPath.error'",
             "ui.status_banner('splashOptionsError'",
@@ -1011,6 +1109,7 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
+            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
@@ -1019,6 +1118,22 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         source = (ROOT / rel_path).read_text(encoding="utf-8")
         for snippet in snippets:
             assert snippet in source, f"{rel_path} missing {snippet}"
+
+    cluster_source = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert cluster_source.count("ui.status_banner('pairing.error'") >= 3
+
+    settings_source = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    sticky_bar = re.search(
+        r'class="settings-sticky-bar".*?class="settings-sticky-bar__actions"',
+        settings_source,
+        re.DOTALL,
+    )
+    assert sticky_bar is not None
+    assert "aria-live=" not in sticky_bar.group(0)
 
 
 def test_cluster_toasts_use_region_without_duplicate_live_roles():
@@ -1070,14 +1185,14 @@ def test_benchmark_progress_bars_and_milestones():
             if attr_map.get("role") == "progressbar":
                 self.bars.append(attr_map)
 
-    for rel_path in (
-        "omlx_web/templates/dashboard/_bench.html",
-        "omlx_web/templates/dashboard/_bench_context.html",
-        "omlx_web/templates/dashboard/_bench_accuracy.html",
+    for template_name in (
+        "dashboard/_bench.html",
+        "dashboard/_bench_context.html",
+        "dashboard/_bench_accuracy.html",
     ):
         parser = _ProgressBarParser()
-        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
-        assert parser.bars, f"{rel_path} missing role=progressbar"
+        parser.feed(_render_template(template_name))
+        assert parser.bars, f"{template_name} missing role=progressbar"
         attrs = parser.bars[0]
         assert attrs.get("aria-valuemin") == "0"
         assert attrs.get("aria-valuemax") == "100"
@@ -1140,6 +1255,21 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
         "window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite')"
         in chat_html
     )
+    save_fn = re.search(
+        r"savePromptProfile\(\)\s*\{.*?deletePromptProfile\(", chat_html, re.DOTALL
+    )
+    assert save_fn is not None
+    assert "window.omlxAnnounce(" in save_fn.group(0)
+    assert "chat.status.prompt_profile_saved" in save_fn.group(0)
+
+    delete_fn = re.search(
+        r"deletePromptProfile\(name\)\s*\{.*?startRenamingPromptProfile\(",
+        chat_html,
+        re.DOTALL,
+    )
+    assert delete_fn is not None
+    assert "window.omlxAnnounce(" in delete_fn.group(0)
+    assert "chat.status.prompt_profile_deleted" in delete_fn.group(0)
 
 
 def test_replace_icon_hides_decorative_lucide_svgs():
@@ -1966,3 +2096,103 @@ def test_no_orphaned_labels_in_remediated_templates():
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+
+
+def test_bench_completed_rows_avoid_nested_summary_buttons():
+    rendered_bench = _render_template("dashboard/_bench.html")
+    parser = _NestedInteractiveParser()
+    parser.feed(rendered_bench)
+
+    assert (
+        not parser.nested
+    ), "nested interactive controls in _bench.html:\n" + "\n".join(parser.nested)
+    assert "<summary" not in rendered_bench
+    assert "ui.disclosure_button('open', 'open = !open'" in BENCH
+    assert (
+        "ui.disclosure_button('benchShowText', 'benchShowText = !benchShowText'"
+        in BENCH
+    )
+    assert (
+        "ui.disclosure_button('benchShowMetrics', 'benchShowMetrics = !benchShowMetrics'"
+        in BENCH
+    )
+    assert ":aria-expanded=\"(open) ? 'true' : 'false'\"" in rendered_bench
+    assert ":aria-expanded=\"(benchShowText) ? 'true' : 'false'\"" in rendered_bench
+    assert ":aria-expanded=\"(benchShowMetrics) ? 'true' : 'false'\"" in rendered_bench
+    copy_btn = re.search(
+        r'<button[^>]*@click="benchCopyText\(c\.text, idx\)"[^>]*>',
+        rendered_bench,
+        re.DOTALL,
+    )
+    assert copy_btn is not None
+    assert 'type="button"' in copy_btn.group(0)
+
+
+def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
+    rendered_acc = _render_template("dashboard/_bench_accuracy.html")
+    assert ":aria-expanded=\"(r._showCategories) ? 'true' : 'false'\"" in rendered_acc
+    assert ":aria-expanded=\"(accShowText) ? 'true' : 'false'\"" in rendered_acc
+    dl_trigger = re.search(
+        r'<button[^>]*@click="dlOpen = !dlOpen"[^>]*>',
+        rendered_acc,
+        re.DOTALL,
+    )
+    assert dl_trigger is not None
+    assert 'type="button"' in dl_trigger.group(0)
+    assert ":aria-expanded=\"(dlOpen) ? 'true' : 'false'\"" in dl_trigger.group(0)
+    assert 'aria-haspopup="menu"' in dl_trigger.group(0)
+    for fmt in ("json", "csv", "txt"):
+        menu_btn = re.search(
+            rf'<button[^>]*@click="accDownloadResult\(r, \'{fmt}\'\); dlOpen = false"[^>]*>',
+            rendered_acc,
+            re.DOTALL,
+        )
+        assert menu_btn is not None
+        assert 'type="button"' in menu_btn.group(0)
+
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        ":aria-current=\"step.state === 'active' ? 'step' : null\"" in rendered_cluster
+    )
+    membership_btns = re.findall(
+        r'<button[^>]*@click="toggleMembershipPanel\(\)"[^>]*>',
+        rendered_cluster,
+        re.DOTALL,
+    )
+    assert len(membership_btns) == 2
+    assert any("data-cluster-plan-add-mac" in btn for btn in membership_btns)
+    assert any("data-cluster-add-mac" in btn for btn in membership_btns)
+    for btn in membership_btns:
+        assert 'type="button"' in btn
+        assert ":aria-expanded=\"(membershipPanelOpen) ? 'true' : 'false'\"" in btn
+
+    model_btn = re.search(
+        r'<button[^>]*@click="selectModel\(model\)"[^>]*>',
+        rendered_cluster,
+        re.DOTALL,
+    )
+    assert model_btn is not None
+    assert (
+        ":aria-pressed=\"selectedModelPath === model.model_path ? 'true' : 'false'\""
+        in model_btn.group(0)
+    )
+
+    cuda_guide = (
+        ROOT / "omlx_web/templates/dashboard/_cluster_cuda_guide.html"
+    ).read_text(encoding="utf-8")
+    os_btn = re.search(
+        r'<button[^>]*@click="cudaGuideOs = os"[^>]*>',
+        cuda_guide,
+        re.DOTALL,
+    )
+    assert os_btn is not None
+    assert ":aria-pressed=\"cudaGuideOs === os ? 'true' : 'false'\"" in os_btn.group(0)
+    assert " id=" not in cuda_guide
+
+    setup_toggle = re.search(
+        r'<button[^>]*@click="showSetupKey = !showSetupKey"[^>]*>',
+        LOGIN,
+        re.DOTALL,
+    )
+    assert setup_toggle is not None
+    assert ":aria-pressed=\"showSetupKey ? 'true' : 'false'\"" in setup_toggle.group(0)
