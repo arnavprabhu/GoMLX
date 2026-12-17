@@ -2454,6 +2454,72 @@ class TestGemma4StatefulLayerForward:
         assert e2b_signature["layer_walk"] == "gemma4_shared_kv_v1"
         assert dense_signature["layer_walk"] == "native_inputs_v1"
 
+    def test_imatrix_stops_when_a_round_reaches_no_new_expert(self, monkeypatch):
+        from mlx_lm.models.switch_layers import SwitchLinear
+
+        from omlx import oq as oq_module
+
+        num_experts = 32
+        dim = 8
+
+        class _StalledMoELayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.experts = SwitchLinear(dim, dim, num_experts, bias=False)
+                self.calls = 0
+
+            def __call__(self, x, mask=None, cache=None):
+                self.calls += 1
+                # Round 1 activates experts 0..29; round 2 discovers expert 30;
+                # round 3 discovers no new expert (expert 31 stays dead).
+                active = 30 if self.calls == 1 else 31
+                b, s, d = x.shape
+                idx = mx.broadcast_to(
+                    mx.arange(active, dtype=mx.uint32)[None, None, :],
+                    (b, s, active),
+                )
+                out = self.experts(x[:, :, None, None, :], idx)
+                return out.squeeze(-2).mean(axis=2)
+
+        class _StalledMoEModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(32, dim)
+                self.layers = [_StalledMoELayer()]
+
+        model = _StalledMoEModel()
+        tokens = mx.zeros((4, 16), dtype=mx.int32)
+        monkeypatch.setattr(
+            oq_module,
+            "_load_calibration_data",
+            lambda *_args, **_kwargs: tokens,
+        )
+
+        config = {
+            "model_type": "mixtral",
+            "hidden_size": dim,
+            "num_hidden_layers": 1,
+            "num_local_experts": num_experts,
+        }
+        _entries, metadata = _collect_imatrix_from_model(
+            model,
+            tokenizer=None,
+            config=config,
+            calib_dataset="test",
+            num_samples=1,
+            seq_length=16,
+        )
+
+        assert metadata["processed_samples"] == 3
+        assert len(metadata["rounds"]) == 3
+        assert metadata["skipped_layer_forwards"] == 0
+        assert [r["coverage"]["zero_count_experts"] for r in metadata["rounds"]] == [
+            2,
+            1,
+            1,
+        ]
+        assert metadata["collection_sufficient"] is False
+
 
 def _tiny_vlm_model(path, config):
     """Build a weightless mlx-vlm model the way oQ's VLM calibration route does."""
@@ -9994,6 +10060,114 @@ class TestStreamedCalibration:
             np.testing.assert_allclose(
                 two[key].in_sum2, 2 * entry.in_sum2, rtol=1e-6, err_msg=key
             )
+
+    def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
+        import omlx.oq as oq
+
+        dim = 1024
+        num_layers = 6
+        layer_bytes = dim * dim * 4
+
+        class _SharedProj(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = mx.ones((dim, dim), dtype=mx.float32) * 0.01
+
+            def __call__(self, x):
+                return x @ self.weight
+
+        class _LazyBlock(nn.Module):
+            def __init__(self, shared: _SharedProj | None = None) -> None:
+                super().__init__()
+                self.proj = nn.Linear(dim, dim, bias=False)
+                self.proj.weight = mx.ones((dim, dim), dtype=mx.float32) * 0.01
+                if shared is not None:
+                    self.shared = shared
+
+            def __call__(self, x, mask=None, cache=None):
+                y = self.proj(x)
+                if hasattr(self, "shared"):
+                    y = y + self.shared(x)
+                return y
+
+        class _TinyResidentModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(32, dim)
+                self.norm = nn.RMSNorm(dim)
+                self.lm_head = nn.Linear(dim, 32, bias=False)
+                shared = _SharedProj()
+                self.layers = [
+                    _LazyBlock(shared=shared if i in (0, 1) else None)
+                    for i in range(num_layers)
+                ]
+
+        model = _TinyResidentModel()
+        shared_mod = model.layers[0].shared
+        tokens = mx.zeros((1, 4), dtype=mx.int32)
+        config = {
+            "model_type": "llama",
+            "hidden_size": dim,
+            "num_hidden_layers": num_layers,
+        }
+
+        monkeypatch.setattr(
+            oq, "_load_calibration_model", lambda *_a, **_kw: (model, None)
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *_a, **_kw: tokens)
+        monkeypatch.setattr(
+            oq, "_calibration_resident_checkpoint_bytes", lambda *_a, **_kw: 0
+        )
+
+        observed_shared_after_layer: dict[int, int] = {}
+        observed_proj_after_layer: dict[int, int] = {}
+
+        class _RecordingWriter:
+            def spec(self, _name: str):
+                return None
+
+            def process(self, _collector, _modules, _stats):
+                return None
+
+            def layer_done(self, _layer_idx: int):
+                return None
+
+        def _progress(done: int, _total: int) -> None:
+            idx = done - 1
+            observed_proj_after_layer[idx] = model.layers[idx].proj.weight.size
+            observed_shared_after_layer[idx] = shared_mod.weight.size
+
+        stats = {
+            "tensors": 0,
+            "kept": 0,
+            "before": 0.0,
+            "after": 0.0,
+            "quantized": 0,
+            "skipped_layers": 0,
+        }
+        mx.clear_cache()
+        base = mx.get_active_memory()
+        mx.reset_peak_memory()
+
+        oq._refine_oqe_resident(
+            tmp_path,
+            config,
+            _RecordingWriter(),
+            stats,
+            trust_remote_code=False,
+            progress=_progress,
+        )
+
+        peak = mx.get_peak_memory() - base
+        # Each finished layer releases its 4 MiB projection before the next
+        # layer evaluates, keeping peak growth well below holding all 6 layers.
+        assert peak < 4 * layer_bytes
+        for idx in range(num_layers):
+            assert observed_proj_after_layer[idx] == 0
+        assert observed_shared_after_layer[0] == dim * dim
+        assert observed_shared_after_layer[1] == 0
+        assert model.norm.weight.size == dim
+        assert model.lm_head.weight.size == 32 * dim
 
 
 # Tiny Inkling 2 source in the original layout. Layers 0-3 hold NVFP4 experts and
