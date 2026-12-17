@@ -36,8 +36,37 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+
 # Lazy-loaded upstream mlx-lm / mlx-vlm bindings (populated on first Scheduler /
 # batching use or when those modules are imported externally).
+@dataclass(frozen=True, slots=True)
+class _CacheKeys:
+    """Sorted (token_start, media_key) boundaries active across a prompt."""
+
+    ranges: tuple[tuple[int, str], ...] = ()
+
+
+_EMPTY_CACHE_KEYS = _CacheKeys()
+
+
+def _cache_keys(request: object) -> _CacheKeys:
+    ranges = getattr(request, "vlm_cache_key_ranges", None)
+    if ranges:
+        normalized: list[tuple[int, str]] = []
+        for start, key in sorted(ranges, key=lambda item: item[0]):
+            pos = max(0, int(start))
+            if normalized and normalized[-1][0] == pos:
+                normalized[-1] = (pos, key)
+            else:
+                normalized.append((pos, key))
+        return _CacheKeys(tuple(normalized))
+    image_hash = getattr(request, "vlm_image_hash", None)
+    if image_hash:
+        start = max(0, int(getattr(request, "vlm_cache_key_start", 0) or 0))
+        return _CacheKeys(((start, image_hash),))
+    return _EMPTY_CACHE_KEYS
+
+
 _mlx_lm_lock = threading.RLock()
 _mlx_lm_loaded = False
 _vlm_cache_loaded = False
@@ -3220,7 +3249,9 @@ class Scheduler:
         # token where the new prompt diverges from what was cached.
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
-        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
+            deque(maxlen=4)
+        )
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -11622,12 +11653,41 @@ class Scheduler:
         return extracted, model_cache_config
 
     @staticmethod
-    def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    def _common_prefix_len(a: array | list[int], b: array | list[int]) -> int:
         n = min(len(a), len(b))
         for i in range(n):
             if a[i] != b[i]:
                 return i
         return n
+
+    @staticmethod
+    def _common_key_prefix_len(a: _CacheKeys, b: _CacheKeys, limit: int) -> int:
+        if limit <= 0:
+            return 0
+        a_ranges = a.ranges
+        b_ranges = b.ranges
+        if not a_ranges and not b_ranges:
+            return limit
+        ia = 0
+        ib = 0
+        na = len(a_ranges)
+        nb = len(b_ranges)
+        ka: str | None = None
+        kb: str | None = None
+        while True:
+            next_a = a_ranges[ia][0] if ia < na else limit
+            next_b = b_ranges[ib][0] if ib < nb else limit
+            pos = next_a if next_a < next_b else next_b
+            if pos >= limit:
+                return limit
+            while ia < na and a_ranges[ia][0] == pos:
+                ka = a_ranges[ia][1]
+                ia += 1
+            while ib < nb and b_ranges[ib][0] == pos:
+                kb = b_ranges[ib][1]
+                ib += 1
+            if ka != kb:
+                return pos
 
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
@@ -11678,9 +11738,16 @@ class Scheduler:
                 "unreused_common_prefix_tokens": 0,
             }
             return
+        req_keys = _cache_keys(request)
         best_id, best_seq, best_p = None, None, -1
-        for ref_id, seq in list(self._cache_probe_seqs):
-            p = self._common_prefix_len(prompt, seq)
+        for entry in list(self._cache_probe_seqs):
+            if len(entry) == 3:
+                ref_id, seq, ref_keys = entry
+            else:
+                ref_id, seq = entry
+                ref_keys = _EMPTY_CACHE_KEYS
+            token_p = Scheduler._common_prefix_len(prompt, seq)
+            p = Scheduler._common_key_prefix_len(req_keys, ref_keys, token_p)
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
         if best_seq is None:
@@ -15193,8 +15260,16 @@ class Scheduler:
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
                 detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
-                    detokenizer.add_token(response.token)
-                    new_text = detokenizer.last_segment
+                    try:
+                        detokenizer.add_token(response.token)
+                        new_text = detokenizer.last_segment
+                    except IndexError:
+                        logger.warning(
+                            "Detokenizer skipped out-of-range token id %s for request %s",
+                            response.token,
+                            request_id,
+                        )
+                        new_text = ""
                 else:
                     # Fallback to single-token decode
                     new_text = self.tokenizer.decode([response.token])
@@ -15814,6 +15889,7 @@ class Scheduler:
                                     (
                                         request.request_id,
                                         array("i", token_sequence_to_store),
+                                        _cache_keys(request),
                                     )
                                 )
                                 with self._phase_timer("store_cache_main_collect"):

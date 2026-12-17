@@ -9884,3 +9884,51 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
     extracted, _ = scheduler._extract_cache_states(detached)
     assert len(extracted) == 1
+
+
+def test_process_batch_responses_handles_detokenizer_index_error(
+    mock_model, mock_tokenizer
+):
+    from omlx.request import Request, RequestStatus, SamplingParams
+
+    class _BoundsCheckedDetokenizer:
+        def __init__(self, vocab_size: int = 100) -> None:
+            self._vocab_size = vocab_size
+            self.last_segment = ""
+
+        def reset(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, token: int) -> None:
+            if token < 0 or token >= self._vocab_size:
+                raise IndexError(f"token {token} out of range")
+            self.last_segment = f"tok_{token}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    req = Request(
+        request_id="req-oor",
+        prompt="hi",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=16),
+    )
+    req.status = RequestStatus.RUNNING
+    scheduler.running[req.request_id] = req
+    scheduler.uid_to_request_id[1] = req.request_id
+    scheduler.request_id_to_uid[req.request_id] = 1
+    scheduler._request_detokenizers[req.request_id] = _BoundsCheckedDetokenizer(
+        vocab_size=100
+    )
+
+    bad_resp = SimpleNamespace(uid=1, token=99999, finish_reason=None, logprobs=None)
+    good_resp = SimpleNamespace(uid=1, token=42, finish_reason=None, logprobs=None)
+
+    outputs_bad, _ = scheduler._process_batch_responses([bad_resp])
+    assert len(outputs_bad) == 1
+    assert outputs_bad[0].new_text == ""
+
+    outputs_good, _ = scheduler._process_batch_responses([good_resp])
+    assert len(outputs_good) == 1
+    assert outputs_good[0].new_text == "tok_42"
