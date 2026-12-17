@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     Bundle,
@@ -881,7 +881,6 @@ TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.Test
     use_copy_fallback=st.booleans(),
     keep=st.booleans(),
 )
-@settings(max_examples=30, deadline=None)
 def test_prop_boundary_snapshot_take_staged_file_keep_semantics(
     token_count: int,
     use_copy_fallback: bool,
@@ -931,7 +930,6 @@ def test_prop_boundary_snapshot_take_staged_file_keep_semantics(
     num_blocks=st.integers(min_value=1, max_value=6),
     stop_at=st.integers(min_value=0, max_value=6),
 )
-@settings(max_examples=30, deadline=None)
 def test_prop_store_cache_should_stop_bounds_blocks_and_conserves_pool(
     num_blocks: int,
     stop_at: int,

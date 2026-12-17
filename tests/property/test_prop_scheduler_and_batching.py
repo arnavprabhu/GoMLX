@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
@@ -703,7 +703,6 @@ TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase
     cached=st.integers(min_value=0, max_value=32),
     keys_match=st.booleans(),
 )
-@settings(max_examples=80, deadline=None)
 def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
     block_size: int,
     shared_len: int,
@@ -766,7 +765,6 @@ def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
     cached_tokens=st.integers(min_value=1, max_value=32),
     outcome=st.sampled_from(["evict", "reject"]),
 )
-@settings(max_examples=40, deadline=None)
 def test_prop_pre_restore_memory_pricing_gates_reconstruction(
     admitted: int,
     cached_tokens: int,
@@ -844,7 +842,6 @@ def test_prop_pre_restore_memory_pricing_gates_reconstruction(
     n_admitting=st.integers(min_value=0, max_value=2),
     n_finished=st.integers(min_value=0, max_value=2),
 )
-@settings(max_examples=50, deadline=None)
 def test_prop_request_memory_requeue_queued_only_retention(
     n_waiting: int,
     n_admitting: int,
