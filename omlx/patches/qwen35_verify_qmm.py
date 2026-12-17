@@ -81,7 +81,7 @@ from functools import wraps
 from omlx.custom_kernels import nax_skinny_qmm
 
 from . import m1_verify_mma, m1_verify_qmv
-from ._shared_metal import get_or_compile_kernel, nax_available
+from ._shared_metal import RMS_INV_HEADER, get_or_compile_kernel, nax_available
 
 logger = logging.getLogger(__name__)
 
@@ -1377,20 +1377,7 @@ _ADD_RMS_SOURCE = """
             vals[st * 4 + i] = v;
         }
     }
-    acc = simd_sum(acc);
-    if (sg == 0)
-        local_sums[lane] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0)
-        local_sums[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0)
-            local_inv[0] = metal::precise::rsqrt(acc / D + eps[0]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = local_inv[0];
+    float inv = omlx_rms_inv(acc, local_sums, local_inv, lane, sg, float(D), eps[0]);
     for (int st = 0; st < STEPS; ++st) {
         float part = 0.0f;
         int base = st * int(lsize) * 4 + int(lid) * 4;
@@ -1422,6 +1409,7 @@ def add_rms_norm(a, b, norm):
         ["a", "b", "w", "eps"],
         ["s_out", "n_out", "xs_out"],
         _ADD_RMS_SOURCE,
+        header=RMS_INV_HEADER,
     )
     D = int(a.shape[-1])
     rows = a.size // D
