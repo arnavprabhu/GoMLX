@@ -308,7 +308,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              omlx/custom_kernels/*|omlx/patches/*|omlx/oq.py|omlx/sym_block_int.py|omlx/oqh/*|setup.py|pyproject.toml|Makefile|.github/workflows/ci.yml|.github/workflows/build-wheels.yml|scripts/verify_custom_kernels.py|tests/test_custom_kernel_*.py|tests/test_oqh.py|tests/formal/test_formal_live_conformance.py)
+              omlx/custom_kernels/*|omlx/patches/*|omlx/oq.py|omlx/sym_block_int.py|omlx/_sym_streaming.py|omlx/_sym_vq.py|omlx/oqh/*|setup.py|pyproject.toml|Makefile|.github/workflows/ci.yml|.github/workflows/build-wheels.yml|scripts/verify_custom_kernels.py|tests/test_custom_kernel_*.py|tests/test_oqh.py|tests/formal/test_formal_live_conformance.py|tests/property/test_prop_quantization_and_kernels.py|tests/property/conftest.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
@@ -351,6 +351,24 @@ jobs:
       - name: Verify native custom kernels and NAX library
         if: steps.changes.outputs.run == 'true'
         run: python scripts/verify_custom_kernels.py
+
+      - name: Run native kernel property tests
+        if: steps.changes.outputs.run == 'true'
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && 'deep' || 'ci' }}
+        run: >-
+          python -m pytest
+          tests/property/test_prop_quantization_and_kernels.py
+          -m native_kernel
+          --junitxml=native-property-results.xml
+
+      - name: Verify native kernel property test execution
+        if: steps.changes.outputs.run == 'true'
+        run: >-
+          python scripts/verify_custom_kernels.py
+          --property-junit native-property-results.xml
 
       - name: Run targeted native kernel tests
         if: steps.changes.outputs.run == 'true'
