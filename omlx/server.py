@@ -2248,11 +2248,16 @@ def _pool_resolve_model_id(
     pool, model_id: str, settings_manager, tier_aliases=None
 ) -> str:
     """Resolve via the pool, threading Claude tier aliases when present."""
+    resolver = getattr(pool, "resolve_model_id", None)
+    if not callable(resolver):
+        return model_id
     if not tier_aliases:
-        return pool.resolve_model_id(model_id, settings_manager)
-    return pool.resolve_model_id(
-        model_id, settings_manager, claude_tier_aliases=tier_aliases
-    )
+        resolved = resolver(model_id, settings_manager)
+    else:
+        resolved = resolver(
+            model_id, settings_manager, claude_tier_aliases=tier_aliases
+        )
+    return resolved if isinstance(resolved, str) else model_id
 
 
 def resolve_model_id(model_id: str | None) -> str | None:
@@ -4257,35 +4262,38 @@ async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
-@app.post("/v1/models/{model_id}/unload")
+@app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(model_id: str, _: AdminApiKeyDep):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    entry = _server_state.engine_pool.get_entry(model_id)
+    resolved_id = resolve_model_id(model_id) or model_id
+    entry = _server_state.engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {resolved_id}")
     if entry.is_loading:
-        raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+        raise HTTPException(
+            status_code=409, detail=f"Model still loading: {resolved_id}"
+        )
 
     # _unload_engine alone leaves active streams open; abort them first.
     unloaded = await _server_state.engine_pool.request_unload(
-        model_id, reason="manual unload"
+        resolved_id, reason="manual unload"
     )
     if not unloaded:
-        logger.info("Queued manual unload for active model: %s", model_id)
+        logger.info("Queued manual unload for active model: %s", resolved_id)
         return JSONResponse(
             status_code=202,
             content={
                 "status": "unloading",
-                "model_id": model_id,
-                "message": f"Aborting active requests before unloading {model_id}",
+                "model_id": resolved_id,
+                "message": f"Aborting active requests before unloading {resolved_id}",
             },
         )
-    return {"status": "ok", "model_id": model_id}
+    return {"status": "ok", "model_id": resolved_id}
 
 
 _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
@@ -4298,24 +4306,25 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 )
 
 
-@app.post("/v1/models/{model_id}/load")
+@app.post("/v1/models/{model_id:path}/load")
 async def load_model_public(model_id: str, _: AdminApiKeyDep):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    entry = _server_state.engine_pool.get_entry(model_id)
+    resolved_id = resolve_model_id(model_id) or model_id
+    entry = _server_state.engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
-            "model_id": model_id,
-            "message": f"Already loaded: {model_id}",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
         }
 
     try:
-        await _server_state.engine_pool.get_engine(model_id)
+        await _server_state.engine_pool.get_engine(resolved_id)
     except Exception as e:
         status_code = next(
             (code for exc_cls, code in _MODEL_LOAD_STATUS if isinstance(e, exc_cls)),
@@ -4323,7 +4332,7 @@ async def load_model_public(model_id: str, _: AdminApiKeyDep):
         )
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 # =============================================================================
