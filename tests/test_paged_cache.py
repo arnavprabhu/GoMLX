@@ -1134,4 +1134,3 @@ class TestPrecomputedBlockHashAndLocking:
 
         assert found is block
         assert observed_lock_states == [False, False]
-
