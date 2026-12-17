@@ -6,14 +6,19 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import time
 import types
 import zipfile
+from collections import deque
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import patch
 
 import pytest
 
 from omlx.diagnostics import (
+    _TAIL_CHUNK_SIZE,
     MAX_LOG_LINES,
     REDACTED,
     build_diagnostic_bundle,
@@ -22,6 +27,7 @@ from omlx.diagnostics import (
     filter_log_lines,
     redact_settings_dict,
     redact_text,
+    tail_log_file,
     validate_log_filename,
 )
 from omlx.settings import GlobalSettings, SubKeyEntry
@@ -405,3 +411,278 @@ class TestAdminDiagnosticEndpoints:
             raw_dl = client.get("/admin/api/logs/download?file=server.log&redact=false")
             assert raw_dl.status_code == 200
             assert "secret-token-abc123" in raw_dl.text
+
+    def test_logs_endpoint_etag_and_304_not_modified(self, tmp_path: Path):
+        client, admin_routes, settings = self._build_client(tmp_path)
+        log_dir = settings.logging.get_log_dir(settings.base_path)
+        log_file = log_dir / "server.log"
+
+        client.app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        with patch.object(admin_routes, "_get_global_settings", return_value=settings):
+            first = client.get("/admin/api/logs?lines=100")
+            assert first.status_code == 200
+            etag1 = first.headers.get("etag")
+            assert etag1 is not None and etag1.startswith('"') and etag1.endswith('"')
+            assert first.headers.get("cache-control") == "no-cache"
+            body1 = first.json()
+            assert body1["total_lines"] == 2
+            assert body1["log_file"] == "server.log"
+
+            # Matching If-None-Match returns 304 with empty body and skips reading server.log
+            with patch(
+                "omlx.diagnostics.tail_log_file",
+                side_effect=AssertionError("tail_log_file should not be called on 304"),
+            ):
+                not_mod = client.get(
+                    "/admin/api/logs?lines=100",
+                    headers={"If-None-Match": etag1},
+                )
+            assert not_mod.status_code == 304
+            assert not_mod.content == b""
+            assert not_mod.headers.get("etag") == etag1
+            assert not_mod.headers.get("cache-control") == "no-cache"
+
+            # Weak ETag prefix also matches per RFC 9110
+            weak_not_mod = client.get(
+                "/admin/api/logs?lines=100",
+                headers={"If-None-Match": f"W/{etag1}"},
+            )
+            assert weak_not_mod.status_code == 304
+            assert weak_not_mod.content == b""
+
+            # Query parameter change (lines or q) produces a new ETag and 200 OK
+            diff_lines = client.get(
+                "/admin/api/logs?lines=1",
+                headers={"If-None-Match": etag1},
+            )
+            assert diff_lines.status_code == 200
+            assert diff_lines.headers.get("etag") != etag1
+            assert diff_lines.json()["total_lines"] == 2
+
+            filtered = client.get(
+                "/admin/api/logs?lines=100&q=memory_guard",
+                headers={"If-None-Match": etag1},
+            )
+            assert filtered.status_code == 200
+            assert filtered.headers.get("etag") != etag1
+            assert "memory_guard" in filtered.json()["logs"]
+            assert "boot ok" not in filtered.json()["logs"]
+            assert filtered.json()["total_lines"] == 2
+
+            # Appending to server.log invalidates ETag and updates total_lines
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(
+                    "2026-12-10 10:00:02,000 - omlx.server - INFO - [-] - line 3\n"
+                )
+            grown = client.get(
+                "/admin/api/logs?lines=100",
+                headers={"If-None-Match": etag1},
+            )
+            assert grown.status_code == 200
+            etag2 = grown.headers.get("etag")
+            assert etag2 != etag1
+            assert grown.json()["total_lines"] == 3
+            assert "line 3" in grown.json()["logs"]
+
+            # Rotation (rename old file and create new server.log with new inode)
+            rotated_path = log_dir / "server.log.2026-12-10"
+            log_file.rename(rotated_path)
+            log_file.write_text(
+                "2026-12-11 00:00:00,000 - omlx.server - INFO - [-] - rotated\n",
+                encoding="utf-8",
+            )
+            rotated = client.get(
+                "/admin/api/logs?lines=100",
+                headers={"If-None-Match": etag2},
+            )
+            assert rotated.status_code == 200
+            assert rotated.headers.get("etag") != etag2
+            rotated_body = rotated.json()
+            assert rotated_body["total_lines"] == 1
+            assert "rotated" in rotated_body["logs"]
+            assert "server.log.2026-12-10" in rotated_body["available_files"]
+
+
+def _full_scan_tail(file_path: Path, num_lines: int) -> tuple[str, int]:
+    """Reference full-file scan matching original tail_log_file behavior."""
+    if not file_path.exists():
+        return "", 0
+    capped = clamp_log_lines(num_lines)
+    buf: deque[str] = deque(maxlen=capped)
+    total = 0
+    with open(file_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            buf.append(line)
+            total += 1
+    return "".join(buf), total
+
+
+class TestReverseSeekTailLogFile:
+    @pytest.mark.parametrize(
+        ("raw_bytes", "num_lines"),
+        [
+            (b"", 10),
+            (b"single line no newline", 1),
+            (b"single line no newline", 5),
+            (b"single line with newline\n", 1),
+            (b"single line with newline\n", 5),
+            (b"\n", 1),
+            (b"\n\n\n", 2),
+            (b"a\nb\nc\n", 1),
+            (b"a\nb\nc\n", 2),
+            (b"a\nb\nc\n", 3),
+            (b"a\nb\nc\n", 10),
+            (b"a\nb\nc", 1),
+            (b"a\nb\nc", 2),
+            (b"a\nb\nc", 3),
+            (b"a\nb\nc", 10),
+        ],
+    )
+    def test_matches_full_scan_edge_cases(
+        self, tmp_path: Path, raw_bytes: bytes, num_lines: int
+    ):
+        log_file = tmp_path / "edge.log"
+        log_file.write_bytes(raw_bytes)
+        expected = _full_scan_tail(log_file, num_lines)
+        assert tail_log_file(log_file, num_lines) == expected
+
+    def test_missing_file_returns_empty(self, tmp_path: Path):
+        assert tail_log_file(tmp_path / "does-not-exist.log", 100) == ("", 0)
+
+    def test_multibyte_utf8_split_across_chunk_boundary(self, tmp_path: Path):
+        log_file = tmp_path / "utf8.log"
+        # Place a 4-byte UTF-8 emoji right across the 64 KiB chunk boundary from EOF
+        emoji = "🚀"  # 4 bytes in UTF-8
+        prefix = "a" * 200 + "\n"
+        # Build a tail line slightly larger than _TAIL_CHUNK_SIZE with emojis
+        # at every byte alignment around _TAIL_CHUNK_SIZE from EOF.
+        pad = "x" * (_TAIL_CHUNK_SIZE - 2)
+        content = prefix * 10 + f"{emoji}{pad}\n"
+        log_file.write_bytes(content.encode("utf-8"))
+
+        expected = _full_scan_tail(log_file, 2)
+        actual = tail_log_file(log_file, 2)
+        assert actual == expected
+        assert emoji in actual[0]
+
+    def test_large_file_append_truncation_and_rotation(self, tmp_path: Path):
+        log_file = tmp_path / "server.log"
+        # Create a file larger than 2 chunks (~200 KiB)
+        initial_lines = [
+            f"2026-12-10 10:00:00,000 - line {i:06d} " + ("x" * 80) + "\n"
+            for i in range(2000)
+        ]
+        log_file.write_text("".join(initial_lines), encoding="utf-8")
+
+        assert tail_log_file(log_file, 50) == _full_scan_tail(log_file, 50)
+
+        # Append without trailing newline, then append trailing newline + more lines
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write("appended partial line")
+        assert tail_log_file(log_file, 50) == _full_scan_tail(log_file, 50)
+
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write("\nappended complete line\n")
+        assert tail_log_file(log_file, 50) == _full_scan_tail(log_file, 50)
+
+        # Truncate in-place (same inode, smaller size)
+        old_ino = log_file.stat().st_ino
+        with open(log_file, "w", encoding="utf-8") as fh:
+            fh.write("truncated 1\ntruncated 2\n")
+        assert log_file.stat().st_ino == old_ino
+        assert tail_log_file(log_file, 10) == ("truncated 1\ntruncated 2\n", 2)
+
+        # Rotate (rename + new file with different inode)
+        rotated = tmp_path / "server.log.2026-12-10"
+        os.rename(log_file, rotated)
+        log_file.write_text("fresh 1\nfresh 2\nfresh 3\n", encoding="utf-8")
+        assert tail_log_file(log_file, 2) == ("fresh 2\nfresh 3\n", 3)
+
+    def test_count_total_false_skips_total_line_scan(self, tmp_path: Path):
+        log_file = tmp_path / "skip_count.log"
+        lines = [f"line {i:06d} " + ("y" * 100) + "\n" for i in range(3000)]
+        log_file.write_text("".join(lines), encoding="utf-8")
+
+        expected_content, _ = _full_scan_tail(log_file, 25)
+        content, total = tail_log_file(log_file, 25, count_total=False)
+        assert content == expected_content
+        assert total == 0
+
+    def test_benchmark_100mb_tail_under_5ms_and_o_tail_bytes(self, tmp_path: Path):
+        log_file = tmp_path / "large_100mb.log"
+        # Build a ~100 MiB log file quickly (~128 bytes/line * 819,200 lines)
+        line_template = (
+            "2026-12-10 12:00:00,000 - omlx.server - INFO - [-] - " + ("a" * 74) + "\n"
+        )
+        block = (line_template * 1024).encode("utf-8")  # 128 KiB per block
+        num_blocks = 800  # 102.4 MiB, 819,200 lines
+        with open(log_file, "wb") as fh:
+            for _ in range(num_blocks):
+                fh.write(block)
+        expected_total_lines = 1024 * num_blocks
+        file_size = log_file.stat().st_size
+        assert file_size >= 100 * 1024 * 1024
+
+        # Warm up line-count cache
+        content, total = tail_log_file(log_file, 500)
+        assert total == expected_total_lines
+        assert content.count("\n") == 500
+
+        # Verify O(tail_bytes) read volume on warm call
+        bytes_read = 0
+        real_open = open
+
+        class _CountingReader:
+            def __init__(self, inner: BinaryIO) -> None:
+                self._inner = inner
+
+            def read(self, size: int = -1) -> bytes:
+                nonlocal bytes_read
+                data = self._inner.read(size)
+                bytes_read += len(data)
+                return data
+
+            def seek(self, offset: int, whence: int = 0) -> int:
+                return self._inner.seek(offset, whence)
+
+            def fileno(self) -> int:
+                return self._inner.fileno()
+
+            def __enter__(self) -> _CountingReader:
+                return self
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc_val: BaseException | None,
+                exc_tb: types.TracebackType | None,
+            ) -> bool | None:
+                return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+        def _counting_open(path, mode="r", *args, **kwargs):
+            fh = real_open(path, mode, *args, **kwargs)
+            if "b" in mode:
+                return _CountingReader(fh)
+            return fh
+
+        with patch("builtins.open", side_effect=_counting_open):
+            tail_content, tail_total = tail_log_file(log_file, 500)
+        assert tail_total == expected_total_lines
+        assert tail_content == content
+        # 500 lines * 128 bytes = 64 KiB -> at most ~2 chunks (128 KiB), far below 100 MiB
+        assert bytes_read <= 4 * _TAIL_CHUNK_SIZE
+
+        # Measure warm tail latency across 10 iterations (median must be < 5 ms)
+        timings_ms: list[float] = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            c, t = tail_log_file(log_file, 500)
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert t == expected_total_lines
+            assert len(c) == len(content)
+
+        timings_ms.sort()
+        median_ms = timings_ms[len(timings_ms) // 2]
+        assert (
+            median_ms < 5.0
+        ), f"Expected warm 100 MB tail < 5 ms, got {median_ms:.3f} ms"

@@ -41,6 +41,7 @@ from typing import Any
 
 import numpy as np
 
+from omlx.config import parse_size as parse_size
 from omlx.utils.formatting import format_bytes
 
 from ..utils.fatal import fatal_exit
@@ -1252,41 +1253,6 @@ def _read_safetensors_metadata_no_mx(
         return None
 
     return metadata, file_stat
-
-
-def parse_size(size_str: str) -> int:
-    """
-    Parse a human-readable size string to bytes.
-
-    Args:
-        size_str: Size string like "100GB", "50MB", "1TB"
-
-    Returns:
-        Size in bytes.
-    """
-    size_str = size_str.strip().upper()
-
-    units = {
-        "B": 1,
-        "KB": 1024,
-        "MB": 1024**2,
-        "GB": 1024**3,
-        "TB": 1024**4,
-    }
-
-    for unit, multiplier in units.items():
-        if size_str.endswith(unit):
-            try:
-                value = float(size_str[: -len(unit)])
-                return int(value * multiplier)
-            except ValueError:
-                pass
-
-    # Try parsing as plain number (bytes)
-    try:
-        return int(size_str)
-    except ValueError:
-        raise ValueError(f"Invalid size string: {size_str}")
 
 
 @dataclass

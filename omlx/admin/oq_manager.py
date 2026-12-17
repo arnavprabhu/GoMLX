@@ -6,7 +6,6 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 """
 
 import asyncio
-import enum
 import hashlib
 import json
 import logging
@@ -15,6 +14,7 @@ import struct
 import time
 import uuid
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -30,7 +30,10 @@ except ImportError:
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
 from ..quant_preflight import format_size, validate_quant_preflight
-from ._path_confinement import resolve_confined_model_path
+from ._path_confinement import (
+    resolve_confined_imatrix_cache_path,
+    resolve_confined_model_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +44,7 @@ class _QuantCancelled(Exception):
     pass
 
 
-class QuantStatus(str, enum.Enum):
+class QuantStatus(StrEnum):
     """Status of a quantization task."""
 
     PENDING = "pending"
@@ -576,14 +579,24 @@ class OQManager:
             if task.output_path == str(output_path) and task.status in _ACTIVE_STATUSES:
                 raise ValueError(f"Another quantization is writing to {output_path}")
 
+        resolved_imatrix_cache_path = ""
+        if imatrix_cache_path:
+            resolved_imatrix_cache_path = str(
+                resolve_confined_imatrix_cache_path(
+                    imatrix_cache_path,
+                    self._model_dirs,
+                    label="Imatrix cache path",
+                )
+            )
+
         if enhanced:
             if imatrix_num_samples < 1:
                 raise ValueError("imatrix_num_samples must be >= 1")
             if imatrix_seq_length < 1:
                 raise ValueError("imatrix_seq_length must be >= 1")
-            if not imatrix_cache_path:
+            if not resolved_imatrix_cache_path:
                 digest = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
-                imatrix_cache_path = str(
+                resolved_imatrix_cache_path = str(
                     self._output_dir
                     / ".oqe_imatrix"
                     / (
@@ -642,7 +655,7 @@ class OQManager:
             preserve_mtp=preserve_mtp,
             auto_proxy_sensitivity=auto_proxy_sensitivity,
             enhanced=enhanced,
-            imatrix_cache_path=imatrix_cache_path,
+            imatrix_cache_path=resolved_imatrix_cache_path,
             imatrix_reuse_cache=imatrix_reuse_cache,
             imatrix_strict=imatrix_strict,
             imatrix_num_samples=imatrix_num_samples,
