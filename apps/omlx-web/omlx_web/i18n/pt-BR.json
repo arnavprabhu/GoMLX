@@ -1492,6 +1492,7 @@
   "status.layout.dir_left": "para a esquerda",
   "status.layout.dir_right": "para a direita",
   "status.layout.announce_added": "{block} adicionado ao painel",
+  "status.layout.announce_removed": "{block} removido do painel",
   "status.layout.announce_moved": "{block} movido {direction}",
   "status.layout.announce_resized": "Largura de {block} definida para {width} de {columns} colunas",
   "status.layout.announce_tile_moved": "{tile} movido para a posição {position} de {total}"

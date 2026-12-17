@@ -2592,6 +2592,7 @@
   "status.layout.dir_left": "向左",
   "status.layout.dir_right": "向右",
   "status.layout.announce_added": "已将{block}添加到仪表盘",
+  "status.layout.announce_removed": "已从仪表盘移除{block}",
   "status.layout.announce_moved": "已将{block}{direction}移动",
   "status.layout.announce_resized": "已将{block}宽度设为 {width}/{columns} 列",
   "status.layout.announce_tile_moved": "已将{tile}移至第 {position}/{total} 位",

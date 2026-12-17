@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 CHAT_TEMPLATE = Path(__file__).parents[1] / "omlx_web" / "templates" / "chat.html"
+COMMON_JS = Path(__file__).parents[1] / "omlx_web" / "static" / "js" / "common.js"
 
 METHODS = [
     "isTemporaryChat",
@@ -177,7 +178,8 @@ const document = {
 console.error = () => {};
 console.warn = () => {};
 """
-        + "const app = {"
+        + COMMON_JS.read_text()
+        + "\nconst app = {"
         + method_sources
         + "};\n"
         + """

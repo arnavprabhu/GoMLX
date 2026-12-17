@@ -30,19 +30,10 @@ from ..oq import (
     _is_vision_tensor,
 )
 from ..patches.minimax_m3_dspark import bundled_dspark_path
+from ..utils.formatting import format_bytes
 from ._path_confinement import resolve_confined_model_path
 
 logger = logging.getLogger(__name__)
-
-
-def _format_size(size_bytes: int) -> str:
-    """Format size in bytes to human-readable string."""
-    if size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    else:
-        return f"{size_bytes / 1024**3:.1f} GB"
 
 
 def _has_meaningful_readme(path: Path) -> bool:
@@ -388,7 +379,11 @@ class UploadTask:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "total_size": self.total_size,
-            "total_size_formatted": _format_size(self.total_size) if self.total_size else "",
+            "total_size_formatted": (
+                format_bytes(self.total_size, decimals=1, min_unit="KB")
+                if self.total_size
+                else ""
+            ),
             "repo_url": self.repo_url,
         }
 
@@ -496,12 +491,16 @@ class HFUploader:
                     size = sum(f.stat().st_size for f in path.glob("*.safetensors"))
                     if size == 0:
                         continue
-                    models.append({
-                        "name": path.name,
-                        "path": str(path),
-                        "size": size,
-                        "size_formatted": _format_size(size),
-                    })
+                    models.append(
+                        {
+                            "name": path.name,
+                            "path": str(path),
+                            "size": size,
+                            "size_formatted": format_bytes(
+                                size, decimals=1, min_unit="KB"
+                            ),
+                        }
+                    )
                 except Exception:
                     continue
             return models
@@ -790,7 +789,8 @@ class HFUploader:
                 elapsed = task.completed_at - task.started_at
                 logger.info(
                     f"Upload completed: {task.model_name} -> {task.repo_id} "
-                    f"({elapsed:.0f}s, {_format_size(task.total_size)})"
+                    f"({elapsed:.0f}s, "
+                    f"{format_bytes(task.total_size, decimals=1, min_unit='KB')})"
                 )
 
         except asyncio.CancelledError:

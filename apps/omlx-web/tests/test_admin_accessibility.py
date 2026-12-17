@@ -1049,14 +1049,14 @@ def test_benchmark_progress_bars_and_milestones():
             if attr_map.get("role") == "progressbar":
                 self.bars.append(attr_map)
 
-    for rel_path in (
-        "omlx_web/templates/dashboard/_bench.html",
-        "omlx_web/templates/dashboard/_bench_context.html",
-        "omlx_web/templates/dashboard/_bench_accuracy.html",
+    for template_name in (
+        "dashboard/_bench.html",
+        "dashboard/_bench_context.html",
+        "dashboard/_bench_accuracy.html",
     ):
         parser = _ProgressBarParser()
-        parser.feed((ROOT / rel_path).read_text(encoding="utf-8"))
-        assert parser.bars, f"{rel_path} missing role=progressbar"
+        parser.feed(_render_template(template_name))
+        assert parser.bars, f"{template_name} missing role=progressbar"
         attrs = parser.bars[0]
         assert attrs.get("aria-valuemin") == "0"
         assert attrs.get("aria-valuemax") == "100"
@@ -1960,3 +1960,103 @@ def test_no_orphaned_labels_in_remediated_templates():
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+
+
+def test_bench_completed_rows_avoid_nested_summary_buttons():
+    rendered_bench = _render_template("dashboard/_bench.html")
+    parser = _NestedInteractiveParser()
+    parser.feed(rendered_bench)
+
+    assert (
+        not parser.nested
+    ), "nested interactive controls in _bench.html:\n" + "\n".join(parser.nested)
+    assert "<summary" not in rendered_bench
+    assert "ui.disclosure_button('open', 'open = !open'" in BENCH
+    assert (
+        "ui.disclosure_button('benchShowText', 'benchShowText = !benchShowText'"
+        in BENCH
+    )
+    assert (
+        "ui.disclosure_button('benchShowMetrics', 'benchShowMetrics = !benchShowMetrics'"
+        in BENCH
+    )
+    assert ":aria-expanded=\"(open) ? 'true' : 'false'\"" in rendered_bench
+    assert ":aria-expanded=\"(benchShowText) ? 'true' : 'false'\"" in rendered_bench
+    assert ":aria-expanded=\"(benchShowMetrics) ? 'true' : 'false'\"" in rendered_bench
+    copy_btn = re.search(
+        r'<button[^>]*@click="benchCopyText\(c\.text, idx\)"[^>]*>',
+        rendered_bench,
+        re.DOTALL,
+    )
+    assert copy_btn is not None
+    assert 'type="button"' in copy_btn.group(0)
+
+
+def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
+    rendered_acc = _render_template("dashboard/_bench_accuracy.html")
+    assert ":aria-expanded=\"(r._showCategories) ? 'true' : 'false'\"" in rendered_acc
+    assert ":aria-expanded=\"(accShowText) ? 'true' : 'false'\"" in rendered_acc
+    dl_trigger = re.search(
+        r'<button[^>]*@click="dlOpen = !dlOpen"[^>]*>',
+        rendered_acc,
+        re.DOTALL,
+    )
+    assert dl_trigger is not None
+    assert 'type="button"' in dl_trigger.group(0)
+    assert ":aria-expanded=\"(dlOpen) ? 'true' : 'false'\"" in dl_trigger.group(0)
+    assert 'aria-haspopup="menu"' in dl_trigger.group(0)
+    for fmt in ("json", "csv", "txt"):
+        menu_btn = re.search(
+            rf'<button[^>]*@click="accDownloadResult\(r, \'{fmt}\'\); dlOpen = false"[^>]*>',
+            rendered_acc,
+            re.DOTALL,
+        )
+        assert menu_btn is not None
+        assert 'type="button"' in menu_btn.group(0)
+
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        ":aria-current=\"step.state === 'active' ? 'step' : null\"" in rendered_cluster
+    )
+    membership_btns = re.findall(
+        r'<button[^>]*@click="toggleMembershipPanel\(\)"[^>]*>',
+        rendered_cluster,
+        re.DOTALL,
+    )
+    assert len(membership_btns) == 2
+    assert any("data-cluster-plan-add-mac" in btn for btn in membership_btns)
+    assert any("data-cluster-add-mac" in btn for btn in membership_btns)
+    for btn in membership_btns:
+        assert 'type="button"' in btn
+        assert ":aria-expanded=\"(membershipPanelOpen) ? 'true' : 'false'\"" in btn
+
+    model_btn = re.search(
+        r'<button[^>]*@click="selectModel\(model\)"[^>]*>',
+        rendered_cluster,
+        re.DOTALL,
+    )
+    assert model_btn is not None
+    assert (
+        ":aria-pressed=\"selectedModelPath === model.model_path ? 'true' : 'false'\""
+        in model_btn.group(0)
+    )
+
+    cuda_guide = (
+        ROOT / "omlx_web/templates/dashboard/_cluster_cuda_guide.html"
+    ).read_text(encoding="utf-8")
+    os_btn = re.search(
+        r'<button[^>]*@click="cudaGuideOs = os"[^>]*>',
+        cuda_guide,
+        re.DOTALL,
+    )
+    assert os_btn is not None
+    assert ":aria-pressed=\"cudaGuideOs === os ? 'true' : 'false'\"" in os_btn.group(0)
+    assert " id=" not in cuda_guide
+
+    setup_toggle = re.search(
+        r'<button[^>]*@click="showSetupKey = !showSetupKey"[^>]*>',
+        LOGIN,
+        re.DOTALL,
+    )
+    assert setup_toggle is not None
+    assert ":aria-pressed=\"showSetupKey ? 'true' : 'false'\"" in setup_toggle.group(0)

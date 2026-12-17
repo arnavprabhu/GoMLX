@@ -2566,6 +2566,7 @@
   "status.layout.dir_left": "a sinistra",
   "status.layout.dir_right": "a destra",
   "status.layout.announce_added": "{block} aggiunto alla dashboard",
+  "status.layout.announce_removed": "{block} rimosso dalla dashboard",
   "status.layout.announce_moved": "{block} spostato {direction}",
   "status.layout.announce_resized": "Larghezza di {block} impostata su {width} di {columns} colonne",
   "status.layout.announce_tile_moved": "{tile} spostato alla posizione {position} di {total}",

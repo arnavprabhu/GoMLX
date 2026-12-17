@@ -2375,6 +2375,7 @@
   "status.layout.dir_left": "doleva",
   "status.layout.dir_right": "doprava",
   "status.layout.announce_added": "Blok {block} byl přidán na přehled",
+  "status.layout.announce_removed": "Blok {block} byl odebrán z přehledu",
   "status.layout.announce_moved": "Blok {block} byl posunut {direction}",
   "status.layout.announce_resized": "Šířka bloku {block} nastavena na {width} z {columns} sloupců",
   "status.layout.announce_tile_moved": "Dlaždice {tile} posunuta na pozici {position} z {total}",

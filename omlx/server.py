@@ -1009,6 +1009,35 @@ app.include_router(admin_router)
 _cluster_routes_registered = False
 
 
+def _get_cluster_model_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(raw_dirs: Any) -> None:
+        if not raw_dirs:
+            return
+        for raw_dir in raw_dirs:
+            if not str(raw_dir).strip():
+                continue
+            try:
+                resolved = Path(raw_dir).expanduser().resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                dirs.append(resolved)
+
+    global_settings = _server_state.global_settings
+    if global_settings is not None and hasattr(
+        global_settings, "get_effective_model_dirs"
+    ):
+        _add(global_settings.get_effective_model_dirs())
+    pool = _server_state.engine_pool
+    if pool is not None:
+        _add(getattr(pool, "_model_dirs", None))
+    return dirs
+
+
 def _register_cluster_routes() -> None:
     """Register experimental routes only for an opted-in server process."""
 
@@ -1018,7 +1047,11 @@ def _register_cluster_routes() -> None:
     from .cluster.routes import router as cluster_router
     from .cluster.routes import set_cluster_getters
 
-    set_cluster_getters(get_engine_pool, lambda: _server_state.settings_manager)
+    set_cluster_getters(
+        get_engine_pool,
+        lambda: _server_state.settings_manager,
+        _get_cluster_model_dirs,
+    )
     app.include_router(
         cluster_router,
         dependencies=[
@@ -1425,6 +1458,9 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or scope["path"].startswith(
+                ("/admin/", scope.get("root_path", "") + "/admin/")
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -2273,15 +2309,15 @@ def _specprefill_kwargs(
     }
 
 
-# `off` keeps a one-shot request out of the prefix cache; lookups still run.
-_CACHE_STORE_HEADER = "X-oMLX-Cache-Store"
-
-
-def _cache_store_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     if http_request is None:
         return {}
-    value = http_request.headers.get(_CACHE_STORE_HEADER, "").strip().lower()
-    return {"skip_cache_store": True} if value == "off" else {}
+    headers = http_request.headers
+    if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
+        return {"bypass_prefix_cache": True}
+    if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+        return {"skip_cache_store": True}
+    return {}
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -2623,6 +2659,27 @@ async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs)
     if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
+
+
+async def _compile_grammar_off_loop(
+    engine: BaseEngine,
+    structured_outputs: object | None = None,
+    response_format: object | None = None,
+    chat_template_kwargs: dict | None = None,
+    reasoning_parser: str | None = None,
+    tools: object | None = None,
+) -> object | None:
+    if _build_format_element(structured_outputs, response_format) is None:
+        return None
+    return await asyncio.to_thread(
+        _compile_grammar_for_request,
+        engine,
+        structured_outputs=structured_outputs,
+        response_format=response_format,
+        chat_template_kwargs=chat_template_kwargs,
+        reasoning_parser=reasoning_parser,
+        tools=tools,
+    )
 
 
 class _ContextLengthExceededError(HTTPException):
@@ -4994,7 +5051,7 @@ def _build_sampling_generation_kwargs(
     req_max_tokens: int | None = None,
     thinking_budget: int | None = None,
     include_seed: bool = False,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
 ) -> tuple[dict, float, float, int]:
     (
         temperature,
@@ -5039,9 +5096,9 @@ def _build_sampling_generation_kwargs(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     gen_kwargs.update(_parse_logit_bias(request, engine))
     if http_request is not None:
-        gen_kwargs.update(_cache_store_kwargs(http_request))
-    elif skip_cache_store:
-        gen_kwargs["skip_cache_store"] = True
+        gen_kwargs.update(_cache_kwargs(http_request))
+    elif cache_kwargs:
+        gen_kwargs.update(cache_kwargs)
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
@@ -5479,7 +5536,7 @@ async def _prepare_structured_output(
     compiled_grammar = (
         None
         if native_rf is not None
-        else _compile_grammar_for_request(
+        else await _compile_grammar_off_loop(
             engine,
             structured_outputs=norm_structured,
             response_format=rf_for_grammar,
@@ -5854,7 +5911,7 @@ async def create_completion(
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
-        compiled_grammar = _compile_grammar_for_request(
+        compiled_grammar = await _compile_grammar_off_loop(
             engine,
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
@@ -5890,7 +5947,7 @@ async def create_completion(
                     inference_request_id=(
                         inference_request_id if len(prompts) == 1 else None
                     ),
-                    skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                    cache_kwargs=_cache_kwargs(http_request),
                     compiled_grammar=compiled_grammar,
                     route_group=_route_group_for_request(
                         http_request, default="completions"
@@ -7108,7 +7165,7 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar: object | None = None,
     gen_kwargs: dict | None = None,
     *,
@@ -7143,7 +7200,7 @@ async def stream_completion(
             engine,
             resolved_model,
             req_max_tokens=request.max_tokens,
-            skip_cache_store=skip_cache_store,
+            cache_kwargs=cache_kwargs,
         )
         _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
         thinking_budget = _resolve_thinking_budget(request, request.model)

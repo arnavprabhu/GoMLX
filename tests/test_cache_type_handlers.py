@@ -24,7 +24,14 @@ from omlx.cache.type_handlers import (
     RotatingKVCacheHandler,
     SizedArraysCache,
 )
-from omlx.cache.type_registry import CacheTypeRegistry
+from omlx.cache.type_registry import (
+    AFFINE4_CACHE_TYPES,
+    AFFINE8_CACHE_TYPES,
+    AFFINE_CACHE_TYPES,
+    KNOWN_SLICEABLE_CACHE_TYPES,
+    PACKED_KV_CACHE_TYPES,
+    CacheTypeRegistry,
+)
 from omlx.patches.mlx_vlm_minimax_m3_compat import (
     apply_mlx_vlm_minimax_m3_compat_patch,
 )
@@ -1074,6 +1081,48 @@ class TestCacheTypeRegistry:
         assert "RotatingKVCache" in names
         assert "BufferedRotatingKVCache" in names
         assert "ArraysCache" in names
+
+    def test_canonical_sliceable_and_packed_sets(self):
+        """Test canonical sliceable and packed KV cache sets and lookup helpers."""
+        assert len(KNOWN_SLICEABLE_CACHE_TYPES) == 13
+        assert {
+            "QuantizedKVCache",
+            "ChunkedKVCache",
+            "QSAKVCache",
+            "QSAQuantizedKVCache",
+        }.issubset(KNOWN_SLICEABLE_CACHE_TYPES)
+        assert set(AFFINE4_CACHE_TYPES) == {
+            "Affine4KVCache",
+            "BatchAffine4KVCache",
+        }
+        assert set(AFFINE8_CACHE_TYPES) == {
+            "Affine8KVCache",
+            "BatchAffine8KVCache",
+        }
+        assert set(AFFINE_CACHE_TYPES) == set(AFFINE4_CACHE_TYPES | AFFINE8_CACHE_TYPES)
+        assert set(PACKED_KV_CACHE_TYPES) == (
+            {"TurboQuantKVCache", "BatchTurboQuantKVCache"} | set(AFFINE_CACHE_TYPES)
+        )
+        assert PACKED_KV_CACHE_TYPES.issubset(KNOWN_SLICEABLE_CACHE_TYPES)
+
+        for name in KNOWN_SLICEABLE_CACHE_TYPES:
+            assert CacheTypeRegistry.is_known_sliceable(name) is True
+        for name in PACKED_KV_CACHE_TYPES:
+            assert CacheTypeRegistry.is_packed_kv_family(name) is True
+
+    def test_unknown_and_non_sliceable_classes_fail_closed(self):
+        """Unknown or rotating classes must not be treated as sliceable or packed."""
+        for name in (
+            "RingSlidingKVCache",
+            "BatchRotatingKVCache",
+            "RotatingKVCache",
+            "ArraysCache",
+            "CacheList",
+            "UnknownCache",
+        ):
+            assert CacheTypeRegistry.is_known_sliceable(name) is False
+            assert CacheTypeRegistry.is_packed_kv_family(name) is False
+
 
 class TestCacheListHandler:
     """Tests for CacheListHandler."""

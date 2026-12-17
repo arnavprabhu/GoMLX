@@ -2419,6 +2419,7 @@
   "status.layout.dir_left": "nach links",
   "status.layout.dir_right": "nach rechts",
   "status.layout.announce_added": "{block} zum Dashboard hinzugefügt",
+  "status.layout.announce_removed": "{block} vom Dashboard entfernt",
   "status.layout.announce_moved": "{block} {direction} verschoben",
   "status.layout.announce_resized": "Breite von {block} auf {width} von {columns} Spalten gesetzt",
   "status.layout.announce_tile_moved": "{tile} auf Position {position} von {total} verschoben",

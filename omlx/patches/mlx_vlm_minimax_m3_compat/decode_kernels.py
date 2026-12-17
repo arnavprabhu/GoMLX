@@ -43,6 +43,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from omlx.patches._shared_metal import RMS_INV_HEADER
+
 MAX_ROWS = 8
 # Rows per simdgroup of the one-token expert launches (fastest on an M3 Ultra).
 _GATE_UP_RPS = 2
@@ -89,22 +91,8 @@ _RMS_BODY = r"""
             }
         }
     }
-    acc = simd_sum(acc);
-    if (simd_group_id == 0) {
-        local_sums[simd_lane_id] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_lane_id == 0) {
-        local_sums[simd_group_id] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group_id == 0) {
-        acc = simd_sum(local_sums[simd_lane_id]);
-        if (simd_lane_id == 0) {
-            local_inv_mean[0] = metal::precise::rsqrt(acc / D + eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = omlx_rms_inv(
+        acc, local_sums, local_inv_mean, simd_lane_id, simd_group_id, float(D), eps);
 """
 
 _RMS_SOURCE = (
@@ -123,7 +111,7 @@ _RMS_SOURCE = (
         for (int i = 0; i < 4; i++) {
             const uint c = r + lid * 4 + i;
             if (c < D) {
-                const float o = scale[c] * (static_cast<float>(xr[c]) * local_inv_mean[0]);
+                const float o = scale[c] * (static_cast<float>(xr[c]) * inv);
                 yr[c] = static_cast<OutT>(o);
             }
         }
@@ -138,6 +126,7 @@ def _rms_kernel():
         name="minimax_m3_rms_norm",
         input_names=["x", "scale"],
         output_names=["y"],
+        header=RMS_INV_HEADER,
         source=_RMS_SOURCE,
     )
 
@@ -222,7 +211,7 @@ def _head_norm_rope_source(ntensors: int) -> str:
     float v[4];
     for (int i = 0; i < 4; i++) {
         const uint c = lid * 4 + i;
-        v[i] = sc[c] * (static_cast<float>(xr[c]) * local_inv_mean[0]);
+        v[i] = sc[c] * (static_cast<float>(xr[c]) * inv);
     }
     constexpr uint HALF = ROPE / 2;
     constexpr uint PARTNER = HALF / 4;  // lane ^ PARTNER holds value j +- HALF
@@ -265,6 +254,7 @@ def _head_norm_rope_kernel(ntensors: int):
         + [f"scale{i}" for i in range(ntensors)]
         + ["offset"],
         output_names=[f"y{i}" for i in range(ntensors)],
+        header=RMS_INV_HEADER,
         source=_head_norm_rope_source(ntensors),
     )
 

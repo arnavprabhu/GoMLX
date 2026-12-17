@@ -2811,6 +2811,7 @@
   "status.layout.dir_left": "left",
   "status.layout.dir_right": "right",
   "status.layout.announce_added": "{block} added to dashboard",
+  "status.layout.announce_removed": "{block} removed from dashboard",
   "status.layout.announce_moved": "{block} moved {direction}",
   "status.layout.announce_resized": "{block} width set to {width} of {columns} columns",
   "status.layout.announce_tile_moved": "{tile} moved to position {position} of {total}",
