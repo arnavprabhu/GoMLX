@@ -534,6 +534,11 @@ async def verify_inference_api_key(
     return await verify_api_key(request, credentials)
 
 
+ApiKeyDep = Annotated[bool, Depends(verify_api_key)]
+AdminApiKeyDep = Annotated[bool, Depends(verify_admin_api_key)]
+InferenceApiKeyDep = Annotated[bool, Depends(verify_inference_api_key)]
+
+
 def distributed_inference_enabled() -> bool:
     """Whether the experimental distributed surface is exposed this run."""
 
@@ -965,6 +970,7 @@ if _web_ui is None:
     set_web_ui_enabled(False)
 else:
     from ._distribution import (
+        CUDA_HELPER_IMAGE,
         HOMEBREW_INSTALL_COMMAND,
         HOMEBREW_UPGRADE_COMMAND,
         PRODUCT_NAME,
@@ -986,6 +992,7 @@ else:
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
             homebrew_upgrade_command=HOMEBREW_UPGRADE_COMMAND,
+            cuda_helper_image=CUDA_HELPER_IMAGE,
         )
     )
     # Before admin_router so the page routes keep their original order.
@@ -3152,6 +3159,8 @@ async def _with_sse_keepalive(
     the generator yields.
     """
     ait = generator.__aiter__()
+    anext = ait.__anext__
+    loop = asyncio.get_running_loop()
     task = None
     keepalive_elapsed = 0.0
     next_disconnect_check = (
@@ -3169,6 +3178,37 @@ async def _with_sse_keepalive(
                 "Client disconnected during streaming (is_disconnected), cancelling"
             )
         return disconnected
+
+    async def resume_anext(awaitable, yielded):
+        while True:
+            try:
+                if yielded is None:
+                    await asyncio.sleep(0)
+                    value = None
+                else:
+                    if getattr(yielded, "_asyncio_future_blocking", False):
+                        yielded._asyncio_future_blocking = False
+                    value = await yielded
+            except BaseException as exc:
+                try:
+                    yielded = awaitable.throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+            else:
+                try:
+                    yielded = awaitable.send(value)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+
+    async def await_anext(awaitable):
+        try:
+            return await awaitable
+        except StopAsyncIteration:
+            return _KEEPALIVE_SENTINEL
 
     # Send initial keepalive immediately so clients with short read
     # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
@@ -3190,54 +3230,80 @@ async def _with_sse_keepalive(
                 if await client_disconnected():
                     get_server_metrics().record_stream_abort("client_disconnect")
                     return
-            task = asyncio.ensure_future(_safe_anext(ait))
+            task = None
+            failure = None
+            result = ""
             keepalive_elapsed = 0.0
-            while not task.done():
-                # Use shorter poll interval for disconnect detection,
-                # accumulate time for keepalive emission
-                wait_time = disconnect_poll if http_request else interval
-                done, _ = await asyncio.wait({task}, timeout=wait_time)
-                if done:
-                    break
-                # Check for client disconnect
-                if http_request is not None:
-                    next_disconnect_check = time.monotonic() + disconnect_poll
-                    if await client_disconnected():
-                        get_server_metrics().record_stream_abort("client_disconnect")
-                        return
-                # Send keepalive at the configured interval
-                keepalive_elapsed += wait_time
-                if keepalive_elapsed >= interval:
-                    keepalive_elapsed = 0.0
-                    if keepalive_chunk is not None:
-                        chunk = (
-                            keepalive_chunk()
-                            if callable(keepalive_chunk)
-                            else keepalive_chunk
-                        )
-                        if chunk is not None:
-                            yield chunk
-            if task.done():
-                finished_task = task
-                task = None
-                try:
-                    result = finished_task.result()
-                except Exception as e:
-                    _record_stream_exception(e)
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                    elif isinstance(e, (RequestAbortedError, HTTPException)):
-                        logger.warning(f"SSE generator aborted/failed: {e}")
+            try:
+                awaitable = anext()
+                send = getattr(awaitable, "send", None)
+                if send is None:
+                    task = loop.create_task(await_anext(awaitable))
+                else:
+                    try:
+                        yielded = send(None)
+                    except StopIteration as stop:
+                        if stop.value is _KEEPALIVE_SENTINEL:
+                            return
+                        result = stop.value
                     else:
-                        logger.error(f"SSE generator error: {e}")
-                    for frame in format_sse_error_frames(
-                        protocol, e, responses_state=responses_state
-                    ):
-                        yield frame
-                    return
-                if result is _KEEPALIVE_SENTINEL:
-                    return
-                yield result
+                        task = loop.create_task(resume_anext(awaitable, yielded))
+            except StopAsyncIteration:
+                return
+            except Exception as e:
+                failure = e
+            if task is not None:
+                while not task.done():
+                    # Use shorter poll interval for disconnect detection,
+                    # accumulate time for keepalive emission
+                    wait_time = disconnect_poll if http_request else interval
+                    done, _ = await asyncio.wait({task}, timeout=wait_time)
+                    if done:
+                        break
+                    # Check for client disconnect
+                    if http_request is not None:
+                        next_disconnect_check = time.monotonic() + disconnect_poll
+                        if await client_disconnected():
+                            get_server_metrics().record_stream_abort(
+                                "client_disconnect"
+                            )
+                            return
+                    # Send keepalive at the configured interval
+                    keepalive_elapsed += wait_time
+                    if keepalive_elapsed >= interval:
+                        keepalive_elapsed = 0.0
+                        if keepalive_chunk is not None:
+                            chunk = (
+                                keepalive_chunk()
+                                if callable(keepalive_chunk)
+                                else keepalive_chunk
+                            )
+                            if chunk is not None:
+                                yield chunk
+                if task.done():
+                    finished_task = task
+                    task = None
+                    try:
+                        result = finished_task.result()
+                    except Exception as e:
+                        failure = e
+                    else:
+                        if result is _KEEPALIVE_SENTINEL:
+                            return
+            if failure is not None:
+                _record_stream_exception(failure)
+                if isinstance(failure, PrefillMemoryExceededError):
+                    logger.warning(f"SSE generator prefill rejected: {failure}")
+                elif isinstance(failure, (RequestAbortedError, HTTPException)):
+                    logger.warning(f"SSE generator aborted/failed: {failure}")
+                else:
+                    logger.error(f"SSE generator error: {failure}")
+                for frame in format_sse_error_frames(
+                    protocol, failure, responses_state=responses_state
+                ):
+                    yield frame
+                return
+            yield result
     finally:
         # Starlette's cancelled response scope would cancel this cleanup again
         # and cut it short, e.g. closing an upstream connection.
@@ -3587,7 +3653,7 @@ async def health(response: Response):
 
 
 @app.get("/api/status")
-async def server_status(_: bool = Depends(verify_api_key)):
+async def server_status(_: ApiKeyDep):
     """Lightweight status endpoint for external tool polling (statuslines, scripts)."""
     from .custom_kernels import native_kernel_status
     from .model_discovery import format_size
@@ -4118,7 +4184,7 @@ async def _list_visible_models() -> list[ModelInfo]:
 
 
 @app.get("/v1/models", response_model=None)
-async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONResponse:
+async def list_models(_: InferenceApiKeyDep) -> JSONResponse:
     """List all available models with load status."""
     models = await _list_visible_models()
 
@@ -4137,7 +4203,7 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
 
 
 @app.get("/v1/models/status")
-async def list_models_status(_: bool = Depends(verify_api_key)):
+async def list_models_status(_: ApiKeyDep):
     """
     List all available models with detailed status.
 
@@ -4188,9 +4254,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
 
 
 @app.get("/v1/models/{model_id:path}", response_model=None)
-async def retrieve_model(
-    model_id: str, _: bool = Depends(verify_inference_api_key)
-) -> JSONResponse:
+async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
     """Return one visible model, matching an OpenAI retrieve call."""
     for model in await _list_visible_models():
         if model.id == model_id:
@@ -4199,7 +4263,7 @@ async def retrieve_model(
 
 
 @app.post("/v1/models/{model_id:path}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_admin_api_key)):
+async def unload_model(model_id: str, _: AdminApiKeyDep):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4243,7 +4307,7 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 
 @app.post("/v1/models/{model_id:path}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_key)):
+async def load_model_public(model_id: str, _: AdminApiKeyDep):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4280,7 +4344,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_ke
 async def create_embeddings(
     request: EmbeddingRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create embeddings for input text(s).
@@ -4422,7 +4486,7 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> RerankResponse:
     """
     Rerank documents by relevance to a query.
@@ -4524,7 +4588,7 @@ async def create_rerank(
 async def create_systemone(
     request: SystemOneRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about a state with a decision or chat model.
@@ -4652,7 +4716,7 @@ def _is_decision_model(model: str) -> bool:
 async def create_decisions(
     request: DecisionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about an input with option probabilities.
@@ -5593,7 +5657,7 @@ def _build_usage_model(
 async def create_completion(
     request: CompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
@@ -5946,7 +6010,7 @@ def _apply_preserve_thinking_default(
 async def create_chat_completion(
     request: ChatCompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a chat completion.
@@ -8403,7 +8467,7 @@ def _count_anthropic_prompt(
 async def create_anthropic_message(
     request: AnthropicMessagesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a message using Anthropic Messages API format.
@@ -8572,7 +8636,7 @@ async def create_anthropic_message(
 @app.post("/v1/messages/count_tokens")
 async def count_anthropic_tokens(
     request: TokenCountRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Count tokens in a message request.
@@ -8760,7 +8824,7 @@ async def _tokenize_chat_messages(
 @app.post("/v1/tokenize", response_model=TokenizeResponse)
 async def tokenize(
     request: TokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> TokenizeResponse:
     """Tokenize a prompt or chat messages (vLLM-compatible).
 
@@ -8832,7 +8896,7 @@ async def tokenize(
 @app.post("/v1/detokenize", response_model=DetokenizeResponse)
 async def detokenize(
     request: DetokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> DetokenizeResponse:
     """Decode token IDs to text, keeping special tokens (vLLM-compatible)."""
     _require_not_quantizing()
@@ -8912,7 +8976,7 @@ def _store_response_state(
 async def create_response(
     request: ResponsesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
@@ -9808,7 +9872,7 @@ async def stream_responses_api(
 @app.get("/v1/responses/{response_id}")
 async def get_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Retrieve a stored response."""
     data = _server_state.responses_store.get(response_id)
@@ -9820,7 +9884,7 @@ async def get_response(
 @app.delete("/v1/responses/{response_id}")
 async def delete_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Delete a stored response."""
     if not _server_state.responses_store.delete(response_id):
