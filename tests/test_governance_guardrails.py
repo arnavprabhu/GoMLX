@@ -1095,6 +1095,110 @@ def test_staged_mode_legacy_file_and_partial_staging(tmp_path: Path) -> None:
     assert len(result_after.flag_violations) == 1
 
 
+def test_staged_mode_duplicate_code_reads_index_not_working_tree(
+    tmp_path: Path,
+) -> None:
+    shared_body = _sample_block("staged_dup", 16)
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/original.py": shared_body,
+            "omlx/other.py": "def ok(x: int) -> int:\n    return x\n",
+        },
+    )
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    # Stage a duplicated block, then modify the working-tree copy so disk is clean.
+    (repo / "omlx/copied.py").write_text(shared_body, encoding="utf-8")
+    _git(repo, "add", "omlx/copied.py")
+    (repo / "omlx/copied.py").write_text(
+        "def unique_on_disk(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+
+    result_staged_dup = _GUARDRAILS.run_checks(
+        repo, policy, staged=True, skip_tools=True
+    )
+    assert result_staged_dup.failed
+    assert len(result_staged_dup.duplicate_violations) == 1
+    assert "omlx/copied.py:1-16:" in result_staged_dup.duplicate_violations[0]
+    assert "omlx/original.py:1-16" in result_staged_dup.duplicate_violations[0]
+
+
+def test_staged_mode_duplicate_code_ignores_unstaged_and_untracked_clones(
+    tmp_path: Path,
+) -> None:
+    shared_body = _sample_block("unstaged_dup", 16)
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/original.py": shared_body,
+            "omlx/clean.py": "def clean(x: int) -> int:\n    return x\n",
+        },
+    )
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    # Stage a clean edit in omlx/clean.py.
+    staged_clean = "def clean(x: int) -> int:\n    return x + 1\n"
+    (repo / "omlx/clean.py").write_text(staged_clean, encoding="utf-8")
+    _git(repo, "add", "omlx/clean.py")
+
+    # Add an unstaged clone in the same file and an untracked clone file on disk.
+    (repo / "omlx/clean.py").write_text(
+        shared_body + "\n" + staged_clean, encoding="utf-8"
+    )
+    (repo / "omlx/untracked_clone.py").write_text(shared_body, encoding="utf-8")
+
+    result = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert not result.failed
+    assert result.duplicate_violations == []
+
+
+def test_staged_mode_tools_inspect_index_blobs_and_deleted_files(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("ruff") is None or shutil.which("mypy") is None:
+        pytest.skip("requires ruff and mypy on PATH")
+
+    repo = _init_repo(
+        tmp_path,
+        {
+            "omlx/__init__.py": "",
+            "omlx/base.py": "def helper(v: int) -> int:\n    return v + 1\n",
+        },
+    )
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    # Stage both Ruff and Mypy violations in omlx/base.py, then fix only on disk.
+    (repo / "omlx/base.py").write_text(
+        "def helper(v: int) -> int:\n    unused = 1\n    return 'bad'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "omlx/base.py")
+    (repo / "omlx/base.py").write_text(
+        "def helper(v: int) -> int:\n    return v + 2\n",
+        encoding="utf-8",
+    )
+
+    # Stage a new file with Ruff and Mypy violations, then delete it from disk.
+    deleted_target = repo / "omlx/deleted_staged.py"
+    deleted_target.write_text(
+        "import os\n\n\ndef bad(x: int) -> int:\n    return 'nope'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "omlx/deleted_staged.py")
+    deleted_target.unlink()
+
+    result = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=False)
+    assert result.failed
+    assert any("omlx/base.py:2:" in v for v in result.ruff_violations)
+    assert any("omlx/deleted_staged.py:1:" in v for v in result.ruff_violations)
+    assert any("omlx/base.py:3:" in v for v in result.mypy_violations)
+    assert any("omlx/deleted_staged.py:5:" in v for v in result.mypy_violations)
+    for v in result.ruff_violations + result.mypy_violations:
+        assert "gomlx-guardrails-staged-" not in v
+
+
 def test_staged_mode_new_file_checks_all_lines(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"README.md": "hello\n"})
     policy = _GUARDRAILS.load_policy(_POLICY_PATH)
