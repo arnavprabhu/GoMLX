@@ -267,6 +267,165 @@ def test_oqh_adversarial_extreme_scales_and_ill_conditioned_hessian(
     assert bool(mx.all(mx.isfinite(recon)).item())
 
 
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    group_size=st.sampled_from((32, 64, 128)),
+    out_dim=st.sampled_from((4, 8)),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
+    bits: int,
+    group_size: int,
+    out_dim: int,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    in_dim = group_size * 2
+    w = mx.array((rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32))
+    grouped = w.reshape(out_dim, 2, group_size)
+    scales, biases = oq._affine_minmax_params(grouped, bits)
+    packed = oq._pack_affine_codes(w, scales, biases, group_size=group_size, bits=bits)
+    unpacked = oq._unpack_affine_codes(
+        packed, bits=bits, group_size=group_size, in_dim=in_dim
+    )
+    n_bins = mx.array((1 << bits) - 1, mx.float32)
+    expected = mx.clip(mx.round((grouped - biases) / scales), 0, n_bins).reshape(
+        out_dim, in_dim
+    )
+    mx.eval(packed, unpacked, expected)
+    assert tuple(packed.shape) == (out_dim, (in_dim * bits) // 32)
+    assert tuple(unpacked.shape) == (out_dim, in_dim)
+    assert bool(mx.all(mx.isfinite(unpacked)).item())
+    assert float(np.asarray(mx.min(unpacked).item()).item()) >= 0.0
+    assert float(np.asarray(mx.max(unpacked).item()).item()) <= float((1 << bits) - 1)
+    np.testing.assert_allclose(np.array(unpacked), np.array(expected), atol=1e-4)
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    group_size=st.sampled_from((32, 64)),
+    degenerate_last_row=st.booleans(),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
+    bits: int,
+    group_size: int,
+    degenerate_last_row: bool,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    out_dim, n_groups = 6, 2
+    in_dim = group_size * n_groups
+    w_np = (rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32)
+    if degenerate_last_row:
+        w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
+    w = mx.array(w_np, dtype=mx.float16)
+    grouped = w.astype(mx.float32).reshape(out_dim, n_groups, group_size)
+
+    # Strictly non-uniform positive importance so _importance_is_uniform is False
+    imp_np = rng.uniform(0.1, 10.0, size=(in_dim,)).astype(np.float32)
+    imp_np[0] = 0.05
+    imp_np[-1] = 15.0
+    imp_1d = mx.array(imp_np, dtype=mx.float32)
+    assert not oq._importance_is_uniform(imp_1d)
+    imp = mx.broadcast_to(imp_1d, (out_dim, in_dim)).reshape(
+        out_dim, n_groups, group_size
+    )
+
+    n_bins = mx.array((1 << bits) - 1, mx.float32)
+    s0, b0 = oq._affine_minmax_params(grouped, bits)
+    s0_st = s0.astype(mx.float16).astype(mx.float32)
+    b0_st = b0.astype(mx.float16).astype(mx.float32)
+    c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
+    err0 = mx.sum(imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True)
+
+    s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
+    c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
+    err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
+    mx.eval(s1, b1, err0, err1)
+
+    assert bool(mx.all(mx.isfinite(s1)).item())
+    assert bool(mx.all(mx.isfinite(b1)).item())
+    assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
+    assert bool(mx.all(err1 <= err0 + 1e-6).item())
+
+    packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
+    mx.eval(packed, scales, biases)
+    assert tuple(packed.shape) == (out_dim, (in_dim * bits) // 32)
+    assert tuple(scales.shape) == (out_dim, n_groups)
+    assert tuple(biases.shape) == (out_dim, n_groups)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+    assert bool(mx.all(mx.isfinite(biases)).item())
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    mode=st.sampled_from(
+        ("improve_then_worsen", "improve_then_nan", "immediate_worsen")
+    ),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_refine_code_block_monotonic_rollback_cpu(
+    bits: int,
+    mode: str,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    n_exp, n_rows, gs = 1, 4, 32
+    n_groups = 2
+    n_in = n_groups * gs
+    qmax = (1 << bits) - 1
+    scales = mx.array(
+        rng.uniform(0.1, 0.5, size=(n_exp, n_rows, n_groups)).astype(np.float32)
+    )
+    biases = mx.zeros((n_exp, n_rows, n_groups), dtype=mx.float32)
+    diag = mx.array(rng.uniform(0.5, 2.0, size=(n_in,)).astype(np.float32))
+    h = mx.diag(diag)[None]
+
+    s_full = mx.repeat(scales, gs, axis=-1)
+    # Place target at code 1 and start at code qmax (for bits>=2, qmax >= 3)
+    target_code = 1.0
+    start_code = float(qmax)
+    mid_code = float(max(1, qmax // 2))
+    w = s_full * target_code
+    init_codes = mx.full((n_exp, n_rows, n_in), start_code, dtype=mx.float32)
+
+    if mode == "improve_then_worsen":
+        sweep_vals = [mid_code, float(qmax + 4)]
+        expected_code = mid_code
+    elif mode == "improve_then_nan":
+        sweep_vals = [mid_code, float("nan")]
+        expected_code = mid_code
+    else:
+        sweep_vals = [float(qmax + 4)]
+        expected_code = start_code
+
+    call_idx = [0]
+
+    def _stub_kernel(*, inputs, **_kwargs):
+        codes_g, scales_g = inputs[0], inputs[1]
+        sweep = call_idx[0] // n_groups
+        call_idx[0] += 1
+        val = sweep_vals[min(sweep, len(sweep_vals) - 1)]
+        new_codes = mx.full(codes_g.shape, val, dtype=mx.float32)
+        delta = (new_codes - codes_g) * scales_g[:, None]
+        return new_codes, delta
+
+    with patch.object(oq, "_code_refine_kernel", return_value=_stub_kernel):
+        out_codes, before, after = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_codes)
+
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before
+    assert bool(mx.all(mx.isfinite(out_codes)).item())
+    np.testing.assert_allclose(np.array(out_codes), expected_code, atol=1e-5)
+
+
 @profile_settings(ci_max_examples=16, deadline=None)
 @given(
     in_dim=st.sampled_from([64, 128, 256, 384, 512, 768, 1024]),

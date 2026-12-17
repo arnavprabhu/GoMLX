@@ -1476,6 +1476,65 @@ def test_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
             mutated_violation=z3.Or(*(oob + mut_mismatches)),
         )
 
+    # _pack_affine_codes <-> _unpack_affine_codes BitVec bijectivity for all widths:
+    # shift path for (2, 4, 8) bits and bit-stream path for (3, 5, 6) bits.
+    for bits in (2, 3, 4, 5, 6, 8):
+        mask = (1 << bits) - 1
+        if bits in (2, 4, 8):
+            el_per_int = 32 // bits
+            codes = [z3.BitVec(f"aff_c_{bits}_{j}", 32) for j in range(el_per_int)]
+            premises_pack = [z3.ULE(c, mask) for c in codes]
+            packed = z3.BitVecVal(0, 32)
+            packed_mut = z3.BitVecVal(0, 32)
+            for j, c in enumerate(codes):
+                packed = packed + (c << (j * bits))
+                # Mutation: omit shift on element 1 so it collides with element 0
+                mut_shift = 0 if j == 1 else j * bits
+                packed_mut = packed_mut + (c << mut_shift)
+            pack_mismatches = [
+                (z3.LShR(packed, j * bits) & mask) != codes[j]
+                for j in range(el_per_int)
+            ]
+            pack_mut_mismatches = [
+                (z3.LShR(packed_mut, j * bits) & mask) != codes[j]
+                for j in range(el_per_int)
+            ]
+        else:
+            # Bit-stream path: smallest group filling exact 32-bit words
+            n_words = bits if bits in (3, 5) else 3
+            n_elems = (n_words * 32) // bits
+            codes = [z3.BitVec(f"aff_bs_{bits}_{i}", 32) for i in range(n_elems)]
+            premises_pack = [z3.ULE(c, mask) for c in codes]
+            words = [z3.BitVecVal(0, 32) for _ in range(n_words)]
+            for i, c in enumerate(codes):
+                for k in range(bits):
+                    bit_val = z3.LShR(c, k) & 1
+                    pos = i * bits + k
+                    words[pos // 32] = words[pos // 32] + (bit_val << (pos % 32))
+            pack_mismatches = []
+            pack_mut_mismatches = []
+            for i, c in enumerate(codes):
+                pos = i * bits
+                w_idx = pos // 32
+                sh = pos % 32
+                lo_part = z3.LShR(words[w_idx], sh)
+                if sh + bits <= 32:
+                    decoded = lo_part & mask
+                    decoded_mut = decoded
+                else:
+                    decoded = (lo_part | (words[w_idx + 1] << (32 - sh))) & mask
+                    # Mutation: drop high-word bits across 32-bit word boundary
+                    decoded_mut = lo_part & mask
+                pack_mismatches.append(decoded != c)
+                pack_mut_mismatches.append(decoded_mut != c)
+
+        assert_proven_invariant(
+            name=f"INV-Q10-pack-roundtrip-Q{bits}",
+            premises=premises_pack,
+            violation=z3.Or(*pack_mismatches),
+            mutated_violation=z3.Or(*pack_mut_mismatches),
+        )
+
 
 def test_bug_q3_and_inv_q11_oq_q8_centering_exactness_and_layout():
     """BUG-Q3 (pre-fix sat) & INV-Q11 (post-fix unsat): metadata shape & FP32 exactness."""
@@ -3332,6 +3391,116 @@ def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
         premises=premises,
         violation=build_loader_violation(strict_validation=True),
         mutated_violation=build_loader_violation(strict_validation=False),
+    )
+
+
+def test_inv_q39_oq_refine_code_block_monotonic_rollback():
+    """INV-Q39: _refine_code_block preserves finiteness and monotonicity across sweeps with rollback."""
+    before = z3.Real("before_q39")
+    before_fin = z3.Bool("before_fin_q39")
+    err_sq = z3.Real("err_sq_q39")
+    n_sweeps = 4
+    cand_objs = [z3.Real(f"cand_obj_q39_{k}") for k in range(n_sweeps)]
+    cand_fins = [z3.Bool(f"cand_fin_q39_{k}") for k in range(n_sweeps)]
+
+    premises = [err_sq >= 0]
+    tiny_floor = z3.RealVal("1e-12")
+    tol = z3.RealVal("1e-4")
+
+    def simulate(guarded: bool) -> z3.BoolRef:
+        base_scale = z3_max(z3_max(z3_abs(before), err_sq), tiny_floor)
+        codes_id = z3.IntVal(0)
+        last = before
+        last_fin = before_fin
+        active = before_fin if guarded else z3.BoolVal(True)
+        monotone_ok = z3.BoolVal(True)
+
+        for k in range(n_sweeps):
+            obj = cand_objs[k]
+            fin = cand_fins[k]
+            if guarded:
+                reject = z3.Or(z3.Not(fin), obj > last)
+                accept = z3.And(active, z3.Not(reject))
+                prev_last = last
+                codes_id = z3.If(accept, z3.IntVal(k + 1), codes_id)
+                last = z3.If(accept, obj, last)
+                last_fin = z3.If(accept, fin, last_fin)
+                monotone_ok = z3.And(monotone_ok, z3.Implies(accept, last <= prev_last))
+                stop_now = z3.Or(reject, (prev_last - obj) <= tol * base_scale)
+                active = z3.And(active, z3.Not(stop_now))
+            else:
+                prev_last = last
+                codes_id = z3.If(active, z3.IntVal(k + 1), codes_id)
+                last = z3.If(active, obj, last)
+                last_fin = z3.If(active, fin, last_fin)
+                monotone_ok = z3.And(
+                    monotone_ok, z3.Implies(active, z3.And(fin, last <= prev_last))
+                )
+                stop_now = (prev_last - obj) <= tol * z3_abs(before)
+                active = z3.And(active, z3.Not(stop_now))
+
+        bad_finite_case = z3.And(
+            before_fin,
+            z3.Or(z3.Not(last_fin), last > before, z3.Not(monotone_ok)),
+        )
+        bad_nonfinite_case = z3.And(z3.Not(before_fin), codes_id != 0)
+        return z3.Or(bad_finite_case, bad_nonfinite_case)
+
+    assert_proven_invariant(
+        name="INV-Q39-refine-code-block",
+        premises=premises,
+        violation=simulate(guarded=True),
+        mutated_violation=simulate(guarded=False),
+    )
+
+
+def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
+    """INV-Q40: _weighted_lsq_refit never increases weighted error and guards degenerate updates."""
+    tiny = z3.RealVal("1e-7")
+    n_rounds = 3
+
+    # (a) Monotonic stored weighted error across LSQ rounds
+    err0 = z3.Real("err0_q40")
+    cand_errs = [z3.Real(f"cand_err_q40_{r}") for r in range(n_rounds)]
+    premises_err = [err0 >= 0] + [e >= 0 for e in cand_errs]
+
+    def build_error_violation(guarded: bool) -> z3.BoolRef:
+        best_err = err0
+        for e in cand_errs:
+            take = (e < best_err) if guarded else z3.BoolVal(True)
+            best_err = z3.If(take, e, best_err)
+        return z3.Or(
+            best_err > err0,
+            *[best_err > e for e in cand_errs],
+        )
+
+    assert_proven_invariant(
+        name="INV-Q40-lsq-error-monotonic",
+        premises=premises_err,
+        violation=build_error_violation(guarded=True),
+        mutated_violation=build_error_violation(guarded=False),
+    )
+
+    # (b) Degenerate-group parameter validity: denom <= 0 or |new_s| <= tiny keeps valid scale
+    s0 = z3.Real("s0_q40")
+    denoms = [z3.Real(f"denom_q40_{r}") for r in range(n_rounds)]
+    new_scales = [z3.Real(f"new_s_q40_{r}") for r in range(n_rounds)]
+    premises_scale = [z3_abs(s0) > tiny]
+
+    def build_scale_violation(guarded: bool) -> z3.BoolRef:
+        s = s0
+        invalid_seen = z3.BoolVal(False)
+        for d, ns in zip(denoms, new_scales):
+            ok = z3.And(d > 0, z3_abs(ns) > tiny) if guarded else z3.BoolVal(True)
+            s = z3.If(ok, ns, s)
+            invalid_seen = z3.Or(invalid_seen, z3_abs(s) <= tiny)
+        return invalid_seen
+
+    assert_proven_invariant(
+        name="INV-Q40-lsq-degenerate-guard",
+        premises=premises_scale,
+        violation=build_scale_violation(guarded=True),
+        mutated_violation=build_scale_violation(guarded=False),
     )
 
 
