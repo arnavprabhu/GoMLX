@@ -189,7 +189,7 @@
                 <p class="text-xs text-neutral-400 mt-3">
                     {{ t('cluster.empty.releases_hint') }}
                 </p>
-                {% macro manual_add_panel(blurb_key, extra_cls='') %}
+                {% macro manual_add_panel(blurb_key, error_id, extra_cls='') %}
                 <div class="mt-5 border-t border-neutral-100 pt-4{{ extra_cls }}" data-cluster-manual-add>
                     <div class="text-xs font-semibold text-neutral-600">{{ t('cluster.manual.add_by_ip') }}</div>
                     <p class="text-xs text-neutral-400 mt-0.5">{{ t(blurb_key) }}</p>
@@ -198,6 +198,7 @@
                                @keydown.enter="submitManualPeer()"
                                aria-label="{{ t('cluster.manual.add_by_ip') }}"
                                placeholder="{{ t('cluster.manual.placeholder') }}"
+                               {{ ui.error_attrs('manualError', error_id) }}
                                class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                data-cluster-manual-input>
                         <button type="button" @click="submitManualPeer()"
@@ -208,10 +209,10 @@
                             <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.add_show_code')"></span>
                         </button>
                     </div>
-                    {% call ui.status_banner('manualError', kind='alert', cls='text-xs text-red-600 mt-1.5', attrs='x-text="manualError"') %}{% endcall %}
+                    {% call ui.status_banner('manualError', kind='alert', id_attr=error_id, cls='text-xs text-red-600 mt-1.5', attrs='x-text="manualError"') %}{% endcall %}
                 </div>
                 {% endmacro %}
-                {{ manual_add_panel('cluster.manual.blurb_empty', ' text-left') }}
+                {{ manual_add_panel('cluster.manual.blurb_empty', 'cluster-manual-error-empty', ' text-left') }}
                 <div class="mt-5 border-t border-neutral-100 pt-4">
                     {% include "dashboard/_cluster_cuda_guide.html" %}
                 </div>
@@ -240,7 +241,7 @@
                     {{ t('cluster.discovering.nothing_showing') }}
                     <span class="font-medium">{{ t('cluster.discovering.local_network') }}</span>.
                 </p>
-                {{ manual_add_panel('cluster.manual.blurb_discovering') }}
+                {{ manual_add_panel('cluster.manual.blurb_discovering', 'cluster-manual-error-discovering') }}
                 <div class="mt-5 border-t border-neutral-100 pt-4">
                     {% include "dashboard/_cluster_cuda_guide.html" %}
                 </div>
@@ -293,6 +294,7 @@
                            @keydown.enter="submitManualPeer({ beginJoin: false })"
                            aria-label="{{ t('cluster.manual.add_by_ip') }}"
                            placeholder="{{ t('cluster.manual.placeholder') }}"
+                           {{ ui.error_attrs('manualError', 'cluster-plan-manual-error') }}
                            class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                            data-cluster-plan-add-mac-input>
                     <button type="button" @click="submitManualPeer({ beginJoin: false })"
@@ -302,7 +304,7 @@
                         <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.find_mac')"></span>
                     </button>
                 </div>
-                {% call ui.status_banner('manualError', kind='alert', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
+                {% call ui.status_banner('manualError', kind='alert', id_attr='cluster-plan-manual-error', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 <template x-for="device in allDevices()" :key="deviceRowKey(device)">
@@ -504,6 +506,7 @@
                                            @keydown.enter="submitPairApproval(device)"
                                            aria-label="{{ t('cluster.active.pairing_code_aria') }}"
                                            placeholder="{{ t('cluster.pairing.code_placeholder') }}"
+                                           {{ ui.error_attrs('pairing.error', "'cluster-pending-pair-error-' + deviceRowKey(device)", dynamic_error_id=True) }}
                                            class="w-36 px-3 py-2 text-center text-lg font-mono tracking-[0.3em] border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                            data-cluster-pair-code>
                                     <button type="button" @click="submitPairApproval(device)"
@@ -514,7 +517,7 @@
                                         {{ t('cluster.pairing.approve') }}
                                     </button>
                                 </div>
-                                {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-600 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
+                                {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-600 mt-2', attrs=':id="\'cluster-pending-pair-error-\' + deviceRowKey(device)" x-text="pairing.error"') %}{% endcall %}
                             </div>
                         </template>
                     </div>
@@ -543,6 +546,7 @@
                                    @keydown.enter="submitPairApproval(pairing.target)"
                                    aria-label="{{ t('cluster.active.pairing_code_aria') }}"
                                    placeholder="{{ t('cluster.pairing.code_placeholder') }}"
+                                   {{ ui.error_attrs('pairing.error', 'cluster-target-pair-error') }}
                                    class="w-36 px-3 py-2 text-center text-lg font-mono tracking-[0.3em] border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                    data-cluster-pair-code>
                             <button type="button" @click="submitPairApproval(pairing.target)"
@@ -557,7 +561,7 @@
                                 {{ t('cluster.common.cancel') }}
                             </button>
                         </div>
-                        {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-600 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
+                        {% call ui.status_banner('pairing.error', kind='alert', id_attr='cluster-target-pair-error', cls='text-xs text-red-600 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
                         <div class="mt-3">
                             <button type="button" @click="submitPairDenial(pairing.target)"
                                     class="target-min-24 text-caption text-neutral-400 hover:text-neutral-600 underline underline-offset-2"
@@ -1370,6 +1374,7 @@
                                        @keydown.enter="submitManualPeer({ beginJoin: false })"
                                        aria-label="{{ t('cluster.active.find_by_ip') }}"
                                        placeholder="{{ t('cluster.manual.placeholder') }}"
+                                       {{ ui.error_attrs('manualError', 'cluster-membership-manual-error') }}
                                        class="flex-1 px-3 py-2 text-xs font-mono border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent"
                                        data-cluster-membership-manual-input>
                                 <button type="button"
@@ -1380,7 +1385,7 @@
                                     <span x-text="manualBusy ? window.t('cluster.manual.checking') : window.t('cluster.manual.find_mac')"></span>
                                 </button>
                             </div>
-                            {% call ui.status_banner('manualError', kind='alert', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
+                            {% call ui.status_banner('manualError', kind='alert', id_attr='cluster-membership-manual-error', cls='text-caption text-red-700 mt-1', attrs='x-text="manualError"') %}{% endcall %}
                         </div>
 
                         <template x-for="device in pendingApprovals()" :key="'membership-pending-' + deviceRowKey(device)">
@@ -1432,6 +1437,7 @@
                                        placeholder="{{ t('cluster.active.code_numeric_placeholder') }}"
                                        class="w-28 px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg bg-white"
                                        aria-label="{{ t('cluster.active.pairing_code_aria') }}"
+                                       {{ ui.error_attrs('pairing.error', 'cluster-membership-pair-error') }}
                                        data-cluster-membership-pair-code>
                                 <button type="button" @click="submitPairApproval(pairing.target)"
                                         :disabled="pairing.busy || !membershipPairingReady()"
@@ -1441,7 +1447,7 @@
                                 <button type="button" @click="cancelPairing()" :disabled="pairing.busy"
                                         class="px-2 py-2 text-xs text-neutral-600">{{ t('cluster.common.cancel') }}</button>
                             </div>
-                            {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-700 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
+                            {% call ui.status_banner('pairing.error', kind='alert', id_attr='cluster-membership-pair-error', cls='text-xs text-red-700 mt-2', attrs='x-text="pairing.error"') %}{% endcall %}
                         </div>
 
                         <template x-if="membershipCandidates().length">
