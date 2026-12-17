@@ -12,11 +12,20 @@ DASHBOARD_JS = ROOT / "omlx_web/static/js/dashboard.js"
 REQUIRED_I18N_KEYS = {
     "settings.mcp.expose_tools",
     "settings.mcp.expose_tools_hint",
+    "settings.mcp.config_path_hint",
+    "settings.mcp.env_override_note",
+    "settings.mcp.reload",
+    "settings.mcp.servers_heading",
+    "settings.mcp.servers_summary",
+    "settings.mcp.refresh_tools",
+    "settings.mcp.reconnect",
+    "settings.mcp.state_connected",
+    "settings.mcp.state_error",
 }
 
 
 class TestDashboardToggleMarkup:
-    """The Settings > Global Settings > MCP section renders the toggle."""
+    """The Settings > Global Settings > MCP section renders live status and controls."""
 
     def test_toggle_bound_to_expose_tools(self):
         html = SETTINGS_TEMPLATE.read_text(encoding="utf-8")
@@ -24,9 +33,27 @@ class TestDashboardToggleMarkup:
         assert "settings.mcp.expose_tools" in html
         assert "settings.mcp.expose_tools_hint" in html
 
+    def test_mcp_card_has_live_badge_and_controls(self):
+        html = SETTINGS_TEMPLATE.read_text(encoding="utf-8")
+        start = html.index('id="settings-mcp"')
+        end = html.index('id="settings-usage"', start)
+        mcp_section = html[start:end]
+        assert "settings.mcp.restart_badge" not in mcp_section
+        assert "settings.resource.live_badge" in mcp_section
+        assert "reloadMcp()" in mcp_section
+        assert "refreshMcpTools()" in mcp_section
+        assert "reconnectMcpServer(srv.name)" in mcp_section
+        assert "toggleMcpServerTools(srv.name)" in mcp_section
+        assert "ui.status_banner('mcpError'" in mcp_section
+        assert "ui.status_banner('srv.error'" in mcp_section
+
     def test_dashboard_state_defaults_expose_tools_true(self):
         javascript = DASHBOARD_JS.read_text(encoding="utf-8")
         assert "mcp: { config_path: '', expose_tools: true }" in javascript
+        assert "async loadMcpStatus()" in javascript
+        assert "async reloadMcp()" in javascript
+        assert "async reconnectMcpServer(serverName)" in javascript
+        assert "async refreshMcpTools()" in javascript
 
 
 class TestI18nKeys:
