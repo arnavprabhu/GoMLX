@@ -115,6 +115,12 @@ jobs:
       - name: Test packaging parity checker
         run: python -m pytest -o addopts="" --noconftest -v tests/test_packaging_parity.py
 
+      - name: Check release version file
+        run: python scripts/check_release_version.py
+
+      - name: Test release version checker
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_release_version.py
+
       - name: Run diff-scoped Ruff, Black, and Mypy
         env:
           EVENT_NAME: ${{ github.event_name }}
