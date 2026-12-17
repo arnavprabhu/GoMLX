@@ -2582,6 +2582,7 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
             block_count,
             64,
             4,
+            variant=1,
         )
         ref = mx.gather_qmm(
             x_gather,
