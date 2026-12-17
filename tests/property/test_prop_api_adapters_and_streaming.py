@@ -490,6 +490,101 @@ def test_harmony_tool_result_values_and_ordering(
     assert roles.index("tool") < roles.index("user")
 
 
+@given(
+    payload_1=st.sampled_from(["0", "false", "[]", "{}", '""', "0.0", "ok", ""]),
+    payload_2=st.sampled_from(["0", "false", "[]", "{}", '""', "0.0", "err", ""]),
+    is_error_1=st.sampled_from([True, False, None]),
+    is_error_2=st.sampled_from([True, False, None]),
+    leading_text=st.text(min_size=1, max_size=24),
+    middle_text=st.text(min_size=1, max_size=24),
+    reverse_results=st.booleans(),
+)
+def test_anthropic_native_and_harmony_buffer_tools_and_encode_errors(
+    payload_1: str,
+    payload_2: str,
+    is_error_1: bool | None,
+    is_error_2: bool | None,
+    leading_text: str,
+    middle_text: str,
+    reverse_results: bool,
+) -> None:
+    """Native and Harmony converters keep tool runs contiguous, sorted, and error-tagged."""
+
+    class _ToolTok:
+        has_tool_calling = True
+
+    tr_1 = ContentBlockToolResult(
+        type="tool_result",
+        tool_use_id="call_1",
+        content=payload_1,
+        is_error=is_error_1,
+    )
+    tr_2 = ContentBlockToolResult(
+        type="tool_result",
+        tool_use_id="call_2",
+        content=payload_2,
+        is_error=is_error_2,
+    )
+    first_tr, second_tr = (tr_2, tr_1) if reverse_results else (tr_1, tr_2)
+
+    req = MessagesRequest(
+        model="claude-test",
+        max_tokens=64,
+        messages=[
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    ContentBlockToolUse(
+                        type="tool_use", id="call_1", name="fn_a", input={}
+                    ),
+                    ContentBlockToolUse(
+                        type="tool_use", id="call_2", name="fn_b", input={}
+                    ),
+                ],
+            ),
+            AnthropicMessage(
+                role="user",
+                content=[
+                    ContentBlockText(type="text", text=leading_text),
+                    first_tr,
+                    ContentBlockText(type="text", text=middle_text),
+                    second_tr,
+                ],
+            ),
+        ],
+    )
+
+    native = convert_anthropic_to_internal(req, tokenizer=_ToolTok())
+    harmony = extract_harmony_messages(convert_anthropic_to_internal_harmony(req))
+
+    for converted in (native, harmony):
+        assert [m["role"] for m in converted] == [
+            "assistant",
+            "tool",
+            "tool",
+            "user",
+        ]
+        assert [m["tool_call_id"] for m in converted[1:3]] == [
+            "call_1",
+            "call_2",
+        ]
+        assert converted[3]["content"] == f"{leading_text}\n{middle_text}"
+
+    for idx, (payload, is_err) in enumerate(
+        [(payload_1, is_error_1), (payload_2, is_error_2)], start=1
+    ):
+        if is_err:
+            assert native[idx]["content"] == f"[Tool Error]: {payload}"
+            assert isinstance(harmony[idx]["content"], dict)
+            assert harmony[idx]["content"]["is_error"] is True
+        else:
+            assert native[idx]["content"] == payload
+            if payload in ("0", "false", "[]", "{}", '""', "0.0"):
+                expected = json.loads(payload)
+                assert harmony[idx]["content"] == expected
+                assert type(harmony[idx]["content"]) is type(expected)
+
+
 # ---------------------------------------------------------------------------
 # Family 5.4: Audio/Speech (STT/TTS/STS) & Realtime Session Routing
 # ---------------------------------------------------------------------------

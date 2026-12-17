@@ -12,9 +12,11 @@ import anyio
 from fastapi import HTTPException
 
 from ..exceptions import (
+    InvalidRequestError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
+    SchedulerQueueFullError,
 )
 from .anthropic_utils import create_content_block_stop_event, create_error_event
 from .responses_utils import format_sse_event
@@ -270,6 +272,23 @@ def prefill_memory_error_body(
     return content
 
 
+def format_openai_sse_error_body(exc: Exception) -> dict:
+    """Format an exception as an OpenAI SSE error payload."""
+    if isinstance(exc, PrefillMemoryExceededError):
+        return prefill_memory_error_body(exc)
+    if isinstance(exc, InvalidRequestError):
+        return openai_error_body(str(exc), 400, param=exc.field)
+    if isinstance(exc, RequestAbortedError):
+        return openai_error_body(str(exc), 409)
+    if isinstance(exc, SchedulerQueueFullError):
+        return openai_error_body(str(exc), 503, code="scheduler_queue_full")
+    if isinstance(exc, HTTPException):
+        return openai_error_body(
+            exc.detail, exc.status_code, code=getattr(exc, "code", None)
+        )
+    return {"error": {"message": str(exc), "type": "server_error"}}
+
+
 def format_json_error_body(
     protocol: str | StreamProtocol,
     exc: Exception,
@@ -278,10 +297,22 @@ def format_json_error_body(
     resolved = resolve_stream_protocol(protocol)
     if isinstance(exc, PrefillMemoryExceededError):
         return prefill_memory_error_body(exc)
+    if isinstance(exc, InvalidRequestError):
+        return error_body_for_protocol(resolved, str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
         if resolved is StreamProtocol.ANTHROPIC:
-            return anthropic_error_body(str(exc), error_type="api_error")
+            body = anthropic_error_body(str(exc), error_type="api_error")
+            body["error"]["code"] = "scheduler_queue_full"
+            return body
         return error_body_for_protocol(resolved, str(exc), 409)
+    if isinstance(exc, SchedulerQueueFullError):
+        if resolved is StreamProtocol.ANTHROPIC:
+            body = anthropic_error_body(str(exc), error_type="api_error")
+            body["error"]["code"] = "scheduler_queue_full"
+            return body
+        return error_body_for_protocol(
+            resolved, str(exc), 503, code="scheduler_queue_full"
+        )
     if isinstance(exc, HTTPException):
         return error_body_for_protocol(
             resolved,
@@ -306,8 +337,14 @@ def format_sse_error_frames(
         if isinstance(exc, PrefillMemoryExceededError):
             error_type = "invalid_request_error"
             message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, InvalidRequestError):
+            error_type = status_to_anthropic_error_type(400)
+            message = str(exc)
         elif isinstance(exc, RequestAbortedError):
             error_type = "api_error"
+            message = str(exc)
+        elif isinstance(exc, SchedulerQueueFullError):
+            error_type = status_to_anthropic_error_type(500)
             message = str(exc)
         elif isinstance(exc, HTTPException):
             error_type = status_to_anthropic_error_type(exc.status_code)
@@ -331,9 +368,19 @@ def format_sse_error_frames(
                 "code": prefill_memory_error_code(exc),
                 "message": prefill_memory_error_detail(exc),
             }
+        elif isinstance(exc, InvalidRequestError):
+            failure_error = {
+                "code": "invalid_request_error",
+                "message": str(exc),
+            }
         elif isinstance(exc, RequestAbortedError):
             failure_error = {
                 "code": getattr(exc, "error_code", None) or "request_aborted",
+                "message": str(exc),
+            }
+        elif isinstance(exc, SchedulerQueueFullError):
+            failure_error = {
+                "code": "scheduler_queue_full",
                 "message": str(exc),
             }
         elif isinstance(exc, HTTPException):
@@ -348,16 +395,7 @@ def format_sse_error_frames(
         return (state.failed_event(failure_error),)
 
     # OpenAI chat and text completions SSE format.
-    if isinstance(exc, PrefillMemoryExceededError):
-        error_data = prefill_memory_error_body(exc)
-    elif isinstance(exc, RequestAbortedError):
-        error_data = openai_error_body(str(exc), 409)
-    elif isinstance(exc, HTTPException):
-        error_data = openai_error_body(
-            exc.detail, exc.status_code, code=getattr(exc, "code", None)
-        )
-    else:
-        error_data = {"error": {"message": str(exc), "type": "server_error"}}
+    error_data = format_openai_sse_error_body(exc)
     return (f"data: {json.dumps(error_data)}\n\n", "data: [DONE]\n\n")
 
 
