@@ -216,7 +216,7 @@ class TestLifecycleCommand:
         cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
 
         assert cli.lifecycle_command(self._args("stop")) == 0
-        assert capsys.readouterr().out.strip() == "oMLX stopped"
+        assert capsys.readouterr().out.strip() == "GoMLX stopped"
         open_app.assert_not_called()
 
     def test_app_bundle_stop_waits_for_slow_shutdown_reply(
@@ -236,7 +236,7 @@ class TestLifecycleCommand:
             cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
             monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
             assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
-            assert capsys.readouterr().out.strip() == "oMLX stopped"
+            assert capsys.readouterr().out.strip() == "GoMLX stopped"
             assert received == ["stop"]
             open_app.assert_not_called()
         finally:
@@ -258,8 +258,8 @@ class TestLifecycleCommand:
             cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
             assert cli.lifecycle_command(self._args("stop", timeout=0.3)) == 1
             out = capsys.readouterr().out
-            assert "Failed to control oMLX.app" in out
-            assert "oMLX stopped" not in out
+            assert "Failed to control GoMLX app" in out
+            assert "GoMLX stopped" not in out
         finally:
             release.set()
             close()
@@ -280,7 +280,7 @@ class TestLifecycleCommand:
         )
 
         assert cli.lifecycle_command(self._args("stop")) == 1
-        assert "Failed to control oMLX.app" in capsys.readouterr().out
+        assert "Failed to control GoMLX app" in capsys.readouterr().out
 
     def test_app_bundle_restart_slow_handler_sends_single_request(
         self, monkeypatch, capsys, sock_path
@@ -326,7 +326,7 @@ class TestLifecycleCommand:
             cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
             assert cli.lifecycle_command(self._args("restart", timeout=0.3)) == 1
             assert received == ["restart"]
-            assert "Failed to control oMLX.app" in capsys.readouterr().out
+            assert "Failed to control GoMLX app" in capsys.readouterr().out
         finally:
             release.set()
             close()
