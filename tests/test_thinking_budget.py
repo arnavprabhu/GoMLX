@@ -624,6 +624,41 @@ class TestParserBackedThinkingBudgetWiring:
         assert budget_processors[0]._think_start_ids == [100]
         assert budget_processors[0]._in_thinking is False
 
+    def test_zero_budget_skipped_when_prompt_does_not_open_thinking(self):
+        factory = OutputParserFactory(
+            kind="gemma4",
+            create_session=MagicMock(),
+            thinking_start_text="<|channel>thought",
+            thinking_end_text="<channel|>",
+        )
+        scheduler = self._make_scheduler(
+            factory, {"<|channel>thought": [100], "<channel|>": [101]}
+        )
+
+        # Dormant zero-budget processor must not attach when start_in_thinking is False.
+        req_dormant = self._make_request()
+        req_dormant.sampling_params.thinking_budget = 0
+        req_dormant.needs_think_prefix = False
+        _, processors_dormant = scheduler._build_sampler_and_processors(
+            req_dormant.sampling_params, req_dormant
+        )
+        assert not any(
+            isinstance(p, ThinkingBudgetProcessor) for p in processors_dormant
+        )
+
+        # Prompt-opened thinking with budget=0 still attaches so thinking closes immediately.
+        req_opened = self._make_request()
+        req_opened.sampling_params.thinking_budget = 0
+        req_opened.needs_think_prefix = True
+        _, processors_opened = scheduler._build_sampler_and_processors(
+            req_opened.sampling_params, req_opened
+        )
+        budget_processors = [
+            p for p in processors_opened if isinstance(p, ThinkingBudgetProcessor)
+        ]
+        assert len(budget_processors) == 1
+        assert budget_processors[0]._in_thinking is True
+
     def test_parser_marker_ignores_none_tokenizer_think_end(self):
         factory = OutputParserFactory(
             kind="gemma4",
@@ -821,7 +856,7 @@ class TestResolveThinkingBudget:
             reasoning_effort=None,
         )
         merged, budget = server_mod._merge_chat_template_kwargs(req, None)
-        assert budget == 0
+        assert budget is None
         assert merged["enable_thinking"] is False
 
         # Explicit caller override must not be overwritten by zero budget.
@@ -896,7 +931,7 @@ class TestResolveThinkingBudget:
         prompt_zero = await server_mod._prepare_anthropic_prompt(
             req_zero, engine, "test-model"
         )
-        assert prompt_zero.thinking_budget == 0
+        assert prompt_zero.thinking_budget is None
         assert prompt_zero.chat_template_kwargs["enable_thinking"] is False
 
         # Case 3: explicit enable_thinking=True override is preserved even with zero budget.
@@ -1539,7 +1574,7 @@ class TestUnifiedThinkingIntentAndBudgetResolution:
             thinking_budget=0,
         )
         merged, budget = server_mod._merge_chat_template_kwargs(req_zero, ms_non_forced)
-        assert budget == 0
+        assert budget is None
         assert merged["enable_thinking"] is False
         assert "reasoning_effort" not in merged
 
@@ -1576,3 +1611,38 @@ class TestUnifiedThinkingIntentAndBudgetResolution:
         with pytest.raises(ValidationError):
             ThinkingConfig(type="enabled", budget_tokens=-1)
         assert ThinkingConfig(type="enabled", budget_tokens=0).budget_tokens == 0
+
+    @pytest.mark.parametrize("req_budget", [0, 256])
+    def test_disabled_thinking_disarms_explicit_numeric_budget(
+        self, monkeypatch, req_budget
+    ):
+        import omlx.server as server_mod
+        from omlx.api.openai_models import ChatCompletionRequest
+
+        monkeypatch.setattr(
+            server_mod, "get_model_settings_for_request", lambda _: None
+        )
+
+        req_false = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_budget=req_budget,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        merged_false, budget_false = server_mod._merge_chat_template_kwargs(
+            req_false, None
+        )
+        assert merged_false["enable_thinking"] is False
+        assert budget_false is None
+
+        req_off_effort = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_budget=req_budget,
+            reasoning_effort="none",
+        )
+        merged_off, budget_off = server_mod._merge_chat_template_kwargs(
+            req_off_effort, None
+        )
+        assert merged_off["enable_thinking"] is False
+        assert budget_off is None

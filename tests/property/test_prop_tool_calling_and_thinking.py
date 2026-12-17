@@ -53,6 +53,8 @@ class _DummyTokenizer:
     def __init__(self, vocab: dict[int, str] | None = None) -> None:
         self._vocab = vocab or {}
         self.chat_template = ""
+        self.tool_call_start: str | None = None
+        self.tool_call_end: str | None = None
 
     def decode(self, token_ids, skip_special_tokens: bool = False) -> str:
         return "".join(self._vocab.get(int(t), "") for t in token_ids)
@@ -132,6 +134,188 @@ def test_tool_call_stream_filter_chunk_split_equivalence(
     assert calls is not None and len(calls) == 1
     assert calls[0].function.name == "search_docs"
     assert json.loads(calls[0].function.arguments)["query"] == arg_val
+
+
+@given(
+    prefix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+        ),
+        min_size=1,
+        max_size=16,
+    ),
+    quoted_tag=st.sampled_from(
+        [
+            "`<tool_call>` and `</tool_call>`",
+            "<function=example> in prose",
+            "<function=search_docs> explains the tool",
+        ]
+    ),
+    arg_val=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+    with_real_call=st.booleans(),
+    cuts=st.lists(st.integers(0, 200), min_size=1, max_size=12),
+)
+def test_tool_call_stream_filter_quoted_tags_chunk_split_invariance(
+    prefix: str,
+    quoted_tag: str,
+    arg_val: str,
+    with_real_call: bool,
+    cuts: list[int],
+) -> None:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_docs",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        }
+    ]
+    tok = _DummyTokenizer()
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+
+    prose = f"{prefix} {quoted_tag}. "
+    if with_real_call:
+        full = (
+            f"{prose}<function=search_docs>"
+            f"<parameter=query>{arg_val}</parameter></function>"
+        )
+    else:
+        full = prose
+
+    flt_single = ToolCallStreamFilter(tok, tools=tools)
+    out_single = flt_single.feed(full) + flt_single.finish()
+
+    flt_split = ToolCallStreamFilter(tok, tools=tools)
+    out_split = (
+        "".join(flt_split.feed(ch) for ch in _split_by_cuts(full, cuts))
+        + flt_split.finish()
+    )
+
+    assert out_split == out_single == prose
+    assert flt_single.take_recovery_candidate() == ""
+    assert flt_split.take_recovery_candidate() == ""
+
+    from omlx.api.tool_calling import parse_qwen_tool_calls
+
+    cleaned, calls, errors = parse_qwen_tool_calls(full, tok, tools, "stop")
+    assert errors == ()
+    assert cleaned == prose.strip()
+    if with_real_call:
+        assert calls is not None and len(calls) == 1
+        assert calls[0].function.name == "search_docs"
+        assert json.loads(calls[0].function.arguments)["query"] == arg_val
+    else:
+        assert calls is None
+
+
+@given(
+    prose=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+        ),
+        min_size=1,
+        max_size=16,
+    ),
+    query=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+        ),
+        min_size=1,
+        max_size=12,
+    ),
+    limit=st.integers(1, 50),
+    shape=st.sampled_from(
+        ["lost_open", "lost_header_close", "fc_invoke", "fc_tool_tag"]
+    ),
+    in_fence=st.booleans(),
+    bad_type=st.booleans(),
+)
+def test_parse_qwen_tool_calls_drift_recovery_schema_gated(
+    prose: str,
+    query: str,
+    limit: int,
+    shape: str,
+    in_fence: bool,
+    bad_type: bool,
+) -> None:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_docs",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["query", "limit"],
+                },
+            },
+        }
+    ]
+    tok = _DummyTokenizer()
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+
+    limit_str = "not_an_int" if bad_type else str(limit)
+    if shape == "lost_open":
+        block = (
+            f"function=search_docs><parameter=query>{query}</parameter>"
+            f"<parameter=limit>{limit_str}</parameter></function>"
+        )
+    elif shape == "lost_header_close":
+        block = (
+            f"<function=search_docs\n<parameter=query>{query}</parameter>"
+            f"<parameter=limit>{limit_str}</parameter></function>"
+        )
+    elif shape == "fc_invoke":
+        block = (
+            f'<function_calls><invoke name="search_docs">'
+            f'<parameter name="query">{query}</parameter>'
+            f'<parameter name="limit">{limit_str}</parameter>'
+            f"</invoke></function_calls>"
+        )
+    else:
+        block = (
+            f"<function_calls><search_docs>"
+            f"<query>{query}</query><limit>{limit_str}</limit>"
+            f"</search_docs></function_calls>"
+        )
+
+    full = f"{prose}\n```xml\n{block}\n```" if in_fence else f"{prose}\n{block}"
+
+    from omlx.api.tool_calling import parse_qwen_tool_calls
+
+    cleaned, calls, errors = parse_qwen_tool_calls(full, tok, tools, "stop")
+    if in_fence:
+        assert calls is None
+        assert errors == ()
+        assert cleaned == full
+    elif bad_type:
+        assert calls is None
+        assert errors == ("malformed",)
+    else:
+        assert errors == ()
+        assert cleaned == prose
+        assert calls is not None and len(calls) == 1
+        assert calls[0].function.name == "search_docs"
+        assert json.loads(calls[0].function.arguments) == {
+            "query": query,
+            "limit": limit,
+        }
 
 
 @given(
@@ -675,10 +859,7 @@ def test_unified_thinking_resolver_opt_out_and_forced_lock_invariants(
     # Without an enable_thinking lock, every opt-out disables thinking.
     if not forced_enable:
         assert ct.get("enable_thinking") is False
-        if opt_out_kind == "zero_budget":
-            assert resolved.thinking_budget == 0
-        else:
-            assert resolved.thinking_budget is None
+        assert resolved.thinking_budget is None
         if not forced_effort and "reasoning_effort" in ct:
             assert is_thinking_off_effort(ct["reasoning_effort"])
 

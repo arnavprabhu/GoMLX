@@ -550,6 +550,33 @@ class TestReliabilityMetrics:
                 "client_disconnect": 0,
                 "stream_error": 0,
                 "prefill_rejected": 0,
+                "by_route": {
+                    "chat": {
+                        "client_disconnect": 0,
+                        "stream_error": 0,
+                        "prefill_rejected": 0,
+                    },
+                    "completions": {
+                        "client_disconnect": 0,
+                        "stream_error": 0,
+                        "prefill_rejected": 0,
+                    },
+                    "messages": {
+                        "client_disconnect": 0,
+                        "stream_error": 0,
+                        "prefill_rejected": 0,
+                    },
+                    "responses": {
+                        "client_disconnect": 0,
+                        "stream_error": 0,
+                        "prefill_rejected": 0,
+                    },
+                    "other": {
+                        "client_disconnect": 0,
+                        "stream_error": 0,
+                        "prefill_rejected": 0,
+                    },
+                },
             },
             "preflight_rejections": {
                 "total": 0,
@@ -591,9 +618,9 @@ class TestReliabilityMetrics:
     def test_record_stream_aborts_preflight_and_tool_failures(self):
         metrics = ServerMetrics()
         metrics.record_stream_abort("client_disconnect")
-        metrics.record_stream_abort("stream_error")
-        metrics.record_stream_abort("prefill_rejected")
-        metrics.record_stream_abort("unexpected_reason")
+        metrics.record_stream_abort("stream_error", "chat")
+        metrics.record_stream_abort("prefill_rejected", "messages")
+        metrics.record_stream_abort("unexpected_reason", "/raw/unbounded")
 
         metrics.record_preflight_rejection("hard_limit")
         metrics.record_preflight_rejection("admission_paused")
@@ -610,7 +637,35 @@ class TestReliabilityMetrics:
             "client_disconnect": 1,
             "stream_error": 2,
             "prefill_rejected": 1,
+            "by_route": {
+                "chat": {
+                    "client_disconnect": 0,
+                    "stream_error": 1,
+                    "prefill_rejected": 0,
+                },
+                "completions": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "messages": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 1,
+                },
+                "responses": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "other": {
+                    "client_disconnect": 1,
+                    "stream_error": 1,
+                    "prefill_rejected": 0,
+                },
+            },
         }
+        assert "/raw/unbounded" not in rel["stream_aborts"]["by_route"]
         assert rel["preflight_rejections"] == {
             "total": 3,
             "hard_limit": 1,
@@ -632,7 +687,8 @@ class TestReliabilityMetrics:
         metrics = ServerMetrics()
         metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
         metrics.record_http_error(500, "chat")
-        metrics.record_stream_abort("client_disconnect")
+        metrics.record_stream_abort("client_disconnect", "messages")
+        metrics.record_stream_abort("prefill_rejected", "responses")
         metrics.record_preflight_rejection("hard_limit")
         metrics.record_tool_failure("messages")
 
@@ -641,6 +697,16 @@ class TestReliabilityMetrics:
         session = metrics.get_snapshot(scope="session")
         assert session["reliability"]["http_errors"]["total"] == 0
         assert session["reliability"]["stream_aborts"]["total"] == 0
+        assert session["reliability"]["stream_aborts"]["client_disconnect"] == 0
+        assert session["reliability"]["stream_aborts"]["prefill_rejected"] == 0
+        for route_counts in session["reliability"]["stream_aborts"][
+            "by_route"
+        ].values():
+            assert route_counts == {
+                "client_disconnect": 0,
+                "stream_error": 0,
+                "prefill_rejected": 0,
+            }
         assert session["reliability"]["preflight_rejections"]["total"] == 0
         assert session["reliability"]["tool_failures"]["total"] == 0
 
@@ -651,15 +717,18 @@ class TestReliabilityMetrics:
     def test_reliability_snapshot_is_defensive_copy(self):
         metrics = ServerMetrics()
         metrics.record_http_error(400, "chat")
+        metrics.record_stream_abort("client_disconnect", "chat")
         rel = metrics.get_snapshot()["reliability"]
         rel["http_errors"]["by_route"]["chat"]["4xx"] = 999
         rel["stream_aborts"]["client_disconnect"] = 999
+        rel["stream_aborts"]["by_route"]["chat"]["client_disconnect"] = 999
         rel["preflight_rejections"]["hard_limit"] = 999
         rel["tool_failures"]["by_route"]["chat"] = 999
 
         fresh = metrics.get_snapshot()["reliability"]
         assert fresh["http_errors"]["by_route"]["chat"]["4xx"] == 1
-        assert fresh["stream_aborts"]["client_disconnect"] == 0
+        assert fresh["stream_aborts"]["client_disconnect"] == 1
+        assert fresh["stream_aborts"]["by_route"]["chat"]["client_disconnect"] == 1
         assert fresh["preflight_rejections"]["hard_limit"] == 0
         assert fresh["tool_failures"]["by_route"]["chat"] == 0
 
@@ -672,7 +741,8 @@ class TestReliabilityMetrics:
             for _ in range(per_thread):
                 metrics.record_http_error(400, "chat")
                 metrics.record_http_error(503, "messages")
-                metrics.record_stream_abort("stream_error")
+                metrics.record_stream_abort("stream_error", "responses")
+                metrics.record_stream_abort("client_disconnect")
                 metrics.record_preflight_rejection("hard_limit")
                 metrics.record_tool_failure("responses")
 
@@ -687,6 +757,11 @@ class TestReliabilityMetrics:
         assert rel["http_errors"]["4xx"] == expected
         assert rel["http_errors"]["5xx"] == expected
         assert rel["stream_aborts"]["stream_error"] == expected
+        assert rel["stream_aborts"]["client_disconnect"] == expected
+        assert rel["stream_aborts"]["by_route"]["responses"]["stream_error"] == expected
+        assert (
+            rel["stream_aborts"]["by_route"]["other"]["client_disconnect"] == expected
+        )
         assert rel["preflight_rejections"]["hard_limit"] == expected
         assert rel["tool_failures"]["by_route"]["responses"] == expected
 
@@ -1027,6 +1102,7 @@ class TestSpaceKeepaliveReliabilityMetrics:
         rel = get_server_metrics().get_snapshot()["reliability"]
         assert rel["stream_aborts"]["total"] == 1
         assert rel["stream_aborts"]["client_disconnect"] == 1
+        assert rel["stream_aborts"]["by_route"]["chat"]["client_disconnect"] == 1
         assert rel["http_errors"]["total"] == 0
 
     @pytest.mark.asyncio
@@ -1060,6 +1136,7 @@ class TestSpaceKeepaliveReliabilityMetrics:
         assert rel["http_errors"]["by_route"]["messages"] == {"4xx": 1, "5xx": 0}
         assert rel["stream_aborts"]["total"] == 1
         assert rel["stream_aborts"]["prefill_rejected"] == 1
+        assert rel["stream_aborts"]["by_route"]["messages"]["prefill_rejected"] == 1
 
     @pytest.mark.asyncio
     async def test_post_grace_request_aborted_records_once(self):

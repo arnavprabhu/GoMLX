@@ -32,6 +32,7 @@ import shlex
 import subprocess
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_STALE_AFTER = 45.0
 _DEFAULT_PROBE_TIMEOUT = 5.0
 _MAX_REMOTE_MARKER_BYTES = 256 * 1024
+_MAX_PEER_CHECK_WORKERS = 8
 
 _LOOPBACK_TARGETS = {"127.0.0.1", "localhost", "::1"}
 
@@ -184,21 +186,13 @@ _REMOTE_MARKER_SCRIPT = (
 )
 
 
-def read_remote_marker(
+def _read_remote_marker_with_reachability(
     ssh_target: str,
     path: str,
     *,
     timeout: float = _DEFAULT_PROBE_TIMEOUT,
-    runner: Callable[..., Any] = subprocess.run,
-) -> tuple[dict[str, Any] | None, bool | None, float | None, str]:
-    """Read one rank marker, its owner status and the peer's clock, over SSH.
-
-    The command is fixed; only the SSH target and a shell-quoted path vary.
-    Reading the marker through SSH keeps process health tied to the rank rather
-    than to the host's SSH daemon. A Mac can answer SSH after jetsam or SIGKILL
-    has removed its worker.
-    """
-
+    runner: Callable[..., Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None, bool | None, float | None, str]:
     command = " ".join(
         (
             # Absolute like the serve marker: the marker script is
@@ -220,34 +214,85 @@ def read_remote_marker(
             runner=runner,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return None, None, None, str(exc)
-    if getattr(result, "returncode", 1) != 0:
+        return False, None, None, None, str(exc)
+    returncode = getattr(result, "returncode", 1)
+    if returncode != 0:
         error = getattr(result, "stderr", b"")
         if isinstance(error, bytes):
             error = error.decode(errors="replace")
-        return None, None, None, str(error).strip()
+        # OpenSSH reserves exit code 255 for transport/connection failures;
+        # other non-zero codes come from the remote Python process.
+        return returncode != 255, None, None, None, str(error).strip()
     raw = getattr(result, "stdout", b"")
     if isinstance(raw, str):
         raw = raw.encode()
     if len(raw) > _MAX_REMOTE_MARKER_BYTES:
-        return None, None, None, "runtime marker response was too large"
+        return True, None, None, None, "runtime marker response was too large"
     try:
         payload = json.loads(raw.decode())
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return None, None, None, f"runtime marker response was invalid: {exc}"
+        return True, None, None, None, f"runtime marker response was invalid: {exc}"
+    if not isinstance(payload, dict):
+        return (
+            True,
+            None,
+            None,
+            None,
+            "runtime marker response did not contain a marker",
+        )
     marker = payload.get("marker")
     process_live = payload.get("process_live")
     peer_now = payload.get("peer_now")
     if not isinstance(marker, dict):
-        return None, None, None, "runtime marker response did not contain a marker"
+        return (
+            True,
+            None,
+            None,
+            None,
+            "runtime marker response did not contain a marker",
+        )
     if process_live not in (True, False, None):
         process_live = None
     if isinstance(peer_now, bool) or not isinstance(peer_now, (int, float)):
         # The script above always emits it; a payload without it is malformed,
         # and quietly substituting the local clock would revive the cross-Mac
         # comparison this field exists to remove.
-        return None, None, None, "runtime marker response did not carry the peer clock"
-    return marker, process_live, float(peer_now), ""
+        return (
+            True,
+            None,
+            None,
+            None,
+            "runtime marker response did not carry the peer clock",
+        )
+    return True, marker, process_live, float(peer_now), ""
+
+
+def read_remote_marker(
+    ssh_target: str,
+    path: str,
+    *,
+    timeout: float = _DEFAULT_PROBE_TIMEOUT,
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[dict[str, Any] | None, bool | None, float | None, str]:
+    """Read one rank marker, its owner status and the peer's clock, over SSH.
+
+    The command is fixed; only the SSH target and a shell-quoted path vary.
+    Reading the marker through SSH keeps process health tied to the rank rather
+    than to the host's SSH daemon. A Mac can answer SSH after jetsam or SIGKILL
+    has removed its worker.
+    """
+
+    _, marker, process_live, peer_now, error = _read_remote_marker_with_reachability(
+        ssh_target,
+        path,
+        timeout=timeout,
+        runner=runner,
+    )
+    return marker, process_live, peer_now, error
+
+
+_DEFAULT_PROBE = probe_peer
+_DEFAULT_REMOTE_READER = read_remote_marker
 
 
 def _pid_is_live(pid: int) -> bool:
@@ -337,24 +382,48 @@ def check_peers(
     calling it stale wedged every subsequent activation of the same model.
     """
 
+    ordered = sorted(hosts_by_rank.items())
+    if not ordered:
+        return ()
+
     local_root = Path(state_dir).expanduser()
     remote_root = Path(state_dir)
-    health = []
-    for rank, (node_id, ssh_target) in sorted(hosts_by_rank.items()):
-        reachable = probe(ssh_target)
+    use_single_ssh = (
+        require_heartbeat
+        and bool(deployment_id)
+        and probe is _DEFAULT_PROBE
+        and remote_reader is _DEFAULT_REMOTE_READER
+    )
+
+    def _check_rank(item: tuple[int, tuple[str, str]]) -> PeerHealth:
+        rank, (node_id, ssh_target) = item
         marker: dict[str, Any] | None = None
         process_live: bool | None = None
         marker_error = ""
         marker_clock = now
-        if reachable and require_heartbeat and deployment_id:
+        is_loopback = ssh_target in _LOOPBACK_TARGETS
+        if use_single_ssh and not is_loopback:
             name = f"{deployment_id}-rank-{rank}.json"
-            if ssh_target in _LOOPBACK_TARGETS:
-                marker = read_marker(local_root / name)
-                process_live = marker_owner_is_live(marker) if marker else None
-            else:
-                marker, process_live, marker_clock, marker_error = remote_reader(
-                    ssh_target, str(remote_root / name)
-                )
+            (
+                reachable,
+                marker,
+                process_live,
+                marker_clock,
+                marker_error,
+            ) = _read_remote_marker_with_reachability(
+                ssh_target, str(remote_root / name)
+            )
+        else:
+            reachable = probe(ssh_target)
+            if reachable and require_heartbeat and deployment_id:
+                name = f"{deployment_id}-rank-{rank}.json"
+                if is_loopback:
+                    marker = read_marker(local_root / name)
+                    process_live = marker_owner_is_live(marker) if marker else None
+                else:
+                    marker, process_live, marker_clock, marker_error = remote_reader(
+                        ssh_target, str(remote_root / name)
+                    )
         age = marker_age_seconds(marker, now=marker_clock) if marker else None
         if not reachable:
             detail = f"{ssh_target} did not answer"
@@ -365,19 +434,24 @@ def check_peers(
             detail = f"rank {rank} has no observable runtime heartbeat{suffix}"
         else:
             detail = ""
-        health.append(
-            PeerHealth(
-                node_id=node_id,
-                rank=rank,
-                reachable=reachable,
-                seconds_since_heartbeat=age,
-                phase=str(marker.get("phase", "")) if marker else "",
-                detail=detail,
-                heartbeat_required=require_heartbeat,
-                process_live=process_live,
-            )
+        return PeerHealth(
+            node_id=node_id,
+            rank=rank,
+            reachable=reachable,
+            seconds_since_heartbeat=age,
+            phase=str(marker.get("phase", "")) if marker else "",
+            detail=detail,
+            heartbeat_required=require_heartbeat,
+            process_live=process_live,
         )
-    return tuple(health)
+
+    if len(ordered) == 1:
+        return (_check_rank(ordered[0]),)
+
+    workers = min(_MAX_PEER_CHECK_WORKERS, len(ordered))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_check_rank, item) for item in ordered]
+        return tuple(future.result() for future in futures)
 
 
 def describe_failure(health: tuple[PeerHealth, ...]) -> str:
