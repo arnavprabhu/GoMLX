@@ -21,6 +21,8 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
+from .formatting import format_bytes as format_bytes
+
 try:
     import mlx.core as mx
 
@@ -414,20 +416,3 @@ def get_os_version() -> str:
     except Exception:
         pass
     return "macOS"
-
-
-# =============================================================================
-# Utility Functions
-# =============================================================================
-
-
-def format_bytes(bytes_value: int) -> str:
-    """Format bytes as human-readable string (e.g., '16.00 GB')."""
-    if bytes_value >= 1024**3:
-        return f"{bytes_value / 1024**3:.2f} GB"
-    elif bytes_value >= 1024**2:
-        return f"{bytes_value / 1024**2:.2f} MB"
-    elif bytes_value >= 1024:
-        return f"{bytes_value / 1024:.2f} KB"
-    else:
-        return f"{bytes_value} B"

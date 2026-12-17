@@ -34,6 +34,8 @@ from typing import Any, Callable, NamedTuple, Optional, Union
 
 import numpy as np
 
+from omlx.utils.formatting import format_bytes
+
 try:
     import mlx.core as mx
     import mlx.nn as nn
@@ -3223,14 +3225,14 @@ def estimate_bpw_and_size(
         return {
             "effective_bpw": total * 8 / max(parameters, 1),
             "output_size_bytes": total,
-            "output_size_formatted": _format_size(total),
+            "output_size_formatted": format_bytes(total, decimals=1),
             "estimate_basis": (
                 "calibration_budget_ceiling" if oq_level < 4 else "source_precision"
             ),
             "engram_size_bytes": budget["engram"]["tensor_bytes"],
             "remaining_size_bytes": remaining_bytes,
             "memory_streaming_bytes": streaming_peak,
-            "memory_streaming_formatted": _format_size(streaming_peak),
+            "memory_streaming_formatted": format_bytes(streaming_peak, decimals=1),
         }
 
     # Header-only scan: shapes/dtypes come from the safetensors headers, so
@@ -3390,9 +3392,9 @@ def estimate_bpw_and_size(
     return {
         "effective_bpw": round(effective_bpw, 2),
         "output_size_bytes": total_output_bytes,
-        "output_size_formatted": _format_size(total_output_bytes),
+        "output_size_formatted": format_bytes(total_output_bytes, decimals=1),
         "memory_streaming_bytes": streaming_peak,
-        "memory_streaming_formatted": _format_size(streaming_peak),
+        "memory_streaming_formatted": format_bytes(streaming_peak, decimals=1),
     }
 
 
@@ -3405,19 +3407,7 @@ def estimate_memory(source_size_bytes: int) -> dict:
     Streaming: source (mmap) + 5GB output buffer + sanitize overhead
     """
     peak = source_size_bytes + 6 * 1024**3
-    return {"peak_bytes": peak, "peak_formatted": _format_size(peak)}
-
-
-def _format_size(size_bytes: int) -> str:
-    """Format byte count as human-readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    else:
-        return f"{size_bytes / 1024**3:.1f} GB"
+    return {"peak_bytes": peak, "peak_formatted": format_bytes(peak, decimals=1)}
 
 
 def _emit_progress(
@@ -5805,8 +5795,8 @@ def _discover_or_fallback_sanitize(
             raise RuntimeError(
                 f"{log_prefix}: streaming sanitize-plan discovery failed ({e}) and "
                 f"the eager fallback is unsafe with calibration footprint "
-                f"{_format_size(calibration_bytes)} exceeding the "
-                f"{_format_size(int(model_limit_bytes))} full-model calibration limit. "
+                f"{format_bytes(calibration_bytes, decimals=1)} exceeding the "
+                f"{format_bytes(int(model_limit_bytes), decimals=1)} full-model calibration limit. "
                 "Run on a machine with enough RAM, or extend _TrackedTensor to "
                 "cover the indexing pattern the sanitize uses."
             ) from e
@@ -6189,8 +6179,8 @@ def _resolve_quant_sensitivity_map(
         )
     if model_requires_proxy and auto_proxy_sensitivity:
         logger.warning(
-            f"oQ{oq_level:g}: calibration footprint ({_format_size(calibration_bytes)}) "
-            f"exceeds the {_format_size(int(model_limit_bytes))} "
+            f"oQ{oq_level:g}: calibration footprint ({format_bytes(calibration_bytes, decimals=1)}) "
+            f"exceeds the {format_bytes(int(model_limit_bytes), decimals=1)} "
             f"full-model calibration limit. Auto-building a uniform "
             f"{_PROXY_QUANT_BITS}-bit proxy on disk so sensitivity "
             "measurement stays data-driven."
@@ -6486,12 +6476,12 @@ def quantize_oq_streaming(
     _model_requires_proxy = bool(_calibration_budget["requires_proxy"])
     if _model_requires_proxy and static_sensitivity_map is None:
         logger.info(
-            f"oQ{oq_level:g}: calibration footprint ({_format_size(_calibration_bytes)}) "
+            f"oQ{oq_level:g}: calibration footprint ({format_bytes(_calibration_bytes, decimals=1)}) "
             f"exceeds {int(_MAX_MODEL_RAM_FRACTION * 100)}% of calibration capacity "
-            f"({_format_size(int(_calibration_budget['capacity_bytes']))}; "
-            f"limit={_format_size(int(_calibration_budget['model_limit_bytes']))}, "
-            f"system available={_format_size(int(_calibration_budget['system_available_bytes']))}, "
-            f"Metal available={_format_size(int(_calibration_budget['metal_available_bytes']))}). "
+            f"({format_bytes(int(_calibration_budget['capacity_bytes']), decimals=1)}; "
+            f"limit={format_bytes(int(_calibration_budget['model_limit_bytes']), decimals=1)}, "
+            f"system available={format_bytes(int(_calibration_budget['system_available_bytes']), decimals=1)}, "
+            f"Metal available={format_bytes(int(_calibration_budget['metal_available_bytes']), decimals=1)}). "
             "Full-model calibration will use a proxy."
         )
     elif _model_requires_proxy:
@@ -6507,14 +6497,14 @@ def quantize_oq_streaming(
         nonlocal _ram_safe_proxy_dir
         if _ram_safe_proxy_dir is None and inkling2_layout.is_inkling2(config):
             raise RuntimeError(
-                f"Inkling 2 calibrates on its packed source model, which needs {_format_size(_calibration_bytes)} "
-                f"of live memory but only {_format_size(int(_calibration_budget['capacity_bytes']))} is available, "
+                f"Inkling 2 calibrates on its packed source model, which needs {format_bytes(_calibration_bytes, decimals=1)} "
+                f"of live memory but only {format_bytes(int(_calibration_budget['capacity_bytes']), decimals=1)} is available, "
                 "and no smaller proxy exists. Stop other model servers, or pass sensitivity_map_override and an existing imatrix cache."
             )
         if _ram_safe_proxy_dir is None:
             logger.warning(
-                f"oQ{oq_level:g}: calibration footprint ({_format_size(_calibration_bytes)}) "
-                f"exceeds the {_format_size(int(_calibration_budget['model_limit_bytes']))} "
+                f"oQ{oq_level:g}: calibration footprint ({format_bytes(_calibration_bytes, decimals=1)}) "
+                f"exceeds the {format_bytes(int(_calibration_budget['model_limit_bytes']), decimals=1)} "
                 f"full-model calibration limit. Building a uniform {_PROXY_QUANT_BITS}-bit proxy on disk for the calibration passes."
             )
             candidate = _build_proxy_for_sensitivity(
@@ -6529,13 +6519,13 @@ def quantize_oq_streaming(
                 shutil.rmtree(candidate, ignore_errors=True)
                 raise RuntimeError(
                     "calibration proxy is still too large for the pre-build live memory budget "
-                    f"(proxy={_format_size(proxy_bytes)}, resident={_format_size(proxy_resident)}, "
-                    f"limit={_format_size(prebuild_limit)}, capacity={_format_size(prebuild_cap)})"
+                    f"(proxy={format_bytes(proxy_bytes, decimals=1)}, resident={format_bytes(proxy_resident, decimals=1)}, "
+                    f"limit={format_bytes(prebuild_limit, decimals=1)}, capacity={format_bytes(prebuild_cap, decimals=1)})"
                 )
             _ram_safe_proxy_dir = candidate
             logger.info(
-                f"oQ{oq_level:g}: calibration proxy size {_format_size(proxy_bytes)} on disk, "
-                f"resident calibration footprint {_format_size(proxy_resident)} within {_format_size(prebuild_limit)} pre-build live memory limit"
+                f"oQ{oq_level:g}: calibration proxy size {format_bytes(proxy_bytes, decimals=1)} on disk, "
+                f"resident calibration footprint {format_bytes(proxy_resident, decimals=1)} within {format_bytes(prebuild_limit, decimals=1)} pre-build live memory limit"
             )
         return _ram_safe_proxy_dir
 
@@ -8352,9 +8342,9 @@ def _collect_imatrix_from_model(
         collector.restore(model)
         raise RuntimeError(
             "oQe imatrix: insufficient calibration memory after model load "
-            f"(available={_format_size(int(batch_plan['live_available_bytes']))}, "
-            f"model={_format_size(int(batch_plan['model_bytes']))}, "
-            f"one sample={_format_size(int(batch_plan['estimated_sample_bytes']))})"
+            f"(available={format_bytes(int(batch_plan['live_available_bytes']), decimals=1)}, "
+            f"model={format_bytes(int(batch_plan['model_bytes']), decimals=1)}, "
+            f"one sample={format_bytes(int(batch_plan['estimated_sample_bytes']), decimals=1)})"
         )
     micro_batch_size = int(batch_plan["micro_batch_size"])
     processed_samples = micro_batches = 0
@@ -8367,11 +8357,13 @@ def _collect_imatrix_from_model(
     )
     logger.info(
         "oQe imatrix: adaptive max=%d, step=%d, micro-batch=%d (available=%s, model=%s, remaining=%s, capture budget=%s)",
-        max_samples, step_samples, micro_batch_size,
-        _format_size(int(batch_plan["live_available_bytes"])),
-        _format_size(int(batch_plan["model_bytes"])),
-        _format_size(int(batch_plan["remaining_available_bytes"])),
-        _format_size(int(batch_plan["capture_budget_bytes"])),
+        max_samples,
+        step_samples,
+        micro_batch_size,
+        format_bytes(int(batch_plan["live_available_bytes"]), decimals=1),
+        format_bytes(int(batch_plan["model_bytes"]), decimals=1),
+        format_bytes(int(batch_plan["remaining_available_bytes"]), decimals=1),
+        format_bytes(int(batch_plan["capture_budget_bytes"]), decimals=1),
     )
     try:
         while processed_samples < max_samples:
@@ -9420,8 +9412,8 @@ def _collect_imatrix_streaming(
         max_samples,
         step_samples,
         micro_batch_size,
-        _format_size(int(batch_plan["live_available_bytes"])),
-        _format_size(int(batch_plan["capture_budget_bytes"])),
+        format_bytes(int(batch_plan["live_available_bytes"]), decimals=1),
+        format_bytes(int(batch_plan["capture_budget_bytes"]), decimals=1),
     )
 
     while processed_samples < max_samples:

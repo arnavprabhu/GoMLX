@@ -18,6 +18,7 @@ from omlx.cache.paged_ssd_cache import SharedHotCacheBudget
 from omlx.decode_activity import get_decode_activity
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.tts import TTSEngine
+from omlx.engine_core import EngineCore
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer, tier_reserve_bytes
 from omlx.scheduler import SchedulerConfig
 
@@ -236,7 +237,7 @@ def mock_engine_pool():
         candidates.sort()
         return candidates[0][1]
 
-    async def _unload_pending_if_idle_locked(model_id):
+    def _claim_pending_unload_locked(model_id):
         entry = pool._entries.get(model_id)
         if (
             entry is None
@@ -249,6 +250,11 @@ def mock_engine_pool():
             return False
         entry.pending_unload_reason = None
         entry.abort_requested = False
+        return True
+
+    async def _unload_pending_if_idle_locked(model_id):
+        if not _claim_pending_unload_locked(model_id):
+            return False
         await pool._unload_engine(model_id)
         return True
 
@@ -268,6 +274,9 @@ def mock_engine_pool():
 
     pool._find_pending_unload_ready_locked = MagicMock(
         side_effect=_find_pending_unload_ready_locked
+    )
+    pool._claim_pending_unload_locked = MagicMock(
+        side_effect=_claim_pending_unload_locked
     )
     pool._unload_pending_if_idle_locked = AsyncMock(
         side_effect=_unload_pending_if_idle_locked
@@ -1742,6 +1751,38 @@ class TestSingleModelMemoryPressure:
         enforcer._engine_pool._unload_engine.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "admitting,error_code", [(False, None), (True, "prefill_memory_aborted")]
+    )
+    async def test_hard_pressure_keeps_requests_that_are_all_still_queued(
+        self, enforcer, mock_model, mock_tokenizer, admitting, error_code
+    ):
+        with patch("omlx.engine_core.get_registry") as registry:
+            registry.return_value.acquire.return_value = True
+            core = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            try:
+                ids = [await core.add_request(prompt=p) for p in ("a", "b", "c")]
+                if admitting:
+                    core.scheduler.waiting.popleft()
+                engine = MagicMock()
+                engine.scheduler = core.scheduler
+                engine.abort_all_requests = core.abort_all_requests
+                engine.has_active_requests.return_value = False
+                entry = _make_entry("big-model", engine=engine)
+                entry.in_use = 1
+                enforcer._engine_pool._entries = {"big-model": entry}
+                enforcer._engine_pool._find_lru_victim.return_value = None
+
+                with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+                    mock_mx.get_active_memory.side_effect = _cycling([11 * 1024**3])
+                    await enforcer._check_and_enforce()
+
+                outputs = [core._output_collectors[rid].get_nowait() for rid in ids]
+                assert [out and out.error_code for out in outputs] == [error_code] * 3
+            finally:
+                core.close()
+
+    @pytest.mark.asyncio
     async def test_single_busy_model_pending_unload_at_emergency_pressure(
         self, enforcer
     ):
@@ -2515,6 +2556,7 @@ class TestTwoWatermarkPressureLevels:
         p._find_lru_victim = MagicMock(return_value=None)
         p._unload_engine = AsyncMock()
         p._find_pending_unload_ready_locked = MagicMock(return_value=None)
+        p._claim_pending_unload_locked = MagicMock(return_value=False)
         p._unload_pending_if_idle_locked = AsyncMock(return_value=False)
         p._mark_pending_unload_locked = MagicMock(return_value=False)
         p._entries = {}
@@ -3562,3 +3604,74 @@ async def test_check_and_enforce_resamples_metal_cap_off_event_loop(mock_engine_
     assert ticks >= 5
     assert max_gap_ms < 25.0
 
+
+@pytest.mark.asyncio
+async def test_enforcer_aborts_real_pool_load_mid_flight_under_hard_pressure(tmp_path):
+    """Enforcer acquires pool._lock mid-load, sets abort_loading, and stops uncommitted engine."""
+    from omlx.engine_pool import EngineEntry, EnginePool, ModelLoadingError
+
+    gb = 1024**3
+    model_dir = tmp_path / "model-a"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "qwen2"}')
+
+    pool = EnginePool()
+    pool._entries["model-a"] = EngineEntry(
+        model_id="model-a",
+        model_path=str(model_dir),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=9 * gb,
+    )
+
+    enforcer = _make_enforcer(
+        pool,
+        ceiling=10 * gb,
+        soft_threshold=0.70,
+        hard_threshold=0.85,
+    )
+
+    load_started = asyncio.Event()
+    release_load = asyncio.Event()
+
+    async def blocked_start():
+        load_started.set()
+        await release_load.wait()
+
+    loading_engine = MagicMock(
+        spec=["start", "stop", "has_active_requests", "specprefill_draft_path"]
+    )
+    loading_engine.start = AsyncMock(side_effect=blocked_start)
+    loading_engine.stop = AsyncMock()
+    loading_engine.has_active_requests = MagicMock(return_value=False)
+    loading_engine.specprefill_draft_path = None
+
+    with (
+        patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine),
+        patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        patch("omlx.engine_pool.mx.synchronize"),
+        patch("omlx.engine_pool.mx.clear_cache"),
+        patch("omlx.process_memory_enforcer.mx.get_active_memory", return_value=0),
+        patch("omlx.process_memory_enforcer.mx.get_cache_memory", return_value=0),
+        patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+    ):
+        load_task = asyncio.create_task(pool.get_engine("model-a"))
+        await asyncio.wait_for(load_started.wait(), timeout=2.0)
+
+        # Reserved 9GB alone exceeds the 8.5GB hard threshold even before weights allocate.
+        assert enforcer._current_usage_bytes() == 9 * gb
+        await asyncio.wait_for(enforcer._check_and_enforce(), timeout=1.0)
+        assert pool._entries["model-a"].abort_loading is True
+
+        release_load.set()
+        with pytest.raises(ModelLoadingError, match="aborted"):
+            await asyncio.wait_for(load_task, timeout=2.0)
+
+    loading_engine.stop.assert_awaited_once()
+    assert pool._entries["model-a"].engine is None
+    assert pool._entries["model-a"].is_loading is False
+    assert pool.reserved_load_memory == 0
+    assert pool.current_model_memory == 0
+    assert not pool._lock.locked()
+    assert not pool._load_gate.locked()
