@@ -53,17 +53,24 @@ jobs:
       - name: Optional Developer ID signing
         id: sign
         env:
+          EVENT_NAME: ${{ github.event_name }}
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           if [ -z "$APPLE_DEVELOPER_ID_CERT_P12" ] || [ -z "$APPLE_DEVELOPER_ID_CERT_PASSWORD" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            if [ "$EVENT_NAME" = "release" ]; then
+              echo "Developer ID signing secrets are required for release builds." >&2
+              exit 1
+            fi
             echo "Developer ID secrets not configured; keeping ad-hoc signature from build.sh."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           APP_PATH="apps/omlx-mac/build/Stage/oMLX.app"
+          ENTITLEMENTS_PATH="apps/omlx-mac/Resources/oMLX.entitlements"
+          test -f "$ENTITLEMENTS_PATH" || { echo "Entitlements file not found: $ENTITLEMENTS_PATH" >&2; exit 1; }
           KEYCHAIN_PATH="$RUNNER_TEMP/omlx-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
@@ -88,8 +95,13 @@ jobs:
 
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH/Contents/MacOS/omlx-cli"
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH/Contents/MacOS/omlx-cluster-python"
-          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
+          codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
           codesign --verify --deep --strict "$APP_PATH"
+          ENTITLEMENTS_PLIST="$(codesign -d --entitlements :- "$APP_PATH")"
+          if ! grep -Fq "com.apple.security.device.audio-input" <<< "$ENTITLEMENTS_PLIST"; then
+            echo "Signed app bundle is missing com.apple.security.device.audio-input entitlement." >&2
+            exit 1
+          fi
           rm -f "$CERT_PATH"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
@@ -124,6 +136,7 @@ jobs:
 
       - name: Optional DMG signing and Apple notarization
         env:
+          EVENT_NAME: ${{ github.event_name }}
           APP_SIGNED: ${{ steps.sign.outputs.signed }}
           DMG_PATH: ${{ steps.dmg.outputs.dmg_path }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -132,6 +145,10 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           if [ "$APP_SIGNED" != "true" ]; then
+            if [ "$EVENT_NAME" = "release" ]; then
+              echo "Developer ID app signing is required before DMG signing and notarization on release builds." >&2
+              exit 1
+            fi
             echo "Skipping DMG Developer ID signing and notarization (ad-hoc build)."
             exit 0
           fi
@@ -139,6 +156,10 @@ jobs:
           codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
 
           if [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            if [ "$EVENT_NAME" = "release" ]; then
+              echo "Apple notarization secrets are required for release builds." >&2
+              exit 1
+            fi
             echo "Notarization secrets not configured; skipping notarization."
             exit 0
           fi
@@ -149,6 +170,7 @@ jobs:
             --password "$APPLE_APP_SPECIFIC_PASSWORD" \
             --wait
           xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
 
       - name: Clean up signing keychain
         if: always()
