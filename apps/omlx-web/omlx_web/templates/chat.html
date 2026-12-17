@@ -7747,11 +7747,11 @@
         this.resetStreamRenderState(stream);
         stream.abortController = new AbortController();
         this.autoScrollEnabled = true;
-              
+
         if (stream.targetMessageId) {
             context._apiVariantChainId = stream.targetMessageId;
         }
-        
+
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';
         this.setEngineStatus(context.chatId, { text: window.t('chat.status.starting') });
