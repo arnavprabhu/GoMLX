@@ -384,6 +384,28 @@ class BlockAwarePrefixCache(CacheManager):
         cache.release_cache(request_id)
     """
 
+    _STAT_FIELDS: tuple[tuple[str, str, int | None], ...] = (
+        ("_hits", "hits", 0),
+        ("_misses", "misses", 0),
+        ("_tokens_saved", "tokens_saved", 0),
+        ("_partial_block_skips", "partial_block_skips", 0),
+        ("_partial_tokens_skipped", "partial_tokens_skipped", 0),
+        ("_tokens_matched_total", "tokens_matched_total", 0),
+        ("_tokens_requested_total", "tokens_requested_total", 0),
+        ("_last_partial_tokens_skipped", "last_partial_tokens_skipped", 0),
+        ("_last_tokens_to_next_block", "last_tokens_to_next_block", 0),
+        ("_exact_prefix_hits", "exact_prefix_hits", 0),
+        ("_exact_prefix_misses", "exact_prefix_misses", 0),
+        ("_exact_prefix_tokens_restored", "exact_prefix_tokens_restored", 0),
+        ("_exact_prefix_stores", "exact_prefix_stores", 0),
+        ("_exact_prefix_store_failures", "exact_prefix_store_failures", 0),
+        ("_tail_blocks_stored", "tail_blocks_stored", 0),
+        ("_tail_block_hits", "tail_block_hits", 0),
+        ("_gdn_checkpoint_loads", "gdn_checkpoint_loads", 0),
+        ("_gdn_checkpoint_walkbacks", "gdn_checkpoint_walkbacks", 0),
+        ("_last_gdn_restore", "gdn_last_restore", None),
+    )
+
     def __init__(
         self,
         model: Any,
@@ -465,26 +487,12 @@ class BlockAwarePrefixCache(CacheManager):
         self._mtp_prefix_snapshot_lock = threading.RLock()
 
         # Statistics
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore: dict[str, Any] | None = None
+        self._reset_local_stats()
         self._gdn_dequantization_counter: Callable[[], int] | None = None
+
+    def _reset_local_stats(self) -> None:
+        for attr_name, _, default in self._STAT_FIELDS:
+            setattr(self, attr_name, default)
 
     def set_gdn_checkpoint_loader(
         self,
@@ -5211,25 +5219,17 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             PrefixCacheStats with cache metrics.
         """
+        stat_values = {
+            field_name: getattr(self, attr_name)
+            for attr_name, field_name, _ in self._STAT_FIELDS
+        }
+        last_gdn_restore = stat_values["gdn_last_restore"]
+        if last_gdn_restore is not None:
+            stat_values["gdn_last_restore"] = dict(last_gdn_restore)
         return PrefixCacheStats(
-            hits=self._hits,
-            misses=self._misses,
             evictions=self.paged_cache.stats.evictions,
-            tokens_saved=self._tokens_saved,
-            partial_block_skips=self._partial_block_skips,
-            partial_tokens_skipped=self._partial_tokens_skipped,
             block_size=self.block_size,
-            last_partial_tokens_skipped=self._last_partial_tokens_skipped,
-            last_tokens_to_next_block=self._last_tokens_to_next_block,
-            tokens_matched_total=self._tokens_matched_total,
-            tokens_requested_total=self._tokens_requested_total,
-            exact_prefix_hits=self._exact_prefix_hits,
-            exact_prefix_misses=self._exact_prefix_misses,
-            exact_prefix_tokens_restored=self._exact_prefix_tokens_restored,
-            exact_prefix_stores=self._exact_prefix_stores,
-            exact_prefix_store_failures=self._exact_prefix_store_failures,
-            tail_blocks_stored=self._tail_blocks_stored,
-            tail_block_hits=self._tail_block_hits,
+            **stat_values,
         )
 
     def get_stats_dict(self) -> dict[str, Any]:
@@ -5241,62 +5241,15 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             Dictionary with cache statistics.
         """
-        paged_stats = self.paged_cache.get_memory_usage()
-        return {
-            "hits": self._hits,
-            "misses": self._misses,
-            "hit_rate": (
-                self._hits / (self._hits + self._misses)
-                if (self._hits + self._misses) > 0
-                else 0
-            ),
-            "tokens_saved": self._tokens_saved,
-            "partial_block_skips": self._partial_block_skips,
-            "partial_tokens_skipped": self._partial_tokens_skipped,
-            "block_size": self.block_size,
-            "last_partial_tokens_skipped": self._last_partial_tokens_skipped,
-            "last_tokens_to_next_block": self._last_tokens_to_next_block,
-            "tokens_matched_total": self._tokens_matched_total,
-            "tokens_requested_total": self._tokens_requested_total,
-            "exact_prefix_hits": self._exact_prefix_hits,
-            "exact_prefix_misses": self._exact_prefix_misses,
-            "exact_prefix_tokens_restored": self._exact_prefix_tokens_restored,
-            "exact_prefix_stores": self._exact_prefix_stores,
-            "exact_prefix_store_failures": self._exact_prefix_store_failures,
-            "tail_blocks_stored": self._tail_blocks_stored,
-            "tail_block_hits": self._tail_block_hits,
-            "gdn_checkpoint_loads": self._gdn_checkpoint_loads,
-            "gdn_checkpoint_walkbacks": self._gdn_checkpoint_walkbacks,
-            "gdn_last_restore": (
-                dict(self._last_gdn_restore)
-                if self._last_gdn_restore is not None
-                else None
-            ),
-            "active_requests": len(self._request_tables),
-            **paged_stats,
-        }
+        stats_dict = self.get_stats().to_dict()
+        stats_dict.pop("_total_queries", None)
+        stats_dict["active_requests"] = len(self._request_tables)
+        stats_dict.update(self.paged_cache.get_memory_usage())
+        return stats_dict
 
     def reset_stats(self) -> None:
         """Reset statistics."""
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore = None
+        self._reset_local_stats()
         self.paged_cache.reset_stats()
 
     def clear(self) -> int:
