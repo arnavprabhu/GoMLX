@@ -1959,3 +1959,115 @@ def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
         sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
         == "16px"
     )
+
+
+@pytest.mark.integration
+def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_page):
+    page, expect = keyboard_page
+    page.locator("#tab-models").click()
+    expect(page.locator("#panel-models")).to_be_visible()
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.modelsTab = 'manager';
+        app.models = [{
+            id: 'sample-loaded',
+            display_name: 'sample-loaded',
+            loaded: true,
+            is_loading: false,
+            virtual: false,
+            model_format: 'mlx',
+            model_type: 'llm',
+            is_helper: true,
+            is_hidden: true,
+            external_engines: [{ id: 'llama-cpp', label: 'llama.cpp', compatible: true }],
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.hfModels = [{
+            name: 'sample-loaded',
+            display_name: 'sample-loaded',
+            model_format: 'mlx',
+            model_type: 'llm',
+            is_helper: true,
+            is_hidden: true,
+            external_engines: [{ id: 'llama-cpp', label: 'llama.cpp', compatible: true }],
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.unloadModel = (name) => {
+            const target = app.models.find(m => m.id === name);
+            if (target) target.loaded = false;
+        };
+    }""")
+
+    # 1. Loaded-model button exposes unload aria-label, toggles "Unload" on focus,
+    # restores "Loaded" on blur, and clears hover state on click.
+    loaded_btn = page.locator(
+        '#panel-models button[\\@click\\.stop*="unloadModel(model.name)"]'
+    ).first
+    expect(loaded_btn).to_be_visible()
+    expect(loaded_btn).to_have_text("Loaded")
+    expect(loaded_btn).to_have_attribute(
+        "aria-label", "Loaded — Unload (sample-loaded)"
+    )
+    loaded_btn.focus()
+    expect(loaded_btn).to_be_focused()
+    expect(loaded_btn).to_have_text("Unload")
+    loaded_btn.blur()
+    expect(loaded_btn).to_have_text("Loaded")
+
+    # 2. All four badges open #dashboard-floating-tooltip with aria-describedby on focus
+    # and dismiss on Escape without moving focus.
+    floating_tip = page.locator("#dashboard-floating-tooltip")
+    badge_locators = (
+        page.locator("#panel-models span.badge", has_text="llama.cpp").first,
+        page.locator("#panel-models span.badge", has_text="helper").first,
+        page.locator("#panel-models span.badge", has_text="hidden").first,
+        page.locator("#panel-models span.badge", has_text="fast-api").first,
+    )
+    for badge in badge_locators:
+        expect(badge).to_be_visible()
+        expect(badge).to_have_attribute("tabindex", "0")
+        badge.focus()
+        expect(badge).to_be_focused()
+        expect(floating_tip).to_be_visible()
+        expect(badge).to_have_attribute(
+            "aria-describedby", "dashboard-floating-tooltip"
+        )
+        page.keyboard.press("Escape")
+        expect(floating_tip).not_to_be_visible()
+        expect(badge).to_be_focused()
+
+    # 3. Clicking the focused loaded-model button resets hover so the unloaded button
+    # does not keep stale hover styling.
+    loaded_btn.focus()
+    expect(loaded_btn).to_have_text("Unload")
+    loaded_btn.click()
+    load_btn = page.locator(
+        '#panel-models button[\\@click\\.stop="loadModel(model.name)"]'
+    ).first
+    expect(load_btn).to_be_visible()
+    expect(load_btn).to_have_class(re.compile(r"\bbg-white\b"))
+
+    # 4. On mobile viewport, the API switch aria-label starts with the visible "API" label
+    # in both hidden and listed states.
+    page.set_viewport_size({"width": 390, "height": 844})
+    mobile_api_btn = page.locator(
+        "#panel-models button[role='switch']", has_text="API"
+    ).first
+    expect(mobile_api_btn).to_be_visible()
+    expect(mobile_api_btn).to_have_attribute("aria-checked", "false")
+    expect(mobile_api_btn).to_have_attribute(
+        "aria-label", re.compile(r"^API: Hidden from /v1/models")
+    )
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models[0].is_hidden = false;
+        app.hfModels[0].is_hidden = false;
+    }""")
+    expect(mobile_api_btn).to_have_attribute("aria-checked", "true")
+    expect(mobile_api_btn).to_have_attribute(
+        "aria-label", re.compile(r"^API: Listed in /v1/models")
+    )
