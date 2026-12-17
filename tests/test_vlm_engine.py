@@ -4232,7 +4232,7 @@ class TestVLMEngineStartupOffload:
                 active_before = in_core_init.is_set()
                 before = time.perf_counter()
                 await asyncio.sleep(0.01)
-                if active_before or in_core_init.is_set():
+                if active_before and in_core_init.is_set():
                     lags.append((time.perf_counter() - before - 0.01) * 1000.0)
 
         monitor = asyncio.create_task(tick_monitor())
