@@ -651,6 +651,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: AppControlHandling {
     func handleAppControl(_ command: AppControlServer.Command) async -> AppControlServer.Response {
+        await Self.handleAppControl(command, server: server)
+    }
+
+    static func handleAppControl(
+        _ command: AppControlServer.Command,
+        server: ServerProcess?
+    ) async -> AppControlServer.Response {
         guard let server else {
             return .failure(
                 status: "unavailable",
@@ -662,7 +669,12 @@ extension AppDelegate: AppControlHandling {
 
         switch command {
         case .status:
-            return .success(status: "ok", state: server.state, server: server)
+            return .success(
+                status: "ok",
+                state: server.state,
+                server: server,
+                message: AppControlServer.failureMessage(for: server.state)
+            )
 
         case .start:
             do {

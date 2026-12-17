@@ -3,12 +3,15 @@
 Base engine interface for oMLX inference.
 """
 
+from __future__ import annotations
+
 import asyncio
 import functools
 import hashlib
 import logging
 import threading
 import time
+import typing
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -18,6 +21,9 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import mlx.core as mx
 
 from omlx.request import TokenLogprob
+
+if typing.TYPE_CHECKING:
+    from omlx.engine_core import AsyncEngineCore
 
 logger = logging.getLogger(__name__)
 _preflight_logger = logging.getLogger("omlx.engine.preflight")
@@ -854,13 +860,14 @@ class _BatchedEngineBase(BaseEngine):
         self._prefill_eviction_callback = prefill_eviction_callback
         self._tokenizer = None
         self._prefix_tokens = None
-        self._engine = None
+        self._engine: AsyncEngineCore | None = None
         self._loaded = False
         self._dflash_drafter: Any | None = None
         self.specprefill_draft_path: str | None = None
         self.specprefill_failed_draft: str | None = None
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+        self._grammar_compiler_lock = threading.Lock()
 
     def _loaded_model(self) -> Any:
         return getattr(self, "_model", None)
@@ -1168,6 +1175,13 @@ class _BatchedEngineBase(BaseEngine):
                 convert_tools_for_template(tools),
                 kwargs.get("compiled_grammar"),
             )
+
+    async def _prepare_k2_tool_grammar_off_loop(
+        self, tools: list[dict] | None, kwargs: dict
+    ) -> None:
+        if self.model_type != "k2_horizon" or not tools:
+            return
+        await asyncio.to_thread(self._prepare_k2_tool_grammar, tools, kwargs)
 
     def _build_sampling_params(
         self,
@@ -1692,6 +1706,21 @@ class _BatchedEngineBase(BaseEngine):
                     getattr(mod, fn_name)()
             except Exception:
                 logger.debug("%s patch not applied", label, exc_info=True)
+
+    def _apply_gdn_prefill_patch(self) -> None:
+        gdn_prefill_enabled = getattr(
+            self._model_settings,
+            "gdn_prefill_enabled",
+            getattr(self._model_settings, "gdn_chunked_prefill_enabled", True),
+        )
+        if gdn_prefill_enabled is False:
+            return
+        try:
+            from ..patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
+
+            apply_qwen35_gdn_prefill_patch()
+        except Exception:
+            logger.debug("GDN prefill patch not applied", exc_info=True)
 
     def _wire_scheduler_offload_and_tq(
         self,
