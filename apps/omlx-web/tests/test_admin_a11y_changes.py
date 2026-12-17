@@ -307,7 +307,12 @@ def test_dashboard_tab_keyboard_navigation(keyboard_page):
         theme_trigger.focus()
         page.keyboard.press(key)
         expect(theme_menu).to_be_visible()
-        expect(theme_menu.locator('[role="menuitem"]').first).to_be_focused()
+        radios = theme_menu.locator('[role="menuitemradio"]')
+        assert radios.count() == 3
+        expect(radios.first).to_be_focused()
+        expect(
+            theme_menu.locator('[role="menuitemradio"][aria-checked="true"]')
+        ).to_have_count(1)
         readability = theme_menu.locator('[role="menuitemcheckbox"]')
         expect(readability).to_have_attribute("aria-checked", "false")
         page.keyboard.press("Escape")
@@ -1959,6 +1964,213 @@ def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
         sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
         == "16px"
     )
+
+
+@pytest.mark.integration
+def test_dashboard_kwargs_and_bench_download_menus_keyboard(keyboard_page):
+    page, expect = keyboard_page
+
+    # 1. Model settings kwargs Add menu inside <dialog>: Escape closes ONLY the menu.
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    page.evaluate("""() => {
+        Alpine.$data(document.querySelector('[x-data="dashboard()"]')).modelSettingsTab = 'performance';
+    }""")
+
+    add_trigger = model_dialog.locator("#mms-add-kwarg-trigger")
+    add_menu = model_dialog.locator("#mms-add-kwarg-menu")
+    add_trigger.scroll_into_view_if_needed()
+    add_trigger.focus()
+    expect(add_trigger).to_have_attribute("aria-haspopup", "menu")
+    expect(add_trigger).to_have_attribute("aria-expanded", "false")
+
+    page.keyboard.press("ArrowDown")
+    expect(add_menu).to_be_visible()
+    expect(add_trigger).to_have_attribute("aria-expanded", "true")
+    visible_items = add_menu.locator('[role="menuitem"]:visible')
+    expect(visible_items.first).to_be_focused()
+    page.keyboard.press("End")
+    expect(visible_items.last).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(add_menu).not_to_be_visible()
+    expect(add_trigger).to_have_attribute("aria-expanded", "false")
+    expect(add_trigger).to_be_focused()
+    expect(model_dialog).to_be_visible()
+
+    # Second Escape closes the parent modal dialog.
+    page.keyboard.press("Escape")
+    expect(model_dialog).not_to_be_visible()
+
+    # 2. Accuracy benchmark Download menu: Enter/ArrowDown/Escape + focus restore.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'bench';
+        app.benchTab = 'accuracy';
+        app.accAllResults = [{
+            model_id: 'sample-model',
+            benchmark: 'mmlu',
+            accuracy: 0.75,
+            correct: 3,
+            total: 4,
+            time_s: 1.2,
+            timestamp: '2026-01-01T00:00:00Z',
+            category_scores: {},
+        }];
+    }""")
+    dl_trigger = page.locator("#acc-download-trigger-0")
+    dl_menu = page.locator("#acc-download-menu-0")
+    expect(dl_trigger).to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-haspopup", "menu")
+    dl_trigger.focus()
+    page.keyboard.press("Enter")
+    expect(dl_menu).to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-expanded", "true")
+    dl_items = dl_menu.locator('[role="menuitem"]')
+    expect(dl_items.first).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(dl_items.nth(1)).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(dl_menu).not_to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-expanded", "false")
+    expect(dl_trigger).to_be_focused()
+
+
+@pytest.mark.integration
+def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
+    page, expect = chat_page
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.availableModels = [
+            { id: 'model-a', name: 'Model A', is_favorite: false, has_vision: true },
+            { id: 'model-b', name: 'Model B', is_favorite: true, has_vision: false },
+        ];
+        app._adminModelsList = [
+            { id: 'model-a', reasoning_levels: ['off', 'low', 'medium', 'high'] },
+            { id: 'model-b', reasoning_levels: [] },
+        ];
+        app.currentModel = 'model-a';
+        app.chatHistory = [{ id: 'chat-1', title: 'Test Chat', updatedAt: new Date().toISOString(), pinned: false, messages: [] }];
+        app.currentChatId = 'chat-1';
+        app.messages = [
+            { id: 'u1', role: 'user', content: 'Hello', _web: {} },
+            { id: 'a1', role: 'assistant', content: 'Hi there', model: 'model-a', _web: {} },
+        ];
+    }""")
+
+    # 1. Chat history More actions menu
+    hist_trigger = page.locator("#chat-history-menu-trigger-chat-1")
+    hist_menu = page.locator("#chat-history-menu-chat-1")
+    hist_trigger.focus()
+    expect(hist_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("ArrowDown")
+    expect(hist_menu).to_be_visible()
+    expect(hist_trigger).to_have_attribute("aria-expanded", "true")
+    expect(hist_menu.locator('[role="menuitem"]').first).to_be_focused()
+    page.keyboard.press("End")
+    expect(hist_menu.locator('[role="menuitem"]').last).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(hist_menu).not_to_be_visible()
+    expect(hist_trigger).to_be_focused()
+
+    # 2. User and assistant message More actions menus
+    for trigger_id, menu_id in (
+        ("user-msg-menu-trigger-0", "user-msg-menu-0"),
+        ("assistant-msg-menu-trigger-1", "assistant-msg-menu-1"),
+    ):
+        trigger = page.locator(f"#{trigger_id}")
+        menu = page.locator(f"#{menu_id}")
+        trigger.focus()
+        expect(trigger).to_have_attribute("aria-haspopup", "menu")
+        page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        expect(trigger).to_have_attribute("aria-expanded", "true")
+        items = menu.locator('[role="menuitem"]:visible')
+        expect(items.first).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        expect(items.nth(1)).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(menu).not_to_be_visible()
+        expect(trigger).to_be_focused()
+
+    # 3. Composer Attach menu (menuitem + menuitemcheckbox)
+    attach_trigger = page.locator("#chat-attach-trigger")
+    attach_menu = page.locator("#chat-attach-menu")
+    attach_trigger.focus()
+    expect(attach_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("Space")
+    expect(attach_menu).to_be_visible()
+    expect(attach_trigger).to_have_attribute("aria-expanded", "true")
+    expect(attach_menu.locator('[role="menuitem"]:visible').first).to_be_focused()
+    web_search = attach_menu.locator('[role="menuitemcheckbox"]')
+    expect(web_search).to_have_attribute("aria-checked", "false")
+    page.keyboard.press("End")
+    expect(web_search).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(attach_menu).not_to_be_visible()
+    expect(attach_trigger).to_be_focused()
+
+    # 4. Composer Model Picker (menuitemradio + aria-checked + focus restore on selection/Escape)
+    model_trigger = page.locator("#chat-model-picker-trigger")
+    model_menu = page.locator("#chat-model-picker-menu")
+    model_trigger.focus()
+    expect(model_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("ArrowDown")
+    expect(model_menu).to_be_visible()
+    radios = model_menu.locator('[role="menuitemradio"]')
+    assert radios.count() == 2
+    expect(radios.first).to_be_focused()
+    expect(radios.nth(0)).to_have_attribute("aria-checked", "true")
+    expect(radios.nth(1)).to_have_attribute("aria-checked", "false")
+    page.keyboard.press("ArrowDown")
+    expect(radios.nth(1)).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(model_menu).not_to_be_visible()
+    expect(model_trigger).to_be_focused()
+
+    # Switch back to model-a so Reasoning popover is visible
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.currentModel = 'model-a';
+    }""")
+
+    # 5. Composer Settings popover (role="dialog", native select works, Escape restores focus)
+    settings_trigger = page.locator("#chat-settings-popover-trigger")
+    settings_popover = page.locator("#chat-settings-popover")
+    expect(settings_trigger).to_have_attribute("aria-haspopup", "dialog")
+    settings_trigger.click()
+    expect(settings_popover).to_be_visible()
+    expect(settings_popover).to_have_attribute("role", "dialog")
+    expect(settings_trigger).to_have_attribute("aria-expanded", "true")
+    profile_select = settings_popover.locator("#chat-active-profile-select")
+    profile_select.focus()
+    page.keyboard.press("ArrowDown")
+    expect(settings_popover).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(settings_popover).not_to_be_visible()
+    expect(settings_trigger).to_have_attribute("aria-expanded", "false")
+    expect(settings_trigger).to_be_focused()
+
+    # 6. Composer Reasoning popover (role="dialog", native range slider arrow keys work, Escape restores focus)
+    reasoning_trigger = page.locator("#chat-reasoning-popover-trigger")
+    reasoning_popover = page.locator("#chat-reasoning-popover")
+    expect(reasoning_trigger).to_have_attribute("aria-haspopup", "dialog")
+    reasoning_trigger.click()
+    expect(reasoning_popover).to_be_visible()
+    expect(reasoning_popover).to_have_attribute("role", "dialog")
+    slider = reasoning_popover.locator('input[type="range"]')
+    slider.focus()
+    before_val = slider.input_value()
+    page.keyboard.press("ArrowRight")
+    assert slider.input_value() != before_val
+    expect(reasoning_popover).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(reasoning_popover).not_to_be_visible()
+    expect(reasoning_trigger).to_have_attribute("aria-expanded", "false")
+    expect(reasoning_trigger).to_be_focused()
 
 
 @pytest.mark.integration

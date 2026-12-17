@@ -90,10 +90,10 @@
 
 {#- Inline button row with a decorative .composer-switch track. Exposes
     role="switch" and :aria-checked on the interactive button. -#}
-{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='', track_cls='composer-switch', knob_cls='') -%}
+{% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='', role='switch', track_cls='composer-switch', knob_cls='') -%}
 {%- set btn_cls = cls or (track_cls if knob_cls else '') -%}
 <button type="button"
-        role="switch"
+        role="{{ role }}"
         :aria-checked="({{ expr }}) ? 'true' : 'false'"
         @click="{{ click_expr }}"
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
@@ -167,20 +167,20 @@
 {% endcall %}
 {%- endmacro %}
 
-{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='', hover_bridge=False) -%}
+{% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='', hover_bridge=False, id_expr='', aria_labelledby_expr='', trigger_ref_expr='', panel_cls='') -%}
 <div
-    {% if id_attr %}id="{{ id_attr }}"{% endif %}
+    {% if id_attr %}id="{{ id_attr }}"{% elif id_expr %}:id="{{ id_expr }}"{% endif %}
     role="menu"
-    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
+    {% if aria_labelledby %}aria-labelledby="{{ aria_labelledby }}"{% elif aria_labelledby_expr %}:aria-labelledby="{{ aria_labelledby_expr }}"{% elif trigger_id %}aria-labelledby="{{ trigger_id }}"{% endif %}
     x-show="{{ show_expr }}"
-    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ ("'" ~ trigger_id ~ "'") if trigger_id else 'null' }})"
+    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => { {{ close_expr or (show_expr ~ ' = false') }} }, {{ trigger_ref_expr or (("'" ~ trigger_id ~ "'") if trigger_id else 'null') }})"
     x-transition:enter="transition ease-out duration-150"
     x-transition:enter-start="opacity-0 translate-y-1"
     x-transition:enter-end="opacity-100 translate-y-0"
     x-transition:leave="transition ease-in duration-100"
     x-transition:leave-start="opacity-100 translate-y-0"
     x-transition:leave-end="opacity-0 translate-y-1"
-    {% if hover_bridge %}class="absolute {{ extra_cls }} pt-1.5 z-[60]"{% else %}class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"{% endif %}
+    {% if panel_cls %}class="{{ panel_cls }}"{% elif hover_bridge %}class="absolute {{ extra_cls }} pt-1.5 z-[60]"{% else %}class="absolute {{ extra_cls }} mt-1.5 bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5 z-[60]"{% endif %}
     x-cloak{% if attrs %} {{ attrs | safe }}{% endif %}
 >{% if hover_bridge %}<div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">{{ caller() }}</div>{% else %}{{ caller() }}{% endif %}</div>
 {%- endmacro %}

@@ -789,23 +789,39 @@
                                     <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.chat_template_kwargs_hint') }}</p>
                                 </div>
                                 <!-- Add dropdown -->
-                                <div class="relative" x-data="{ addOpen: false }">
-                                    <button type="button" @click="addOpen = !addOpen"
+                                <div class="relative" x-data="omlxMenu()"
+                                     @click.outside="closeMenu(false)"
+                                     @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                                    <button type="button"
+                                            id="mms-add-kwarg-trigger"
+                                            x-ref="trigger"
+                                            @click="toggle()"
+                                            @keydown="onTriggerKeydown($event)"
+                                            aria-haspopup="menu"
+                                            aria-controls="mms-add-kwarg-menu"
+                                            :aria-expanded="open ? 'true' : 'false'"
                                             class="text-xs text-neutral-500 hover:text-neutral-700 font-medium transition-colors">{{ t('modal.model_settings.add_kwarg') }}</button>
-                                    <div x-show="addOpen" @click.away="addOpen = false" x-transition
-                                         class="absolute right-0 mt-1 w-44 bg-white border border-neutral-200 rounded-lg shadow-lg z-10 py-1">
-                                        <button type="button"
+                                    {% call ui.dropdown_panel(
+                                        "open",
+                                        id_attr="mms-add-kwarg-menu",
+                                        close_expr="closeMenu(false)",
+                                        trigger_id="mms-add-kwarg-trigger",
+                                        trigger_ref_expr="$refs.trigger",
+                                        panel_cls="absolute right-0 mt-1 w-44 bg-white border border-neutral-200 rounded-lg shadow-lg z-10 py-1",
+                                        attrs='x-ref="panel"'
+                                    ) %}
+                                        <button type="button" role="menuitem" tabindex="-1"
                                                 x-show="!modelSettings.is_diffusion_model && !selectedModel?.thinking_forced && !modelSettings.ctKwargEntries.some(e => e.type === 'enable_thinking')"
-                                                @click="modelSettings.ctKwargEntries.push({type: 'enable_thinking', value: 'true', force: false}); addOpen = false"
+                                                @click="modelSettings.ctKwargEntries.push({type: 'enable_thinking', value: 'true', force: false}); closeMenu(false)"
                                                 class="w-full text-left px-3 py-1.5 text-sm text-neutral-700 hover:bg-neutral-50 transition-colors">{{ t('modal.model_settings.kwarg_enable_thinking') }}</button>
-                                        <button type="button"
+                                        <button type="button" role="menuitem" tabindex="-1"
                                                 x-show="!modelSettings.is_diffusion_model && !modelSettings.ctKwargEntries.some(e => e.type === 'reasoning_effort' || (e.type === 'custom' && e.key && e.key.trim() === 'reasoning_effort'))"
-                                                @click="modelSettings.ctKwargEntries.push({type: 'reasoning_effort', value: selectedModel.reasoning_effort_default, custom: false, customValue: '', force: false}); addOpen = false"
+                                                @click="modelSettings.ctKwargEntries.push({type: 'reasoning_effort', value: selectedModel.reasoning_effort_default, custom: false, customValue: '', force: false}); closeMenu(false)"
                                                 class="w-full text-left px-3 py-1.5 text-sm text-neutral-700 hover:bg-neutral-50 transition-colors">{{ t('modal.model_settings.kwarg_reasoning_effort') }}</button>
-                                        <button type="button"
-                                                @click="modelSettings.ctKwargEntries.push({type: 'custom', key: '', value: '', force: false}); addOpen = false"
+                                        <button type="button" role="menuitem" tabindex="-1"
+                                                @click="modelSettings.ctKwargEntries.push({type: 'custom', key: '', value: '', force: false}); closeMenu(false)"
                                                 class="w-full text-left px-3 py-1.5 text-sm text-neutral-700 hover:bg-neutral-50 transition-colors">{{ t('modal.model_settings.kwarg_custom') }}</button>
-                                    </div>
+                                    {% endcall %}
                                 </div>
                             </div>
 

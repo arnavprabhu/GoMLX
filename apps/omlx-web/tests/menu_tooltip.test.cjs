@@ -188,3 +188,124 @@ test('linkDescribedBy and unlinkDescribedBy preserve existing tokens', () => {
     controller.unlinkDescribedBy(el, 'existing-id');
     assert.equal(el.getAttribute('aria-describedby'), null);
 });
+
+test('omlxMenu manages open state, trigger/panel keyboard navigation, and focus return', () => {
+    const trigger = makeElement('trigger', { role: null });
+    const item1 = makeElement('item1', { role: 'menuitemradio' });
+    const item2 = makeElement('item2', { role: 'menuitemradio' });
+    const panel = makeMenu([item1, item2]);
+    setupDom({}, trigger);
+
+    const menu = controller.omlxMenu();
+    menu.$refs = { trigger, panel };
+    menu.$nextTick = (cb) => cb();
+
+    assert.equal(menu.open, false);
+    menu.toggle();
+    assert.equal(menu.open, true);
+    menu.toggle();
+    assert.equal(menu.open, false);
+
+    // ArrowDown opens and focuses first item
+    let prevented = false;
+    assert.equal(
+        menu.onTriggerKeydown({ key: 'ArrowDown', preventDefault() { prevented = true; } }),
+        true
+    );
+    assert.equal(prevented, true);
+    assert.equal(menu.open, true);
+    assert.equal(global.document.activeElement, item1);
+
+    // ArrowDown inside panel moves to second item
+    menu.onPanelKeydown({
+        key: 'ArrowDown',
+        currentTarget: panel,
+        preventDefault() {},
+        stopPropagation() {},
+    });
+    assert.equal(global.document.activeElement, item2);
+
+    // Escape closes menu, stops propagation, and restores focus to trigger
+    let escPrevented = false;
+    let escStopped = false;
+    menu.onPanelKeydown({
+        key: 'Escape',
+        currentTarget: panel,
+        preventDefault() { escPrevented = true; },
+        stopPropagation() { escStopped = true; },
+    });
+    assert.equal(escPrevented, true);
+    assert.equal(escStopped, true);
+    assert.equal(menu.open, false);
+    assert.equal(global.document.activeElement, trigger);
+
+    // ArrowUp opens and focuses last item; closeMenu(true) restores trigger focus
+    menu.onTriggerKeydown({ key: 'ArrowUp', preventDefault() {} });
+    assert.equal(menu.open, true);
+    assert.equal(global.document.activeElement, item2);
+    menu.closeMenu(true);
+    assert.equal(menu.open, false);
+    assert.equal(global.document.activeElement, trigger);
+});
+
+test('handlePopoverKeydown and omlxPopover dismiss on Escape without intercepting arrow keys', () => {
+    const trigger = makeElement('popover-trigger', { role: null });
+    const slider = makeElement('slider', { role: null });
+    const wrapper = makeMenu([trigger, slider]);
+    setupDom({}, slider);
+
+    const popover = controller.omlxPopover();
+    popover.$refs = { trigger };
+
+    // Escape while closed does not preventDefault or stopPropagation
+    let closedPrevented = false;
+    let closedStopped = false;
+    assert.equal(
+        popover.onKeydown({
+            key: 'Escape',
+            currentTarget: wrapper,
+            preventDefault() { closedPrevented = true; },
+            stopPropagation() { closedStopped = true; },
+        }),
+        false
+    );
+    assert.equal(closedPrevented, false);
+    assert.equal(closedStopped, false);
+
+    popover.openPopover();
+    assert.equal(popover.open, true);
+
+    // Arrow keys, Home, End, and Tab pass through untouched for native form controls
+    for (const key of ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Tab']) {
+        let keyPrevented = false;
+        assert.equal(
+            popover.onKeydown({
+                key,
+                currentTarget: wrapper,
+                preventDefault() { keyPrevented = true; },
+                stopPropagation() {},
+            }),
+            false
+        );
+        assert.equal(keyPrevented, false);
+    }
+    assert.equal(popover.open, true);
+    assert.equal(global.document.activeElement, slider);
+
+    // Escape prevents default, stops propagation, closes popover, and restores trigger focus
+    let escPrevented = false;
+    let escStopped = false;
+    assert.equal(
+        popover.onKeydown({
+            key: 'Escape',
+            currentTarget: wrapper,
+            preventDefault() { escPrevented = true; },
+            stopPropagation() { escStopped = true; },
+        }),
+        true
+    );
+    assert.equal(escPrevented, true);
+    assert.equal(escStopped, true);
+    assert.equal(popover.open, false);
+    assert.equal(global.document.activeElement, trigger);
+});
