@@ -4378,8 +4378,23 @@ class SparseDraftQ:
     def __getitem__(self, index):
         import mlx.core as mx
 
-        row = mx.full((self.vocab,), -float("inf"), dtype=mx.float32)
-        return mx.put_along_axis(row, self.ids[index], self.logq[index], axis=-1)
+        ids = self.ids[index]
+        logq = self.logq[index].astype(mx.float32)
+        valid = mx.logical_and(ids >= 0, ids < self.vocab)
+        safe_ids = mx.where(valid, ids, 0)
+        valid_lp = mx.where(valid, logq, -float("inf"))
+        row_max = (
+            mx.full((self.vocab,), -float("inf"), dtype=mx.float32)
+            .at[safe_ids]
+            .maximum(valid_lp)
+        )
+        shifted = mx.where(
+            mx.logical_and(valid, mx.isfinite(logq)),
+            mx.exp(logq - row_max[safe_ids]),
+            0.0,
+        )
+        sum_exp = mx.zeros((self.vocab,), dtype=mx.float32).at[safe_ids].add(shifted)
+        return mx.where(sum_exp > 0.0, row_max + mx.log(sum_exp), -float("inf"))
 
     def arrays(self) -> list:
         return [self.ids, self.logq]
@@ -4480,13 +4495,10 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     )
     if isinstance(draft_accept_lps, SparseDraftQ):
         q_ids = draft_accept_lps.ids[:k]
-        q_lp = draft_accept_lps.logq[:k]
-        q_hit = q_ids == d[:, None]
-        q_at = mx.where(
-            mx.any(q_hit, axis=-1),
-            mx.sum(mx.where(q_hit, q_lp, 0.0), axis=-1),
-            -float("inf"),
-        )
+        q_lp = draft_accept_lps.logq[:k].astype(mx.float32)
+        q_valid = q_ids >= 0
+        q_hit = mx.logical_and(q_valid, q_ids == d[:, None])
+        q_at = mx.logsumexp(mx.where(q_hit, q_lp, -float("inf")), axis=-1)
     else:
         q_rows = mx.stack(draft_accept_lps)  # (k, V)
         q_at = mx.take_along_axis(q_rows, d[:, None], axis=-1).squeeze(-1)
@@ -4496,7 +4508,9 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
     m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
     p_sup = mx.exp(logp[:k])
     if isinstance(draft_accept_lps, SparseDraftQ):
-        match = ids[:k, :, None] == q_ids[:, None, :]
+        match = mx.logical_and(
+            q_valid[:, None, :], ids[:k, :, None] == q_ids[:, None, :]
+        )
         q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, None, :], 0.0), axis=-1)
     else:
         q_sup = mx.exp(mx.take_along_axis(q_rows, ids[:k], axis=-1).astype(mx.float32))

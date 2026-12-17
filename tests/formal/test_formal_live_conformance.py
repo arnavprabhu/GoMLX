@@ -910,6 +910,7 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
         pool._lock = asyncio.Lock()
         pool._prefill_headroom_recurring = OrderedDict()
         pool._current_model_memory = 45 * gb
+        pool._reserved_load_memory = 0
         pool._scheduler_config = SimpleNamespace(hot_cache_budget=None)
         pool._hot_cache_bytes = lambda: 0
         pool._reclaim_pooled_buffers_for_prefill = AsyncMock(return_value=0)
@@ -1794,6 +1795,240 @@ def test_live_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     sched.running.clear()
     sched._refresh_generation_overflow_recovery_ids()
     assert sched._failed_memory_requeue_ids == set()
+
+
+def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
+    """Live conformance for INV-SCH-10: zero-copy live-prefix deferral and gated async publication."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(num_tokens=8)
+    sched._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    sched._store_cache_gate = sched_mod._StoreCacheGate(cap=1)
+    try:
+        shared = list(range(10, 18))
+        producer = Request(
+            request_id="p1",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_match = Request(
+            request_id="w1",
+            prompt=shared + [2],
+            prompt_token_ids=shared + [2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_vlm_mismatch = Request(
+            request_id="w2",
+            prompt=shared + [3],
+            prompt_token_ids=shared + [3],
+            sampling_params=SamplingParams(max_tokens=4),
+            vlm_image_hash="img-other",
+            vlm_cache_key_start=0,
+        )
+        assert sched._live_prefix_len(waiter_match, producer) == 8
+        assert sched._live_prefix_len(waiter_vlm_mismatch, producer) == 0
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=4, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is True
+        assert sched._should_defer_for_live_prefix(waiter_vlm_mismatch) is False
+
+        sched._prefill_states["p1"] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=8, cache=[object()]
+        )
+        assert sched._should_defer_for_live_prefix(waiter_match) is False
+
+        with patch.object(
+            sched,
+            "_prepare_live_cache_store",
+            return_value=(shared, [{"state": ()}], None, None),
+        ):
+            assert sched._publish_live_prefix(waiter_match) is True
+        assert waiter_match.request_id in sched._cache_freshness_waits
+        wait = sched._cache_freshness_waits[waiter_match.request_id]
+        wait.future.result(timeout=10)
+        sched._drain_pending_async_removes()
+        assert producer.prefix_published_tokens == 8
+        assert sched._store_cache_gate.in_flight == 0
+    finally:
+        sched.shutdown()
+
+
+def test_live_inv_sch_11_pre_restore_memory_pricing_ordering():
+    """Live conformance for INV-SCH-11: pre-restore memory pricing blocks reconstruct_cache on rejection/eviction."""
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(
+        model=mock_model,
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    fake_table = SimpleNamespace(num_tokens=8, block_ids=[1, 2])
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.fetch_cache.return_value = (fake_table, [9, 10])
+
+    req = Request(
+        request_id="r-evict",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    assert sched._preflight_memory_check(req) is None
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            side_effect=sched_mod._PrefillEvictionNeeded(
+                SimpleNamespace(reason="memory pressure")
+            ),
+        ),
+        pytest.raises(sched_mod._PrefillEvictionNeeded),
+    ):
+        sched._prepare_prefix_cache_for_request(req, admitted=1)
+    assert req.block_table is fake_table
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+    req_reject = Request(
+        request_id="r-reject",
+        prompt=list(range(10)),
+        prompt_token_ids=list(range(10)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+    with (
+        patch.object(
+            sched,
+            "_preflight_memory_check",
+            return_value=sched_mod._PreflightRejection(
+                message="over limit", estimated_bytes=2048, limit_bytes=1024
+            ),
+        ),
+        pytest.raises(sched_mod.PrefillMemoryExceededError),
+    ):
+        sched._prepare_prefix_cache_for_request(req_reject, admitted=1)
+    sched.block_aware_cache.reconstruct_cache.assert_not_called()
+
+
+def test_live_inv_sch_12_queued_only_retention_under_hard_pressure():
+    """Live conformance for INV-SCH-12: queued-only requests are kept even without requeue storage."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    reqs = [
+        Request(
+            request_id=f"q-{i}",
+            prompt=[1, 2, 3],
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        for i in range(3)
+    ]
+    for r in reqs:
+        sched.requests[r.request_id] = r
+        sched.waiting.append(r)
+
+    assert sched.request_memory_requeue() == 3
+
+    # Once a request leaves waiting (e.g. being admitted), queued-only retention
+    # no longer applies and storage-not-ready returns 0 so enforcer can abort.
+    sched.waiting.popleft()
+    assert sched.request_memory_requeue() == 0
+
+
+def test_live_inv_sch_13_abortable_requeue_store_isolation():
+    """Live conformance for INV-SCH-13: per-request abort stops only the aborted request while keeping non-aborted stores."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    mock_model = SimpleNamespace(layers=[])
+    sched = Scheduler(model=mock_model, tokenizer=tok)
+    sched.paged_ssd_cache_manager = SimpleNamespace(
+        bounded_pending_writes=lambda _n: nullcontext()
+    )
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.store_cache.return_value = SimpleNamespace(
+        num_tokens=4, block_ids=[1]
+    )
+
+    req_a = Request(
+        request_id="req-a",
+        prompt=[1, 2, 3, 4],
+        prompt_token_ids=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_b = Request(
+        request_id="req-b",
+        prompt=[5, 6, 7, 8],
+        prompt_token_ids=[5, 6, 7, 8],
+        sampling_params=SamplingParams(max_tokens=4),
+        status=RequestStatus.RUNNING,
+    )
+    req_a.arrival_time = 1.0
+    req_b.arrival_time = 2.0
+    sched.running = {"req-a": req_a, "req-b": req_b}
+    sched.request_id_to_uid = {"req-a": 1, "req-b": 2}
+    sched.batch_generator = SimpleNamespace(name="bg")
+
+    # Verify _store_live_cache forwards should_stop to store_cache
+    def stop_fn() -> bool:
+        return True
+
+    assert (
+        sched._store_live_cache(
+            req_a,
+            "req-a#requeue0",
+            ([1, 2, 3, 4], [], None, None),
+            hot_cache_write_back=False,
+            should_stop=stop_fn,
+        )
+        == 4
+    )
+    assert (
+        sched.block_aware_cache.store_cache.call_args.kwargs["should_stop"] is stop_fn
+    )
+
+    # Aborting req-a before its store skips req-a, stores req-b, and detaches cleanly
+    sched._pending_abort_ids.add("req-a")
+    stored_for: list[str] = []
+    detached_for: list[str] = []
+
+    with (
+        patch.object(sched, "_memory_requeue_storage_ready", return_value=True),
+        patch.object(sched, "_memory_requeue_blocker", return_value=None),
+        patch.object(sched, "_memory_requeue_row", return_value=("row", 0)),
+        patch.object(sched, "_save_requeue_row_state"),
+        patch.object(
+            sched,
+            "_store_for_memory_requeue",
+            side_effect=lambda r: (stored_for.append(r.request_id) or 4),
+        ),
+        patch.object(
+            sched,
+            "_detach_for_memory_requeue",
+            side_effect=lambda r: detached_for.append(r.request_id),
+        ),
+    ):
+        sched._pending_memory_requeue = True
+        sched._process_pending_memory_requeue()
+
+    assert stored_for == ["req-b"]
+    assert detached_for == ["req-a", "req-b"]
 
 
 # ---------------------------------------------------------------------------
@@ -5020,6 +5255,23 @@ def test_live_inv_spec_01_rotating_kv_undo_chaining_and_cleanup():
         cache.update_and_fetch(k_extra, k_extra)
         assert cache._mtp_undo is None
         assert cache.is_trimmable() is False
+
+        # Pre-full grow_in_place branch on real RotatingKVCache keeps _mtp_undo None
+        # and grows capacity in step increments capped at max_size.
+        from mlx_lm.models.cache import RotatingKVCache
+
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        cache_rollback.apply()
+        rot = RotatingKVCache(max_size=300)
+        seed = mx.ones((1, 1, init_val, 2), dtype=mx.float32)
+        rot.update_and_fetch(seed, seed)
+        set_undo_armed(True)
+        blk = mx.ones((1, 1, 3, 2), dtype=mx.float32)
+        rot.update_and_fetch(blk, blk)
+        assert rot._mtp_undo is None
+        assert rot.offset == init_val + 3
+        assert rot.keys.shape[2] == min(init_val + RotatingKVCache.step, 300)
     finally:
         set_undo_armed(False)
 
@@ -5072,6 +5324,22 @@ def test_live_inv_spec_02_rotating_kv_trim_replay_conservation():
         assert cache_over.trim(over_val) == 0
         assert cache_over.offset == pre_offset
         assert cache_over._mtp_undo is None
+
+        # Case 4: pre-full grow_in_place trims directly without undo snapshot
+        from mlx_lm.models.cache import RotatingKVCache
+
+        from omlx.patches.mlx_lm_mtp import cache_rollback
+
+        cache_rollback.apply()
+        rot = RotatingKVCache(max_size=300)
+        seed = mx.ones((1, 1, init_val, 2), dtype=mx.float32)
+        rot.update_and_fetch(seed, seed)
+        rot.update_and_fetch(k_block, k_block)
+        assert rot._mtp_undo is None
+        assert rot.offset == init_val + buf_val
+        assert rot.trim(trim_val) == trim_val
+        assert rot.offset == init_val + (buf_val - trim_val)
+        assert rot._idx == rot.offset
     finally:
         set_undo_armed(False)
 
@@ -5601,6 +5869,306 @@ def test_live_inv_ds41_03_dspark_batch_offset_alignment():
     setattr(host_bad, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_a], a_val))
     rejected = take_primed(host_bad, None, mx.array([1]), target_offset=b_val + 1)
     assert rejected is None
+
+
+def _cpu_select_kernel_stub(
+    *,
+    inputs,
+    template,
+    grid,
+    threadgroup,
+    output_shapes,
+    output_dtypes,
+):
+    """Pure-MLX reference matching _SELECT_SOURCE when Metal is unavailable."""
+    del template, grid, threadgroup, output_shapes, output_dtypes
+    import math
+
+    import mlx.core as mx
+
+    cand, unary, proj, anchors, pcb, scb, params, _uniforms = inputs
+    batch, length, top_k = cand.shape
+    tokens_out = []
+    logq_out = []
+    for b in range(batch):
+        pred = int(anchors[b].item())
+        temp = float(params[b, 0].item())
+        cap = float(params[b, 4].item())
+        row_tokens = []
+        row_logq = []
+        for p in range(length):
+            cids = cand[b, p].tolist()
+            u_vals = unary[b, p].astype(mx.float32).tolist()
+            scores = []
+            for c_idx in range(top_k):
+                cid = int(cids[c_idx])
+                u_score = float(u_vals[c_idx])
+                if cid < 0 or not math.isfinite(u_score):
+                    scores.append(-float("inf"))
+                else:
+                    edge = float(
+                        mx.sum(
+                            pcb[pred].astype(mx.float32)
+                            * proj[b, p].astype(mx.float32)
+                            * scb[cid].astype(mx.float32)
+                        ).item()
+                    )
+                    score = u_score + edge
+                    if cap > 0.0:
+                        score = cap * math.tanh(score / cap)
+                    scores.append(score)
+            score_arr = mx.array(scores, dtype=mx.float32)
+            if temp <= 0.0:
+                pick = int(mx.argmax(score_arr).item())
+                q_arr = mx.full((top_k,), -float("inf"), dtype=mx.float32)
+            else:
+                scaled = score_arr / temp
+                q_arr = scaled - mx.logsumexp(scaled, axis=-1)
+                pick = int(mx.argmax(q_arr).item())
+            tok = int(cids[pick])
+            row_tokens.append(tok)
+            row_logq.append(q_arr)
+            pred = tok
+        tokens_out.append(row_tokens)
+        logq_out.append(mx.stack(row_logq, axis=0))
+    return (
+        mx.array(tokens_out, dtype=mx.int32),
+        mx.stack(logq_out, axis=0).astype(mx.float32),
+    )
+
+
+def test_live_inv_spec_11_dflash_padded_selection_uniqueness():
+    """INV-SPEC-11 live: DraftVocabulary._make pads Selection.ids with -1 and never aliases token 0."""
+    import mlx.nn as nn
+
+    from omlx.speculative.dflash import vocabulary
+
+    s = z3.Solver()
+    extra_tail = z3.Int("extra_tail")
+    s.add(extra_tail >= 16, extra_tail <= 128)
+    m = assert_sat_counterexample(s, "INV-SPEC-11-live-synth")
+    tail_val = eval_int(m, extra_tail)
+
+    latin_len = 8192
+    cjk_len = 8192
+    scripts = ["latin"] * latin_len + ["cjk"] * cjk_len + [None] * tail_val
+    first_added = latin_len + cjk_len
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=4)
+    vocab = vocabulary.DraftVocabulary(head, segments, segment_of, always)
+
+    sel = vocab._make(tuple(always))
+    assert sel is not None
+    assert sel.pad > 0
+    assert (sel.rows + sel.pad) % vocabulary._LOGIT_WIDTH_STEP == 0
+    ids_list = sel.ids.tolist()
+    assert len(ids_list) == sel.rows + sel.pad
+    valid_ids = ids_list[: sel.rows]
+    pad_ids = ids_list[sel.rows :]
+    assert len(set(valid_ids)) == sel.rows
+    assert valid_ids[0] == 0
+    assert all(tok == -1 for tok in pad_ids)
+    assert ids_list.count(0) == 1
+
+
+def test_live_inv_spec_12_dflash_select_fused_valid_vocab_masking(monkeypatch):
+    """INV-SPEC-12 live: select_fused masks invalid token IDs in pruned space without dropping valid columns."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from omlx.speculative.dflash import selection, vocabulary
+
+    s = z3.Solver()
+    oob_tok, valid_cap = z3.Ints("oob_tok valid_cap")
+    s.add(valid_cap == 32720, oob_tok >= valid_cap, oob_tok < 32768)
+    m = assert_sat_counterexample(s, "INV-SPEC-12-live-synth")
+    oob_val = eval_int(m, oob_tok)
+    cap_val = eval_int(m, valid_cap)
+
+    if not mx.metal.is_available():
+        monkeypatch.setattr(selection, "select_kernel", lambda: _cpu_select_kernel_stub)
+        monkeypatch.setattr(
+            selection,
+            "top_k_indices",
+            lambda values, k: mx.argsort(-values, axis=-1)[..., :k].astype(mx.uint32),
+        )
+
+    vocab_size = 32768
+    rank = 32
+    hidden = 16
+    selector = SimpleNamespace(
+        top_k=16,
+        hidden_projection=lambda h: mx.zeros(
+            (h.shape[0], h.shape[1], rank), dtype=mx.float32
+        ),
+        predecessor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+        successor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+    )
+    states = mx.zeros((1, 2, hidden), dtype=mx.float32)
+    anchors = mx.array([0], dtype=mx.int32)
+
+    # Case 1: valid_vocab_size=32720 with an out-of-range tail token at column < 32720.
+    ids1 = np.concatenate(
+        [
+            np.arange(0, 8192, dtype=np.int32),
+            np.arange(32704, vocab_size, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows1 = vocabulary.Selection(
+        operands=[], ids=mx.array(ids1), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits1 = mx.full((1, 2, len(ids1)), -10.0, dtype=mx.float32)
+    oob_col = int(np.flatnonzero(ids1 == oob_val)[0])
+    logits1[:, :, oob_col] = 50.0
+    logits1[:, :, 5] = 10.0
+    ((tokens1, _),) = selection.select_fused(
+        selector,
+        states,
+        logits1,
+        anchors,
+        [None],
+        valid_vocab_size=cap_val,
+        rows=rows1,
+    )
+    assert all(0 <= int(t) < cap_val for t in tokens1.reshape(-1).tolist())
+
+    # Case 2: valid_vocab_size=8200 with a valid token placed at column 8210 (> 8200).
+    ids2 = np.concatenate(
+        [
+            np.arange(0, 8192, dtype=np.int32),
+            np.arange(8192, 8256, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows2 = vocabulary.Selection(
+        operands=[], ids=mx.array(ids2), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits2 = mx.full((1, 2, len(ids2)), -10.0, dtype=mx.float32)
+    logits2[:, :, 8199] = 40.0
+    ((tokens2, _),) = selection.select_fused(
+        selector,
+        states,
+        logits2,
+        anchors,
+        [None],
+        valid_vocab_size=8200,
+        rows=rows2,
+    )
+    assert tokens2.reshape(-1).tolist() == [8199, 8199]
+
+
+def test_live_inv_spec_13_sparse_verify_detailed_balance():
+    """INV-SPEC-13 live: SparseDraftQ and _verify_on_support ignore -1 sentinels and sum duplicates in prob space."""
+    import math
+
+    import mlx.core as mx
+
+    from omlx.patches.mlx_lm_mtp.batch_generator import SparseDraftQ, _verify_on_support
+
+    s = z3.Solver()
+    tok_id = z3.Int("tok_id")
+    s.add(tok_id >= 0, tok_id <= 31)
+    m = assert_sat_counterexample(s, "INV-SPEC-13-live-synth")
+    tok_val = eval_int(m, tok_id)
+
+    vocab = 64
+    q_ids = mx.array([[tok_val, tok_val, -1, 32]], dtype=mx.int32)
+    q_logq = mx.array([[-1.2, -float("inf"), -0.5, -0.35]], dtype=mx.float32)
+    sparse = SparseDraftQ(q_ids, q_logq, vocab)
+
+    dense_row = sparse[0]
+    assert math.isclose(float(dense_row[tok_val].item()), -1.2, abs_tol=1e-5)
+    assert math.isclose(float(dense_row[32].item()), -0.35, abs_tol=1e-5)
+    assert float(dense_row[vocab - 1].item()) == -float("inf")
+
+    # Duplicate finite entries aggregate via logsumexp.
+    dup_sparse = SparseDraftQ(
+        mx.array([[tok_val, tok_val, -1]], dtype=mx.int32),
+        mx.array([[-1.0, -2.0, 0.0]], dtype=mx.float32),
+        vocab,
+    )
+    expected_lse = math.log(math.exp(-1.0) + math.exp(-2.0))
+    assert math.isclose(
+        float(dup_sparse[0][tok_val].item()), expected_lse, abs_tol=1e-5
+    )
+
+    # _verify_on_support with p_at = -10.0, q_at = -1.2 -> acceptance ratio exp(-8.8) ~= 0.000151.
+    ids = mx.array([[tok_val, 32], [tok_val, 32]], dtype=mx.int32)
+    logp = mx.array([[-10.0, -0.0000454], [-1.0, -0.458675]], dtype=mx.float32)
+    drafts = mx.array([tok_val], dtype=mx.int32)
+    mx.random.seed(123)
+    accepted = 0
+    trials = 200
+    for _ in range(trials):
+        out = _verify_on_support(ids, logp, drafts, sparse)
+        accepted += int(out[0].item())
+    # Pre-fix bug produced 200/200 (100% bogus acceptance); true prob is ~0.000151.
+    assert accepted <= 3
+
+
+def test_live_inv_spec_14_dflash_bound_pending_conservation():
+    """INV-SPEC-14 live: DFlashDrafter._bound_pending enforces ring_slots cap and conserves fed + buffered tokens."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from omlx.speculative.dflash import drafter as drafter_mod
+
+    s = z3.Solver()
+    ring_slots, fed0, rest_len, p1, p2 = z3.Ints("ring_slots fed0 rest_len p1 p2")
+    s.add(
+        ring_slots >= 4,
+        ring_slots <= 16,
+        fed0 >= 0,
+        fed0 <= 10,
+        rest_len >= 1,
+        rest_len <= 12,
+        p1 >= 1,
+        p1 <= 12,
+        p2 >= 1,
+        p2 <= 12,
+        rest_len + p1 + p2 > ring_slots,
+    )
+    m = assert_sat_counterexample(s, "INV-SPEC-14-live-synth")
+    ring_v = eval_int(m, ring_slots)
+    fed_v = eval_int(m, fed0)
+    rest_v = eval_int(m, rest_len)
+    p1_v = eval_int(m, p1)
+    p2_v = eval_int(m, p2)
+
+    drafter = SimpleNamespace(ring_slots=ring_v)
+    row = drafter_mod._RowContext(
+        fed=fed_v,
+        restored=mx.arange(rest_v, dtype=mx.float32).reshape(1, rest_v, 1),
+        pending=[
+            mx.arange(rest_v, rest_v + p1_v, dtype=mx.float32).reshape(1, p1_v, 1),
+            mx.arange(rest_v + p1_v, rest_v + p1_v + p2_v, dtype=mx.float32).reshape(
+                1, p2_v, 1
+            ),
+        ],
+        pending_len=p1_v + p2_v,
+    )
+    total_before = fed_v + rest_v + p1_v + p2_v
+
+    drafter_mod.DFlashDrafter._bound_pending(drafter, row)
+
+    rest_after = 0 if row.restored is None else int(row.restored.shape[1])
+    assert rest_after + row.pending_len == ring_v
+    assert sum(int(c.shape[1]) for c in row.pending) == row.pending_len
+    assert row.fed + rest_after + row.pending_len == total_before
+    # Kept tokens must be the newest ring_v tokens in order.
+    kept_parts = ([row.restored] if row.restored is not None else []) + list(
+        row.pending
+    )
+    kept_vals = mx.concatenate(kept_parts, axis=1).reshape(-1).tolist()
+    expected_start = (rest_v + p1_v + p2_v) - ring_v
+    assert kept_vals == [float(i) for i in range(expected_start, rest_v + p1_v + p2_v)]
 
 
 def test_live_inv_q37_expert_batch_gram_blending_and_floor():
@@ -6741,3 +7309,234 @@ def test_live_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
     assert len(ram_only._hot_cache) == 0
     assert ram_only._hot_cache_total_bytes == 0
     assert not any("Failed to flush" in msg for msg in records)
+
+
+def test_live_inv_spec_15_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
+    """INV-SPEC-15 live: BatchQSAKVCache.trim_right enforces tail bounds, common-tail subtraction, and KV/indexer width equality."""
+    import importlib
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches import qwen35_deferred_realign as deferred
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    batch_qsa_cls = qwen4_lang.BatchQSAKVCache
+
+    s = z3.Solver()
+    r0, r1, r2 = z3.Ints("r0 r1 r2")
+    s.add(r0 >= 1, r0 <= 4, r1 >= 1, r1 <= 4, r2 >= 1, r2 <= 4, r0 != r1)
+    m = assert_sat_counterexample(s, "INV-SPEC-15-live-synth")
+    rp = [eval_int(m, r0), eval_int(m, r1), eval_int(m, r2)]
+
+    cache = batch_qsa_cls([0, 2, 4])
+    kv = mx.ones((3, 2, 24, 8), dtype=mx.float32)
+    idx_k = mx.ones((3, 24, 8), dtype=mx.float32)
+    idx_p = mx.broadcast_to(mx.arange(24, dtype=mx.int32)[None, :], (3, 24))
+    cache.update_and_fetch(kv, kv)
+    cache.update_indexer(idx_k, idx_p)
+    before_tokens = [
+        int(cache._idx) - int(cache.left_padding[i].item()) for i in range(3)
+    ]
+
+    cache.trim_right(rp)
+    tails = cache.ragged_tails()
+    assert cache.index_offset == cache._idx
+    assert tails is None or (min(tails) == 0 and max(tails) <= deferred._MAX_TAIL)
+    eff_tails = tails or [0, 0, 0]
+    for i in range(3):
+        after_tokens = (
+            int(cache._idx) - int(cache.left_padding[i].item()) - eff_tails[i]
+        )
+        assert after_tokens == before_tokens[i] - rp[i]
+
+
+def test_live_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
+    """INV-SPEC-16 live: _ragged_trim_rows sets UNBOUNDED_TAIL on plain layers so mixed-batch row ends agree past _MAX_TAIL."""
+    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.speculative import cache_state
+
+    from omlx.patches import qwen35_deferred_realign as deferred
+    from omlx.patches.mlx_lm_mtp.fused_batch import (
+        _is_plain_batch_kv,
+        _mixed_row_ends,
+        _mixed_rows_agree,
+        _ragged_trim_rows,
+    )
+    from omlx.turboquant_kv import quantized_cache_class
+
+    deferred.apply_qwen35_deferred_realign_patch()
+    s = z3.Solver()
+    depth_z, cycles_z = z3.Ints("depth_z cycles_z")
+    s.add(depth_z == 3, cycles_z >= 3, cycles_z * depth_z > deferred._MAX_TAIL)
+    m = assert_sat_counterexample(s, "INV-SPEC-16-live-synth")
+    depth = eval_int(m, depth_z)
+    cycles = eval_int(m, cycles_z)
+
+    aff_rows = []
+    for n in (37, 30):
+        row = quantized_cache_class("affine8")(bits=8)
+        k = mx.ones((1, 2, n, 64))
+        row.update_and_fetch(k, k)
+        aff_rows.append(row)
+    aff = type(aff_rows[0]).merge(aff_rows)
+    plain = BatchKVCache([0, 7])
+    seed = mx.ones((2, 2, 37, 64))
+    plain.update_and_fetch(seed, seed)
+    plain.__dict__[deferred.MARK] = True
+    assert _is_plain_batch_kv(plain) is True
+    caches = [aff, plain]
+
+    for _ in range(cycles):
+        blk = mx.ones((2, 2, depth + 1, 64))
+        aff.update_and_fetch(blk, blk)
+        plain.update_and_fetch(blk, blk)
+        with _ragged_trim_rows(caches, [depth, 0], depth):
+            assert plain.__dict__.get(deferred.UNBOUNDED_TAIL) is True
+            cache_state._trim_append_caches(caches, [depth + 1, 1], depth + 1)
+        assert deferred.UNBOUNDED_TAIL not in plain.__dict__
+        assert _mixed_rows_agree(caches) is True
+        assert _mixed_row_ends(aff) == _mixed_row_ends(plain)
+    tails = deferred.tails(plain)
+    assert tails is not None and max(tails) > deferred._MAX_TAIL
+
+
+def test_live_inv_sch_14_prefix_cache_bypass_isolation():
+    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, and requeue."""
+    from types import SimpleNamespace
+
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+
+    for bypass in (False, True):
+        for skip_store in (False, True):
+            req = Request(
+                request_id=f"r-{bypass}-{skip_store}",
+                prompt=[1, 2, 3, 4],
+                sampling_params=SamplingParams(max_tokens=2),
+                skip_cache_store=skip_store,
+                bypass_prefix_cache=bypass,
+            )
+            stub = SimpleNamespace(block_aware_cache=object())
+            if bypass:
+                assert req.skip_cache_store is True
+                assert Scheduler._prefix_cache_for(stub, req) is None
+                assert _can_reuse_drafter_context(req) is False
+                assert Scheduler._store_for_memory_requeue(stub, req) == 0
+            else:
+                assert req.skip_cache_store is skip_store
+                assert Scheduler._prefix_cache_for(stub, req) is stub.block_aware_cache
+                assert _can_reuse_drafter_context(req) is True
+
+
+def test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence():
+    """Live conformance for INV-A26: admin trace-log exclusion and _cache_kwargs precedence."""
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from starlette.datastructures import Headers
+
+    from omlx.server import DebugRequestLoggingMiddleware, _cache_kwargs
+
+    # Verify _cache_kwargs precedence across all 4 combinations.
+    assert _cache_kwargs(
+        SimpleNamespace(
+            headers=Headers({"x-omlx-cache": "OFF", "x-omlx-cache-store": "off"})
+        )
+    ) == {"bypass_prefix_cache": True}
+    assert _cache_kwargs(
+        SimpleNamespace(
+            headers=Headers({"x-omlx-cache": "on", "x-omlx-cache-store": "off"})
+        )
+    ) == {"skip_cache_store": True}
+    assert _cache_kwargs(SimpleNamespace(headers=Headers({}))) == {}
+
+    # Verify DebugRequestLoggingMiddleware never logs /admin/ or root_path+/admin/ POST bodies.
+    server_logger = logging.getLogger("omlx.server")
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    def _run_admin_post(path: str, root_path: str, body: bytes) -> list[bytes]:
+        received: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            msg = await receive()
+            received.append(msg["body"])
+
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def noop_send(msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": root_path,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        asyncio.run(DebugRequestLoggingMiddleware(inner_app)(scope, receive, noop_send))
+        return received
+
+    handler = _Capture()
+    prev_level = server_logger.level
+    server_logger.setLevel(5)
+    server_logger.addHandler(handler)
+    try:
+        body = b'{"secret": "live-conformance-secret"}'
+        for path, root_path in (
+            ("/admin/api/login", ""),
+            ("/omlx/admin/api/login", "/omlx"),
+        ):
+            assert _run_admin_post(path, root_path, body) == [body]
+            assert all("live-conformance-secret" not in line for line in records)
+    finally:
+        server_logger.removeHandler(handler)
+        server_logger.setLevel(prev_level)
+
+
+def test_live_inv_a27_pinned_remote_code_verification_soundness(tmp_path, monkeypatch):
+    """Live conformance for INV-A27: pinned remote-code hook verifies folder and relative imports."""
+    import hashlib
+
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer
+
+    from omlx.patches.trusted_remote_code import (
+        TRUSTED_REMOTE_CODE,
+        apply_trusted_remote_code_patch,
+    )
+
+    apply_trusted_remote_code_patch()
+    helper_code = b"HELPER_TAG = 1\n"
+    tok_code = (
+        b"from .helper_rel import HELPER_TAG\n"
+        b"from transformers import PreTrainedTokenizerFast\n"
+        b"class LiveTok(PreTrainedTokenizerFast): ...\n"
+    )
+    (tmp_path / "helper_rel.py").write_bytes(helper_code)
+    (tmp_path / "tokenization_live.py").write_bytes(tok_code)
+    Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"tokenizer_class": "LiveTok", "auto_map": {"AutoTokenizer": [null, "tokenization_live.LiveTok"]}}'
+    )
+
+    # Pin only entry file -> unpinned relative import must be rejected.
+    monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(tok_code).hexdigest(), "")
+    with pytest.raises(ValueError, match="oMLX has not pinned"):
+        AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+
+    # Pin both entry and relative import -> load succeeds with trust_remote_code=False.
+    monkeypatch.setitem(
+        TRUSTED_REMOTE_CODE, hashlib.sha256(helper_code).hexdigest(), ""
+    )
+    tok = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+    assert type(tok).__name__ == "LiveTok"

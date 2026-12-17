@@ -142,9 +142,17 @@ def select_fused(
     rows alone and the candidates are mapped back to token ids.
     """
     batch, length, vocab = logits.shape
-    search_logits = (
-        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
-    )
+    if rows is not None:
+        invalid = rows.ids < 0
+        if valid_vocab_size is not None:
+            invalid = mx.logical_or(invalid, rows.ids >= valid_vocab_size)
+        search_logits = mx.where(
+            invalid, mx.array(-float("inf"), dtype=logits.dtype), logits
+        )
+    elif valid_vocab_size is not None:
+        search_logits = logits[..., :valid_vocab_size]
+    else:
+        search_logits = logits
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     if rows is not None:

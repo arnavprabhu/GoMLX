@@ -954,6 +954,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
@@ -1452,6 +1458,111 @@ class TestSchedulerAddRequest:
         future.result.assert_not_called()
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
+
+    def test_schedule_waiting_defers_prompt_sharing_a_live_prefill(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(4096))
+        producer, waiter, other = (
+            Request(
+                request_id=rid,
+                prompt=tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+            )
+            for rid, tokens in (
+                ("producer", shared + [1]),
+                ("waiter", shared + [2]),
+                ("other", [7]),
+            )
+        )
+        for request in (producer, waiter, other):
+            scheduler.add_request(request)
+        scheduler.waiting.remove(producer)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=1024
+        )
+
+        scheduled, _ = scheduler._schedule_waiting()
+
+        assert scheduled == [other]
+        assert list(scheduler.waiting) == [waiter]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["other"]
+
+    def test_live_prefix_publish_is_async_and_defers_with_cache_freshness_wait(
+        self, mock_model, mock_tokenizer
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+
+        scheduler = Scheduler(
+            model=mock_model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(paged_cache_block_size=256),
+        )
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.return_value = MagicMock(num_tokens=256)
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+        scheduler._store_cache_gate = scheduler_module._StoreCacheGate(cap=2)
+        scheduler.batch_generator = MagicMock()
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(256))
+        producer = Request(
+            request_id="producer",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        waiter = Request(
+            request_id="waiter",
+            prompt=shared + [2],
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        scheduler.add_request(waiter)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=256, cache=[object()]
+        )
+        prepared_payload = (shared, [{"state": (mx.zeros((1,)),)}], None, None)
+        eval_threads = []
+        main_thread = threading.get_ident()
+
+        try:
+            with (
+                patch.object(
+                    scheduler,
+                    "_prepare_live_cache_store",
+                    return_value=prepared_payload,
+                ) as prep_spy,
+                patch.object(
+                    scheduler_module.mx,
+                    "eval",
+                    side_effect=lambda *a, **kw: eval_threads.append(
+                        threading.get_ident()
+                    ),
+                ),
+            ):
+                scheduled, _ = scheduler._schedule_waiting()
+                wait = scheduler._cache_freshness_waits[waiter.request_id]
+                wait.future.result(timeout=10)
+                scheduler._drain_pending_async_removes()
+
+            assert scheduled == []
+            assert list(scheduler.waiting) == [waiter]
+            assert waiter.request_id in scheduler._cache_freshness_waits
+            assert eval_threads == [main_thread]
+            assert prep_spy.call_args.kwargs.get("eval_arrays") is False
+            assert producer.prefix_published_tokens == 256
+            assert scheduler._store_cache_gate.in_flight == 0
+        finally:
+            scheduler.shutdown()
 
     def test_admission_does_not_defer_for_mismatched_extra_keys(
         self, mock_model, mock_tokenizer
