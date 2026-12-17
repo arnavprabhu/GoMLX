@@ -173,11 +173,19 @@
                                             <input type="text" x-model="newSubKeyName"
                                                    aria-label="{{ t('settings.auth.sub_keys_name_placeholder') }}"
                                                    placeholder="{{ t('settings.auth.sub_keys_name_placeholder') }}"
+                                                   {{ ui.error_attrs('subKeyError', 'settings-sub-key-error') }}
                                                    class="w-full sm:w-1/3 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
-                                            <input :type="showNewSubKey ? 'text' : 'password'" x-model="newSubKeyValue"
-                                                   aria-label="{{ t('settings.auth.sub_keys_key_placeholder') }}"
-                                                   placeholder="{{ t('settings.auth.sub_keys_key_placeholder') }}"
-                                                   class="flex-1 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent font-mono">
+                                            {{ ui.credential_input(
+                                                id='settings-new-sub-key-value',
+                                                model_expr='newSubKeyValue',
+                                                autocomplete='off',
+                                                type_expr="showNewSubKey ? 'text' : 'password'",
+                                                aria_label=t('settings.auth.sub_keys_key_placeholder'),
+                                                placeholder=t('settings.auth.sub_keys_key_placeholder'),
+                                                cls='flex-1 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent font-mono',
+                                                invalid_expr='subKeyError',
+                                                error_id='settings-sub-key-error'
+                                            ) }}
                                             <button type="button" @click="showNewSubKey = !showNewSubKey"
                                                     class="px-2.5 py-2 text-neutral-500 bg-white border border-neutral-200 rounded-lg hover:bg-neutral-100 transition-colors"
                                                     title="{{ t('settings.auth.toggle_visibility_tooltip') }}"
@@ -196,7 +204,7 @@
                                                 <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
                                             </button>
                                         </div>
-                                        {% call ui.status_banner('subKeyError', kind='alert', cls='text-xs text-red-500 mb-2', attrs='x-text="subKeyError"') %}{% endcall %}
+                                        {% call ui.status_banner('subKeyError', kind='alert', id_attr='settings-sub-key-error', cls='text-xs text-red-500 mb-2', attrs='x-text="subKeyError"') %}{% endcall %}
                                         <button type="button" @click="createSubKey()"
                                                 class="px-4 py-1.5 text-xs font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-800 transition-colors">
                                             {{ t('settings.auth.sub_keys_create') }}
@@ -857,6 +865,9 @@
                             </div>
                         </div>
 
+                        <!-- Persistent live region for unsaved-changes and save-error announcements -->
+                        {% call ui.status_banner('globalSettingsDirty || saveError', kind='status', wrapper_cls='sr-only', attrs='x-text="saveError || globalSettingsDirtySummary"') %}{% endcall %}
+
                         <!-- Sticky Unsaved Changes Bar -->
                         <div x-show="globalSettingsDirty || saveError"
                              x-cloak
@@ -869,7 +880,6 @@
                                       aria-hidden="true"></span>
                                 <span class="text-sm font-medium min-w-0 truncate"
                                       :class="saveError ? 'text-red-600' : 'text-neutral-900'"
-                                      aria-live="polite"
                                       :title="saveError || globalSettingsDirtySummary"
                                       x-text="saveError || globalSettingsDirtySummary"></span>
                             </div>
@@ -1005,7 +1015,7 @@
                                                    x-text="globalSettings.external_engines.splash.reason"></p>
                                             </div>
                                         </template>
-                                        {% call ui.status_banner('splashPath.error', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="splashPath.error"') %}{% endcall %}
+                                        {% call ui.status_banner('splashPath.error', kind='alert', id_attr='settings-splash-path-error', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="splashPath.error"') %}{% endcall %}
                                     </div>
                                     <template x-if="globalSettings.external_engines.splash.available && !splashPath.editing">
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1022,6 +1032,7 @@
                                                    x-model="splashPath.draft"
                                                    @keydown.enter="applySplashPath(splashPath.draft)"
                                                    placeholder="/opt/homebrew/bin/splash"
+                                                   {{ ui.error_attrs('splashPath.error', 'settings-splash-path-error') }}
                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
                                             <button type="button"
                                                     @click="applySplashPath(splashPath.draft)"
@@ -1465,7 +1476,7 @@
                                     {% call ui.status_banner('customThemeError', kind='alert', cls='flex items-center gap-2 text-sm text-red-600 mt-1') %}
                                         <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i><span x-text="customThemeError"></span>
                                     {% endcall %}
-                                    {% call ui.status_banner('!customThemeInputsValid', kind='status', cls='text-sm text-red-600 mt-1') %}
+                                    {% call ui.status_banner('!customThemeInputsValid', kind='status', id_attr='settings-custom-theme-validation-error', cls='text-sm text-red-600 mt-1') %}
                                         <span class="flex items-center gap-2">
                                             <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
                                             <span x-text="window.t(themeContrastFailures.length ? 'settings.theme.contrast.failed' : 'settings.theme.invalid')"></span>
@@ -1555,7 +1566,7 @@
                                                                @keydown.enter.prevent="normalizeThemeInput(mode, token)"
                                                                :placeholder="customThemeDefaults[mode][token]"
                                                                :aria-label="window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')"
-                                                               :aria-invalid="themeTokenFlagged(mode, token) ? 'true' : 'false'"
+                                                               {{ ui.error_attrs('themeTokenFlagged(mode, token)', 'settings-custom-theme-validation-error') }}
                                                                spellcheck="false" autocomplete="off" maxlength="7"
                                                                class="theme-hex-input px-2.5 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all"
                                                                :class="themeTokenFlagged(mode, token) ? 'theme-hex-input--invalid' : ''"

@@ -234,3 +234,47 @@ class TestJunctionEnd:
             self._plan(stored, prompt, cached, gen_start=gen_start, stateful=stateful)
             == 0
         ), name
+
+    def test_vlm_image_key_divergence_clamps_junction_end(self):
+        from omlx.scheduler import _cache_keys, _CacheKeys
+
+        sched = _make_scheduler()
+        sched._boundary_snapshot_required = True
+        stored_tokens = list(range(6000))
+        stored_keys = _CacheKeys(((4700, "img-a"),))
+        sched._cache_probe_seqs.append(("req-old", stored_tokens, stored_keys))
+
+        # Identical text tokens, but a different image starts at token 4700.
+        request = _request(list(range(6000)), cached_tokens=4096)
+        request.vlm_cache_key_ranges = [(4700, "img-b")]
+        request.generation_prompt_start = 5900
+
+        assert _cache_keys(request) == _CacheKeys(((4700, "img-b"),))
+        assert (
+            Scheduler._common_key_prefix_len(
+                _cache_keys(request), stored_keys, len(stored_tokens)
+            )
+            == 4700
+        )
+
+        sched._log_prefix_divergence(request)
+        sched._resolve_junction_end(request)
+        assert getattr(request, "junction_end", 0) == 4700
+
+    def test_vlm_early_image_divergence_skips_junction_past_image(self):
+        from omlx.scheduler import _CacheKeys
+
+        sched = _make_scheduler()
+        sched._boundary_snapshot_required = True
+        stored_tokens = list(range(6000))
+        sched._cache_probe_seqs.append(
+            ("req-old", stored_tokens, _CacheKeys(((200, "img-a"),)))
+        )
+
+        request = _request(list(range(6000)), cached_tokens=0)
+        request.vlm_cache_key_ranges = [(200, "img-b")]
+        request.generation_prompt_start = 5900
+
+        sched._log_prefix_divergence(request)
+        sched._resolve_junction_end(request)
+        assert getattr(request, "junction_end", 0) == 0

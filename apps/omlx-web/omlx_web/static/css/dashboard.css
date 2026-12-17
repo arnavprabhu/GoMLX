@@ -55,6 +55,34 @@
     [data-theme="dark"] button.bg-neutral-900 svg.animate-spin circle { stroke: var(--btn-primary-text); }
     [data-theme="dark"] button.bg-neutral-900 svg.animate-spin path { fill: var(--btn-primary-text); }
 
+    /* === Solid semantic controls === */
+    .solid-warning {
+        background-color: var(--solid-warning-bg);
+        color: var(--solid-warning-fg);
+    }
+    .solid-warning:hover {
+        background-color: var(--solid-warning-hover);
+    }
+    .solid-success {
+        background-color: var(--solid-success-bg);
+        color: var(--solid-success-fg);
+        border-color: var(--solid-success-border);
+    }
+    .solid-success:hover {
+        background-color: var(--solid-success-hover);
+    }
+    .solid-danger {
+        background-color: var(--solid-danger-bg);
+        color: var(--solid-danger-fg);
+    }
+    .solid-danger:hover {
+        background-color: var(--solid-danger-hover);
+    }
+    .solid-neutral {
+        background-color: var(--solid-neutral-bg);
+        color: var(--solid-neutral-fg);
+    }
+
     /* Tensor segments use a semantic palette instead of theme-remapped
        Tailwind utilities. This prevents white-on-light text when dark-mode
        utility overrides alter a segment background independently. */
@@ -81,29 +109,6 @@
     [data-theme="dark"] .bg-neutral-800 { background-color: rgb(var(--palette-night-900)) !important; }
     [data-theme="dark"] .border-neutral-700 { border-color: rgb(var(--palette-zinc-700)) !important; }
 
-    /* === Input fields === */
-    input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
-    select:not(.border-0):not([aria-invalid="true"]),
-    textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
-        border-color: var(--border-control);
-    }
-    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0),
-    [data-theme="dark"] select:not(.border-0),
-    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0) {
-        background-color: var(--bg-secondary) !important;
-        color: var(--text-primary) !important;
-        border-color: var(--border-control) !important;
-    }
-    [data-theme="dark"] input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):focus,
-    [data-theme="dark"] select:not(.border-0):focus,
-    [data-theme="dark"] textarea:not(.bg-neutral-900):not(.border-0):focus {
-        border-color: var(--focus-ring-color) !important;
-    }
-    [data-theme="dark"] select option {
-        background-color: var(--bg-secondary);
-        color: var(--text-primary);
-    }
-
     /* === Code/pre blocks === */
     [data-theme="dark"] code:not([class]) { background-color: var(--code-bg) !important; color: var(--text-primary) !important; }
     [data-theme="dark"] pre:not(.bg-neutral-100) { background-color: var(--code-bg) !important; color: var(--text-primary) !important; }
@@ -112,32 +117,6 @@
     .focus\:ring-neutral-900:focus,
     .focus\:ring-black:focus { --tw-ring-color: var(--focus-ring-color); }
 
-    /* === Toggle switches and selected choices (ON state: bg-black) === */
-    button.bg-black { background-color: var(--switch-on); }
-    button.border-black { border-color: var(--switch-on); }
-    button[role="switch"].switch-off,
-    button[role="switch"].bg-neutral-200 {
-        background-color: var(--switch-off-track);
-        box-shadow: inset 0 0 0 1px var(--switch-off-border);
-    }
-    button[role="switch"][aria-checked="false"] > span {
-        background-color: var(--switch-knob-off);
-    }
-    button[role="switch"][aria-checked="true"] > span {
-        background-color: var(--switch-knob-on);
-    }
-    [data-theme="dark"] button.hover\:border-neutral-400:hover {
-        border-color: var(--text-muted) !important;
-    }
-
-    /* === Range slider === */
-    [data-theme="dark"] input[type="range"] {
-        background-color: var(--border-faint) !important;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-        background-color: var(--switch-on);
-    }
-
     /* === Decorative tag hues (dark mode adjustments) ===
        Fixed hues, not theme roles; the status roles are in status.css. */
     [data-theme="dark"] .bg-orange-50 { background-color: rgb(var(--palette-orange-500) / 0.15) !important; }
@@ -145,12 +124,14 @@
     [data-theme="dark"] .text-orange-700 { color: rgb(var(--palette-orange-300)) !important; }
     [data-theme="dark"] .bg-purple-50 { background-color: rgb(var(--palette-purple-500) / 0.15) !important; }
     [data-theme="dark"] .border-purple-200 { border-color: rgb(var(--palette-purple-500) / 0.3) !important; }
+    [data-theme="dark"] .text-purple-600 { color: rgb(var(--palette-violet-300)) !important; }
     [data-theme="dark"] .text-purple-700 { color: rgb(var(--palette-violet-300)) !important; }
     [data-theme="dark"] .bg-emerald-50 { background-color: rgb(var(--palette-emerald-500) / 0.15) !important; }
     [data-theme="dark"] .hover\:bg-emerald-100:hover { background-color: rgb(var(--palette-emerald-500) / 0.25) !important; }
     [data-theme="dark"] .border-emerald-200 { border-color: rgb(var(--palette-emerald-500) / 0.3) !important; }
     [data-theme="dark"] .text-emerald-600 { color: rgb(var(--palette-emerald-400)) !important; }
     [data-theme="dark"] .text-emerald-700 { color: rgb(var(--palette-emerald-300)) !important; }
+    [data-theme="dark"] .text-emerald-900 { color: rgb(var(--palette-emerald-300)) !important; }
     [data-theme="dark"] .bg-cyan-50 { background-color: rgb(var(--palette-cyan-500) / 0.15) !important; }
     [data-theme="dark"] .border-cyan-200 { border-color: rgb(var(--palette-cyan-500) / 0.3) !important; }
     [data-theme="dark"] .text-cyan-700 { color: rgb(var(--palette-cyan-300)) !important; }
@@ -501,6 +482,7 @@
 
     /* === Global settings section rail === */
     .settings-layout {
+        --dashboard-sticky-bottom-height: 5.5rem;
         display: grid;
         grid-template-columns: 11rem minmax(0, 1fr);
         gap: 1.5rem;
@@ -560,6 +542,7 @@
         background-color: var(--bg-tertiary);
     }
     .settings-sticky-bar {
+        --dashboard-sticky-bottom-height: 0px;
         position: sticky;
         bottom: 1.25rem;
         z-index: 30;
@@ -602,6 +585,9 @@
         flex-shrink: 0;
     }
     @media (max-width: 640px) {
+        .settings-layout {
+            --dashboard-sticky-bottom-height: 8rem;
+        }
         .settings-sticky-bar {
             border-radius: 1rem;
             padding: 0.75rem 1rem;
@@ -777,6 +763,13 @@
     }
     .log-chip__label { color: var(--text-tertiary); }
     .log-chip__value { font-weight: 600; color: var(--text-primary); }
+    .target-min-24 {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 1.5rem;
+        min-height: 1.5rem;
+    }
     .log-action {
         display: inline-flex;
         align-items: center;

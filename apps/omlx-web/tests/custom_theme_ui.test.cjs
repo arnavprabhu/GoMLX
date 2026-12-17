@@ -137,3 +137,30 @@ test('loading partial JSON keeps the other draft colors', () => {
     assert.equal(state.customThemeDraft.dark['link-color'], '#88aaff');
     assert.equal(state.customThemeDraft.dark['text-primary'], '#111111');
 });
+
+test('custom dark themes mix fg-800 and fg-900 toward white for AA contrast', () => {
+    const dark = stockColors('dark');
+    const customCss = theme.css({
+        light: {danger: '#ef4444'},
+        dark: {danger: '#ef4444', info: '#3b82f6', success: '#22c55e', warning: '#f59e0b'},
+    });
+    assert.match(customCss, /:root\[data-theme="light"\][\s\S]*--danger-fg-800: color-mix\(in srgb, var\(--danger-text\), black 18%\);/);
+    assert.match(customCss, /:root\[data-theme="light"\][\s\S]*--danger-fg-900: color-mix\(in srgb, var\(--danger-text\), black 30%\);/);
+    assert.match(customCss, /:root\[data-theme="dark"\][\s\S]*--danger-fg-800: color-mix\(in srgb, var\(--danger-text\), white 18%\);/);
+    assert.match(customCss, /:root\[data-theme="dark"\][\s\S]*--danger-fg-900: color-mix\(in srgb, var\(--danger-text\), white 30%\);/);
+    assert.doesNotMatch(customCss, /:root\[data-theme="dark"\][\s\S]*--danger-fg-(?:800|900): color-mix\([^;]*#000/);
+
+    const mix = (hex, pct, target) => {
+        const channels = [0, 2, 4].map(i => parseInt(hex.slice(1 + i, 3 + i), 16));
+        const rgb = channels.map((c, i) => Math.round(c * (1 - pct) + target[i] * pct));
+        return '#' + rgb.map(n => n.toString(16).padStart(2, '0')).join('');
+    };
+    for (const status of theme.STATUS) {
+        const badge = theme.badgeColors('dark', dark[status], dark['bg-primary']);
+        for (const pct of [0.18, 0.3]) {
+            const stepped = mix(badge.text, pct, [255, 255, 255]);
+            const ratio = theme.contrast(stepped, badge.soft);
+            assert.ok(ratio >= 4.5, `${status} dark fg step (${pct}) on soft = ${ratio.toFixed(2)}:1`);
+        }
+    }
+});

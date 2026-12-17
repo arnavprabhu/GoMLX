@@ -23,7 +23,7 @@
                  x-cloak class="flex items-center gap-1.5">
                 <span class="text-xs text-red-600">{{ t('status.clear_confirm') }}</span>
                 <button @click="statsScope === 'session' ? clearStats() : clearAlltimeStats()"
-                        class="px-2.5 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-full transition-all">
+                        class="px-2.5 py-1 text-xs font-medium solid-danger rounded-full transition-all">
                     {{ t('status.clear_yes') }}
                 </button>
                 <button @click="showClearStatsConfirm = false; showClearAlltimeConfirm = false"

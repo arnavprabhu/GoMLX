@@ -1596,6 +1596,7 @@
   "status.layout.dir_left": "向左",
   "status.layout.dir_right": "向右",
   "status.layout.announce_added": "已將{block}加入儀表板",
+  "status.layout.announce_removed": "已從儀表板移除{block}",
   "status.layout.announce_moved": "已將{block}{direction}移動",
   "status.layout.announce_resized": "已將{block}寬度設為 {width}/{columns} 欄",
   "status.layout.announce_tile_moved": "已將{tile}移至第 {position}/{total} 位"

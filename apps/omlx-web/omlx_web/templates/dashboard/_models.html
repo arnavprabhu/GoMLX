@@ -250,24 +250,15 @@
                                                 <!-- Desktop Pin Toggle -->
                                                 <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-5">
                                                     <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                        <button
-                                                            type="button"
-                                                            @click.stop="updateModelSetting(model.name, 'is_pinned', !model.pinned)"
-                                                            @mouseenter="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
-                                                            @mouseleave="hideTip()"
-                                                            @focus="showTip($event.currentTarget, model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip'))"
-                                                            @blur="hideTip()"
-                                                            :class="model.pinned ? 'bg-black' : 'bg-neutral-200'"
-                                                            role="switch"
-                                                            :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
-                                                            :aria-checked="model.pinned ? 'true' : 'false'"
-                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
-                                                        >
-                                                            <span
-                                                                :class="model.pinned ? 'translate-x-5' : 'translate-x-0'"
-                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                            ></span>
-                                                        </button>
+                                                        {{ ui.switch(
+                                                            'model.pinned',
+                                                            "updateModelSetting(model.name, 'is_pinned', !model.pinned)",
+                                                            click_stop=True,
+                                                            inactive_class='bg-neutral-200',
+                                                            extra_cls='flex-shrink-0 focus:ring-2 focus:ring-offset-2 focus:ring-black',
+                                                            aria_label_expr="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'",
+                                                            attrs='@mouseenter="showTip($event.currentTarget, model.pinned ? window.t(\'settings.models.table.pin_on_tooltip\') : window.t(\'settings.models.table.pin_off_tooltip\'))" @mouseleave="hideTip()" @focus="showTip($event.currentTarget, model.pinned ? window.t(\'settings.models.table.pin_on_tooltip\') : window.t(\'settings.models.table.pin_off_tooltip\'))" @blur="hideTip()"',
+                                                        ) }}
                                                     </template>
                                                     <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
                                                         <span class="text-xs text-neutral-300">—</span>
@@ -277,24 +268,15 @@
                                                 <!-- Desktop Visibility Toggle (on = visible in /v1/models) -->
                                                 <div class="hidden sm:flex w-12 justify-center flex-shrink-0 sm:order-6">
                                                     <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                        <button
-                                                            type="button"
-                                                            @click.stop="updateModelSetting(model.name, 'is_hidden', !model.is_hidden)"
-                                                            @mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
-                                                            @mouseleave="hideTip()"
-                                                            @focus="showTip($event.currentTarget, !model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip'))"
-                                                            @blur="hideTip()"
-                                                            :class="!model.is_hidden ? 'bg-black' : 'bg-neutral-200'"
-                                                            role="switch"
-                                                            :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
-                                                            :aria-checked="!model.is_hidden ? 'true' : 'false'"
-                                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:ring-2 focus:ring-offset-2 focus:ring-black"
-                                                        >
-                                                            <span
-                                                                :class="!model.is_hidden ? 'translate-x-5' : 'translate-x-0'"
-                                                                class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                            ></span>
-                                                        </button>
+                                                        {{ ui.switch(
+                                                            '!model.is_hidden',
+                                                            "updateModelSetting(model.name, 'is_hidden', !model.is_hidden)",
+                                                            click_stop=True,
+                                                            inactive_class='bg-neutral-200',
+                                                            extra_cls='flex-shrink-0 focus:ring-2 focus:ring-offset-2 focus:ring-black',
+                                                            aria_label_expr="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'",
+                                                            attrs='@mouseenter="showTip($event.currentTarget, !model.is_hidden ? window.t(\'settings.models.table.visible_on_tooltip\') : window.t(\'settings.models.table.visible_off_tooltip\'))" @mouseleave="hideTip()" @focus="showTip($event.currentTarget, !model.is_hidden ? window.t(\'settings.models.table.visible_on_tooltip\') : window.t(\'settings.models.table.visible_off_tooltip\'))" @blur="hideTip()"',
+                                                        ) }}
                                                     </template>
                                                     <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name)">
                                                         <span class="text-xs text-neutral-300">—</span>
@@ -316,7 +298,7 @@
                                                             :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
                                                             :class="model.is_default
                                                                 ? 'bg-black border-black'
-                                                                : 'bg-white border-neutral-300 hover:border-neutral-400'"
+                                                                : 'switch-off hover:border-neutral-400'"
                                                             class="w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                         >
                                                             <span x-show="model.is_default" class="w-2 h-2 bg-white rounded-full"></span>
@@ -338,7 +320,7 @@
                                                                 role="switch"
                                                                 :aria-checked="managerModelInfo(model.name)?.is_favorite ? 'true' : 'false'"
                                                                 :aria-label="(managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-500 bg-amber-50 border-amber-200' : 'text-neutral-400 bg-neutral-50 border-neutral-200 hover:text-neutral-700'"
+                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-500 bg-amber-50 border-amber-200' : 'switch-off'"
                                                                 class="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border transition-all">
                                                                 <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                             </button>
@@ -350,7 +332,7 @@
                                                                 role="switch"
                                                                 :aria-checked="model.pinned ? 'true' : 'false'"
                                                                 :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.pin') }}
                                                             </button>
@@ -362,7 +344,7 @@
                                                                 role="switch"
                                                                 :aria-checked="!model.is_hidden ? 'true' : 'false'"
                                                                 :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.visible') }}
                                                             </button>
@@ -374,7 +356,7 @@
                                                                 role="switch"
                                                                 :aria-checked="model.is_default ? 'true' : 'false'"
                                                                 :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.default') }}
                                                             </button>
@@ -394,7 +376,7 @@
                                                                 <span class="text-xs text-red-600"
                                                                       x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
                                                                 <button type="button" @click="deleteHFModel(model.name)"
-                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium text-white bg-red-500 hover:bg-red-600 rounded-lg transition-all">
+                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium solid-danger rounded-lg transition-all">
                                                                     {{ t('models.manager.delete_yes') }}
                                                                 </button>
                                                                 <button type="button" @click="hfDeleteConfirm = null"
@@ -499,6 +481,7 @@
                         ], 'downloaderSource', "setDownloaderSource('{value}')", aria_label=t('models.downloader.source_label'), size='sm', extra_cls='mb-6 w-fit') }}
 
                         {% macro hub_download_card(section_key, repo_id_attr, repo_model, repo_placeholder, submit_fn, token_id_attr, token_model, token_label_key, token_opt_key, token_ph_key, downloading_expr, error_expr, success_expr, dynamic_token_labels=false) %}
+                        {% set error_id = repo_id_attr ~ '-error' %}
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                             {{ ui.section_head('cloud-download', section_key) }}
                             <div class="px-6 py-5">
@@ -508,6 +491,7 @@
                                         <input id="{{ repo_id_attr }}" type="text" x-model="{{ repo_model }}"
                                                @keydown.enter="{{ submit_fn }}"
                                                placeholder="{{ repo_placeholder }}"
+                                               {{ ui.error_attrs(error_expr, error_id) }}
                                                class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
                                                       focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
                                                       bg-white font-mono text-xs">
@@ -517,12 +501,16 @@
                                             <span{% if dynamic_token_labels %} x-text="window.t('{{ token_label_key }}')"{% endif %}>{{ t(token_label_key) }}</span>
                                             <span class="text-neutral-400 normal-case"{% if dynamic_token_labels %} x-text="window.t('{{ token_opt_key }}')"{% endif %}>{{ t(token_opt_key) }}</span>
                                         </label>
-                                        <input id="{{ token_id_attr }}" type="password" x-model="{{ token_model }}"
-                                               @keydown.enter="{{ submit_fn }}"
-                                               {% if dynamic_token_labels %}:placeholder="window.t('{{ token_ph_key }}')"{% else %}placeholder="{{ t(token_ph_key) }}"{% endif %}
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                      bg-white font-mono text-xs">
+                                        {{ ui.credential_input(
+                                            id=token_id_attr,
+                                            model_expr=token_model,
+                                            autocomplete='off',
+                                            placeholder='' if dynamic_token_labels else t(token_ph_key),
+                                            cls='w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white font-mono text-xs',
+                                            invalid_expr=error_expr,
+                                            error_id=error_id,
+                                            attrs='@keydown.enter="' ~ submit_fn ~ '"' ~ ((' :placeholder="window.t(\'' ~ token_ph_key ~ '\')"') if dynamic_token_labels else '')
+                                        ) }}
                                     </div>
                                     <button @click="{{ submit_fn }}"
                                             :disabled="{{ downloading_expr }} || !{{ repo_model }}.trim()"
@@ -533,7 +521,7 @@
                                         {{ t('models.downloader.download_button') }}
                                     </button>
                                 </div>
-                                {% call ui.status_banner(error_expr, kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
+                                {% call ui.status_banner(error_expr, kind='alert', id_attr=error_id, cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-center gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
                                     <span x-text="{{ error_expr }}"></span>
                                 {% endcall %}

@@ -1592,6 +1592,7 @@
   "status.layout.dir_left": "влево",
   "status.layout.dir_right": "вправо",
   "status.layout.announce_added": "Блок «{block}» добавлен на панель",
+  "status.layout.announce_removed": "Блок «{block}» удалён с панели",
   "status.layout.announce_moved": "Блок «{block}» перемещён {direction}",
   "status.layout.announce_resized": "Ширина блока «{block}» изменена на {width} из {columns} столбцов",
   "status.layout.announce_tile_moved": "Карточка «{tile}» перемещена на позицию {position} из {total}"
