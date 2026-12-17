@@ -40,8 +40,8 @@ repos:
         files: ^apps/omlx-web/omlx_web/i18n/.*\.json$
 
       - id: omlx-web-css
-        name: Build omlx-web Tailwind CSS
-        entry: python3 apps/omlx-web/build_css.py --no-download
+        name: Check omlx-web Tailwind CSS freshness
+        entry: python3 apps/omlx-web/build_css.py --check
         language: system
         pass_filenames: false
         files: ^apps/omlx-web/(omlx_web/templates/.*\.html|omlx_web/static/js/.*\.js|src/input\.css|tailwind\.config\.js)$

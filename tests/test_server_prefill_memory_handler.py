@@ -506,10 +506,8 @@ class TestJsonResponseOrKeepaliveFastPath:
         assert resp.status_code == (200 if mode == "space" else status_code)
         body = resp.json()
         assert body["type"] == "error"
-        if status_code >= 500:
-            assert body["error"]["type"] == "api_error"
-        else:
-            assert body["error"]["type"] == "invalid_request_error"
+        assert body["error"]["type"] == "api_error"
+        assert set(body["error"].keys()) == {"type", "message"}
 
     @pytest.mark.asyncio
     async def test_admin_settings_api_updates_json_keepalive_mode(self, monkeypatch):
