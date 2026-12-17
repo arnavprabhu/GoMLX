@@ -42,6 +42,8 @@ from omlx.engine.realtime_voice import (
     turn_messages,
 )
 from omlx.engine.stt import (
+    MAX_REALTIME_PENDING_SAMPLES,
+    RealtimeBufferOverflowError,
     RealtimeTranscriptionSession,
     STTEngine,
     _SegmentedRealtimeBackend,
@@ -188,6 +190,68 @@ class TestPcm16Conversion:
         )
         session.feed_pcm16(b"")
         assert received == []
+
+
+class TestRealtimeBufferCap:
+    def test_rejects_oversized_frame_before_float32_conversion(self):
+        received = []
+        backend = SimpleNamespace(feed=received.append)
+        session = RealtimeTranscriptionSession(
+            MagicMock(spec=STTEngine),
+            backend,
+            "act",
+            max_pending_samples=8,
+        )
+        session.feed_pcm16(b"\x01")
+        assert session._pcm_remainder == b"\x01"
+
+        with (
+            patch(
+                "omlx.engine.stt.np.frombuffer",
+                side_effect=AssertionError("must not allocate float32 on overflow"),
+            ),
+            pytest.raises(RealtimeBufferOverflowError, match="exceeded maximum"),
+        ):
+            session.feed_pcm16(b"\x00\x00" * 16)
+
+        assert received == []
+        assert session._pcm_remainder == b"\x01"
+
+    def test_enforces_cap_and_drains_across_all_backends(self):
+        cap = 16000  # 1 s
+        chunk = b"\x00\x00" * 9600  # 0.6 s
+
+        whisper = _WhisperRealtimeBackend(model=None)
+        whisper._decode = lambda samples, is_last: "ok"
+        whisper.FIRST_CHUNK_SECONDS = 0.5
+
+        segmented = _SegmentedRealtimeBackend(_FakeWholeBufferModel())
+
+        voxtral = _VoxtralRealtimeBackend(
+            SimpleNamespace(create_streaming_session=_FakeVoxtralSession)
+        )
+        voxtral.start_sync()
+
+        for backend in (whisper, segmented, voxtral):
+            session = RealtimeTranscriptionSession(
+                MagicMock(spec=STTEngine),
+                backend,
+                "act",
+                max_pending_samples=cap,
+            )
+            session.feed_pcm16(chunk)
+            assert backend.pending_samples == 9600
+
+            with pytest.raises(RealtimeBufferOverflowError):
+                session.feed_pcm16(chunk)
+            assert backend.pending_samples == 9600
+
+            backend.poll_sync()
+            assert backend.pending_samples < 9600
+
+            # Normal cadence continues after poll drains pending audio.
+            session.feed_pcm16(chunk)
+            assert backend.pending_samples <= cap
 
 
 class TestWhisperBackendBuffering:
@@ -465,6 +529,83 @@ class TestRealtimeWebSocket:
             assert ws.receive_json() == {"type": "ready"}
             # Context-manager exit closes the socket without a stop message
         assert stub.released
+
+    def test_pending_buffer_overflow_closes_with_1009_and_releases_session(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        decode_started = threading.Event()
+        release_decode = threading.Event()
+        created_sessions: list[RealtimeTranscriptionSession] = []
+
+        class _SlowSttModel:
+            def generate(self, audio, **kwargs):
+                decode_started.set()
+                release_decode.wait(timeout=5.0)
+                return SimpleNamespace(text="slow")
+
+        engine = STTEngine("stub-stt")
+        engine._model = _SlowSttModel()
+        orig_create = engine.create_realtime_session
+
+        async def _tracking_create(language=None):
+            session = await orig_create(language=language)
+            created_sessions.append(session)
+            return session
+
+        engine.create_realtime_session = _tracking_create
+        pcm_frame = b"\x00\x00" * (1024 * 1024 // 2)  # 1 MiB PCM16 (32.768 s)
+
+        p1, p2, p3, client = _ws_client(engine)
+        try:
+            with p1, p2, p3, client:
+                with client.websocket_connect(WS_PATH) as ws:
+                    ws.send_json(
+                        {
+                            "type": "start",
+                            "model": "stub-stt",
+                            "api_key": "test-inference-key",
+                        }
+                    )
+                    assert ws.receive_json() == {"type": "ready"}
+                    # Send a loud chunk first to enter slow generate() on poll().
+                    loud = (np.ones(16000, dtype=np.int16) * 8000).tobytes()
+                    quiet = b"\x00\x00" * 16000
+                    ws.send_bytes(loud + quiet)
+                    assert decode_started.wait(timeout=5.0)
+
+                    for _ in range(16):
+                        try:
+                            ws.send_bytes(pcm_frame)
+                        except WebSocketDisconnect:
+                            break
+
+                    msg = ws.receive_json()
+                    assert msg["type"] == "error"
+                    assert "exceeded maximum" in msg["detail"]
+                    with pytest.raises(WebSocketDisconnect) as exc_info:
+                        ws.receive_json()
+                    assert exc_info.value.code == 1009
+                    assert (
+                        created_sessions[0]._backend.pending_samples
+                        <= MAX_REALTIME_PENDING_SAMPLES
+                    )
+                    release_decode.set()
+
+                assert not engine._realtime_active
+                assert not engine.has_active_requests()
+
+                # Slot is released so a follow-up session succeeds immediately.
+                with client.websocket_connect(WS_PATH) as ws:
+                    ws.send_json(
+                        {
+                            "type": "start",
+                            "model": "stub-stt",
+                            "api_key": "test-inference-key",
+                        }
+                    )
+                    assert ws.receive_json() == {"type": "ready"}
+        finally:
+            release_decode.set()
 
     def test_origin_and_non_loopback_auth_enforced(self, monkeypatch, tmp_path):
         from starlette.websockets import WebSocketDisconnect
