@@ -464,6 +464,214 @@ def test_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
     )
 
 
+def test_inv_sch_10_live_prefix_deferral_and_async_publish():
+    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, gate capacity, and no worker-thread eval."""
+    block, reusable, common, prompt_len, source_len = z3.Ints(
+        "block_10 reusable_10 common_10 prompt_10 source_10"
+    )
+    in_flight, cap = z3.Ints("in_flight_10 cap_10")
+    keys_match, published, worker_eval = z3.Bools("keys_10 pub_10 worker_eval_10")
+
+    limit = z3_min(prompt_len, source_len - 1)
+    target = z3_min(common, limit)
+    restorable = (target / block) * block
+    eligible = z3.And(
+        keys_match,
+        limit >= reusable + block,
+        target >= reusable + block,
+        restorable - reusable >= block,
+    )
+    has_cap = in_flight < cap
+    base_premises = [
+        block >= 1,
+        reusable >= 0,
+        common >= 0,
+        prompt_len >= 1,
+        source_len >= 1,
+        cap >= 1,
+        in_flight >= 0,
+        in_flight <= cap,
+    ]
+    post_premises = [
+        *base_premises,
+        z3.Implies(published, z3.And(eligible, has_cap, z3.Not(worker_eval))),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: allow publishing without checking key match or gate capacity
+        z3.Implies(published, z3.Not(worker_eval)),
+    ]
+    violation = z3.And(
+        published,
+        z3.Or(
+            z3.Not(keys_match),
+            restorable - reusable < block,
+            in_flight + 1 > cap,
+            worker_eval,
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-10",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_11_pre_restore_memory_pricing_ordering():
+    """INV-SCH-11: With admitted > 0, preflight memory check gates reconstruct_cache and preserves block_table on eviction."""
+    admitted, num_tokens = z3.Ints("admitted_11 num_tokens_11")
+    eviction_needed, rejected = z3.Bools("evict_11 reject_11")
+    reconstructed, table_kept = z3.Bools("recon_11 kept_11")
+
+    base_premises = [admitted >= 0, num_tokens >= 0]
+    guard_active = z3.And(admitted > 0, num_tokens > 0)
+    post_premises = [
+        *base_premises,
+        z3.Implies(
+            z3.And(guard_active, z3.Or(eviction_needed, rejected)),
+            z3.Not(reconstructed),
+        ),
+        z3.Implies(z3.And(guard_active, eviction_needed), table_kept),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: reconstruct unconditionally without pre-restore pricing
+        z3.Implies(num_tokens > 0, reconstructed),
+    ]
+    violation = z3.And(
+        guard_active,
+        z3.Or(
+            z3.And(z3.Or(eviction_needed, rejected), reconstructed),
+            z3.And(eviction_needed, z3.Not(table_kept)),
+        ),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-11",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_12_queued_only_retention_under_hard_pressure():
+    """INV-SCH-12: When all unfinished requests sit in waiting, hard-pressure requeue retains them without abort."""
+    queued, unfinished, live, kept = z3.Ints("queued_12 unfin_12 live_12 kept_12")
+    all_in_waiting, storage_ready = z3.Bools("all_wait_12 store_ready_12")
+
+    base_premises = [
+        queued >= 0,
+        unfinished >= 0,
+        live >= 0,
+        z3.Implies(all_in_waiting, z3.And(live == 0, queued >= unfinished)),
+    ]
+    queued_only = z3.And(queued > 0, all_in_waiting)
+    post_premises = [
+        *base_premises,
+        kept
+        == z3.If(
+            queued_only,
+            queued,
+            z3.If(z3.And(storage_ready, live >= 2), live, 0),
+        ),
+    ]
+    mut_premises = [
+        *base_premises,
+        # Mutation: require storage_ready and live >= 2 even for queued-only requests
+        kept == z3.If(z3.And(storage_ready, live >= 2), live, 0),
+    ]
+    violation = z3.Or(
+        z3.And(queued_only, kept != queued),
+        z3.And(z3.Not(queued_only), z3.Not(storage_ready), kept != 0),
+    )
+    assert_proven_invariant(
+        name="INV-SCH-12",
+        premises=post_premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+    )
+
+
+def test_inv_sch_13_abortable_requeue_store_isolation():
+    """INV-SCH-13: Aborted request stops between blocks without blocking non-aborted stores or violating atomic detach."""
+    n_reqs = 2
+    max_blocks = 4
+
+    def build_model(per_request_abort: bool):
+        aborted = [z3.Bool(f"ab_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        failed = [z3.Bool(f"fail_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        stop_at = [z3.Int(f"stop_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        stored_blocks = [
+            z3.Int(f"sb_13_{per_request_abort}_{i}") for i in range(n_reqs)
+        ]
+        stored_ok = [z3.Bool(f"ok_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+        detached = [z3.Bool(f"det_13_{per_request_abort}_{i}") for i in range(n_reqs)]
+
+        premises = []
+        any_failed = z3.Or(*failed)
+        any_aborted = z3.Or(*aborted)
+        for i in range(n_reqs):
+            premises.append(stop_at[i] >= 0)
+            premises.append(stop_at[i] <= max_blocks)
+            if per_request_abort:
+                premises.append(
+                    stored_blocks[i]
+                    == z3.If(
+                        failed[i],
+                        0,
+                        z3.If(aborted[i], stop_at[i], max_blocks),
+                    )
+                )
+                premises.append(
+                    stored_ok[i] == z3.And(z3.Not(failed[i]), z3.Not(aborted[i]))
+                )
+            else:
+                # Mutation: global abort breaks the loop for every request
+                premises.append(
+                    stored_blocks[i]
+                    == z3.If(z3.Or(any_failed, any_aborted), 0, max_blocks)
+                )
+                premises.append(
+                    stored_ok[i] == z3.And(z3.Not(any_failed), z3.Not(any_aborted))
+                )
+        unstored_non_aborted = z3.Or(
+            *[z3.And(z3.Not(aborted[i]), z3.Not(stored_ok[i])) for i in range(n_reqs)]
+        )
+        for i in range(n_reqs):
+            premises.append(
+                detached[i] == z3.And(z3.Not(any_failed), z3.Not(unstored_non_aborted))
+            )
+
+        # Violation: either an aborted request stored past stop_at, OR a non-aborted
+        # request was prevented from storing when nothing failed, OR a non-aborted
+        # unstored request was detached.
+        violation = z3.Or(
+            *[
+                z3.Or(
+                    z3.And(aborted[i], stored_blocks[i] > stop_at[i]),
+                    z3.And(
+                        z3.Not(any_failed),
+                        z3.Not(aborted[i]),
+                        stored_blocks[i] != max_blocks,
+                    ),
+                    z3.And(detached[i], z3.Not(aborted[i]), z3.Not(stored_ok[i])),
+                )
+                for i in range(n_reqs)
+            ]
+        )
+        return premises, violation
+
+    post_p, post_v = build_model(per_request_abort=True)
+    pre_p, pre_v = build_model(per_request_abort=False)
+    assert_proven_invariant(
+        name="INV-SCH-13",
+        premises=post_p,
+        violation=post_v,
+        mutated_premises=pre_p,
+        mutated_violation=pre_v,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Prefix Cache & Paged SSD Cache (INV-CAC-01 .. INV-CAC-09)
 # ---------------------------------------------------------------------------

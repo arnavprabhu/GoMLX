@@ -348,19 +348,19 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["schema_version"] == 2
-    assert metadata["total_runtime_invariants"] == 43
+    assert metadata["total_runtime_invariants"] == 47
     assert metadata["total_math_api_invariants"] == 70
     assert metadata["total_quantization_invariants"] == 45
     assert metadata["total_api_invariants"] == 25
     assert metadata["total_speculative_invariants"] == 14
-    assert metadata["total_invariants"] == 127
-    assert len(invariants) == 127
+    assert metadata["total_invariants"] == 131
+    assert len(invariants) == 131
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
-    assert len(runtime_ids) == 43
+    assert len(runtime_ids) == 47
     assert len(quant_ids) == 45
     assert len(api_ids) == 25
     assert len(spec_ids) == 14
