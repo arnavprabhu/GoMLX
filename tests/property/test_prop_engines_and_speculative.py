@@ -727,7 +727,7 @@ def test_rotating_kv_cache_prefill_in_place_verify_write_invariants(
         cache_rollback.set_undo_armed(False)
     exp_k, exp_v = ref.update_and_fetch(blk_k, blk_v)
 
-    assert cache._mtp_undo is None
+    assert cache.__dict__["_mtp_undo"] is None
     assert cache.offset == init_len + steps
     assert cache._idx == cache.offset
     cap = int(cache.keys.shape[2])
