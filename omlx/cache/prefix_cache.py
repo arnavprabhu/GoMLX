@@ -384,6 +384,28 @@ class BlockAwarePrefixCache(CacheManager):
         cache.release_cache(request_id)
     """
 
+    _STAT_FIELDS: tuple[tuple[str, str, int | None], ...] = (
+        ("_hits", "hits", 0),
+        ("_misses", "misses", 0),
+        ("_tokens_saved", "tokens_saved", 0),
+        ("_partial_block_skips", "partial_block_skips", 0),
+        ("_partial_tokens_skipped", "partial_tokens_skipped", 0),
+        ("_tokens_matched_total", "tokens_matched_total", 0),
+        ("_tokens_requested_total", "tokens_requested_total", 0),
+        ("_last_partial_tokens_skipped", "last_partial_tokens_skipped", 0),
+        ("_last_tokens_to_next_block", "last_tokens_to_next_block", 0),
+        ("_exact_prefix_hits", "exact_prefix_hits", 0),
+        ("_exact_prefix_misses", "exact_prefix_misses", 0),
+        ("_exact_prefix_tokens_restored", "exact_prefix_tokens_restored", 0),
+        ("_exact_prefix_stores", "exact_prefix_stores", 0),
+        ("_exact_prefix_store_failures", "exact_prefix_store_failures", 0),
+        ("_tail_blocks_stored", "tail_blocks_stored", 0),
+        ("_tail_block_hits", "tail_block_hits", 0),
+        ("_gdn_checkpoint_loads", "gdn_checkpoint_loads", 0),
+        ("_gdn_checkpoint_walkbacks", "gdn_checkpoint_walkbacks", 0),
+        ("_last_gdn_restore", "gdn_last_restore", None),
+    )
+
     def __init__(
         self,
         model: Any,
@@ -465,26 +487,12 @@ class BlockAwarePrefixCache(CacheManager):
         self._mtp_prefix_snapshot_lock = threading.RLock()
 
         # Statistics
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore: dict[str, Any] | None = None
+        self._reset_local_stats()
         self._gdn_dequantization_counter: Callable[[], int] | None = None
+
+    def _reset_local_stats(self) -> None:
+        for attr_name, _, default in self._STAT_FIELDS:
+            setattr(self, attr_name, default)
 
     def set_gdn_checkpoint_loader(
         self,
@@ -4099,18 +4107,20 @@ class BlockAwarePrefixCache(CacheManager):
                     groups.append(("tq", [(part_k, part_v)], params))
 
             if len(groups) == 1 and groups[0][0] == "tq":
-                from mlx_vlm.turboquant import TurboQuantKVCache
                 from ..turboquant_kv import (
+                    TurboQuantKVCache,
                     _concat_state_token_axis,
                     _rebuild_codecs,
                     _state_length,
                 )
 
-                tq_bits, tq_seed = groups[0][2]
+                tq_bits, tq_seed, tq_head_dim = groups[0][2]
                 run_states = groups[0][1]
                 cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
                 cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
                 tq = TurboQuantKVCache(bits=tq_bits, seed=tq_seed)
+                if tq_head_dim is not None:
+                    tq._head_dim = tq_head_dim
                 tq.keys = cat_ks
                 tq.values = cat_vs
                 tq.offset = _state_length(cat_ks)
@@ -4127,8 +4137,10 @@ class BlockAwarePrefixCache(CacheManager):
                     if dense_dtype is None:
                         dense_dtype = group[1].dtype
                     continue
-                tq_bits, tq_seed = group[2]
-                dq = self._dequantize_tq_run(group[1], tq_bits, tq_seed, layer_idx)
+                tq_bits, tq_seed, tq_head_dim = group[2]
+                dq = self._dequantize_tq_run(
+                    group[1], tq_bits, tq_seed, layer_idx, head_dim=tq_head_dim
+                )
                 if dq is None:
                     return None, healed_tq_layers
                 key_parts.append(dq[0])
@@ -4684,18 +4696,19 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         block_idx: int,
         layer_idx: int,
-    ) -> tuple[float, int] | None:
-        """Resolve (bits, seed) for one block's TurboQuant payload.
+    ) -> tuple[float, int, int | None] | None:
+        """Resolve (bits, seed, head_dim) for one block's TurboQuant payload.
 
         Prefers the block's own per-block meta_state (TurboQuantKVCache
-        stores ``(offset, bits, seed)``; mixed chains can carry different
-        parameters per block), then the first block's chain-level meta, then
-        the server-configured TurboQuant KV bit depth (blocks admitted for
-        reconstruction already passed the bit-depth eligibility check, and
-        seed 0 is the universal codec default). Returns None when none of
-        these resolve: rebuilding a codec at a guessed width dequantizes to
-        plausible-but-wrong tensors — silent output corruption after a cache
-        hit — so the caller must reject the hit and re-prefill instead.
+        stores ``(offset, bits, seed, key_bits, value_bits[, head_dim])``;
+        mixed chains can carry different parameters per block), then the
+        first block's chain-level meta, then the server-configured
+        TurboQuant KV bit depth (blocks admitted for reconstruction already
+        passed the bit-depth eligibility check, and seed 0 is the universal
+        codec default). Returns None when none of these resolve: rebuilding
+        a codec at a guessed width dequantizes to plausible-but-wrong
+        tensors -- silent output corruption after a cache hit -- so the
+        caller must reject the hit and re-prefill instead.
         """
         candidates = []
         if block_idx < len(all_block_meta_states):
@@ -4709,16 +4722,26 @@ class BlockAwarePrefixCache(CacheManager):
                 if len(ms) > 3 and ms[3] in ("affine4", "affine8"):
                     return None
                 try:
-                    return float(ms[1]), int(ms[2])
+                    bits = float(ms[1])
+                    seed = int(ms[2])
                 except (TypeError, ValueError):
                     continue
+                head_dim: int | None = None
+                if len(ms) > 5:
+                    try:
+                        parsed_dim = int(ms[5])
+                        if parsed_dim > 0:
+                            head_dim = parsed_dim
+                    except (TypeError, ValueError):
+                        head_dim = None
+                return bits, seed, head_dim
         expected_bits = getattr(
             self.paged_ssd_cache, "_expected_turboquant_kv_bits", None
         )
         if isinstance(expected_bits, (int, float)):
             from mlx_vlm.turboquant import DEFAULT_TURBOQUANT_SEED
 
-            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED)
+            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED), None
         return None
 
     def _dequantize_tq_run(
@@ -4727,35 +4750,40 @@ class BlockAwarePrefixCache(CacheManager):
         bits: float,
         seed: int,
         layer_idx: int,
+        head_dim: int | None = None,
     ) -> tuple[Any, Any] | None:
         """Dequantize a run of consecutive TurboQuant block slices to dense KV.
 
         Concatenates the quantized (ks, vs) states in block order and
         dequantizes once, with codecs rebuilt deterministically from
-        (bits, seed). TurboQuant states are per-token (no cross-token
-        coupling), so dequantizing a run equals dequantizing its blocks
-        individually and concatenating — which makes payload-driven
+        (bits, seed[, head_dim]). TurboQuant states are per-token (no
+        cross-token coupling), so dequantizing a run equals dequantizing its
+        blocks individually and concatenating -- which makes payload-driven
         per-block reconstruction valid.
 
         Returns:
             (keys, values) dense float32 arrays, or None when the run cannot
             be decoded (caller rejects the cache hit).
         """
-        from mlx_vlm.turboquant import TurboQuantKVCache
-
-        from ..turboquant_kv import _concat_state_token_axis, _rebuild_codecs
+        from ..turboquant_kv import (
+            TurboQuantKVCache,
+            _concat_state_token_axis,
+            _rebuild_codecs,
+        )
 
         try:
             cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
             cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
             tq = TurboQuantKVCache(bits=bits, seed=seed)
+            if head_dim is not None:
+                tq._head_dim = head_dim
             _rebuild_codecs(tq, cat_ks, cat_vs)
             return tq.dequantize(cat_ks, cat_vs)
         except Exception as e:
             logger.error(
                 f"TQ layer {layer_idx}: failed to dequantize "
                 f"{len(run_states)} block state(s) "
-                f"(bits={bits}, seed={seed}): {e}"
+                f"(bits={bits}, seed={seed}, head_dim={head_dim}): {e}"
             )
             return None
 
@@ -4869,28 +4897,6 @@ class BlockAwarePrefixCache(CacheManager):
         if not cache_data:
             return False
 
-        # Cache types that support per-block KV slicing. When cache type
-        # metadata is present, do not let non-KV hybrid states define the
-        # expected seq_len for KVCache layers.
-        sliceable_types = {
-            "KVCache",
-            "BatchKVCache",
-            "TurboQuantKVCache",
-            "BatchTurboQuantKVCache",
-            "Affine4KVCache",
-            "BatchAffine4KVCache",
-            "Affine8KVCache",
-            "BatchAffine8KVCache",
-            "MiniMaxM3KVCache",
-        }
-        non_sliceable_types = {
-            "ArraysCache",
-            "RotatingKVCache",
-            "BatchRotatingKVCache",
-            "CacheList",
-            "MiniMaxM3BatchKVCache",
-        }
-
         expected_seq_len = None
 
         for layer_idx, layer_data in enumerate(cache_data):
@@ -4899,6 +4905,10 @@ class BlockAwarePrefixCache(CacheManager):
                 cache_type = None
                 if layer_cache_types and layer_idx < len(layer_cache_types):
                     cache_type = layer_cache_types[layer_idx]
+                is_non_sliceable = (
+                    cache_type is not None
+                    and not CacheTypeRegistry.is_known_sliceable(cache_type)
+                )
 
                 # CacheList: sub-cache list format, skip standard (keys, values) unpacking
                 if cache_type == "CacheList":
@@ -4922,7 +4932,7 @@ class BlockAwarePrefixCache(CacheManager):
                     elements = layer_data[2]
                     # Non-sliceable layers may hold a single array (LFM2's
                     # conv-only ArraysCache) and skip the KV checks below.
-                    min_elements = 1 if cache_type in non_sliceable_types else 2
+                    min_elements = 1 if is_non_sliceable else 2
                     if (
                         not isinstance(elements, (list, tuple))
                         or len(elements) < min_elements
@@ -4932,7 +4942,7 @@ class BlockAwarePrefixCache(CacheManager):
                             "invalid N-tuple state"
                         )
                         return False
-                    if cache_type in non_sliceable_types:
+                    if is_non_sliceable:
                         continue
                     keys, values = elements[0], elements[1]
                 else:
@@ -4941,9 +4951,7 @@ class BlockAwarePrefixCache(CacheManager):
                 # Skip seq_len check for non-sliceable types (e.g., ArraysCache, RotatingKVCache)
                 # This includes placeholder entries (1D tensors from non-last blocks)
                 # used by the last-block-only RotatingKVCache storage strategy
-                if cache_type in non_sliceable_types:
-                    continue
-                if layer_cache_types and cache_type not in sliceable_types:
+                if is_non_sliceable:
                     continue
 
                 # Check for None after non-sliceable N-tuple caches have been
@@ -5211,25 +5219,17 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             PrefixCacheStats with cache metrics.
         """
+        stat_values = {
+            field_name: getattr(self, attr_name)
+            for attr_name, field_name, _ in self._STAT_FIELDS
+        }
+        last_gdn_restore = stat_values["gdn_last_restore"]
+        if last_gdn_restore is not None:
+            stat_values["gdn_last_restore"] = dict(last_gdn_restore)
         return PrefixCacheStats(
-            hits=self._hits,
-            misses=self._misses,
             evictions=self.paged_cache.stats.evictions,
-            tokens_saved=self._tokens_saved,
-            partial_block_skips=self._partial_block_skips,
-            partial_tokens_skipped=self._partial_tokens_skipped,
             block_size=self.block_size,
-            last_partial_tokens_skipped=self._last_partial_tokens_skipped,
-            last_tokens_to_next_block=self._last_tokens_to_next_block,
-            tokens_matched_total=self._tokens_matched_total,
-            tokens_requested_total=self._tokens_requested_total,
-            exact_prefix_hits=self._exact_prefix_hits,
-            exact_prefix_misses=self._exact_prefix_misses,
-            exact_prefix_tokens_restored=self._exact_prefix_tokens_restored,
-            exact_prefix_stores=self._exact_prefix_stores,
-            exact_prefix_store_failures=self._exact_prefix_store_failures,
-            tail_blocks_stored=self._tail_blocks_stored,
-            tail_block_hits=self._tail_block_hits,
+            **stat_values,
         )
 
     def get_stats_dict(self) -> dict[str, Any]:
@@ -5241,62 +5241,15 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             Dictionary with cache statistics.
         """
-        paged_stats = self.paged_cache.get_memory_usage()
-        return {
-            "hits": self._hits,
-            "misses": self._misses,
-            "hit_rate": (
-                self._hits / (self._hits + self._misses)
-                if (self._hits + self._misses) > 0
-                else 0
-            ),
-            "tokens_saved": self._tokens_saved,
-            "partial_block_skips": self._partial_block_skips,
-            "partial_tokens_skipped": self._partial_tokens_skipped,
-            "block_size": self.block_size,
-            "last_partial_tokens_skipped": self._last_partial_tokens_skipped,
-            "last_tokens_to_next_block": self._last_tokens_to_next_block,
-            "tokens_matched_total": self._tokens_matched_total,
-            "tokens_requested_total": self._tokens_requested_total,
-            "exact_prefix_hits": self._exact_prefix_hits,
-            "exact_prefix_misses": self._exact_prefix_misses,
-            "exact_prefix_tokens_restored": self._exact_prefix_tokens_restored,
-            "exact_prefix_stores": self._exact_prefix_stores,
-            "exact_prefix_store_failures": self._exact_prefix_store_failures,
-            "tail_blocks_stored": self._tail_blocks_stored,
-            "tail_block_hits": self._tail_block_hits,
-            "gdn_checkpoint_loads": self._gdn_checkpoint_loads,
-            "gdn_checkpoint_walkbacks": self._gdn_checkpoint_walkbacks,
-            "gdn_last_restore": (
-                dict(self._last_gdn_restore)
-                if self._last_gdn_restore is not None
-                else None
-            ),
-            "active_requests": len(self._request_tables),
-            **paged_stats,
-        }
+        stats_dict = self.get_stats().to_dict()
+        stats_dict.pop("_total_queries", None)
+        stats_dict["active_requests"] = len(self._request_tables)
+        stats_dict.update(self.paged_cache.get_memory_usage())
+        return stats_dict
 
     def reset_stats(self) -> None:
         """Reset statistics."""
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore = None
+        self._reset_local_stats()
         self.paged_cache.reset_stats()
 
     def clear(self) -> int:
