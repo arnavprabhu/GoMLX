@@ -3345,35 +3345,35 @@ class TestStoreCacheWorkerSync:
 
 
 class TestSchedulerFormatBytes:
-    """Tests for Scheduler._format_bytes()."""
+    """Tests for format_bytes imported by omlx.scheduler."""
 
     def test_format_bytes_bytes(self):
         """Test formatting bytes."""
-        assert Scheduler._format_bytes(100) == "100 B"
-        assert Scheduler._format_bytes(1023) == "1023 B"
+        assert scheduler_module.format_bytes(100) == "100 B"
+        assert scheduler_module.format_bytes(1023) == "1023 B"
 
     def test_format_bytes_kilobytes(self):
         """Test formatting kilobytes."""
-        result = Scheduler._format_bytes(1024)
+        result = scheduler_module.format_bytes(1024)
         assert "KB" in result
 
-        result = Scheduler._format_bytes(2048)
+        result = scheduler_module.format_bytes(2048)
         assert "2.00 KB" in result
 
     def test_format_bytes_megabytes(self):
         """Test formatting megabytes."""
-        result = Scheduler._format_bytes(1024 * 1024)
+        result = scheduler_module.format_bytes(1024 * 1024)
         assert "MB" in result
 
-        result = Scheduler._format_bytes(5 * 1024 * 1024)
+        result = scheduler_module.format_bytes(5 * 1024 * 1024)
         assert "5.00 MB" in result
 
     def test_format_bytes_gigabytes(self):
         """Test formatting gigabytes."""
-        result = Scheduler._format_bytes(1024 * 1024 * 1024)
+        result = scheduler_module.format_bytes(1024 * 1024 * 1024)
         assert "GB" in result
 
-        result = Scheduler._format_bytes(2 * 1024 * 1024 * 1024)
+        result = scheduler_module.format_bytes(2 * 1024 * 1024 * 1024)
         assert "2.00 GB" in result
 
 

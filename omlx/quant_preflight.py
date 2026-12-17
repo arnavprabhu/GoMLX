@@ -8,6 +8,8 @@ import math
 import shutil
 from pathlib import Path
 
+from .utils.formatting import format_bytes
+
 logger = logging.getLogger(__name__)
 
 DISK_SAFETY_MARGIN = 0.05
@@ -32,13 +34,7 @@ class PreflightError(ValueError):
 
 def format_size(size_bytes: int) -> str:
     """Format byte count as human-readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    if size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    if size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    return f"{size_bytes / 1024**3:.1f} GB"
+    return format_bytes(size_bytes, decimals=1)
 
 
 def compute_disk_required_bytes(estimated_output_bytes: int) -> int:
