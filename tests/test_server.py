@@ -2533,6 +2533,117 @@ def test_resolve_stream_terminal_tool_calls_prompt_opened_discarded_tool_and_len
     assert trunc_thinking == truncated_text
 
 
+def test_resolve_stream_terminal_tool_calls_preserves_thinking_and_prose_for_native_tool_calls():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    engine = _StreamingPromptThinkingEngine([])
+    native_calls = [
+        {
+            "id": "call_weather_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Tokyo"}',
+        }
+    ]
+    accumulated = (
+        '<think>Check Tokyo weather.<tool_call>{"name": "noop", "arguments": {}}</tool_call></think>'
+        "Let me check Tokyo.<|im_end|>"
+    )
+    last_output = GenerationOutput(
+        text=accumulated,
+        tool_calls=native_calls,
+        finish_reason="tool_calls",
+    )
+
+    (
+        cleaned_text,
+        tool_calls,
+        tool_failure,
+        parse_errors,
+        cleaned_thinking,
+        regular_content,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_output,
+        accumulated,
+        tools,
+        leading_only=True,
+        start_in_thinking=False,
+    )
+    assert cleaned_text == "Let me check Tokyo."
+    assert regular_content == "Let me check Tokyo.<|im_end|>"
+    assert tool_failure is None
+    assert parse_errors == ()
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function.name == "get_weather"
+    assert tool_calls[0].function.arguments == '{"city": "Tokyo"}'
+    assert "Check Tokyo weather." in cleaned_thinking
+    assert "<tool_call>" not in cleaned_thinking
+
+    trunc_output = GenerationOutput(
+        text="Still reasoning before tool",
+        tool_calls=native_calls,
+        finish_reason="length",
+    )
+    (
+        trunc_text,
+        trunc_calls,
+        trunc_failure,
+        trunc_errors,
+        trunc_thinking,
+        trunc_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        trunc_output,
+        "Still reasoning before tool",
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert trunc_text == ""
+    assert trunc_regular == ""
+    assert trunc_thinking == "Still reasoning before tool"
+    assert trunc_failure is None
+    assert trunc_errors == ()
+    assert len(trunc_calls) == 1
+
+    tool_only_output = GenerationOutput(
+        text="",
+        tool_calls=native_calls,
+        finish_reason="tool_calls",
+    )
+    (
+        empty_text,
+        empty_calls,
+        empty_failure,
+        empty_errors,
+        empty_thinking,
+        empty_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        tool_only_output,
+        "",
+        tools,
+        leading_only=True,
+        start_in_thinking=False,
+    )
+    assert empty_text == ""
+    assert empty_thinking == ""
+    assert empty_regular == ""
+    assert empty_failure is None
+    assert empty_errors == ()
+    assert len(empty_calls) == 1
+
+
 def _parse_sse_json_events(chunks: list[str]) -> list[dict]:
     parsed = []
     for chunk in chunks:
@@ -2889,6 +3000,161 @@ async def test_stream_responses_api_prompt_opened_thinking_finalization(with_too
     )
     assert trunc_reasoning == truncated
     assert trunc_done_text == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_content_active", [False, True])
+async def test_stream_responses_api_native_tool_calls_preserves_reasoning_and_prose(
+    monkeypatch, stream_content_active
+):
+    from omlx.api.responses_models import ResponsesRequest
+
+    if not stream_content_active:
+        monkeypatch.setattr(
+            srv.ToolCallStreamFilter,
+            "active",
+            property(lambda self: False),
+        )
+
+    class _ExplicitThinkTokenizer(_PromptOpenedLeadingOnlyTokenizer):
+        def apply_chat_template(
+            self, messages: list[dict], tokenize: bool = False, **kwargs
+        ) -> str:
+            return "user: Hi\nassistant:"
+
+    class _NativeToolEngine:
+        def __init__(self, outputs: list[GenerationOutput]):
+            self.tokenizer = _ExplicitThinkTokenizer()
+            self._outputs = outputs
+
+        async def stream_chat(self, messages, **kwargs):
+            for out in self._outputs:
+                yield out
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    native_calls = [
+        {
+            "id": "call_weather_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Tokyo"}',
+        }
+    ]
+    first_chunk = "<think>Check Tokyo weather first.</think>"
+    second_chunk = "Let me look up Tokyo."
+    engine = _NativeToolEngine(
+        [
+            GenerationOutput(
+                text=first_chunk,
+                new_text=first_chunk,
+                completion_tokens=6,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=first_chunk + second_chunk,
+                new_text=second_chunk,
+                tool_calls=native_calls,
+                completion_tokens=12,
+                finished=True,
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+    request = ResponsesRequest(model="Qwen/Qwen3-8B", input="Weather?", stream=True)
+    chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Weather?"}],
+            request,
+            store_response=False,
+            max_tokens=256,
+            tools=tools,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    reasoning_deltas = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    message_deltas = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.output_text.delta"
+    )
+    done_text = next(
+        ev["text"] for ev in events if ev.get("type") == "response.output_text.done"
+    )
+    fn_calls = [
+        ev["item"]
+        for ev in events
+        if ev.get("type") == "response.output_item.done"
+        and ev.get("item", {}).get("type") == "function_call"
+    ]
+    assert reasoning_deltas == "Check Tokyo weather first."
+    assert message_deltas == "Let me look up Tokyo."
+    assert done_text == "Let me look up Tokyo."
+    assert len(fn_calls) == 1
+    assert fn_calls[0]["name"] == "get_weather"
+    assert fn_calls[0]["arguments"] == '{"city": "Tokyo"}'
+
+    if not stream_content_active:
+        tool_only_engine = _NativeToolEngine(
+            [
+                GenerationOutput(
+                    text="",
+                    new_text="",
+                    tool_calls=native_calls,
+                    completion_tokens=4,
+                    finished=True,
+                    finish_reason="tool_calls",
+                )
+            ]
+        )
+        tool_only_chunks = [
+            chunk
+            async for chunk in srv.stream_responses_api(
+                tool_only_engine,
+                [{"role": "user", "content": "Weather?"}],
+                request,
+                store_response=False,
+                max_tokens=256,
+                tools=tools,
+            )
+        ]
+        tool_only_events = _parse_sse_json_events(tool_only_chunks)
+        reasoning_items = [
+            ev
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_item.added"
+            and ev.get("item", {}).get("type") == "reasoning"
+        ]
+        tool_only_done_text = next(
+            ev["text"]
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_text.done"
+        )
+        tool_only_fn_calls = [
+            ev["item"]
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_item.done"
+            and ev.get("item", {}).get("type") == "function_call"
+        ]
+        assert reasoning_items == []
+        assert tool_only_done_text == ""
+        assert len(tool_only_fn_calls) == 1
+        assert tool_only_fn_calls[0]["name"] == "get_weather"
 
 
 @pytest.mark.parametrize(
