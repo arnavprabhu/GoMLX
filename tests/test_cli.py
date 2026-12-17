@@ -13,9 +13,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -140,19 +142,255 @@ class TestLifecycleCommand:
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def test_app_bundle_stop_without_running_app_is_success(self, monkeypatch, capsys):
-        """`omlx stop` must not launch the macOS app just to stop it."""
-        from omlx import cli
+    @pytest.fixture
+    def sock_path(self):
+        with tempfile.TemporaryDirectory(prefix="omlx-", dir="/tmp") as tmpdir:
+            yield Path(tmpdir) / "c.sock"
+
+    @staticmethod
+    def _start_unix_control_server(sock_path, responder):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock_path))
+        server.listen(8)
+        server.settimeout(0.05)
+        stop_event = threading.Event()
+        received = []
+
+        def serve():
+            try:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = server.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2.0)
+                        buf = b""
+                        while b"\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if not buf:
+                            continue
+                        req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                        cmd = req["command"]
+                        received.append(cmd)
+                        reply = responder(cmd, len(received))
+                        if reply is None:
+                            continue
+                        try:
+                            conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                        except OSError:
+                            continue
+            finally:
+                server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop_event.set()
+            thread.join(timeout=2.0)
+
+        return received, close
+
+    @staticmethod
+    def _patch_app_bundle(monkeypatch, sock_path):
         import omlx.utils.install as install
+        from omlx import cli
 
         monkeypatch.setattr(install, "is_app_bundle", lambda: True)
         monkeypatch.setattr(install, "is_homebrew", lambda: False)
-        monkeypatch.setattr(cli, "_send_app_control", MagicMock(side_effect=OSError))
-        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
+        monkeypatch.setattr(cli, "_app_control_socket_path", lambda: sock_path)
+        open_app = MagicMock()
+        monkeypatch.setattr(cli, "_open_macos_app", open_app)
+        return cli, open_app
+
+    def test_app_bundle_stop_without_running_app_is_success(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` must not launch the macOS app just to stop it."""
+        cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
 
         assert cli.lifecycle_command(self._args("stop")) == 0
         assert capsys.readouterr().out.strip() == "GoMLX stopped"
-        cli._open_macos_app.assert_not_called()
+        open_app.assert_not_called()
+
+    def test_app_bundle_stop_waits_for_slow_shutdown_reply(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` waits past the 2s connect timeout when --timeout allows."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            assert cmd == "stop"
+            release.wait(0.2)
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
+            assert capsys.readouterr().out.strip() == "GoMLX stopped"
+            assert received == ["stop"]
+            open_app.assert_not_called()
+        finally:
+            close()
+
+    def test_app_bundle_stop_timeout_returns_error(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` returns exit code 1 when the control socket times out."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("stop", timeout=0.3)) == 1
+            out = capsys.readouterr().out
+            assert "Failed to control GoMLX app" in out
+            assert "GoMLX stopped" not in out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_stop_post_connect_error_returns_error(
+        self, monkeypatch, capsys
+    ):
+        """Post-connect OSError on `omlx stop` must fail instead of exiting 0."""
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(
+            cli,
+            "_send_app_control",
+            MagicMock(side_effect=ConnectionResetError("peer reset")),
+        )
+
+        assert cli.lifecycle_command(self._args("stop")) == 1
+        assert "Failed to control GoMLX app" in capsys.readouterr().out
+
+    def test_app_bundle_restart_slow_handler_sends_single_request(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx restart` sends one restart request even when shutdown takes >2s."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            if cmd == "restart":
+                release.wait(0.2)
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {"ok": True, "status": "ok", "state": "running", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("restart", timeout=6.0)) == 0
+            assert received.count("restart") == 1
+            assert "restarted on port 8000" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_does_not_retry_after_read_timeout(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`_send_app_control_with_launch` must not retry after writing a command."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "starting", "state": "starting", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("restart", timeout=0.3)) == 1
+            assert received == ["restart"]
+            assert "Failed to control GoMLX app" in capsys.readouterr().out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_start_exits_quickly_on_failed_state_with_message(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` exits 1 within 1s and prints the server failure reason."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "failed",
+                "port": 8000,
+                "message": "Port 8000 in use",
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            started = time.monotonic()
+            rc = cli.lifecycle_command(self._args("start", timeout=10.0))
+            elapsed = time.monotonic() - started
+            assert rc == 1
+            assert elapsed < 1.0
+            assert "Port 8000 in use" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_rejects_unresponsive_as_healthy(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` treats `unresponsive` as unhealthy and exits 1 at timeout."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "unresponsive",
+                "port": 8000,
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("start", timeout=0.6)) == 1
+            assert "unresponsive" in capsys.readouterr().out
+        finally:
+            close()
 
     def test_app_bundle_start_sends_command_and_waits(self, monkeypatch):
         """`omlx start` asks the app to start and waits for a running state."""
@@ -167,8 +405,13 @@ class TestLifecycleCommand:
         monkeypatch.setattr(cli, "_wait_app_control_state", wait)
 
         assert cli.lifecycle_command(self._args("start")) == 0
-        send.assert_called_once_with("start", timeout=1.0)
-        wait.assert_called_once_with({"running", "unresponsive"}, 1.0)
+        send.assert_called_once()
+        assert send.call_args.args == ("start",)
+        assert send.call_args.kwargs["timeout"] == 1.0
+        assert "deadline" in send.call_args.kwargs
+        wait.assert_called_once()
+        assert wait.call_args.args == ({"running"}, 1.0)
+        assert wait.call_args.kwargs["deadline"] == send.call_args.kwargs["deadline"]
 
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""
