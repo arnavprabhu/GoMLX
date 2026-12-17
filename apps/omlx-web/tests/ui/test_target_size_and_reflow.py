@@ -265,14 +265,17 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     try:
         # Login page
-        page.goto(f"{webui_server_url}/admin/", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data]')?._x_dataStack"
+        )
         login_res = page.evaluate(AUDIT_TARGETS_JS)
         assert not login_res[
             "undersized"
         ], f"login undersized: {login_res['undersized']}"
 
         # Dashboard tabs
-        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data]')?._x_dataStack"
         )
@@ -332,7 +335,7 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
         ), f"toast dismiss too small: {toast_rect}"
 
         # Chat page (timeline dots, attachment remove buttons, profile rename/delete/confirm)
-        page.goto(f"{webui_server_url}/admin/chat", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/chat", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data=\"chatApp()\"]')?._x_dataStack"
         )
@@ -399,7 +402,7 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
     page = browser.new_page(viewport={"width": 320, "height": 568})
     try:
         # Dashboard tabs at 320x568
-        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data]')?._x_dataStack"
         )
@@ -448,7 +451,7 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
         ), f"Model Detail modal card exceeds 320px: {modal_metrics}"
 
         # Chat at 320x568 with open right drawer and populated composer toolbar
-        page.goto(f"{webui_server_url}/admin/chat", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/chat", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data]')?._x_dataStack"
         )
