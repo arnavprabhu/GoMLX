@@ -2032,6 +2032,10 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
     origin_matches_netloc = z3.Bool("origin_matches_netloc")
     bind_loopback = z3.Bool("bind_loopback")
     skip_auth = z3.Bool("skip_auth")
+    api_key_configured = z3.Bool("api_key_configured")
+    has_bearer = z3.Bool("has_bearer")
+    is_html_request = z3.Bool("is_html_request")
+    is_admin_api_path = z3.Bool("is_admin_api_path")
 
     foreign_page = z3.Or(
         z3.And(has_origin, z3.Not(origin_matches_netloc)),
@@ -2049,9 +2053,23 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
         lockout_exempt = z3.And(peer_is_local, is_local_origin)
         no_auth_allowed = z3.And(bind_loopback, skip_auth, is_local_origin)
         first_key_setup_allowed = z3.And(bind_loopback, peer_loopback, is_local_origin)
+        unconfigured_admin_api_allowed = z3.And(
+            z3.Not(api_key_configured),
+            z3.Not(has_bearer),
+            z3.Not(is_html_request),
+            is_admin_api_path,
+            bind_loopback,
+            peer_loopback,
+            is_local_origin,
+        )
         return z3.And(
             foreign_page,
-            z3.Or(lockout_exempt, no_auth_allowed, first_key_setup_allowed),
+            z3.Or(
+                lockout_exempt,
+                no_auth_allowed,
+                first_key_setup_allowed,
+                unconfigured_admin_api_allowed,
+            ),
         )
 
     assert_proven_invariant(

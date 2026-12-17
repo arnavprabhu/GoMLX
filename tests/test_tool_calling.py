@@ -3816,6 +3816,36 @@ class TestSerializeToolCallArguments:
         assert result == "{}"
         assert any("non-dict" in r.message for r in caplog.records)
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"x": float("nan")},
+            {"x": float("inf")},
+            {"x": float("-inf")},
+            {"nested": [1, float("inf")]},
+        ],
+    )
+    def test_nonfinite_dict_raises_for_build_tool_call_drop(self, payload, caplog):
+        from omlx.api.tool_calling import _build_tool_call
+
+        with pytest.raises(ValueError):
+            _serialize_tool_call_arguments(payload)
+        with caplog.at_level(logging.WARNING, logger="omlx.api.tool_calling"):
+            built = _build_tool_call("calc", payload)
+        assert built is None
+        assert any("Dropping tool call" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize(
+        "raw",
+        ['{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'],
+    )
+    def test_nonfinite_string_coerced_to_empty_strict_json(self, raw):
+        from omlx.api.openai_models import _reject_nonfinite_json_constant
+
+        result = _serialize_tool_call_arguments(raw)
+        assert result == "{}"
+        assert json.loads(result, parse_constant=_reject_nonfinite_json_constant) == {}
+
 
 class TestToolCallStreamFilterGemma4StrayClose:
     """Stray closing-marker suppression for Gemma 4 <|tool_call>/<tool_call|>."""
@@ -6766,3 +6796,67 @@ def test_tokenizer_supports_xml_function_capability_matrix():
             _tokenizer_supports_xml_function(_make_tokenizer_with_end(start, end))
             is False
         )
+
+
+class TestStrictRFC8259ToolArguments:
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+    @pytest.mark.parametrize(
+        "props",
+        [
+            {},
+            {"v": {"type": "number"}},
+            {"v": {"type": "float"}},
+            {"v": {"type": ["number", "string"]}},
+            {"v": {"type": "object"}},
+        ],
+    )
+    def test_coerce_param_value_keeps_nonfinite_tokens_as_strings(self, token, props):
+        from omlx.api.openai_models import _reject_nonfinite_json_constant
+
+        coerced = _coerce_param_value(token, "v", props, "calc")
+        assert coerced == token
+        assert isinstance(coerced, str)
+        serialized = _serialize_tool_call_arguments({"v": coerced})
+        assert json.loads(
+            serialized, parse_constant=_reject_nonfinite_json_constant
+        ) == {"v": token}
+
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+    def test_gemma4_transcode_quotes_nonfinite_bare_tokens(self, token):
+        from omlx.api.openai_models import _reject_nonfinite_json_constant
+        from omlx.api.tool_calling import _gemma4_transcode_to_json
+
+        parsed = _gemma4_transcode_to_json(f"{{v: {token}, ok: 1.5}}")
+        assert parsed == {"v": token, "ok": 1.5}
+        assert isinstance(parsed["v"], str)
+        serialized = _serialize_tool_call_arguments(parsed)
+        assert json.loads(
+            serialized, parse_constant=_reject_nonfinite_json_constant
+        ) == {"v": token, "ok": 1.5}
+
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+    def test_gemma4_legacy_quotes_nonfinite_bare_tokens(self, token):
+        from omlx.api.openai_models import _reject_nonfinite_json_constant
+        from omlx.api.tool_calling import _gemma4_args_to_json_legacy
+
+        parsed = _gemma4_args_to_json_legacy(f"{{v: {token}, ok: 2.5}}")
+        assert parsed == {"v": token, "ok": 2.5}
+        assert isinstance(parsed["v"], str)
+        serialized = _serialize_tool_call_arguments(parsed)
+        assert json.loads(
+            serialized, parse_constant=_reject_nonfinite_json_constant
+        ) == {"v": token, "ok": 2.5}
+
+    @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+    def test_gemma4_legacy_key_anchored_fallback_keeps_nonfinite_as_string(self, token):
+        from omlx.api.openai_models import _reject_nonfinite_json_constant
+        from omlx.api.tool_calling import _gemma4_args_to_json_legacy
+
+        parsed = _gemma4_args_to_json_legacy(
+            f"{{note: line1, with comma\nline2, v: {token}}}"
+        )
+        assert parsed["v"] == token
+        assert isinstance(parsed["v"], str)
+        serialized = _serialize_tool_call_arguments(parsed)
+        decoded = json.loads(serialized, parse_constant=_reject_nonfinite_json_constant)
+        assert decoded["v"] == token

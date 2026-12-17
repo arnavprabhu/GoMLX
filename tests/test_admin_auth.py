@@ -288,6 +288,157 @@ class TestSkipAdminAuth:
         assert response.status_code == 401
 
 
+class TestUnconfiguredLoopbackAdminApi:
+    """Tests for unconfigured loopback /admin/api/* requests."""
+
+    @staticmethod
+    def _make_gs(
+        *,
+        api_key: str | None = None,
+        skip: bool = False,
+        host: str = "127.0.0.1",
+    ):
+        gs = GlobalSettings()
+        gs.server.host = host
+        gs.auth.api_key = api_key
+        gs.auth.skip_api_key_verification = skip
+        return gs
+
+    @staticmethod
+    def _make_request(
+        *,
+        path: str = "/admin/api/models",
+        peer_host: str = "127.0.0.1",
+        url_host: str = "127.0.0.1",
+        url_netloc: str | None = None,
+        headers: dict[str, str] | None = None,
+        server_host: str = "127.0.0.1",
+    ):
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_host),
+            scope={"server": (server_host, 8000)},
+            url=SimpleNamespace(
+                hostname=url_host,
+                netloc=url_netloc or f"{url_host}:8000",
+                path=path,
+            ),
+            headers=headers or {},
+            cookies={},
+        )
+
+    @pytest.mark.parametrize("web_ui_enabled", [True, False])
+    def test_allows_unconfigured_loopback_api_request(
+        self, monkeypatch, web_ui_enabled: bool
+    ):
+        """Local non-HTML /admin/api/* requests succeed when no API key is configured."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", web_ui_enabled)
+
+        req = self._make_request(headers={"accept": "application/json"})
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"headers": {"origin": "https://evil.example"}},
+            {"url_host": "evil.example", "url_netloc": "evil.example:8000"},
+            {"peer_host": "192.168.1.50"},
+            {"path": "/admin/dashboard"},
+        ],
+    )
+    def test_rejects_foreign_origin_rebound_host_remote_peer_or_non_api_path(
+        self, monkeypatch, kwargs: dict
+    ):
+        """Foreign origins, DNS-rebound hosts, remote peers, and non-API paths get 401."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(**kwargs)
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+
+    @pytest.mark.parametrize("bind_host", ["0.0.0.0", "::", "192.168.1.10"])
+    def test_rejects_non_loopback_server_bind(self, monkeypatch, bind_host: str):
+        """Unconfigured servers bound beyond loopback must never bypass require_admin."""
+        gs = self._make_gs(api_key=None, skip=False, host=bind_host)
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request()
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+
+    def test_html_request_still_redirects_and_is_admin_request_stays_false(
+        self, monkeypatch
+    ):
+        """Browser HTML navigation still hits the setup/login flow on fresh loopback servers."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", True)
+
+        req = self._make_request(
+            headers={"accept": "text/html,application/xhtml+xml"},
+        )
+        assert admin_routes.is_admin_request(req) is False
+        with pytest.raises(admin_auth._RedirectToLogin):
+            asyncio.run(admin_auth.require_admin(req))
+
+    def test_bearer_token_on_unconfigured_server_returns_specific_401(
+        self, monkeypatch
+    ):
+        """Sending a Bearer token when no server API key is set returns a specific 401 detail."""
+        gs = self._make_gs(api_key=None, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(headers={"authorization": "Bearer stale-key"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "No server API key is configured"
+
+    def test_configured_api_key_blocks_unauthenticated_loopback_and_sub_keys(
+        self, monkeypatch
+    ):
+        """Setting api_key immediately requires auth on loopback and still rejects sub-keys."""
+        from omlx.settings import SubKeyEntry
+
+        gs = self._make_gs(api_key="main-secret-key", skip=False, host="127.0.0.1")
+        gs.auth.sub_keys = [SubKeyEntry(key="sub-secret-key", name="inference")]
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        unauth_req = self._make_request(headers={"accept": "application/json"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(unauth_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Admin authentication required"
+
+        sub_key_req = self._make_request(
+            headers={"authorization": "Bearer sub-secret-key"}
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(sub_key_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "Invalid API key"
+
+    @pytest.mark.parametrize("api_key", ["", "   ", "\t\n"])
+    def test_blank_api_key_is_treated_as_unconfigured(self, monkeypatch, api_key: str):
+        """Empty or whitespace-only API keys count as unconfigured."""
+        gs = self._make_gs(api_key=api_key, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(headers={"accept": "application/json"})
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+        bearer_req = self._make_request(headers={"authorization": "Bearer any-key"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(bearer_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "No server API key is configured"
+
+
 class TestInitAuth:
     """Tests for init_auth() persistent secret key initialization."""
 
@@ -796,3 +947,306 @@ class TestCheckUpdate:
             get.call_args.args[0]
             == "https://api.github.com/repos/arnavprabhu/GoMLX/releases"
         )
+
+
+class TestSameOriginCsrfValidation:
+    """Unit and route-level tests for Origin and Fetch Metadata CSRF validation."""
+
+    @staticmethod
+    def _make_request(
+        method: str = "POST",
+        scheme: str = "http",
+        netloc: str = "127.0.0.1:8000",
+        headers: dict[str, str] | None = None,
+    ):
+        return SimpleNamespace(
+            method=method,
+            url=SimpleNamespace(scheme=scheme, netloc=netloc),
+            headers=headers or {},
+        )
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+    def test_safe_methods_skip_csrf_check(self, method: str):
+        req = self._make_request(
+            method=method,
+            headers={
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        admin_auth.verify_same_origin_request(req)
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Sec-Fetch-Site": "unknown"},
+            {"Origin": "http://127.0.0.1:9999"},
+            {"Origin": "https://127.0.0.1:8000"},
+            {"Origin": "http://other.example:8000"},
+            {"Origin": "null"},
+            {"Origin": ""},
+            {"Origin": "http://127.0.0.1:8000/extra-path"},
+            {"Origin": "not-a-url"},
+            {"Referer": "http://127.0.0.1:9999/dashboard"},
+            {"Referer": "https://evil.example/page"},
+            {"Referer": "not-a-url"},
+        ],
+    )
+    def test_unsafe_methods_reject_cross_origin_and_same_site_headers(
+        self, method: str, headers: dict[str, str]
+    ):
+        req = self._make_request(method=method, headers=headers)
+        with pytest.raises(HTTPException) as exc_info:
+            admin_auth.verify_same_origin_request(req)
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.parametrize(
+        ("scheme", "netloc", "headers"),
+        [
+            ("http", "127.0.0.1:8000", {}),
+            (
+                "http",
+                "127.0.0.1:8000",
+                {
+                    "Origin": "http://127.0.0.1:8000",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ),
+            (
+                "http",
+                "127.0.0.1:8000",
+                {
+                    "Origin": "http://127.0.0.1:8000",
+                    "Sec-Fetch-Site": "none",
+                },
+            ),
+            (
+                "http",
+                "127.0.0.1:8000",
+                {"Referer": "http://127.0.0.1:8000/admin/dashboard"},
+            ),
+            (
+                "http",
+                "example.com:80",
+                {"Origin": "http://example.com"},
+            ),
+            (
+                "http",
+                "example.com",
+                {"Origin": "http://example.com:80"},
+            ),
+            (
+                "https",
+                "example.com:443",
+                {"Origin": "https://example.com"},
+            ),
+            (
+                "https",
+                "example.com",
+                {"Origin": "https://example.com:443"},
+            ),
+            (
+                "http",
+                "127.0.0.1:8000",
+                {
+                    "Host": "omlx.example.com",
+                    "X-Forwarded-Proto": "https",
+                    "Origin": "https://omlx.example.com",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ),
+            (
+                "http",
+                "127.0.0.1:8000",
+                {
+                    "Host": "omlx.example.com:443",
+                    "X-Forwarded-Proto": "https, http",
+                    "Origin": "https://omlx.example.com",
+                },
+            ),
+            (
+                "http",
+                "[::1]:8000",
+                {
+                    "Origin": "http://[::1]:8000",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ),
+        ],
+    )
+    def test_unsafe_methods_allow_matching_and_non_browser_requests(
+        self, scheme: str, netloc: str, headers: dict[str, str]
+    ):
+        req = self._make_request(
+            method="POST", scheme=scheme, netloc=netloc, headers=headers
+        )
+        admin_auth.verify_same_origin_request(req)
+
+    def test_ipv6_cross_port_rejected(self):
+        req = self._make_request(
+            method="POST",
+            scheme="http",
+            netloc="[::1]:8000",
+            headers={"Origin": "http://[::1]:9000"},
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            admin_auth.verify_same_origin_request(req)
+        assert exc_info.value.status_code == 403
+
+    @staticmethod
+    def _build_csrf_app(monkeypatch, tmp_path: Path, api_key: str = "csrf-main-key"):
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.server.host = "127.0.0.1"
+        gs.auth.api_key = api_key
+        gs.auth.secret_key = "csrf-test-secret-0123456789abcdef"
+
+        monkeypatch.setattr(admin_auth, "_serializer", admin_auth._serializer)
+        monkeypatch.setattr(admin_auth, "SECRET_KEY", admin_auth.SECRET_KEY)
+        monkeypatch.setattr(
+            admin_auth, "_get_global_settings", admin_auth._get_global_settings
+        )
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: None)
+        monkeypatch.setattr(omlx.server._server_state, "api_key", api_key)
+        monkeypatch.delenv("OMLX_SECRET_KEY", raising=False)
+        admin_auth.init_auth(gs.auth.secret_key, lambda: gs)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        return app, gs
+
+    def test_ssd_cache_clear_blocks_cross_port_csrf_and_allows_same_origin_and_bearer(
+        self, monkeypatch, tmp_path: Path
+    ):
+        api_key = "csrf-main-key"
+        app, gs = self._build_csrf_app(monkeypatch, tmp_path, api_key=api_key)
+        ssd_dir = gs.cache.get_ssd_cache_dir(gs.base_path) / "a"
+        ssd_dir.mkdir(parents=True, exist_ok=True)
+        canary = ssd_dir / "canary.safetensors"
+        canary.write_bytes(b"canary")
+
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+        login_resp = client.post(
+            "/admin/api/login",
+            json={"api_key": api_key},
+            headers={
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert login_resp.status_code == 200
+        session_cookie = login_resp.cookies.get(admin_auth.SESSION_COOKIE_NAME)
+        assert session_cookie
+
+        csrf_client = TestClient(app, base_url="http://127.0.0.1:8000")
+        csrf_resp = csrf_client.post(
+            "/admin/api/ssd-cache/clear",
+            headers={
+                "Cookie": f"{admin_auth.SESSION_COOKIE_NAME}={session_cookie}",
+                "Origin": "http://127.0.0.1:9999",
+                "Sec-Fetch-Site": "same-site",
+            },
+        )
+        assert csrf_resp.status_code == 403
+        assert canary.exists()
+
+        referer_csrf = csrf_client.post(
+            "/admin/api/ssd-cache/clear",
+            headers={
+                "Cookie": f"{admin_auth.SESSION_COOKIE_NAME}={session_cookie}",
+                "Referer": "http://127.0.0.1:9999/evil",
+            },
+        )
+        assert referer_csrf.status_code == 403
+        assert canary.exists()
+
+        # Bearer auth without cookies bypasses browser cookie CSRF checks.
+        bearer_client = TestClient(app, base_url="http://127.0.0.1:8000")
+        bearer_resp = bearer_client.post(
+            "/admin/api/ssd-cache/clear",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Origin": "https://other.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert bearer_resp.status_code == 200
+        assert not canary.exists()
+
+        # Re-create canary and verify same-origin cookie request succeeds.
+        canary.write_bytes(b"canary")
+        same_origin_resp = csrf_client.post(
+            "/admin/api/ssd-cache/clear",
+            headers={
+                "Cookie": f"{admin_auth.SESSION_COOKIE_NAME}={session_cookie}",
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert same_origin_resp.status_code == 200
+        assert not canary.exists()
+
+    def test_logout_and_login_block_cross_origin_csrf(
+        self, monkeypatch, tmp_path: Path
+    ):
+        api_key = "csrf-main-key"
+        app, _gs = self._build_csrf_app(monkeypatch, tmp_path, api_key=api_key)
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+
+        csrf_logout = client.post(
+            "/admin/api/logout",
+            headers={
+                "Origin": "http://other.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert csrf_logout.status_code == 403
+        assert "set-cookie" not in csrf_logout.headers
+
+        csrf_login = client.post(
+            "/admin/api/login",
+            json={"api_key": api_key},
+            headers={
+                "Origin": "http://other.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert csrf_login.status_code == 403
+        assert "set-cookie" not in csrf_login.headers
+
+        same_origin_logout = client.post(
+            "/admin/api/logout",
+            headers={
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert same_origin_logout.status_code == 200
+        assert admin_auth.SESSION_COOKIE_NAME in same_origin_logout.headers.get(
+            "set-cookie", ""
+        )
+
+    def test_cluster_admin_route_inherits_require_admin_csrf_guard(
+        self, monkeypatch, tmp_path: Path
+    ):
+        from omlx.cluster.discovery_routes import discovery_router
+
+        api_key = "csrf-main-key"
+        app, _gs = self._build_csrf_app(monkeypatch, tmp_path, api_key=api_key)
+        app.include_router(discovery_router)
+
+        session_cookie = admin_auth.create_session_token(api_key=api_key)
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+        resp = client.put(
+            "/api/cluster/devices/node-1/ssh-user",
+            json={"ssh_user": "alice"},
+            headers={
+                "Cookie": f"{admin_auth.SESSION_COOKIE_NAME}={session_cookie}",
+                "Origin": "http://127.0.0.1:9999",
+                "Sec-Fetch-Site": "same-site",
+            },
+        )
+        assert resp.status_code == 403

@@ -2032,7 +2032,7 @@ class TestResponsesMessageNormalization:
             store=True,
             stream=False,
         )
-        resp1 = await server.create_response(req1, SimpleNamespace(headers={}))
+        resp1 = await server.create_response(req1, SimpleNamespace(headers={}), True)
         assert len(captured_messages) == 1
         prompt_msgs_1 = captured_messages[0]
         assert [m["tool_call_id"] for m in prompt_msgs_1 if m["role"] == "tool"] == [
@@ -2059,7 +2059,7 @@ class TestResponsesMessageNormalization:
             store=True,
             stream=False,
         )
-        await server.create_response(req2, SimpleNamespace(headers={}))
+        await server.create_response(req2, SimpleNamespace(headers={}), True)
         assert len(captured_messages) == 2
         prompt_msgs_2 = captured_messages[1]
         assert any(
