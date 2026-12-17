@@ -526,6 +526,25 @@ def is_local_origin(conn: HTTPConnection) -> bool:
     return origin is None or urlsplit(origin).netloc == url.netloc
 
 
+def _active_bind_host(gs) -> str:
+    from ..server import _server_state
+
+    active_host = gs.server.host
+    if getattr(_server_state, "global_settings", None) is gs:
+        bind_host = getattr(_server_state, "bind_host", None)
+        if isinstance(bind_host, str):
+            return bind_host
+    return active_host if isinstance(active_host, str) else ""
+
+
+def _has_configured_api_key(gs) -> bool:
+    """Return whether a non-empty main API key is configured."""
+    api_key = gs.auth.api_key
+    if isinstance(api_key, str):
+        return bool(api_key.strip())
+    return bool(api_key)
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
@@ -548,27 +567,35 @@ async def require_admin(request: Request) -> bool:
         ... async def get_settings(is_admin: bool = Depends(require_admin)):
         ...     return {"settings": "..."}
     """
-    if _get_global_settings is not None:
-        gs = _get_global_settings()
-        if gs is not None and gs.auth.skip_api_key_verification:
-            from ..server import _server_state
-
-            active_host = gs.server.host
-            if getattr(_server_state, "global_settings", None) is gs:
-                bind_host = getattr(_server_state, "bind_host", None)
-                if isinstance(bind_host, str):
-                    active_host = bind_host
-            if is_loopback_bind(active_host) and is_local_origin(request):
-                return True
+    gs = _get_global_settings() if _get_global_settings is not None else None
+    has_configured_api_key = gs is not None and _has_configured_api_key(gs)
+    if (
+        gs is not None
+        and gs.auth.skip_api_key_verification
+        and is_loopback_bind(_active_bind_host(gs))
+        and is_local_origin(request)
+    ):
+        return True
 
     if verify_session(request):
         return True
 
     token = _bearer_token(request)
     if token is not None:
-        gs = _get_global_settings() if _get_global_settings is not None else None
-        main_key = gs.auth.api_key if gs is not None else None
-        if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
+        main_key = (
+            gs.auth.api_key if gs is not None and has_configured_api_key else None
+        )
+        if not main_key:
+            logger.warning(
+                "Rejected admin API key while no server API key is configured (fp=%s)",
+                fingerprint_key(token),
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="No server API key is configured",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if check_api_key(request, lambda: verify_api_key(token, main_key)):
             return True
         logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
         raise HTTPException(
@@ -578,7 +605,21 @@ async def require_admin(request: Request) -> bool:
         )
 
     accept = request.headers.get("accept", "")
-    if "text/html" in accept and _web_ui_enabled:
+    is_html_request = "text/html" in accept.lower()
+    if not is_html_request and gs is not None and not has_configured_api_key:
+        path = getattr(getattr(request, "url", None), "path", "")
+        peer_host = getattr(getattr(request, "client", None), "host", None)
+        if (
+            isinstance(path, str)
+            and path.startswith("/admin/api/")
+            and is_loopback_bind(_active_bind_host(gs))
+            and isinstance(peer_host, str)
+            and is_loopback_bind_host(peer_host)
+            and is_local_origin(request)
+        ):
+            return True
+
+    if is_html_request and _web_ui_enabled:
         raise _RedirectToLogin()
     raise HTTPException(
         status_code=401,
