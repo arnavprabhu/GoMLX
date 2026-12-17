@@ -494,12 +494,15 @@ class BoundarySnapshotSSDStore:
         token_count: int,
         *,
         timeout_s: float = 30.0,
+        keep: bool = False,
     ) -> Path | None:
         """Detach a completed staging file for durable sidecar promotion.
 
         The returned path remains owned by the caller.  It is removed from
         this store's request registry so later request cleanup cannot race an
-        atomic rename into the durable cache namespace.
+        atomic rename into the durable cache namespace.  With ``keep`` the
+        caller gets a hard link (or a copy) and the staging file stays
+        registered for later loads and promotions.
         """
         pw_key = (request_id, token_count)
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -529,13 +532,8 @@ class BoundarySnapshotSSDStore:
         ):
             return None
 
-        with self._registry_lock:
-            req_files = self._file_registry.get(request_id)
-            if req_files is None or token_count not in req_files:
-                return None
-            req_files.pop(token_count, None)
-            if not req_files:
-                self._file_registry.pop(request_id, None)
+        if not keep:
+            self._drop_registry_entry(request_id, token_count)
 
         # Move out of the request directory before returning ownership.
         # cleanup_request() removes that directory recursively, so registry
@@ -552,7 +550,13 @@ class BoundarySnapshotSSDStore:
             detached_dir.mkdir(parents=True, exist_ok=True)
             if not self._is_safe_snapshot_path(detached_path):
                 return None
-            os.replace(file_path, detached_path)
+            if keep:
+                try:
+                    os.link(file_path, detached_path)
+                except OSError:
+                    shutil.copyfile(file_path, detached_path)
+            else:
+                os.replace(file_path, detached_path)
             # Do not tidy the (possibly empty) request directory here. The
             # writer thread creates it with ``mkdir(exist_ok=True)`` and only
             # then writes the staging file for a later boundary; an ``rmdir``
@@ -562,6 +566,8 @@ class BoundarySnapshotSSDStore:
             # removes the directory once the request is done.
             return detached_path
         except Exception as e:
+            with suppress(OSError):
+                detached_path.unlink()
             logger.debug(
                 "Failed to detach staged boundary snapshot %s/%d: %s",
                 request_id,
@@ -1607,9 +1613,11 @@ class BoundarySnapshotSSDStore:
                 f"GDN RHT metadata present under non-RHT codec {codec}: {stray}"
             )
 
-    def _note_gdn_dequantization(self) -> None:
+    def _note_gdn_dequantization(self, count: int = 1) -> None:
+        if count <= 0:
+            return
         with self._gdn_dequant_lock:
-            self._gdn_state_dequantizations += 1
+            self._gdn_state_dequantizations += count
 
     @contextmanager
     def _gdn_decode_guard(self, codec: str) -> Any:
@@ -1627,6 +1635,26 @@ class BoundarySnapshotSSDStore:
             logger.warning("Rejected GDN sidecar (codec=%s): %s", codec, exc)
             raise
 
+    def _verify_gdn_decode_checks(
+        self, checks: list[tuple[str, str, str, Any]]
+    ) -> None:
+        if not checks:
+            return
+        flags = mx.stack([flag for _codec, _kind, _scale_key, flag in checks])
+        all_valid = mx.all(flags)
+        mx.eval(all_valid)
+        if bool(all_valid):
+            return
+        import numpy as np
+
+        codec, kind, scale_key, _flag = next(
+            check
+            for check, ok in zip(checks, np.asarray(flags).ravel())
+            if not bool(ok)
+        )
+        with self._gdn_decode_guard(codec):
+            raise ValueError(f"invalid GDN {kind} scale values for {scale_key}")
+
     def _decode_gdn_state(
         self,
         source: dict[str, Any],
@@ -1636,17 +1664,17 @@ class BoundarySnapshotSSDStore:
         tensor: Any,
         *,
         from_raw: bool,
-    ) -> Any:
+        checks: list[tuple[str, str, str, Any]],
+    ) -> tuple[Any, bool]:
         codec = info.get(f"state_{state_idx}_storage_codec")
         if not codec:
-            return tensor
+            return tensor, False
         with self._gdn_decode_guard(codec):
             if codec not in _GDN_REDUCED_CODECS:
                 raise ValueError(f"unsupported GDN storage codec: {codec}")
             self._validate_gdn_codec_metadata(info, state_idx, codec)
             if codec == _GDN_BF16_CODEC:
-                self._note_gdn_dequantization()
-                return tensor.astype(mx.float32)
+                return tensor.astype(mx.float32), True
             if codec in _GDN_INTEGER_CODECS:
                 scale_key = f"layer_{layer_idx}_state_{state_idx}__scale"
                 scale_entry = source.get(scale_key)
@@ -1664,14 +1692,18 @@ class BoundarySnapshotSSDStore:
                     mx.int16 if codec in _GDN_INT16_CODECS else mx.int8
                 )
                 self._validate_gdn_scale(
-                    tensor, scale, scale_key, payload_dtype=payload_dtype
+                    tensor,
+                    scale,
+                    scale_key,
+                    payload_dtype=payload_dtype,
+                    checks=checks,
+                    codec=codec,
                 )
                 restored = tensor.astype(mx.float32) * scale
                 if codec in {_GDN_RHT_INT8_CODEC, _GDN_RHT_INT16_CODEC}:
                     seed, _dim = self._gdn_rht_metadata(info, state_idx, tensor)
                     restored = self._gdn_rht_inverse(restored, seed)
-                self._note_gdn_dequantization()
-                return restored
+                return restored, True
             raise ValueError(f"unsupported GDN storage codec: {codec}")
 
     @staticmethod
@@ -1681,6 +1713,8 @@ class BoundarySnapshotSSDStore:
         scale_key: str,
         *,
         payload_dtype: Any = None,
+        checks: list[tuple[str, str, str, Any]] | None = None,
+        codec: str = "",
     ) -> None:
         if payload_dtype is None:
             payload_dtype = mx.int8
@@ -1701,7 +1735,11 @@ class BoundarySnapshotSSDStore:
                 f"invalid GDN {kind} scale dtype for {scale_key}: "
                 f"expected float32, got {getattr(scale, 'dtype', None)}"
             )
-        if not bool(mx.all(mx.isfinite(scale) & (scale > 0))):
+        valid = mx.all(mx.isfinite(scale) & (scale > 0))
+        if checks is not None:
+            checks.append((codec, kind, scale_key, valid))
+            return
+        if not bool(valid):
             raise ValueError(f"invalid GDN {kind} scale values for {scale_key}")
 
     def _deserialize(
@@ -1735,6 +1773,8 @@ class BoundarySnapshotSSDStore:
         if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
             return None
 
+        gdn_checks: list[tuple[str, str, str, Any]] = []
+        gdn_dequantizations = 0
         result: list[dict[str, Any]] = []
         for i in range(num_layers):
             info = layer_info[i] if i < len(layer_info) else {}
@@ -1746,11 +1786,17 @@ class BoundarySnapshotSSDStore:
             except (ValueError, json.JSONDecodeError):
                 meta_state = ()
 
-            state = (
-                self._read_state_tuple(source, info, i, from_raw=from_raw)
-                if info.get("has_state") == "true"
-                else ()
-            )
+            if info.get("has_state") == "true":
+                state, layer_dequantizations = self._read_state_tuple(
+                    source,
+                    info,
+                    i,
+                    from_raw=from_raw,
+                    gdn_checks=gdn_checks,
+                )
+                gdn_dequantizations += layer_dequantizations
+            else:
+                state = ()
             result.append(
                 {
                     "state": state,
@@ -1768,6 +1814,8 @@ class BoundarySnapshotSSDStore:
                 except (TypeError, json.JSONDecodeError):
                     return None
 
+        self._verify_gdn_decode_checks(gdn_checks)
+        self._note_gdn_dequantization(gdn_dequantizations)
         return result
 
     @staticmethod
@@ -1801,13 +1849,14 @@ class BoundarySnapshotSSDStore:
         layer_idx: int,
         *,
         from_raw: bool,
-    ) -> Any:
+        gdn_checks: list[tuple[str, str, str, Any]],
+    ) -> tuple[Any, int]:
         """Read N-tuple or CacheList state for one layer from raw bytes or arrays."""
         if "sub_count" in info:
             try:
                 sub_count = int(info["sub_count"])
             except (ValueError, TypeError):
-                return []
+                return [], 0
             sub_states: list[tuple[Any, ...]] = []
             for j in range(sub_count):
                 try:
@@ -1829,14 +1878,15 @@ class BoundarySnapshotSSDStore:
                         )
                     )
                 sub_states.append(tuple(sub_elements))
-            return sub_states
+            return sub_states, 0
 
         if "state_count" in info:
             try:
                 count = int(info["state_count"])
             except (ValueError, TypeError):
-                return ()
+                return (), 0
             elements: list[Any] = []
+            dequantizations = 0
             for k in range(count):
                 if info.get(f"missing_{k}") == "1":
                     elements.append(None)
@@ -1854,12 +1904,19 @@ class BoundarySnapshotSSDStore:
                 elif zd_marker in info:
                     elements.append(tensor)
                 else:
-                    elements.append(
-                        self._decode_gdn_state(
-                            source, info, layer_idx, k, tensor, from_raw=from_raw
-                        )
+                    decoded, was_dequantized = self._decode_gdn_state(
+                        source,
+                        info,
+                        layer_idx,
+                        k,
+                        tensor,
+                        from_raw=from_raw,
+                        checks=gdn_checks,
                     )
-            return tuple(elements)
+                    if was_dequantized:
+                        dequantizations += 1
+                    elements.append(decoded)
+            return tuple(elements), dequantizations
 
         # V2 polyfill.
         first = self._load_tensor_from_source(
@@ -1868,4 +1925,4 @@ class BoundarySnapshotSSDStore:
         second = self._load_tensor_from_source(
             source, f"layer_{layer_idx}_1", "zero_dim_1", info, from_raw=from_raw
         )
-        return (first, second) if first is not None else ()
+        return ((first, second) if first is not None else ()), 0

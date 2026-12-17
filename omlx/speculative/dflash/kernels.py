@@ -92,19 +92,26 @@ _SELECT_SOURCE = """
         int row = int(b) * P + p;
         int pred = pred_tg;
         int cid = cand[row * C + int(sg)];
-        auto pc = pcb + long(pred) * R;
-        auto sc = scb + long(cid) * R;
-        auto pj = proj + long(row) * R;
+        float u_score = float(unary[row * C + int(sg)]);
+        bool valid_cand = cid >= 0 && isfinite(u_score);
         float acc = 0.0f;
-        for (int i = 0; i < R / 32; ++i) {
-            int d = int(lane) + i * 32;
-            acc += float(pc[d]) * float(pj[d]) * float(sc[d]);
+        if (valid_cand) {
+            auto pc = pcb + long(pred) * R;
+            auto sc = scb + long(cid) * R;
+            auto pj = proj + long(row) * R;
+            for (int i = 0; i < R / 32; ++i) {
+                int d = int(lane) + i * 32;
+                acc += float(pc[d]) * float(pj[d]) * float(sc[d]);
+            }
         }
         acc = simd_sum(acc);
         if (lane == 0) {
-            float score = float(unary[row * C + int(sg)]) + acc;
-            if (post_softcap > 0.0f)
-                score = post_softcap * tanh(score / post_softcap);
+            float score = -INFINITY;
+            if (valid_cand) {
+                score = u_score + acc;
+                if (post_softcap > 0.0f)
+                    score = post_softcap * tanh(score / post_softcap);
+            }
             scores[sg] = score;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
