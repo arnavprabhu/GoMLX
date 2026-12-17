@@ -297,8 +297,8 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     assert tuple(packed.shape) == (out_dim, (in_dim * bits) // 32)
     assert tuple(unpacked.shape) == (out_dim, in_dim)
     assert bool(mx.all(mx.isfinite(unpacked)).item())
-    assert float(mx.min(unpacked).item()) >= 0.0
-    assert float(mx.max(unpacked).item()) <= float((1 << bits) - 1)
+    assert float(np.asarray(mx.min(unpacked).item()).item()) >= 0.0
+    assert float(np.asarray(mx.max(unpacked).item()).item()) <= float((1 << bits) - 1)
     np.testing.assert_allclose(np.array(unpacked), np.array(expected), atol=1e-4)
 
 
@@ -348,7 +348,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
-    assert float(mx.min(mx.abs(s1)).item()) > 0.0
+    assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
     assert bool(mx.all(err1 <= err0 + 1e-6).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
