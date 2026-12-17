@@ -333,7 +333,7 @@ def run_vlm_mtp_decode(
         first_bonus_list = first_bonus.tolist()  # forces eval once
         yield [int(x) for x in first_bonus_list]
         eos_set = set(eos_token_ids) if eos_token_ids else None
-        for tokens, _ in _mtp_rounds_batch(
+        for tokens, meta in _mtp_rounds_batch(
             target_for_rounds,
             drafter_model,
             prompt_cache,
@@ -351,6 +351,9 @@ def run_vlm_mtp_decode(
             # _mtp_rounds_batch in mlx_vlm/speculative/utils.py). On large
             # targets like Gemma 4 31B the buffer pool balloons between
             # those flushes (issue #1416). Clearing per round bounds it.
+            # _mtp_rounds_batch yields once per token in the round, with
+            # round_pos/round_len in meta; clear only on the last token so
+            # the round is drained once instead of per token.
             #
             # The round leaves work in flight on two streams at this yield
             # boundary: mlx-vlm async_evals the verify hidden state and the
@@ -359,7 +362,18 @@ def run_vlm_mtp_decode(
             # stream covers the verify forwards while the default-stream
             # drain covers the engine stream the scheduler advances this
             # generator under (``with mx.stream(self._stream)``).
-            _sync_and_clear_cache(_vlm_generation_stream)
+            clear_round = True
+            if isinstance(meta, dict):
+                round_pos = meta.get("round_pos")
+                round_len = meta.get("round_len")
+                if (
+                    isinstance(round_pos, int)
+                    and isinstance(round_len, int)
+                    and round_len > 0
+                ):
+                    clear_round = round_pos == round_len - 1
+            if clear_round:
+                _sync_and_clear_cache(_vlm_generation_stream)
             yield tokens
         return
 
@@ -385,9 +399,25 @@ def run_vlm_mtp_decode(
         token_dtype=token_dtype,
     )
     try:
+        last_round = getattr(drafter_model, "speculative_total_rounds", None)
+        if not isinstance(last_round, int) or isinstance(last_round, bool):
+            last_round = None
         for tok, _ in rounds:
             if not clear_before_replay:
-                _sync_and_clear_cache(_vlm_generation_stream)
+                current_round = getattr(drafter_model, "speculative_total_rounds", None)
+                if isinstance(current_round, int) and not isinstance(
+                    current_round, bool
+                ):
+                    # _mtp_rounds yields once per token with meta=None;
+                    # _record_speculative_round bumps this counter once at
+                    # the start of each round's token yields.
+                    if current_round != last_round:
+                        _sync_and_clear_cache(_vlm_generation_stream)
+                        last_round = current_round
+                else:
+                    # Fallback when round metadata is unavailable: drain
+                    # each yield so #1416's memory bound still holds.
+                    _sync_and_clear_cache(_vlm_generation_stream)
             yield tok
     finally:
         close = getattr(rounds, "close", None)

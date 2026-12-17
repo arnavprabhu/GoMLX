@@ -308,7 +308,15 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              omlx/custom_kernels/*|omlx/patches/*|omlx/oq.py|omlx/sym_block_int.py|omlx/oqh/*|setup.py|pyproject.toml|Makefile|.github/workflows/ci.yml|.github/workflows/build-wheels.yml|scripts/verify_custom_kernels.py|tests/test_custom_kernel_*.py|tests/test_oqh.py|tests/formal/test_formal_live_conformance.py)
+              omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
+              omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
+              omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
+              setup.py | pyproject.toml | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
+              tests/test_custom_kernel_*.py | tests/test_oqh.py | tests/formal/test_formal_live_conformance.py | \
+              tests/test_sym_block_int.py | tests/test_decode_fast_sdpa.py | \
+              tests/test_qwen4_qsa_native_indexer.py | tests/test_qwen4_qsa_native_topk.py | tests/test_qwen4_qsa_sparse_gqa.py | \
+              tests/test_dsa_indexer_scores_mma.py | tests/test_deepseek_v41_native_attention.py | \
+              tests/property/test_prop_quantization_and_kernels.py | tests/property/conftest.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
@@ -354,9 +362,38 @@ jobs:
 
       - name: Run targeted native kernel tests
         if: steps.changes.outputs.run == 'true'
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && 'deep' || 'ci' }}
         run: >-
           python -m pytest
+          -m "not slow and not integration"
+          -n 3 --dist loadgroup --no-loadscope-reorder
+          --durations=50 --junitxml=custom-kernels-test-results.xml
           tests/test_custom_kernel_abi_probe.py
           tests/test_custom_kernel_import_warning.py
           tests/test_oqh.py
           tests/formal/test_formal_live_conformance.py
+          tests/test_sym_block_int.py
+          tests/test_decode_fast_sdpa.py
+          tests/test_qwen4_qsa_native_indexer.py
+          tests/test_qwen4_qsa_native_topk.py
+          tests/test_qwen4_qsa_sparse_gqa.py
+          tests/test_dsa_indexer_scores_mma.py
+          tests/test_deepseek_v41_native_attention.py
+          tests/property/test_prop_quantization_and_kernels.py
+
+      - name: Verify native kernel property test execution
+        if: steps.changes.outputs.run == 'true'
+        run: >-
+          python scripts/verify_custom_kernels.py
+          --property-junit custom-kernels-test-results.xml
+
+      - name: Upload custom-kernels test results
+        if: always() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: custom-kernels-test-results
+          path: custom-kernels-test-results.xml
+          retention-days: 14
