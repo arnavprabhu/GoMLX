@@ -1111,13 +1111,30 @@ def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
     get_server_metrics().record_http_error(status_code, classify_route_group(path))
 
 
-def _record_stream_exception(exc: Exception) -> None:
+def _route_group_for_request(
+    http_request: FastAPIRequest | None, default: str = "other"
+) -> str:
+    if http_request is None:
+        return default
+    url = getattr(http_request, "url", None)
+    path = getattr(url, "path", None)
+    if isinstance(path, str):
+        return classify_route_group(path)
+    scope = getattr(http_request, "scope", None)
+    if isinstance(scope, dict):
+        scope_path = scope.get("path")
+        if isinstance(scope_path, str):
+            return classify_route_group(scope_path)
+    return default
+
+
+def _record_stream_exception(exc: Exception, route_group: str = "other") -> None:
     reason = (
         "prefill_rejected"
         if isinstance(exc, PrefillMemoryExceededError)
         else "stream_error"
     )
-    get_server_metrics().record_stream_abort(reason)
+    get_server_metrics().record_stream_abort(reason, route_group)
 
 
 @app.exception_handler(HTTPException)
@@ -1478,10 +1495,13 @@ class _ClientDisconnectSignal:
     cancelling one client can never fall back to aborting every active request.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, route_group: str = "other") -> None:
         self._disconnected = False
         self._next_token = 0
         self._callbacks: dict[int, Callable[[], Awaitable[None]]] = {}
+        self.route_group = route_group
+        self._active_tracked_streams = 0
+        self._disconnect_recorded = False
 
     def register(self, callback: Callable[[], Awaitable[None]]) -> int:
         self._next_token += 1
@@ -1495,10 +1515,37 @@ class _ClientDisconnectSignal:
     def unregister(self, token: int) -> None:
         self._callbacks.pop(token, None)
 
+    def enter_tracked_stream(self, route_group: str | None = None) -> None:
+        if (
+            route_group is not None
+            and self.route_group == "other"
+            and route_group != "other"
+        ):
+            self.route_group = route_group
+        self._active_tracked_streams += 1
+        if self._disconnected:
+            self.record_client_disconnect()
+
+    def exit_tracked_stream(self) -> None:
+        if self._active_tracked_streams > 0:
+            self._active_tracked_streams -= 1
+
+    def record_client_disconnect(self, route_group: str | None = None) -> bool:
+        if self._disconnect_recorded:
+            return False
+        self._disconnect_recorded = True
+        get_server_metrics().record_stream_abort(
+            "client_disconnect",
+            route_group if route_group is not None else self.route_group,
+        )
+        return True
+
     def disconnect(self) -> None:
         if self._disconnected:
             return
         self._disconnected = True
+        if self._active_tracked_streams > 0:
+            self.record_client_disconnect()
         callbacks = tuple(self._callbacks.values())
         self._callbacks.clear()
         for callback in callbacks:
@@ -1531,7 +1578,9 @@ class ClientDisconnectTrackingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        signal = _ClientDisconnectSignal()
+        signal = _ClientDisconnectSignal(
+            route_group=classify_route_group(scope.get("path", ""))
+        )
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
 
         async def tracked_receive():
@@ -3116,6 +3165,51 @@ async def _with_prompt_progress(
 _REQUEST_ID_HEADER = "X-oMLX-Request-ID"
 
 
+def _get_disconnect_signal(
+    http_request: FastAPIRequest | None,
+) -> _ClientDisconnectSignal | None:
+    if http_request is None:
+        return None
+    scope = getattr(http_request, "scope", None)
+    if not isinstance(scope, dict):
+        return None
+    signal = scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
+    return signal if isinstance(signal, _ClientDisconnectSignal) else None
+
+
+class _StreamDisconnectTracker:
+    def __init__(self, http_request: FastAPIRequest | None) -> None:
+        self.route_group = _route_group_for_request(http_request)
+        self._signal = _get_disconnect_signal(http_request)
+        self.completed = False
+        self.error_recorded = False
+        self._disconnect_recorded = False
+
+    def __enter__(self) -> _StreamDisconnectTracker:
+        if self._signal is not None:
+            self._signal.enter_tracked_stream(self.route_group)
+        return self
+
+    def record_disconnect(self) -> None:
+        if self._signal is not None:
+            self._signal.record_client_disconnect(self.route_group)
+            self._disconnect_recorded = True
+            return
+        if not self._disconnect_recorded:
+            self._disconnect_recorded = True
+            get_server_metrics().record_stream_abort(
+                "client_disconnect", self.route_group
+            )
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None and issubclass(exc_type, Exception):
+            self.error_recorded = True
+        if not self.completed and not self.error_recorded:
+            self.record_disconnect()
+        if self._signal is not None:
+            self._signal.exit_tracked_stream()
+
+
 async def _with_request_disconnect_abort(
     generator: AsyncIterator[str],
     http_request: FastAPIRequest,
@@ -3124,16 +3218,20 @@ async def _with_request_disconnect_abort(
 ) -> AsyncIterator[str]:
     """Bind one public response transport to one inference request."""
 
-    signal = http_request.scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
+    route_group = _route_group_for_request(http_request)
+    signal = _get_disconnect_signal(http_request)
     abort = getattr(engine, "abort_request", None)
     token: int | None = None
+    if signal is not None:
+        signal.enter_tracked_stream(route_group)
     if (
         getattr(engine, "supports_request_scoped_abort", False)
         and callable(abort)
-        and isinstance(signal, _ClientDisconnectSignal)
+        and signal is not None
     ):
 
         async def abort_disconnected_request() -> None:
+            signal.record_client_disconnect(route_group)
             await abort(
                 request_id,
                 reason="public client transport disconnected",
@@ -3146,8 +3244,10 @@ async def _with_request_disconnect_abort(
         async for chunk in generator:
             yield chunk
     finally:
-        if token is not None:
+        if token is not None and signal is not None:
             signal.unregister(token)
+        if signal is not None:
+            signal.exit_tracked_stream()
         await _aclose_async_iterator(generator)
 
 
@@ -3229,127 +3329,136 @@ async def _with_sse_keepalive(
         except StopAsyncIteration:
             return _KEEPALIVE_SENTINEL
 
-    # Send initial keepalive immediately so clients with short read
-    # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
-    if keepalive_chunk is not None:
-        chunk = keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
-        if chunk is not None:
-            yield chunk
+    with _StreamDisconnectTracker(http_request) as tracker:
+        try:
+            # Send initial keepalive immediately so clients with short read
+            # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
+            if keepalive_chunk is not None:
+                chunk = (
+                    keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
+                )
+                if chunk is not None:
+                    yield chunk
 
-    try:
-        while True:
-            # A continuously-ready token stream never enters the timeout branch
-            # below. Probe on elapsed wall time as well so aborting a fast client
-            # still closes the upstream generator and its inference request.
-            if (
-                next_disconnect_check is not None
-                and time.monotonic() >= next_disconnect_check
-            ):
-                next_disconnect_check = time.monotonic() + disconnect_poll
-                if await client_disconnected():
-                    get_server_metrics().record_stream_abort("client_disconnect")
-                    return
-            task = None
-            failure = None
-            result = ""
-            keepalive_elapsed = 0.0
-            try:
-                awaitable = anext()
-                send = getattr(awaitable, "send", None)
-                if send is None:
-                    task = loop.create_task(await_anext(awaitable))
-                else:
-                    try:
-                        yielded = send(None)
-                    except StopIteration as stop:
-                        if stop.value is _KEEPALIVE_SENTINEL:
-                            return
-                        result = stop.value
-                    else:
-                        task = loop.create_task(resume_anext(awaitable, yielded))
-            except StopAsyncIteration:
-                return
-            except Exception as e:
-                failure = e
-            if task is not None:
-                while not task.done():
-                    # Use shorter poll interval for disconnect detection,
-                    # accumulate time for keepalive emission
-                    wait_time = disconnect_poll if http_request else interval
-                    done, _ = await asyncio.wait({task}, timeout=wait_time)
-                    if done:
-                        break
-                    # Check for client disconnect
-                    if http_request is not None:
-                        next_disconnect_check = time.monotonic() + disconnect_poll
-                        if await client_disconnected():
-                            get_server_metrics().record_stream_abort(
-                                "client_disconnect"
-                            )
-                            return
-                    # Send keepalive at the configured interval
-                    keepalive_elapsed += wait_time
-                    if keepalive_elapsed >= interval:
-                        keepalive_elapsed = 0.0
-                        if keepalive_chunk is not None:
-                            chunk = (
-                                keepalive_chunk()
-                                if callable(keepalive_chunk)
-                                else keepalive_chunk
-                            )
-                            if chunk is not None:
-                                yield chunk
-                if task.done():
-                    finished_task = task
-                    task = None
-                    try:
-                        result = finished_task.result()
-                    except Exception as e:
-                        failure = e
-                    else:
-                        if result is _KEEPALIVE_SENTINEL:
-                            return
-            if failure is not None:
-                _record_stream_exception(failure)
-                _log_stream_exception(failure, "SSE generator")
-                for frame in format_sse_error_frames(
-                    protocol,
-                    failure,
-                    responses_state=responses_state,
-                    anthropic_state=anthropic_state,
+            while True:
+                # A continuously-ready token stream never enters the timeout branch
+                # below. Probe on elapsed wall time as well so aborting a fast client
+                # still closes the upstream generator and its inference request.
+                if (
+                    next_disconnect_check is not None
+                    and time.monotonic() >= next_disconnect_check
                 ):
-                    yield frame
-                return
-            yield result
-    finally:
-        # Starlette's cancelled response scope would cancel this cleanup again
-        # and cut it short, e.g. closing an upstream connection.
-        with anyio.CancelScope(shield=True):
-            try:
-                if task is not None:
-                    if not task.done():
-                        task.cancel()
+                    next_disconnect_check = time.monotonic() + disconnect_poll
+                    if await client_disconnected():
+                        tracker.record_disconnect()
+                        return
+                task = None
+                failure = None
+                result = ""
+                keepalive_elapsed = 0.0
+                try:
+                    awaitable = anext()
+                    send = getattr(awaitable, "send", None)
+                    if send is None:
+                        task = loop.create_task(await_anext(awaitable))
+                    else:
                         try:
-                            await task
-                        except (
-                            asyncio.CancelledError,
-                            StopAsyncIteration,
-                            RequestAbortedError,
-                        ):
-                            pass
+                            yielded = send(None)
+                        except StopIteration as stop:
+                            if stop.value is _KEEPALIVE_SENTINEL:
+                                tracker.completed = True
+                                return
+                            result = stop.value
+                        else:
+                            task = loop.create_task(resume_anext(awaitable, yielded))
+                except StopAsyncIteration:
+                    tracker.completed = True
+                    return
+                except Exception as e:
+                    failure = e
+                if task is not None:
+                    while not task.done():
+                        # Use shorter poll interval for disconnect detection,
+                        # accumulate time for keepalive emission
+                        wait_time = disconnect_poll if http_request else interval
+                        done, _ = await asyncio.wait({task}, timeout=wait_time)
+                        if done:
+                            break
+                        # Check for client disconnect
+                        if http_request is not None:
+                            next_disconnect_check = time.monotonic() + disconnect_poll
+                            if await client_disconnected():
+                                tracker.record_disconnect()
+                                return
+                        # Send keepalive at the configured interval
+                        keepalive_elapsed += wait_time
+                        if keepalive_elapsed >= interval:
+                            keepalive_elapsed = 0.0
+                            if keepalive_chunk is not None:
+                                chunk = (
+                                    keepalive_chunk()
+                                    if callable(keepalive_chunk)
+                                    else keepalive_chunk
+                                )
+                                if chunk is not None:
+                                    yield chunk
+                    if task.done():
+                        finished_task = task
+                        task = None
+                        try:
+                            result = finished_task.result()
                         except Exception as e:
-                            logger.debug(f"SSE generator raised during teardown: {e}")
-                    elif not task.cancelled():
-                        exc = task.exception()
-                        if exc is not None and not isinstance(
-                            exc, (StopAsyncIteration, RequestAbortedError)
-                        ):
-                            if not isinstance(exc, Exception):
-                                raise exc
-                            logger.debug(f"SSE generator failed before teardown: {exc}")
-            finally:
-                if hasattr(ait, "aclose"):
-                    await ait.aclose()
+                            failure = e
+                        else:
+                            if result is _KEEPALIVE_SENTINEL:
+                                tracker.completed = True
+                                return
+                if failure is not None:
+                    _record_stream_exception(failure, route_group=tracker.route_group)
+                    tracker.error_recorded = True
+                    _log_stream_exception(failure, "SSE generator")
+                    for frame in format_sse_error_frames(
+                        protocol,
+                        failure,
+                        responses_state=responses_state,
+                        anthropic_state=anthropic_state,
+                    ):
+                        yield frame
+                    return
+                yield result
+        finally:
+            # Starlette's cancelled response scope would cancel this cleanup again
+            # and cut it short, e.g. closing an upstream connection.
+            with anyio.CancelScope(shield=True):
+                try:
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except (
+                                asyncio.CancelledError,
+                                StopAsyncIteration,
+                                RequestAbortedError,
+                            ):
+                                pass
+                            except Exception as e:
+                                logger.debug(
+                                    f"SSE generator raised during teardown: {e}"
+                                )
+                        elif not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None and not isinstance(
+                                exc, (StopAsyncIteration, RequestAbortedError)
+                            ):
+                                if not isinstance(exc, Exception):
+                                    raise exc
+                                logger.debug(
+                                    f"SSE generator failed before teardown: {exc}"
+                                )
+                finally:
+                    if hasattr(ait, "aclose"):
+                        await ait.aclose()
 
 
 async def _run_with_disconnect_guard(
@@ -3365,28 +3474,29 @@ async def _run_with_disconnect_guard(
     which triggers CancelledError -> abort_request() in EngineCore.generate()
     to free scheduler/GPU resources.
     """
-    task = asyncio.create_task(coro)
-    try:
-        while not task.done():
-            done, _ = await asyncio.wait({task}, timeout=poll_interval)
-            if done:
-                break
-            if http_request is not None and await http_request.is_disconnected():
-                get_server_metrics().record_stream_abort("client_disconnect")
-                logger.info("Client disconnected, cancelling generation task")
+    with _StreamDisconnectTracker(http_request) as tracker:
+        task = asyncio.create_task(coro)
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=poll_interval)
+                if done:
+                    break
+                if http_request is not None and await http_request.is_disconnected():
+                    tracker.record_disconnect()
+                    logger.info("Client disconnected, cancelling generation task")
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    return None
+            result = task.result()
+            tracker.completed = True
+            return result
+        finally:
+            if not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                return None
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            with anyio.CancelScope(shield=True):
-                with suppress(BaseException):
-                    await task
+                with anyio.CancelScope(shield=True):
+                    with suppress(BaseException):
+                        await task
 
 
 # Below this, prefer racing the coroutine to a real HTTP status code over
@@ -3432,94 +3542,98 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
-    try:
-        while not task.done():
-            done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
-            if done:
-                break
-            if http_request is not None:
-                try:
-                    disconnected = await http_request.is_disconnected()
-                    if disconnected:
-                        get_server_metrics().record_stream_abort("client_disconnect")
-                        logger.info(
-                            "Client disconnected during non-streaming response, cancelling"
-                        )
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
-                        return
-                except Exception:
-                    pass
-            keepalive_elapsed += disconnect_poll
-            if keepalive_elapsed >= interval:
-                keepalive_elapsed = 0.0
-                yield " "
+    with _StreamDisconnectTracker(http_request) as tracker:
         try:
-            result = task.result()
-        except PrefillMemoryExceededError as e:
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, 400)
-            logger.warning(f"JSON keepalive prefill rejected: {e}")
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except RequestAbortedError as e:
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, 409)
-            logger.warning("JSON keepalive request aborted: %s", e)
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except HTTPException as e:
-            # Headers are already sent; preserve the API error in the body.
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, e.status_code)
-            logger.warning(
-                "JSON keepalive request failed (%d): %s", e.status_code, e.detail
-            )
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except Exception as e:
-            _record_stream_exception(e)
-            if (
-                http_request is not None
-                and hasattr(http_request, "url")
-                and hasattr(http_request, "method")
-            ):
-                handler = next(
-                    (
-                        app.exception_handlers[cls]
-                        for cls in type(e).__mro__
-                        if cls in app.exception_handlers
-                    ),
-                    None,
+            yield " "
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
+                if done:
+                    break
+                if http_request is not None:
+                    try:
+                        disconnected = await http_request.is_disconnected()
+                        if disconnected:
+                            tracker.record_disconnect()
+                            logger.info(
+                                "Client disconnected during non-streaming response, cancelling"
+                            )
+                            task.cancel()
+                            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                                await task
+                            return
+                    except Exception:
+                        pass
+                keepalive_elapsed += disconnect_poll
+                if keepalive_elapsed >= interval:
+                    keepalive_elapsed = 0.0
+                    yield " "
+            try:
+                result = task.result()
+            except PrefillMemoryExceededError as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, 400)
+                logger.warning(f"JSON keepalive prefill rejected: {e}")
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except RequestAbortedError as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, 409)
+                logger.warning("JSON keepalive request aborted: %s", e)
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except HTTPException as e:
+                # Headers are already sent; preserve the API error in the body.
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, e.status_code)
+                logger.warning(
+                    "JSON keepalive request failed (%d): %s", e.status_code, e.detail
                 )
-                if handler is not None:
-                    response = await handler(http_request, e)
-                    yield response.body.decode()
-                    return
-            if http_request is not None:
-                _record_http_error(http_request, 500)
-            logger.error("JSON keepalive request error: %s", e)
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        if result is not None:
-            yield result
-    finally:
-        if not task.done():
-            task.cancel()
-            # Same shielded drain as _with_sse_keepalive.
-            with anyio.CancelScope(shield=True):
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except Exception as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if (
+                    http_request is not None
+                    and hasattr(http_request, "url")
+                    and hasattr(http_request, "method")
+                ):
+                    handler = next(
+                        (
+                            app.exception_handlers[cls]
+                            for cls in type(e).__mro__
+                            if cls in app.exception_handlers
+                        ),
+                        None,
+                    )
+                    if handler is not None:
+                        handled = handler(http_request, e)
+                        response = (
+                            await handled if inspect.isawaitable(handled) else handled
+                        )
+                        yield bytes(response.body).decode()
+                        return
+                if http_request is not None:
+                    _record_http_error(http_request, 500)
+                logger.error("JSON keepalive request error: %s", e)
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            if result is not None:
+                yield result
+            tracker.completed = True
+        finally:
+            if not task.done():
+                task.cancel()
+                # Same shielded drain as _with_sse_keepalive.
+                with anyio.CancelScope(shield=True):
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await task
 
 
 async def _json_response_or_keepalive(
@@ -5774,6 +5888,9 @@ async def create_completion(
                     ),
                     skip_cache_store=bool(_cache_store_kwargs(http_request)),
                     compiled_grammar=compiled_grammar,
+                    route_group=_route_group_for_request(
+                        http_request, default="completions"
+                    ),
                     gen_kwargs=gen_kwargs,
                 ),
                 http_request,
@@ -6215,6 +6332,7 @@ async def create_chat_completion(
                     model_load_duration=model_load_duration,
                     resolved_model=resolved_model,
                     response_id=response_id,
+                    route_group=_route_group_for_request(http_request, default="chat"),
                     **chat_kwargs,
                 ),
                 http_request,
@@ -6989,6 +7107,8 @@ async def stream_completion(
     skip_cache_store: bool = False,
     compiled_grammar: object | None = None,
     gen_kwargs: dict | None = None,
+    *,
+    route_group: str = "completions",
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -7101,7 +7221,7 @@ async def stream_completion(
                     chunk_text, output.finish_reason if output.finished else None
                 )
         except Exception as e:
-            _record_stream_exception(e)
+            _record_stream_exception(e, route_group=route_group)
             _log_stream_exception(e, "completion streaming")
             for frame in format_sse_error_frames(StreamProtocol.OPENAI_COMPLETION, e):
                 yield frame
@@ -7634,6 +7754,8 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    *,
+    route_group: str = "chat",
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7868,7 +7990,7 @@ async def stream_chat_completion(
                             mark_visible_delta()
                             yield event
     except Exception as e:
-        _record_stream_exception(e)
+        _record_stream_exception(e, route_group=route_group)
         _log_stream_exception(e, "chat streaming")
         for frame in format_sse_error_frames(StreamProtocol.OPENAI_CHAT, e):
             yield frame
@@ -8090,6 +8212,7 @@ async def stream_anthropic_messages(
     request: AnthropicMessagesRequest,
     resolved_model: Optional[str] = None,
     *,
+    route_group: str = "messages",
     anthropic_state: _AnthropicStreamState | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
@@ -8400,7 +8523,7 @@ async def stream_anthropic_messages(
         # 7. Send message_stop
         yield create_message_stop_event()
     except Exception as e:
-        _record_stream_exception(e)
+        _record_stream_exception(e, route_group=route_group)
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Anthropic streaming prefill rejected: {e}")
         elif isinstance(e, (RequestAbortedError, HTTPException)):
@@ -8666,6 +8789,9 @@ async def create_anthropic_message(
                     messages,
                     request,
                     resolved_model=resolved_model,
+                    route_group=_route_group_for_request(
+                        http_request, default="messages"
+                    ),
                     anthropic_state=anthropic_state,
                     **chat_kwargs,
                 ),
@@ -9263,6 +9389,9 @@ async def create_response(
                     response_format=response_format,
                     namespace_aliases=namespace_aliases,
                     stream_state=stream_state,
+                    route_group=_route_group_for_request(
+                        http_request, default="responses"
+                    ),
                     **chat_kwargs,
                 ),
                 http_request,
@@ -9399,6 +9528,8 @@ async def stream_responses_api(
     response_format=None,
     namespace_aliases: Optional[dict] = None,
     stream_state: _ResponsesStreamState | None = None,
+    *,
+    route_group: str = "responses",
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream Responses API events (SSE with named event types)."""
@@ -9944,7 +10075,7 @@ async def stream_responses_api(
         if store_response:
             _store_response_state(final_response, input_messages=input_messages or [])
     except Exception as e:
-        _record_stream_exception(e)
+        _record_stream_exception(e, route_group=route_group)
         stream_state.prefilling = False
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Responses API streaming prefill rejected: {e}")
