@@ -1103,4 +1103,3 @@ class TestHFUploaderPathConfinement:
             assert upload_called.wait(timeout=5.0)
 
         assert uploaded_readmes == ["# HF Cache Model Card\n"]
-
