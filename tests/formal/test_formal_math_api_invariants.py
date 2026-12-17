@@ -3533,6 +3533,36 @@ def test_bug_q12_and_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
         mutated_violation=_cd_violation(rollback_on_worsen=False),
     )
 
+    # (c) Non-uniform LUT index clipping and invalid-candidate rollback:
+    n_lev, raw_idx = z3.Ints("n_lev_q31 raw_idx_q31")
+    cand_finite, raw_obj_finite = z3.Bools("cand_finite_q31 raw_obj_finite_q31")
+    obj_prev, obj_raw = z3.Reals("obj_prev_q31 obj_raw_q31")
+    lut_premises = [
+        z3.Or(n_lev == 4, n_lev == 8, n_lev == 16, n_lev == 32),
+        obj_prev >= 0,
+    ]
+
+    def _lut_guard_violation(*, guard_lut: bool):
+        in_range = z3.And(raw_idx >= 0, raw_idx <= n_lev - 1)
+        valid_cand = z3.And(cand_finite, in_range)
+        lookup_idx = z3_clamp(raw_idx, 0, n_lev - 1) if guard_lut else raw_idx
+        obj_finite = (
+            z3.If(valid_cand, raw_obj_finite, z3.BoolVal(False))
+            if guard_lut
+            else raw_obj_finite
+        )
+        accepted = z3.And(obj_finite, obj_raw <= obj_prev)
+        oob_lookup = z3.Or(lookup_idx < 0, lookup_idx >= n_lev)
+        accepted_invalid = z3.And(accepted, z3.Not(valid_cand))
+        return z3.Or(oob_lookup, accepted_invalid)
+
+    assert_proven_invariant(
+        name="INV-Q31-nonuniform-lut-bounds-and-rollback",
+        premises=lut_premises,
+        violation=_lut_guard_violation(guard_lut=True),
+        mutated_violation=_lut_guard_violation(guard_lut=False),
+    )
+
 
 def test_inv_a19_splash_nvfp4_kv_byte_sizing():
     """INV-A18: Splash nvfp4 KV bytes/token strictly beats int8 and bf16 with exact 9/16 ratio."""
@@ -3607,6 +3637,247 @@ def test_inv_a20_logit_bias_validation_bounds():
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_q37_expert_batch_gram_blending_and_floor():
+    """INV-Q37: _prepare_expert_batch_gram convex prior blending, fallback, zero RHS, and diag floor."""
+    # (a) Convex prior blending for ne >= 0, prior_n > 0 and fallback to h_sh when ne <= 0:
+    ne, prior_n = z3.Reals("ne_q37 prior_n_q37")
+    h_mean, h_sh = z3.Reals("h_mean_q37 h_sh_q37")
+    h_lo, h_hi = z3.Reals("h_lo_q37 h_hi_q37")
+    blend_premises = [
+        ne >= 0,
+        prior_n > 0,
+        h_lo <= h_mean,
+        h_mean <= h_hi,
+        h_lo <= h_sh,
+        h_sh <= h_hi,
+    ]
+
+    def _blend_violation(*, with_convex_denom: bool):
+        denom = (ne + prior_n) if with_convex_denom else (ne + prior_n + 1)
+        w_e = z3.If(ne > 0, ne / denom, z3.RealVal(0))
+        w_p = z3.If(ne > 0, prior_n / denom, z3.RealVal(1))
+        blended = z3.If(ne > 0, w_e * h_mean + w_p * h_sh, h_sh)
+        return z3.Or(
+            w_e < 0,
+            w_e > 1,
+            w_p <= 0,
+            w_p > 1,
+            w_e + w_p != 1,
+            z3.And(ne <= 0, blended != h_sh),
+            blended < h_lo,
+            blended > h_hi,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q37-convex-prior-blending",
+        premises=blend_premises,
+        violation=_blend_violation(with_convex_denom=True),
+        mutated_violation=_blend_violation(with_convex_denom=False),
+    )
+
+    # (b) Zero GPTAQ RHS when alpha <= 0 or ne <= 0 or raw_qb^T == raw_qq:
+    alpha, ne_rhs = z3.Reals("alpha_q37 ne_rhs_q37")
+    w_entry, raw_qb_t, raw_qq = z3.Reals("w_entry_q37 raw_qb_t_q37 raw_qq_q37")
+    rhs_premises = [z3.Or(alpha <= 0, ne_rhs <= 0, raw_qb_t == raw_qq)]
+
+    def _rhs_violation(*, guard_ne_and_alpha: bool):
+        diff_bq = raw_qb_t - raw_qq
+        active = z3.And(alpha > 0, ne_rhs > 0) if guard_ne_and_alpha else (alpha > 0)
+        rhs_val = z3.If(active, alpha * w_entry * diff_bq, z3.RealVal(0))
+        return rhs_val != 0
+
+    assert_proven_invariant(
+        name="INV-Q37-zero-gptaq-rhs",
+        premises=rhs_premises,
+        violation=_rhs_violation(guard_ne_and_alpha=True),
+        mutated_violation=_rhs_violation(guard_ne_and_alpha=False),
+    )
+
+    # (c) Diagonal floor h_diag >= 1e-12:
+    h_diag_raw = z3.Real("h_diag_raw_q37")
+    floor_val = z3.RealVal("1e-12")
+    floor_premises = [h_diag_raw >= -1e6, h_diag_raw <= 1e6]
+
+    def _floor_violation(*, apply_floor: bool):
+        h_diag = z3_max(h_diag_raw, floor_val) if apply_floor else h_diag_raw
+        return h_diag < floor_val
+
+    assert_proven_invariant(
+        name="INV-Q37-h-diag-floor",
+        premises=floor_premises,
+        violation=_floor_violation(apply_floor=True),
+        mutated_violation=_floor_violation(apply_floor=False),
+    )
+
+
+def test_inv_q38_vq_cd_assign_and_pack_invariants():
+    """INV-Q38: _VQ_CD_SOURCE descent gate, _assign_vq_nearest range/L2, and pack_vq_words layout."""
+    # (a) _VQ_CD_SOURCE strict quadratic descent gate (quad + 2 * lin < 0):
+    obj_before, quad, lin = z3.Reals("obj_before_q38 quad_q38 lin_q38")
+    gate_premises = [obj_before >= 0, quad >= 0]
+
+    def _gate_violation(*, with_quad_term: bool):
+        delta_obj = quad + 2 * lin
+        move = (quad + 2 * lin < 0) if with_quad_term else (lin < 0)
+        obj_after = z3.If(move, obj_before + delta_obj, obj_before)
+        return z3.Or(
+            obj_after > obj_before,
+            z3.And(move, obj_after >= obj_before),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q38-vq-cd-strict-descent-gate",
+        premises=gate_premises,
+        violation=_gate_violation(with_quad_term=True),
+        mutated_violation=_gate_violation(with_quad_term=False),
+    )
+
+    # (b) _assign_vq_nearest sign-bitmask range [0, 2^vdim - 1] for vdim in (4, 8):
+    for vdim in (4, 8):
+        neg_bits = [z3.Bool(f"neg_q38_v{vdim}_{d}") for d in range(vdim)]
+        max_sgn = (1 << vdim) - 1
+
+        def _sgn_violation(
+            *, shift_offset: int, _bits=neg_bits, _vdim=vdim, _max=max_sgn
+        ):
+            sgn = z3.Sum(
+                [z3.If(_bits[d], 1 << (d + shift_offset), 0) for d in range(_vdim)]
+            )
+            return z3.Or(sgn < 0, sgn > _max)
+
+        assert_proven_invariant(
+            name=f"INV-Q38-vq-sign-bitmask-v{vdim}",
+            premises=[z3.BoolVal(True)],
+            violation=_sgn_violation(shift_offset=0),
+            mutated_violation=_sgn_violation(shift_offset=1),
+        )
+
+    # (c) _assign_vq_nearest L2 equivalence: cb_norm2 - 2 * dot preserves squared L2 ordering:
+    av_n2, cb_n2_a, cb_n2_b, dot_a, dot_b = z3.Reals(
+        "av_n2_q38 cb_n2_a_q38 cb_n2_b_q38 dot_a_q38 dot_b_q38"
+    )
+    l2_premises = [av_n2 >= 0, cb_n2_a >= 0, cb_n2_b >= 0]
+
+    def _l2_violation(*, factor_two: bool):
+        coef = 2 if factor_two else 1
+        sc_a = cb_n2_a - coef * dot_a
+        sc_b = cb_n2_b - coef * dot_b
+        dist2_a = av_n2 + cb_n2_a - 2 * dot_a
+        dist2_b = av_n2 + cb_n2_b - 2 * dot_b
+        return (sc_a <= sc_b) != (dist2_a <= dist2_b)
+
+    assert_proven_invariant(
+        name="INV-Q38-vq-nearest-l2-equivalence",
+        premises=l2_premises,
+        violation=_l2_violation(factor_two=True),
+        mutated_violation=_l2_violation(factor_two=False),
+    )
+
+    # (d) pack_vq_words word-count equality with _sym_pack_words for bits in (22, 23, 25):
+    k_dim = z3.Int("k_dim_q38")
+    wc_premises = [k_dim >= 128, k_dim % 128 == 0]
+
+    def _wc_violation(*, correct_25_div: bool):
+        pack_22 = (k_dim / 8) / 2
+        sym_22 = (k_dim * 2) / 32
+        pack_23 = ((k_dim / 4) / 8) * 3
+        sym_23 = (k_dim * 3) / 32
+        pack_25 = ((k_dim / 4) / 16) * 5
+        sym_25 = (k_dim * 5) / (64 if correct_25_div else 32)
+        return z3.Or(pack_22 != sym_22, pack_23 != sym_23, pack_25 != sym_25)
+
+    assert_proven_invariant(
+        name="INV-Q38-pack-vq-word-counts",
+        premises=wc_premises,
+        violation=_wc_violation(correct_25_div=True),
+        mutated_violation=_wc_violation(correct_25_div=False),
+    )
+
+    # (e) pack_vq_words 32-bit bitfield disjointness & lossless roundtrip in QF_BV:
+    # bits == 22: two 16-bit octets (8-bit idx | 8-bit sgn << 8)
+    i22_0, i22_1, s22_0, s22_1 = z3.BitVecs("i22_0 i22_1 s22_0 s22_1", 32)
+    bv22_premises = [
+        z3.ULE(i22_0, 0xFF),
+        z3.ULE(i22_1, 0xFF),
+        z3.ULE(s22_0, 0xFF),
+        z3.ULE(s22_1, 0xFF),
+    ]
+
+    def _bv22_violation(*, sgn_shift: int):
+        f0 = i22_0
+        f1 = s22_0 << sgn_shift
+        f2 = i22_1 << 16
+        f3 = s22_1 << (16 + sgn_shift)
+        w = f0 | f1 | f2 | f3
+        overlap = z3.Or(
+            (f0 & f1) != 0,
+            (f0 & f2) != 0,
+            (f0 & f3) != 0,
+            (f1 & f2) != 0,
+            (f1 & f3) != 0,
+            (f2 & f3) != 0,
+        )
+        roundtrip_fail = z3.Or(
+            (w & 0xFF) != i22_0,
+            (z3.LShR(w, 8) & 0xFF) != s22_0,
+            (z3.LShR(w, 16) & 0xFF) != i22_1,
+            (z3.LShR(w, 24) & 0xFF) != s22_1,
+        )
+        return z3.Or(overlap, roundtrip_fail)
+
+    assert_proven_invariant(
+        name="INV-Q38-pack-vq-bitfields-22",
+        premises=bv22_premises,
+        violation=_bv22_violation(sgn_shift=8),
+        mutated_violation=_bv22_violation(sgn_shift=7),
+    )
+
+    # bits == 23: 8 x 4-bit sign nibbles packed into w2 at shifts 0, 4, ..., 28
+    s23 = [z3.BitVec(f"s23_{k}", 32) for k in range(8)]
+    bv23_premises = [z3.ULE(s, 0xF) for s in s23]
+
+    def _bv23_violation(*, nibble_step: int):
+        fields = [s23[k] << (k * nibble_step) for k in range(8)]
+        w2 = fields[0]
+        for f in fields[1:]:
+            w2 = w2 | f
+        checks = [(z3.LShR(w2, k * 4) & 0xF) != s23[k] for k in range(8)]
+        return z3.Or(*checks)
+
+    assert_proven_invariant(
+        name="INV-Q38-pack-vq-bitfields-23",
+        premises=bv23_premises,
+        violation=_bv23_violation(nibble_step=4),
+        mutated_violation=_bv23_violation(nibble_step=3),
+    )
+
+    # bits == 25: 6-bit idx + 2-bit low sign in b_lo, 2-bit high sign in hi_b
+    i25 = [z3.BitVec(f"i25_{k}", 32) for k in range(4)]
+    s25 = [z3.BitVec(f"s25_{k}", 32) for k in range(4)]
+    bv25_premises = [z3.ULE(i, 0x3F) for i in i25] + [z3.ULE(s, 0xF) for s in s25]
+
+    def _bv25_violation(*, lo_shift: int):
+        b_lo = [i25[k] | ((s25[k] & 0x3) << lo_shift) for k in range(4)]
+        w_run = b_lo[0] | (b_lo[1] << 8) | (b_lo[2] << 16) | (b_lo[3] << 24)
+        hi2 = [z3.LShR(s25[k], 2) & 0x3 for k in range(4)]
+        hi_b = hi2[0] | (hi2[1] << 2) | (hi2[2] << 4) | (hi2[3] << 6)
+        checks = []
+        for k in range(4):
+            byte_k = z3.LShR(w_run, k * 8) & 0xFF
+            rec_i = byte_k & 0x3F
+            rec_s = (z3.LShR(byte_k, 6) & 0x3) | ((z3.LShR(hi_b, k * 2) & 0x3) << 2)
+            checks.append(rec_i != i25[k])
+            checks.append(rec_s != s25[k])
+        return z3.Or(*checks)
+
+    assert_proven_invariant(
+        name="INV-Q38-pack-vq-bitfields-25",
+        premises=bv25_premises,
+        violation=_bv25_violation(lo_shift=6),
+        mutated_violation=_bv25_violation(lo_shift=5),
     )
 
 

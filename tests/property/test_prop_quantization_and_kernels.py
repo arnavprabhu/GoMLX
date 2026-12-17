@@ -2221,44 +2221,122 @@ def test_prop_v4_streaming_shard_finalization(
                 assert (out / shard_name).is_file()
 
 
+def _make_v4_fault_stubs(fault_mode: str):
+    """Build (uniform, non-uniform, VQ) CD kernel stubs for rollback property testing."""
+
+    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk, r_blk = inputs[0], inputs[1], inputs[2]
+        if fault_mode == "noop":
+            return u_blk, mx.zeros_like(u_blk)
+        qmax_u = float(dict(template)["QMAX"])
+        if fault_mode == "worsen":
+            flip_u = mx.where(
+                u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, qmax_u),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
+            )
+            return new_u, (new_u - u_blk) * s_blk[:, None]
+        bad = (
+            -1.0
+            if fault_mode == "oob_low"
+            else (qmax_u + 1.0 if fault_mode == "oob_high" else float("nan"))
+        )
+        return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
+
+    def _stub_nu(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk, r_blk, lut = inputs[0], inputs[1], inputs[2], inputs[4]
+        if fault_mode == "noop":
+            return u_blk, mx.zeros_like(u_blk)
+        n_lev = int(dict(template)["NLEV"])
+        if fault_mode == "worsen":
+            flip_u = mx.where(
+                u_blk >= float(n_lev // 2),
+                mx.zeros_like(u_blk),
+                mx.full(u_blk.shape, float(n_lev - 1)),
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, float(n_lev - 1)),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
+            )
+            delta = (lut[new_u.astype(mx.int32)] - lut[u_blk.astype(mx.int32)]) * s_blk[
+                :, None
+            ]
+            return new_u, delta
+        bad = (
+            -1.0
+            if fault_mode == "oob_low"
+            else (float(n_lev) if fault_mode == "oob_high" else float("nan"))
+        )
+        return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
+
+    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        q_blk, idx_blk, sgn_blk, s_blk, r_blk = (
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+        )
+        if fault_mode == "noop":
+            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+        if fault_mode == "worsen":
+            new_q = mx.where(
+                r_blk >= 0.0,
+                mx.maximum(q_blk, 0.0) + 5.0,
+                mx.minimum(q_blk, 0.0) - 5.0,
+            )
+            return (
+                new_q,
+                (new_q - q_blk) * s_blk[:, None],
+                mx.zeros_like(idx_blk),
+                mx.zeros_like(sgn_blk),
+            )
+        n_code = int(dict(template)["NCODE"])
+        if fault_mode == "oob_low":
+            return (
+                q_blk,
+                mx.zeros_like(q_blk),
+                mx.full(idx_blk.shape, -1.0, dtype=mx.float32),
+                sgn_blk,
+            )
+        if fault_mode == "oob_high":
+            return (
+                q_blk,
+                mx.zeros_like(q_blk),
+                mx.full(idx_blk.shape, float(n_code), dtype=mx.float32),
+                sgn_blk,
+            )
+        return (
+            mx.full(q_blk.shape, float("nan"), dtype=mx.float32),
+            mx.zeros_like(q_blk),
+            idx_blk,
+            sgn_blk,
+        )
+
+    return _stub_u, _stub_nu, _stub_vq
+
+
 @given(
     seed=st.integers(min_value=0, max_value=1000),
-    bits=st.sampled_from([4, 22]),
+    bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
     extreme_rhs=st.booleans(),
-    worsen_cd=st.booleans(),
+    fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
 )
-@profile_settings(ci_max_examples=16, deadline=None)
+@profile_settings(ci_max_examples=20, deadline=None)
 def test_prop_v4_batched_expert_scale_refit_finiteness(
     seed: int,
     bits: int,
     extreme_rhs: bool,
-    worsen_cd: bool,
+    fault_mode: str,
 ) -> None:
-    """_pack_batched_experts_v4 preserves finite non-negative scales and rolls back worsening CD."""
+    """_pack_batched_experts_v4 preserves finite non-negative scales and exact pw rollback across all tiers."""
     from omlx import _sym_streaming as streaming
     from omlx import _sym_vq
-
-    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        u_blk, s_blk = inputs[0], inputs[1]
-        if not worsen_cd:
-            return u_blk, mx.zeros_like(u_blk)
-        qmax_u = float(dict(template)["QMAX"])
-        new_u = mx.where(
-            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
-        )
-        return new_u, (new_u - u_blk) * s_blk[:, None]
-
-    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
-        if not worsen_cd:
-            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
-        new_q = -q_blk - 5.0
-        return (
-            new_q,
-            (new_q - q_blk) * s_blk[:, None],
-            mx.zeros_like(idx_blk),
-            mx.zeros_like(sgn_blk),
-        )
+    from omlx import sym_block_int as sbi
 
     mx.random.seed(seed)
     e_cnt, n_out, k_in = 1, 2, 128
@@ -2273,9 +2351,11 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
         )
     ]
 
+    stub_u, stub_nu, stub_vq = _make_v4_fault_stubs(fault_mode)
     with (
-        patch.object(oq, "_code_refine_kernel", return_value=_stub_u),
-        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_stub_vq),
+        patch.object(oq, "_code_refine_kernel", return_value=stub_u),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=stub_nu),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq),
     ):
         pw, sc = streaming._pack_batched_experts_v4(
             w_all,
@@ -2295,3 +2375,271 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
     assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
     if extreme_rhs:
         assert float(mx.max(sc.astype(mx.float32))) < 10.0
+
+    if fault_mode != "noop":
+        noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=noop_u),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=noop_nu),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq),
+        ):
+            pw_base, _ = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qb,
+                [1],
+                h_sh,
+                hadamard=False,
+                mse_clip=True,
+                alpha=1.0 if extreme_rhs else 0.0,
+                scale_dtype=mx.float16,
+                batch_experts=1,
+            )
+        mx.eval(pw_base)
+        assert bool(mx.array_equal(pw, pw_base).item())
+
+
+class V4AndVQQuantizerStateMachine(RuleBasedStateMachine):
+    """Stateful verification of _prepare_expert_batch_gram, _pack_batched_experts_v4, and _sym_vq."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.k_in = 128
+        self.n_out = 2
+        self.n_experts = 2
+        self.counts = [16, 0]
+        self.alpha = 0.5
+        self.shrink = 0.5
+        self.hadamard = False
+        self.mse_clip = True
+        self.bits = 14
+        self.vq_bits = 22
+        self.fault_mode = "noop"
+        self.extreme_rhs = False
+        self.last_scales_finite = True
+        mx.random.seed(131)
+        self.w_pool = (mx.random.normal((3, self.n_out, self.k_in)) * 0.05).astype(
+            mx.float32
+        )
+        self.h_sh = mx.eye(self.k_in, dtype=mx.float32) * 1.5
+        mx.eval(self.w_pool, self.h_sh)
+
+    def _build_grams(self):
+        h_qq = [
+            mx.eye(self.k_in, dtype=mx.float32) * float(i + 1)
+            for i in range(self.n_experts)
+        ]
+        if self.extreme_rhs:
+            h_qb = [
+                mx.full((self.k_in, self.k_in), 1e38, dtype=mx.float32)
+                for _ in range(self.n_experts)
+            ]
+        else:
+            h_qb = [
+                mx.eye(self.k_in, dtype=mx.float32) * float(i + 2)
+                for i in range(self.n_experts)
+            ]
+        return h_qq, h_qb
+
+    @rule(
+        n_experts=st.integers(min_value=1, max_value=3),
+        counts=st.lists(st.sampled_from([0, 1, 16, 64]), min_size=3, max_size=3),
+        alpha=st.sampled_from([0.0, 0.5, 1.0]),
+        shrink=st.sampled_from([0.0, 0.5, 1.0]),
+        hadamard=st.booleans(),
+        extreme_rhs=st.booleans(),
+    )
+    def configure_experts(
+        self,
+        n_experts: int,
+        counts: list[int],
+        alpha: float,
+        shrink: float,
+        hadamard: bool,
+        extreme_rhs: bool,
+    ) -> None:
+        self.n_experts = n_experts
+        self.counts = counts[:n_experts]
+        self.alpha = alpha
+        self.shrink = shrink
+        self.hadamard = hadamard
+        self.extreme_rhs = extreme_rhs
+
+    @rule(
+        bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
+        vq_bits=st.sampled_from([22, 23, 25]),
+        mse_clip=st.booleans(),
+        fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
+    )
+    def configure_tier_and_fault(
+        self,
+        bits: int,
+        vq_bits: int,
+        mse_clip: bool,
+        fault_mode: str,
+    ) -> None:
+        self.bits = bits
+        self.vq_bits = vq_bits
+        self.mse_clip = mse_clip
+        self.fault_mode = fault_mode
+
+    @rule()
+    def step_prepare_expert_batch_gram(self) -> None:
+        from omlx import _sym_streaming as streaming
+
+        h_qq, h_qb = self._build_grams()
+        wf_b, h_b, rhs_b, h_diag = streaming._prepare_expert_batch_gram(
+            self.w_pool[: self.n_experts],
+            0,
+            self.n_experts,
+            h_qq,
+            h_qb,
+            self.counts,
+            self.h_sh,
+            hadamard=self.hadamard,
+            alpha=self.alpha,
+            shrink=self.shrink,
+            prior_n=64.0,
+        )
+        mx.eval(wf_b, h_b, h_diag)
+        assert wf_b.shape == (self.n_experts, self.n_out, 1, self.k_in)
+        assert h_b.shape == (self.n_experts, self.k_in, self.k_in)
+        assert bool(mx.all(h_diag >= mx.array(1e-12, dtype=mx.float32)).item())
+        if self.alpha <= 0.0:
+            assert rhs_b is None
+        else:
+            assert rhs_b is not None
+            mx.eval(rhs_b)
+            for idx_e, ne in enumerate(self.counts):
+                if ne <= 0:
+                    assert (
+                        float(np.asarray(mx.max(mx.abs(rhs_b[idx_e])).item()).item())
+                        == 0.0
+                    )
+
+    @rule()
+    def step_pack_batched_experts_v4(self) -> None:
+        from omlx import _sym_streaming as streaming
+        from omlx import _sym_vq
+        from omlx import sym_block_int as sbi
+
+        h_qq, h_qb = self._build_grams()
+        stub_u, stub_nu, stub_vq = _make_v4_fault_stubs(self.fault_mode)
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=stub_u),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=stub_nu),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq),
+        ):
+            pw, sc = streaming._pack_batched_experts_v4(
+                self.w_pool[: self.n_experts],
+                self.bits,
+                h_qq,
+                h_qb,
+                self.counts,
+                self.h_sh,
+                hadamard=self.hadamard,
+                mse_clip=self.mse_clip,
+                alpha=self.alpha,
+                shrink=self.shrink,
+                scale_dtype=mx.float16,
+                batch_experts=2,
+            )
+        mx.eval(pw, sc)
+        assert pw.shape == (
+            self.n_experts,
+            self.n_out,
+            sbi._sym_pack_words(self.k_in, self.bits),
+        )
+        self.last_scales_finite = bool(
+            mx.all(mx.isfinite(sc)).item()
+            and mx.all(sc.astype(mx.float32) >= 0.0).item()
+        )
+        assert self.last_scales_finite
+
+        if self.fault_mode != "noop":
+            noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
+            with (
+                patch.object(oq, "_code_refine_kernel", return_value=noop_u),
+                patch.object(sbi, "_nu_code_refine_kernel", return_value=noop_nu),
+                patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq),
+            ):
+                pw_base, _ = streaming._pack_batched_experts_v4(
+                    self.w_pool[: self.n_experts],
+                    self.bits,
+                    h_qq,
+                    h_qb,
+                    self.counts,
+                    self.h_sh,
+                    hadamard=self.hadamard,
+                    mse_clip=self.mse_clip,
+                    alpha=self.alpha,
+                    shrink=self.shrink,
+                    scale_dtype=mx.float16,
+                    batch_experts=2,
+                )
+            mx.eval(pw_base)
+            assert bool(mx.array_equal(pw, pw_base).item())
+
+    @rule()
+    def step_vq_assign_and_pack(self) -> None:
+        from omlx import _sym_vq
+        from omlx import sym_block_int as sbi
+
+        cb, cb_norm2, vdim = _sym_vq.get_vq_codebook(self.vq_bits)
+        n_code = int(cb.shape[0])
+        wf = self.w_pool[0].reshape(self.n_out, 1, self.k_in)
+        vals = (wf * 10.0).reshape(self.n_out, self.k_in // vdim, vdim)
+        idx, sgn, qv = _sym_vq._assign_vq_nearest(vals, cb, cb_norm2, vdim)
+        packed = _sym_vq.pack_vq_words(idx, sgn, self.vq_bits)
+        mx.eval(idx, sgn, qv, packed)
+        assert int(np.asarray(mx.min(idx).item()).item()) >= 0
+        assert int(np.asarray(mx.max(idx).item()).item()) <= n_code - 1
+        assert int(np.asarray(mx.min(sgn).item()).item()) >= 0
+        assert int(np.asarray(mx.max(sgn).item()).item()) <= (1 << vdim) - 1
+        assert packed.shape == (
+            self.n_out,
+            sbi._sym_pack_words(self.k_in, self.vq_bits),
+        )
+
+        _, _, stub_vq = _make_v4_fault_stubs(self.fault_mode)
+        with patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq):
+            pw, sc = _sym_vq.pack_vq_weights(
+                wf,
+                self.vq_bits,
+                mx.float16,
+                mse_clip=self.mse_clip,
+                hessian=self.h_sh,
+                is_full_gram=True,
+            )
+        mx.eval(pw, sc)
+        self.last_scales_finite = bool(
+            mx.all(mx.isfinite(sc)).item()
+            and mx.all(sc.astype(mx.float32) >= 0.0).item()
+        )
+        assert self.last_scales_finite
+
+        if self.fault_mode != "noop":
+            _, _, noop_vq = _make_v4_fault_stubs("noop")
+            with patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq):
+                pw_base, _ = _sym_vq.pack_vq_weights(
+                    wf,
+                    self.vq_bits,
+                    mx.float16,
+                    mse_clip=self.mse_clip,
+                    hessian=self.h_sh,
+                    is_full_gram=True,
+                )
+            mx.eval(pw_base)
+            assert bool(mx.array_equal(pw, pw_base).item())
+
+    @invariant()
+    def check_last_scales_finite(self) -> None:
+        assert self.last_scales_finite
+
+
+V4AndVQQuantizerStateMachine.TestCase.settings = profile_settings(
+    ci_max_examples=12,
+    ci_stateful_step_count=6,
+)
+TestV4AndVQQuantizerStateMachine = V4AndVQQuantizerStateMachine.TestCase

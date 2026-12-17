@@ -4089,28 +4089,91 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
     """Live conformance for INV-Q31: _pack_batched_experts_v4 rejects non-finite scales & rolls back CD."""
     from omlx import _sym_streaming as streaming
     from omlx import _sym_vq
+    from omlx import sym_block_int as sbi
 
-    def _noop_u_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        u_blk = inputs[0]
-        return u_blk, mx.zeros_like(u_blk)
+    def _u_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            u_blk, s_blk = inputs[0], inputs[1]
+            if mode == "noop":
+                return u_blk, mx.zeros_like(u_blk)
+            qmax_u = float(dict(template)["QMAX"])
+            if mode == "worsen":
+                new_u = mx.where(
+                    u_blk > qmax_u / 2.0,
+                    mx.zeros_like(u_blk),
+                    mx.full(u_blk.shape, qmax_u),
+                )
+                return new_u, (new_u - u_blk) * s_blk[:, None]
+            bad_val = (
+                -1.0
+                if mode == "oob_low"
+                else (qmax_u + 1.0 if mode == "oob_high" else float("nan"))
+            )
+            return mx.full(u_blk.shape, bad_val, dtype=mx.float32), mx.zeros_like(u_blk)
 
-    def _worsen_u_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        u_blk, s_blk = inputs[0], inputs[1]
-        qmax_u = float(dict(template)["QMAX"])
-        new_u = mx.where(
-            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
-        )
-        return new_u, (new_u - u_blk) * s_blk[:, None]
+        return _run
 
-    def _noop_vq_kernel(
-        *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
-    ):
-        q_blk, idx_blk, sgn_blk = inputs[0], inputs[1], inputs[2]
-        return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+    def _nu_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            u_blk, s_blk, lut = inputs[0], inputs[1], inputs[4]
+            if mode == "noop":
+                return u_blk, mx.zeros_like(u_blk)
+            n_lev = int(dict(template)["NLEV"])
+            if mode == "worsen":
+                new_u = mx.where(
+                    u_blk >= float(n_lev // 2),
+                    mx.zeros_like(u_blk),
+                    mx.full(u_blk.shape, float(n_lev - 1)),
+                )
+                d_val = (
+                    lut[new_u.astype(mx.int32)] - lut[u_blk.astype(mx.int32)]
+                ) * s_blk[:, None]
+                return new_u, d_val
+            bad_val = (
+                -1.0
+                if mode == "oob_low"
+                else (float(n_lev) if mode == "oob_high" else float("nan"))
+            )
+            return mx.full(u_blk.shape, bad_val, dtype=mx.float32), mx.zeros_like(u_blk)
+
+        return _run
+
+    def _vq_stub(mode: str):
+        def _run(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+            q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
+            if mode == "noop":
+                return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+            if mode == "worsen":
+                new_q = -q_blk - 5.0
+                return (
+                    new_q,
+                    (new_q - q_blk) * s_blk[:, None],
+                    mx.zeros_like(idx_blk),
+                    mx.zeros_like(sgn_blk),
+                )
+            n_code = int(dict(template)["NCODE"])
+            if mode == "oob_low":
+                return (
+                    q_blk,
+                    mx.zeros_like(q_blk),
+                    mx.full(idx_blk.shape, -1.0, dtype=mx.float32),
+                    sgn_blk,
+                )
+            if mode == "oob_high":
+                return (
+                    q_blk,
+                    mx.zeros_like(q_blk),
+                    mx.full(idx_blk.shape, float(n_code), dtype=mx.float32),
+                    sgn_blk,
+                )
+            return (
+                mx.full(q_blk.shape, float("nan"), dtype=mx.float32),
+                mx.zeros_like(q_blk),
+                idx_blk,
+                sgn_blk,
+            )
+
+        return _run
 
     mx.random.seed(31)
     e_cnt, n_out, k_in = 1, 4, 128
@@ -4118,12 +4181,14 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
     h_sh = mx.eye(k_in, dtype=mx.float32)
     h_qq = [mx.eye(k_in, dtype=mx.float32)]
     h_qb_extreme = [mx.full((k_in, k_in), 1e38, dtype=mx.float32)]
+    all_tiers = (4, 2, 3, 5, 14, 22, 23, 25)
 
     with (
-        patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel),
-        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_noop_vq_kernel),
+        patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
     ):
-        for bits in (4, 22):
+        for bits in all_tiers:
             pw, sc = streaming._pack_batched_experts_v4(
                 w_all,
                 bits,
@@ -4139,18 +4204,50 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
             )
             mx.eval(pw, sc)
             assert bool(mx.all(mx.isfinite(sc)).item())
+            assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
             assert float(mx.max(sc.astype(mx.float32))) < 10.0
 
-    with patch.object(oq, "_code_refine_kernel", return_value=_noop_u_kernel):
-        pw_base, _ = streaming._pack_batched_experts_v4(
-            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
-        )
-    with patch.object(oq, "_code_refine_kernel", return_value=_worsen_u_kernel):
-        pw_worsen, _ = streaming._pack_batched_experts_v4(
-            w_all, 4, h_qq, h_qq, [16], h_sh, hadamard=False, mse_clip=False, alpha=0.0
-        )
-    mx.eval(pw_base, pw_worsen)
-    assert bool(mx.array_equal(pw_worsen, pw_base).item())
+    for bits in all_tiers:
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
+        ):
+            pw_base, _ = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qq,
+                [16],
+                h_sh,
+                hadamard=False,
+                mse_clip=False,
+                alpha=0.0,
+            )
+        for fault in ("worsen", "oob_low", "oob_high", "nan"):
+            with (
+                patch.object(oq, "_code_refine_kernel", return_value=_u_stub(fault)),
+                patch.object(
+                    sbi, "_nu_code_refine_kernel", return_value=_nu_stub(fault)
+                ),
+                patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub(fault)),
+            ):
+                pw_fault, sc_fault = streaming._pack_batched_experts_v4(
+                    w_all,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    [16],
+                    h_sh,
+                    hadamard=False,
+                    mse_clip=False,
+                    alpha=0.0,
+                )
+            mx.eval(pw_base, pw_fault, sc_fault)
+            assert bool(mx.all(mx.isfinite(sc_fault)).item())
+            assert bool(
+                mx.array_equal(pw_fault, pw_base).item()
+            ), f"Expected exact rollback for bits={bits}, fault={fault}"
 
 
 # ---------------------------------------------------------------------------
@@ -5161,6 +5258,211 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.remove_kickoff_index is False
     assert plan_without.sparse_selected_token_count == len(sel_without)
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
+
+
+def test_live_inv_q37_expert_batch_gram_blending_and_floor():
+    """Live conformance for INV-Q37: _prepare_expert_batch_gram blending, fallback, RHS, and floor."""
+    from omlx import _sym_streaming as streaming
+    from omlx import sym_block_int as sbi
+
+    mx.random.seed(37)
+    k_in = 128
+    n_out = 4
+    w_all = (mx.random.normal((3, n_out, k_in)) * 0.1).astype(mx.float32)
+    h_sh = mx.eye(k_in, dtype=mx.float32) * 2.0
+    h_qq_0 = mx.eye(k_in, dtype=mx.float32) * 192.0  # mean = 3.0 for ne=64
+    h_qb_0 = mx.eye(k_in, dtype=mx.float32) * 192.0  # raw_qb.T == raw_qq -> zero RHS
+    h_qq_1 = mx.eye(k_in, dtype=mx.float32) * 64.0
+    h_qb_1 = mx.eye(k_in, dtype=mx.float32) * 128.0  # raw_qb.T != raw_qq -> nonzero RHS
+    h_qq_2 = mx.eye(k_in, dtype=mx.float32) * 999.0  # ne=0 -> fallback to h_sh
+
+    wf_b, h_b, rhs_b, h_diag = streaming._prepare_expert_batch_gram(
+        w_all,
+        0,
+        3,
+        [h_qq_0, h_qq_1, h_qq_2],
+        [h_qb_0, h_qb_1, h_qq_2],
+        [64, 64, 0],
+        h_sh,
+        hadamard=False,
+        alpha=0.5,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    mx.eval(wf_b, h_b, rhs_b, h_diag)
+    assert rhs_b is not None
+    # Expert 0: (192 + 64 * 2) / 128 = 2.5 -> convex blend between 2.0 and 3.0
+    exp0_raw = (h_qq_0 + 64.0 * h_sh) / 128.0
+    exp0_shrunk = sbi._shrink_sym_gram(exp0_raw, 0.0)[0]
+    assert bool(mx.allclose(h_b[0], exp0_shrunk, atol=1e-5).item())
+    # Expert 0 has raw_qb.T == raw_qq -> zero RHS
+    assert float(mx.max(mx.abs(rhs_b[0])).item()) == 0.0
+    # Expert 1 has raw_qb.T != raw_qq -> exact alpha * (w @ (raw_qb.T - raw_qq))
+    raw_qq_1 = (h_qq_1 + 64.0 * h_sh) / 128.0
+    raw_qb_1 = (h_qb_1 + 64.0 * h_sh) / 128.0
+    expected_rhs_1 = 0.5 * (wf_b[1].reshape(n_out, k_in) @ (raw_qb_1.T - raw_qq_1))
+    assert bool(mx.allclose(rhs_b[1], expected_rhs_1, atol=1e-5).item())
+    # Expert 2 has ne == 0 -> fallback to h_sh and zero RHS
+    assert bool(
+        mx.allclose(h_b[2], sbi._shrink_sym_gram(h_sh, 0.0)[0], atol=1e-5).item()
+    )
+    assert float(mx.max(mx.abs(rhs_b[2])).item()) == 0.0
+
+    # alpha <= 0 -> rhs_b is None
+    _, _, rhs_zero_alpha, _ = streaming._prepare_expert_batch_gram(
+        w_all,
+        0,
+        2,
+        [h_qq_0, h_qq_1],
+        [h_qb_0, h_qb_1],
+        [64, 64],
+        h_sh,
+        hadamard=False,
+        alpha=0.0,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    assert rhs_zero_alpha is None
+
+    # Negative/zero diagonal -> h_diag floored at >= 1e-12
+    h_neg = -mx.eye(k_in, dtype=mx.float32) * 5.0
+    _, _, _, h_diag_floor = streaming._prepare_expert_batch_gram(
+        w_all[:1],
+        0,
+        1,
+        [h_neg],
+        [h_neg],
+        [0],
+        h_neg,
+        hadamard=False,
+        alpha=0.0,
+        shrink=0.0,
+        prior_n=64.0,
+    )
+    mx.eval(h_diag_floor)
+    f32_floor = mx.array(1e-12, dtype=mx.float32)
+    assert bool(mx.all(h_diag_floor >= f32_floor).item())
+
+
+def test_live_inv_q38_vq_cd_assign_and_pack_invariants():
+    """Live conformance for INV-Q38: _VQ_CD_SOURCE gate, _assign_vq_nearest, pack_vq_words, pack_vq_weights."""
+    from omlx import _sym_vq
+    from omlx import sym_block_int as sbi
+
+    # (a) Strict descent gate and L2 score expression present in _VQ_CD_SOURCE
+    assert "quad + 2.0f * lin < 0.0f" in _sym_vq._VQ_CD_SOURCE
+    assert "cb_norm2[c] - 2.0f * dot" in _sym_vq._VQ_CD_SOURCE
+
+    mx.random.seed(38)
+    n_out, k_in = 4, 128
+    wf = (mx.random.normal((n_out, 1, k_in)) * 0.1).astype(mx.float32)
+    h_eye = mx.eye(k_in, dtype=mx.float32)
+
+    for bits in (22, 23, 25):
+        cb, cb_norm2, vdim = _sym_vq.get_vq_codebook(bits)
+        n_code = int(cb.shape[0])
+        vals = (mx.random.normal((n_out, k_in // vdim, vdim)) * 12.0).astype(mx.float32)
+        idx, sgn, qv = _sym_vq._assign_vq_nearest(vals, cb, cb_norm2, vdim)
+        mx.eval(idx, sgn, qv)
+
+        # Sign bitmask range [0, 2^vdim - 1] and codebook index range [0, n_code - 1]
+        assert int(mx.min(idx).item()) >= 0
+        assert int(mx.max(idx).item()) <= n_code - 1
+        assert int(mx.min(sgn).item()) >= 0
+        assert int(mx.max(sgn).item()) <= (1 << vdim) - 1
+
+        # Brute-force L2 nearest-codebook equivalence on first row
+        av0 = mx.abs(vals[0])[:, None, :]
+        l2_d2 = mx.sum((av0 - cb[None, :, :]) ** 2, axis=-1)
+        expected_idx0 = mx.argmin(l2_d2, axis=-1).astype(mx.int32)
+        mx.eval(expected_idx0)
+        assert bool(mx.array_equal(idx[0], expected_idx0).item())
+
+        # pack_vq_words word count matches _sym_pack_words and lossless bitfield unpack
+        packed = _sym_vq.pack_vq_words(idx, sgn, bits)
+        mx.eval(packed)
+        assert packed.dtype == mx.uint32
+        assert packed.shape == (n_out, sbi._sym_pack_words(k_in, bits))
+
+        if bits == 22:
+            oct0 = packed & 0xFFFF
+            oct1 = (packed >> 16) & 0xFFFF
+            rec_i = mx.stack([oct0 & 0xFF, oct1 & 0xFF], axis=-1).reshape(n_out, -1)
+            rec_s = mx.stack([(oct0 >> 8) & 0xFF, (oct1 >> 8) & 0xFF], axis=-1).reshape(
+                n_out, -1
+            )
+        elif bits == 23:
+            p3 = packed.reshape(n_out, -1, 3)
+            i_lo = mx.stack([(p3[..., 0] >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            i_hi = mx.stack([(p3[..., 1] >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            rec_i = mx.stack([i_lo, i_hi], axis=-2).reshape(n_out, -1)
+            rec_s = mx.stack(
+                [(p3[..., 2] >> (4 * t)) & 0xF for t in range(8)], axis=-1
+            ).reshape(n_out, -1)
+        else:
+            p5 = packed.reshape(n_out, -1, 5)
+            w_runs = p5[..., :4]
+            w_hi = p5[..., 4]
+            b_lo = mx.stack([(w_runs >> (8 * t)) & 0xFF for t in range(4)], axis=-1)
+            rec_i = (b_lo & 0x3F).reshape(n_out, -1)
+            hi_b = mx.stack([(w_hi >> (8 * c)) & 0xFF for c in range(4)], axis=-1)
+            hi2 = mx.stack([(hi_b >> (2 * t)) & 0x3 for t in range(4)], axis=-1)
+            rec_s = (((b_lo >> 6) & 0x3) | (hi2 << 2)).reshape(n_out, -1)
+        mx.eval(rec_i, rec_s)
+        assert bool(mx.array_equal(rec_i.astype(mx.int32), idx).item())
+        assert bool(mx.array_equal(rec_s.astype(mx.uint32), sgn).item())
+
+        # pack_vq_weights rolls back on worsening, OOB idx, and NaN kernel outputs
+        def _mk_vq_kernel(mode: str, _nc: int = n_code):
+            def _fn(
+                *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+            ):
+                q_b, i_b, s_b, sc_b = inputs[0], inputs[1], inputs[2], inputs[3]
+                if mode == "noop":
+                    return q_b, mx.zeros_like(q_b), i_b, s_b
+                if mode == "worsen":
+                    nq = -q_b - 5.0
+                    return (
+                        nq,
+                        (nq - q_b) * sc_b[:, None],
+                        mx.zeros_like(i_b),
+                        mx.zeros_like(s_b),
+                    )
+                if mode == "oob":
+                    return (
+                        q_b,
+                        mx.zeros_like(q_b),
+                        mx.full(i_b.shape, float(_nc), dtype=mx.float32),
+                        s_b,
+                    )
+                return (
+                    mx.full(q_b.shape, float("nan"), dtype=mx.float32),
+                    mx.zeros_like(q_b),
+                    i_b,
+                    s_b,
+                )
+
+            return _fn
+
+        with patch.object(_sym_vq, "_vq_cd_kernel", return_value=_mk_vq_kernel("noop")):
+            pw_base, sc_base = _sym_vq.pack_vq_weights(
+                wf, bits, mx.float16, mse_clip=False, hessian=h_eye, is_full_gram=True
+            )
+        for mode in ("worsen", "oob", "nan"):
+            with patch.object(
+                _sym_vq, "_vq_cd_kernel", return_value=_mk_vq_kernel(mode)
+            ):
+                pw_f, sc_f = _sym_vq.pack_vq_weights(
+                    wf,
+                    bits,
+                    mx.float16,
+                    mse_clip=False,
+                    hessian=h_eye,
+                    is_full_gram=True,
+                )
+            mx.eval(pw_base, pw_f, sc_f)
+            assert bool(mx.all(mx.isfinite(sc_f)).item())
+            assert bool(mx.array_equal(pw_f, pw_base).item())
 
 
 def test_live_inv_a21_quoted_tag_drain_offset_conservation():
