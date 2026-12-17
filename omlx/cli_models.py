@@ -12,14 +12,6 @@ from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
 
-readline: ModuleType | None
-try:
-    import readline as _readline_mod
-
-    readline = _readline_mod
-except ImportError:
-    readline = None
-
 import requests
 from rich.progress import (
     BarColumn,
@@ -35,6 +27,14 @@ from tabulate import tabulate
 from .integrations.base import bracket_host
 from .settings import GlobalSettings
 from .utils.formatting import format_bytes
+
+readline: ModuleType | None
+try:
+    import readline as _readline_mod
+
+    readline = _readline_mod
+except ImportError:
+    readline = None
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8000
@@ -948,7 +948,9 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
             m.get("params_formatted") or _format_params(m.get("params")),
             m.get("size_formatted")
             or (
-                _format_bytes(m["size"])
+                format_bytes(
+                    m["size"], max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(m.get("size")) and m["size"] > 0
                 else "-"
             ),
@@ -1505,7 +1507,9 @@ def _search_impl(args) -> int:
             m.get("params_formatted") or _format_params(m.get("params")),
             m.get("size_formatted")
             or (
-                _format_bytes(m["size"])
+                format_bytes(
+                    m["size"], max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(m.get("size")) and m["size"] > 0
                 else "-"
             ),
@@ -1555,7 +1559,10 @@ def _recommended_impl(args) -> int:
     if isinstance(disk, dict) and _is_non_negative_number(disk.get("free_bytes")):
         model_dir = disk.get("model_dir")
         disk_suffix = f" ({model_dir})" if model_dir else ""
-        print(f"Free disk: {_format_bytes(disk['free_bytes'])}{disk_suffix}")
+        free_disk_fmt = format_bytes(
+            disk["free_bytes"], max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
+        print(f"Free disk: {free_disk_fmt}{disk_suffix}")
 
     if source == "ms":
         printed_any = False
@@ -1573,7 +1580,12 @@ def _recommended_impl(args) -> int:
                     m.get("params_formatted") or _format_params(m.get("params")),
                     m.get("size_formatted")
                     or (
-                        _format_bytes(m["size"])
+                        format_bytes(
+                            m["size"],
+                            max_unit="PB",
+                            space=False,
+                            unit_decimals={"B": 2},
+                        )
                         if _is_non_negative_number(m.get("size")) and m["size"] > 0
                         else "-"
                     ),
@@ -1613,7 +1625,9 @@ def _recommended_impl(args) -> int:
                 continue
             dl_bytes = m.get("download_bytes")
             size_label = (
-                _format_bytes(dl_bytes)
+                format_bytes(
+                    dl_bytes, max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
                 if _is_non_negative_number(dl_bytes) and dl_bytes > 0
                 else "-"
             )
@@ -1734,17 +1748,23 @@ def _show_impl(args) -> int:
     params_label = info.get("params_formatted") or _format_params(info.get("params"))
     size_val = info.get("size")
     size_label = info.get("size_formatted") or (
-        _format_bytes(size_val)
+        format_bytes(size_val, max_unit="PB", space=False, unit_decimals={"B": 2})
         if _is_non_negative_number(size_val) and size_val > 0
         else "-"
     )
     dl_all = info.get("download_all_size")
     if _is_non_negative_number(dl_all):
-        download_label = _format_bytes(dl_all)
+        download_label = format_bytes(
+            dl_all, max_unit="PB", space=False, unit_decimals={"B": 2}
+        )
     else:
         download_label = size_label
     disk_free = info.get("disk_free")
-    disk_label = _format_bytes(disk_free) if _is_non_negative_number(disk_free) else "-"
+    disk_label = (
+        format_bytes(disk_free, max_unit="PB", space=False, unit_decimals={"B": 2})
+        if _is_non_negative_number(disk_free)
+        else "-"
+    )
     raw_tags = info.get("tags") or []
     tags_label = ", ".join(str(t) for t in raw_tags) if raw_tags else "-"
 
