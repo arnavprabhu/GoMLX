@@ -1538,6 +1538,70 @@ class TestValidateBlockCacheData:
         result = prefix_cache._validate_block_cache_data(cache_data, layer_cache_types)
         assert result is False
 
+    @pytest.mark.parametrize(
+        "cache_type",
+        [
+            "QuantizedKVCache",
+            "ChunkedKVCache",
+            "QSAKVCache",
+            "QSAQuantizedKVCache",
+        ],
+    )
+    def test_validate_previously_omitted_sliceable_types_reject_none(
+        self, prefix_cache, cache_type
+    ):
+        """Sliceable classes must reject None keys/values during block validation."""
+        assert (
+            prefix_cache._validate_block_cache_data([(None, MagicMock())], [cache_type])
+            is False
+        )
+        assert (
+            prefix_cache._validate_block_cache_data([(MagicMock(), None)], [cache_type])
+            is False
+        )
+
+    @pytest.mark.parametrize("cache_type", ["ChunkedKVCache", "QSAKVCache"])
+    def test_validate_previously_omitted_sliceable_types_check_seq_len(
+        self, prefix_cache, cache_type
+    ):
+        """Tensor-backed sliceable classes must enforce seq_len consistency."""
+        k1 = MagicMock()
+        k1.shape = (1, 8, 64, 64)
+        k2 = MagicMock()
+        k2.shape = (1, 8, 32, 64)
+        assert (
+            prefix_cache._validate_block_cache_data(
+                [(k1, MagicMock()), (k2, MagicMock())],
+                ["KVCache", cache_type],
+            )
+            is False
+        )
+
+    @pytest.mark.parametrize("cache_type", ["QuantizedKVCache", "QSAQuantizedKVCache"])
+    def test_validate_quantized_tuple_keys_without_shape(
+        self, prefix_cache, cache_type
+    ):
+        """Quantized sliceable layers with tuple keys pass when non-None."""
+        q_keys = (MagicMock(), MagicMock(), MagicMock())
+        q_vals = (MagicMock(), MagicMock(), MagicMock())
+        assert (
+            prefix_cache._validate_block_cache_data([(q_keys, q_vals)], [cache_type])
+            is True
+        )
+
+    def test_validate_legacy_none_layer_cache_types_still_validates(self, prefix_cache):
+        """Legacy blocks with layer_cache_types=None run standard validation."""
+        k1 = MagicMock()
+        k1.shape = (1, 8, 64, 64)
+        k2 = MagicMock()
+        k2.shape = (1, 8, 32, 64)
+        assert (
+            prefix_cache._validate_block_cache_data(
+                [(k1, MagicMock()), (k2, MagicMock())], None
+            )
+            is False
+        )
+
 
 class TestArraysCacheLastBlockOnly:
     """Tests for ArraysCache last-block-only storage and partial match rejection."""

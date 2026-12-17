@@ -20,7 +20,12 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    invariant,
+    rule,
+    run_state_machine_as_test,
+)
 
 from omlx import _sym_vq, oq, sym_block_int
 from omlx.gguf import (
@@ -265,6 +270,165 @@ def test_oqh_adversarial_extreme_scales_and_ill_conditioned_hessian(
     recon = dequantize(packed, rscale, bits=bits, signs=signs, block=block)
     mx.eval(recon)
     assert bool(mx.all(mx.isfinite(recon)).item())
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    group_size=st.sampled_from((32, 64, 128)),
+    out_dim=st.sampled_from((4, 8)),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
+    bits: int,
+    group_size: int,
+    out_dim: int,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    in_dim = group_size * 2
+    w = mx.array((rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32))
+    grouped = w.reshape(out_dim, 2, group_size)
+    scales, biases = oq._affine_minmax_params(grouped, bits)
+    packed = oq._pack_affine_codes(w, scales, biases, group_size=group_size, bits=bits)
+    unpacked = oq._unpack_affine_codes(
+        packed, bits=bits, group_size=group_size, in_dim=in_dim
+    )
+    n_bins = mx.array((1 << bits) - 1, mx.float32)
+    expected = mx.clip(mx.round((grouped - biases) / scales), 0, n_bins).reshape(
+        out_dim, in_dim
+    )
+    mx.eval(packed, unpacked, expected)
+    assert tuple(packed.shape) == (out_dim, (in_dim * bits) // 32)
+    assert tuple(unpacked.shape) == (out_dim, in_dim)
+    assert bool(mx.all(mx.isfinite(unpacked)).item())
+    assert float(np.asarray(mx.min(unpacked).item()).item()) >= 0.0
+    assert float(np.asarray(mx.max(unpacked).item()).item()) <= float((1 << bits) - 1)
+    np.testing.assert_allclose(np.array(unpacked), np.array(expected), atol=1e-4)
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    group_size=st.sampled_from((32, 64)),
+    degenerate_last_row=st.booleans(),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
+    bits: int,
+    group_size: int,
+    degenerate_last_row: bool,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    out_dim, n_groups = 6, 2
+    in_dim = group_size * n_groups
+    w_np = (rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32)
+    if degenerate_last_row:
+        w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
+    w = mx.array(w_np, dtype=mx.float16)
+    grouped = w.astype(mx.float32).reshape(out_dim, n_groups, group_size)
+
+    # Strictly non-uniform positive importance so _importance_is_uniform is False
+    imp_np = rng.uniform(0.1, 10.0, size=(in_dim,)).astype(np.float32)
+    imp_np[0] = 0.05
+    imp_np[-1] = 15.0
+    imp_1d = mx.array(imp_np, dtype=mx.float32)
+    assert not oq._importance_is_uniform(imp_1d)
+    imp = mx.broadcast_to(imp_1d, (out_dim, in_dim)).reshape(
+        out_dim, n_groups, group_size
+    )
+
+    n_bins = mx.array((1 << bits) - 1, mx.float32)
+    s0, b0 = oq._affine_minmax_params(grouped, bits)
+    s0_st = s0.astype(mx.float16).astype(mx.float32)
+    b0_st = b0.astype(mx.float16).astype(mx.float32)
+    c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
+    err0 = mx.sum(imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True)
+
+    s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
+    c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
+    err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
+    mx.eval(s1, b1, err0, err1)
+
+    assert bool(mx.all(mx.isfinite(s1)).item())
+    assert bool(mx.all(mx.isfinite(b1)).item())
+    assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
+    assert bool(mx.all(err1 <= err0 + 1e-6).item())
+
+    packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
+    mx.eval(packed, scales, biases)
+    assert tuple(packed.shape) == (out_dim, (in_dim * bits) // 32)
+    assert tuple(scales.shape) == (out_dim, n_groups)
+    assert tuple(biases.shape) == (out_dim, n_groups)
+    assert bool(mx.all(mx.isfinite(scales)).item())
+    assert bool(mx.all(mx.isfinite(biases)).item())
+
+
+@profile_settings(ci_max_examples=12, deadline=None)
+@given(
+    bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+    mode=st.sampled_from(
+        ("improve_then_worsen", "improve_then_nan", "immediate_worsen")
+    ),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_oq_refine_code_block_monotonic_rollback_cpu(
+    bits: int,
+    mode: str,
+    seed: int,
+) -> None:
+    rng = np.random.default_rng(seed)
+    n_exp, n_rows, gs = 1, 4, 32
+    n_groups = 2
+    n_in = n_groups * gs
+    qmax = (1 << bits) - 1
+    scales = mx.array(
+        rng.uniform(0.1, 0.5, size=(n_exp, n_rows, n_groups)).astype(np.float32)
+    )
+    biases = mx.zeros((n_exp, n_rows, n_groups), dtype=mx.float32)
+    diag = mx.array(rng.uniform(0.5, 2.0, size=(n_in,)).astype(np.float32))
+    h = mx.diag(diag)[None]
+
+    s_full = mx.repeat(scales, gs, axis=-1)
+    # Place target at code 1 and start at code qmax (for bits>=2, qmax >= 3)
+    target_code = 1.0
+    start_code = float(qmax)
+    mid_code = float(max(1, qmax // 2))
+    w = s_full * target_code
+    init_codes = mx.full((n_exp, n_rows, n_in), start_code, dtype=mx.float32)
+
+    if mode == "improve_then_worsen":
+        sweep_vals = [mid_code, float(qmax + 4)]
+        expected_code = mid_code
+    elif mode == "improve_then_nan":
+        sweep_vals = [mid_code, float("nan")]
+        expected_code = mid_code
+    else:
+        sweep_vals = [float(qmax + 4)]
+        expected_code = start_code
+
+    call_idx = [0]
+
+    def _stub_kernel(*, inputs, **_kwargs):
+        codes_g, scales_g = inputs[0], inputs[1]
+        sweep = call_idx[0] // n_groups
+        call_idx[0] += 1
+        val = sweep_vals[min(sweep, len(sweep_vals) - 1)]
+        new_codes = mx.full(codes_g.shape, val, dtype=mx.float32)
+        delta = (new_codes - codes_g) * scales_g[:, None]
+        return new_codes, delta
+
+    with patch.object(oq, "_code_refine_kernel", return_value=_stub_kernel):
+        out_codes, before, after = oq._refine_code_block(
+            w, init_codes, scales, biases, h, bits, gs
+        )
+        mx.eval(out_codes)
+
+    assert math.isfinite(before) and math.isfinite(after)
+    assert after <= before
+    assert bool(mx.all(mx.isfinite(out_codes)).item())
+    np.testing.assert_allclose(np.array(out_codes), expected_code, atol=1e-5)
 
 
 @profile_settings(ci_max_examples=16, deadline=None)
@@ -2221,44 +2385,122 @@ def test_prop_v4_streaming_shard_finalization(
                 assert (out / shard_name).is_file()
 
 
+def _make_v4_fault_stubs(fault_mode: str):
+    """Build (uniform, non-uniform, VQ) CD kernel stubs for rollback property testing."""
+
+    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk, r_blk = inputs[0], inputs[1], inputs[2]
+        if fault_mode == "noop":
+            return u_blk, mx.zeros_like(u_blk)
+        qmax_u = float(dict(template)["QMAX"])
+        if fault_mode == "worsen":
+            flip_u = mx.where(
+                u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, qmax_u),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
+            )
+            return new_u, (new_u - u_blk) * s_blk[:, None]
+        bad = (
+            -1.0
+            if fault_mode == "oob_low"
+            else (qmax_u + 1.0 if fault_mode == "oob_high" else float("nan"))
+        )
+        return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
+
+    def _stub_nu(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        u_blk, s_blk, r_blk, lut = inputs[0], inputs[1], inputs[2], inputs[4]
+        if fault_mode == "noop":
+            return u_blk, mx.zeros_like(u_blk)
+        n_lev = int(dict(template)["NLEV"])
+        if fault_mode == "worsen":
+            flip_u = mx.where(
+                u_blk >= float(n_lev // 2),
+                mx.zeros_like(u_blk),
+                mx.full(u_blk.shape, float(n_lev - 1)),
+            )
+            new_u = mx.where(
+                r_blk > 0.0,
+                mx.full(u_blk.shape, float(n_lev - 1)),
+                mx.where(r_blk < 0.0, mx.zeros_like(u_blk), flip_u),
+            )
+            delta = (lut[new_u.astype(mx.int32)] - lut[u_blk.astype(mx.int32)]) * s_blk[
+                :, None
+            ]
+            return new_u, delta
+        bad = (
+            -1.0
+            if fault_mode == "oob_low"
+            else (float(n_lev) if fault_mode == "oob_high" else float("nan"))
+        )
+        return mx.full(u_blk.shape, bad, dtype=mx.float32), mx.zeros_like(u_blk)
+
+    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        q_blk, idx_blk, sgn_blk, s_blk, r_blk = (
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+        )
+        if fault_mode == "noop":
+            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
+        if fault_mode == "worsen":
+            new_q = mx.where(
+                r_blk >= 0.0,
+                mx.maximum(q_blk, 0.0) + 5.0,
+                mx.minimum(q_blk, 0.0) - 5.0,
+            )
+            return (
+                new_q,
+                (new_q - q_blk) * s_blk[:, None],
+                mx.zeros_like(idx_blk),
+                mx.zeros_like(sgn_blk),
+            )
+        n_code = int(dict(template)["NCODE"])
+        if fault_mode == "oob_low":
+            return (
+                q_blk,
+                mx.zeros_like(q_blk),
+                mx.full(idx_blk.shape, -1.0, dtype=mx.float32),
+                sgn_blk,
+            )
+        if fault_mode == "oob_high":
+            return (
+                q_blk,
+                mx.zeros_like(q_blk),
+                mx.full(idx_blk.shape, float(n_code), dtype=mx.float32),
+                sgn_blk,
+            )
+        return (
+            mx.full(q_blk.shape, float("nan"), dtype=mx.float32),
+            mx.zeros_like(q_blk),
+            idx_blk,
+            sgn_blk,
+        )
+
+    return _stub_u, _stub_nu, _stub_vq
+
+
 @given(
     seed=st.integers(min_value=0, max_value=1000),
-    bits=st.sampled_from([4, 22]),
+    bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
     extreme_rhs=st.booleans(),
-    worsen_cd=st.booleans(),
+    fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
 )
-@profile_settings(ci_max_examples=16, deadline=None)
+@profile_settings(ci_max_examples=20, deadline=None)
 def test_prop_v4_batched_expert_scale_refit_finiteness(
     seed: int,
     bits: int,
     extreme_rhs: bool,
-    worsen_cd: bool,
+    fault_mode: str,
 ) -> None:
-    """_pack_batched_experts_v4 preserves finite non-negative scales and rolls back worsening CD."""
+    """_pack_batched_experts_v4 preserves finite non-negative scales and exact pw rollback across all tiers."""
     from omlx import _sym_streaming as streaming
     from omlx import _sym_vq
-
-    def _stub_u(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        u_blk, s_blk = inputs[0], inputs[1]
-        if not worsen_cd:
-            return u_blk, mx.zeros_like(u_blk)
-        qmax_u = float(dict(template)["QMAX"])
-        new_u = mx.where(
-            u_blk > qmax_u / 2.0, mx.zeros_like(u_blk), mx.full(u_blk.shape, qmax_u)
-        )
-        return new_u, (new_u - u_blk) * s_blk[:, None]
-
-    def _stub_vq(*, inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        q_blk, idx_blk, sgn_blk, s_blk = inputs[0], inputs[1], inputs[2], inputs[3]
-        if not worsen_cd:
-            return q_blk, mx.zeros_like(q_blk), idx_blk, sgn_blk
-        new_q = -q_blk - 5.0
-        return (
-            new_q,
-            (new_q - q_blk) * s_blk[:, None],
-            mx.zeros_like(idx_blk),
-            mx.zeros_like(sgn_blk),
-        )
+    from omlx import sym_block_int as sbi
 
     mx.random.seed(seed)
     e_cnt, n_out, k_in = 1, 2, 128
@@ -2273,9 +2515,11 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
         )
     ]
 
+    stub_u, stub_nu, stub_vq = _make_v4_fault_stubs(fault_mode)
     with (
-        patch.object(oq, "_code_refine_kernel", return_value=_stub_u),
-        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_stub_vq),
+        patch.object(oq, "_code_refine_kernel", return_value=stub_u),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=stub_nu),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq),
     ):
         pw, sc = streaming._pack_batched_experts_v4(
             w_all,
@@ -2295,3 +2539,801 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
     assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
     if extreme_rhs:
         assert float(mx.max(sc.astype(mx.float32))) < 10.0
+
+    if fault_mode != "noop":
+        noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=noop_u),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=noop_nu),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq),
+        ):
+            pw_base, _ = streaming._pack_batched_experts_v4(
+                w_all,
+                bits,
+                h_qq,
+                h_qb,
+                [1],
+                h_sh,
+                hadamard=False,
+                mse_clip=True,
+                alpha=1.0 if extreme_rhs else 0.0,
+                scale_dtype=mx.float16,
+                batch_experts=1,
+            )
+        mx.eval(pw_base)
+        assert bool(mx.array_equal(pw, pw_base).item())
+
+
+class V4AndVQQuantizerStateMachine(RuleBasedStateMachine):
+    """Stateful verification of _prepare_expert_batch_gram, _pack_batched_experts_v4, and _sym_vq."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.k_in = 128
+        self.n_out = 2
+        self.n_experts = 2
+        self.counts = [16, 0]
+        self.alpha = 0.5
+        self.shrink = 0.5
+        self.hadamard = False
+        self.mse_clip = True
+        self.bits = 14
+        self.vq_bits = 22
+        self.fault_mode = "noop"
+        self.extreme_rhs = False
+        self.last_scales_finite = True
+        mx.random.seed(131)
+        self.w_pool = (mx.random.normal((3, self.n_out, self.k_in)) * 0.05).astype(
+            mx.float32
+        )
+        self.h_sh = mx.eye(self.k_in, dtype=mx.float32) * 1.5
+        mx.eval(self.w_pool, self.h_sh)
+
+    def _build_grams(self):
+        h_qq = [
+            mx.eye(self.k_in, dtype=mx.float32) * float(i + 1)
+            for i in range(self.n_experts)
+        ]
+        if self.extreme_rhs:
+            h_qb = [
+                mx.full((self.k_in, self.k_in), 1e38, dtype=mx.float32)
+                for _ in range(self.n_experts)
+            ]
+        else:
+            h_qb = [
+                mx.eye(self.k_in, dtype=mx.float32) * float(i + 2)
+                for i in range(self.n_experts)
+            ]
+        return h_qq, h_qb
+
+    @rule(
+        n_experts=st.integers(min_value=1, max_value=3),
+        counts=st.lists(st.sampled_from([0, 1, 16, 64]), min_size=3, max_size=3),
+        alpha=st.sampled_from([0.0, 0.5, 1.0]),
+        shrink=st.sampled_from([0.0, 0.5, 1.0]),
+        hadamard=st.booleans(),
+        extreme_rhs=st.booleans(),
+    )
+    def configure_experts(
+        self,
+        n_experts: int,
+        counts: list[int],
+        alpha: float,
+        shrink: float,
+        hadamard: bool,
+        extreme_rhs: bool,
+    ) -> None:
+        self.n_experts = n_experts
+        self.counts = counts[:n_experts]
+        self.alpha = alpha
+        self.shrink = shrink
+        self.hadamard = hadamard
+        self.extreme_rhs = extreme_rhs
+
+    @rule(
+        bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
+        vq_bits=st.sampled_from([22, 23, 25]),
+        mse_clip=st.booleans(),
+        fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
+    )
+    def configure_tier_and_fault(
+        self,
+        bits: int,
+        vq_bits: int,
+        mse_clip: bool,
+        fault_mode: str,
+    ) -> None:
+        self.bits = bits
+        self.vq_bits = vq_bits
+        self.mse_clip = mse_clip
+        self.fault_mode = fault_mode
+
+    @rule()
+    def step_prepare_expert_batch_gram(self) -> None:
+        from omlx import _sym_streaming as streaming
+
+        h_qq, h_qb = self._build_grams()
+        wf_b, h_b, rhs_b, h_diag = streaming._prepare_expert_batch_gram(
+            self.w_pool[: self.n_experts],
+            0,
+            self.n_experts,
+            h_qq,
+            h_qb,
+            self.counts,
+            self.h_sh,
+            hadamard=self.hadamard,
+            alpha=self.alpha,
+            shrink=self.shrink,
+            prior_n=64.0,
+        )
+        mx.eval(wf_b, h_b, h_diag)
+        assert wf_b.shape == (self.n_experts, self.n_out, 1, self.k_in)
+        assert h_b.shape == (self.n_experts, self.k_in, self.k_in)
+        assert bool(mx.all(h_diag >= mx.array(1e-12, dtype=mx.float32)).item())
+        if self.alpha <= 0.0:
+            assert rhs_b is None
+        else:
+            assert rhs_b is not None
+            mx.eval(rhs_b)
+            for idx_e, ne in enumerate(self.counts):
+                if ne <= 0:
+                    assert (
+                        float(np.asarray(mx.max(mx.abs(rhs_b[idx_e])).item()).item())
+                        == 0.0
+                    )
+
+    @rule()
+    def step_pack_batched_experts_v4(self) -> None:
+        from omlx import _sym_streaming as streaming
+        from omlx import _sym_vq
+        from omlx import sym_block_int as sbi
+
+        h_qq, h_qb = self._build_grams()
+        stub_u, stub_nu, stub_vq = _make_v4_fault_stubs(self.fault_mode)
+        with (
+            patch.object(oq, "_code_refine_kernel", return_value=stub_u),
+            patch.object(sbi, "_nu_code_refine_kernel", return_value=stub_nu),
+            patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq),
+        ):
+            pw, sc = streaming._pack_batched_experts_v4(
+                self.w_pool[: self.n_experts],
+                self.bits,
+                h_qq,
+                h_qb,
+                self.counts,
+                self.h_sh,
+                hadamard=self.hadamard,
+                mse_clip=self.mse_clip,
+                alpha=self.alpha,
+                shrink=self.shrink,
+                scale_dtype=mx.float16,
+                batch_experts=2,
+            )
+        mx.eval(pw, sc)
+        assert pw.shape == (
+            self.n_experts,
+            self.n_out,
+            sbi._sym_pack_words(self.k_in, self.bits),
+        )
+        self.last_scales_finite = bool(
+            mx.all(mx.isfinite(sc)).item()
+            and mx.all(sc.astype(mx.float32) >= 0.0).item()
+        )
+        assert self.last_scales_finite
+
+        if self.fault_mode != "noop":
+            noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
+            with (
+                patch.object(oq, "_code_refine_kernel", return_value=noop_u),
+                patch.object(sbi, "_nu_code_refine_kernel", return_value=noop_nu),
+                patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq),
+            ):
+                pw_base, _ = streaming._pack_batched_experts_v4(
+                    self.w_pool[: self.n_experts],
+                    self.bits,
+                    h_qq,
+                    h_qb,
+                    self.counts,
+                    self.h_sh,
+                    hadamard=self.hadamard,
+                    mse_clip=self.mse_clip,
+                    alpha=self.alpha,
+                    shrink=self.shrink,
+                    scale_dtype=mx.float16,
+                    batch_experts=2,
+                )
+            mx.eval(pw_base)
+            assert bool(mx.array_equal(pw, pw_base).item())
+
+    @rule()
+    def step_vq_assign_and_pack(self) -> None:
+        from omlx import _sym_vq
+        from omlx import sym_block_int as sbi
+
+        cb, cb_norm2, vdim = _sym_vq.get_vq_codebook(self.vq_bits)
+        n_code = int(cb.shape[0])
+        wf = self.w_pool[0].reshape(self.n_out, 1, self.k_in)
+        vals = (wf * 10.0).reshape(self.n_out, self.k_in // vdim, vdim)
+        idx, sgn, qv = _sym_vq._assign_vq_nearest(vals, cb, cb_norm2, vdim)
+        packed = _sym_vq.pack_vq_words(idx, sgn, self.vq_bits)
+        mx.eval(idx, sgn, qv, packed)
+        assert int(np.asarray(mx.min(idx).item()).item()) >= 0
+        assert int(np.asarray(mx.max(idx).item()).item()) <= n_code - 1
+        assert int(np.asarray(mx.min(sgn).item()).item()) >= 0
+        assert int(np.asarray(mx.max(sgn).item()).item()) <= (1 << vdim) - 1
+        assert packed.shape == (
+            self.n_out,
+            sbi._sym_pack_words(self.k_in, self.vq_bits),
+        )
+
+        _, _, stub_vq = _make_v4_fault_stubs(self.fault_mode)
+        with patch.object(_sym_vq, "_vq_cd_kernel", return_value=stub_vq):
+            pw, sc = _sym_vq.pack_vq_weights(
+                wf,
+                self.vq_bits,
+                mx.float16,
+                mse_clip=self.mse_clip,
+                hessian=self.h_sh,
+                is_full_gram=True,
+            )
+        mx.eval(pw, sc)
+        self.last_scales_finite = bool(
+            mx.all(mx.isfinite(sc)).item()
+            and mx.all(sc.astype(mx.float32) >= 0.0).item()
+        )
+        assert self.last_scales_finite
+
+        if self.fault_mode != "noop":
+            _, _, noop_vq = _make_v4_fault_stubs("noop")
+            with patch.object(_sym_vq, "_vq_cd_kernel", return_value=noop_vq):
+                pw_base, _ = _sym_vq.pack_vq_weights(
+                    wf,
+                    self.vq_bits,
+                    mx.float16,
+                    mse_clip=self.mse_clip,
+                    hessian=self.h_sh,
+                    is_full_gram=True,
+                )
+            mx.eval(pw_base)
+            assert bool(mx.array_equal(pw, pw_base).item())
+
+    @invariant()
+    def check_last_scales_finite(self) -> None:
+        assert self.last_scales_finite
+
+
+V4AndVQQuantizerStateMachine.TestCase.settings = profile_settings(
+    ci_max_examples=12,
+    ci_stateful_step_count=6,
+)
+TestV4AndVQQuantizerStateMachine = V4AndVQQuantizerStateMachine.TestCase
+
+
+# ---------------------------------------------------------------------------
+# oQ Budget Allocator: Stateful _QuantBudget & Stateless Plan Properties
+# ---------------------------------------------------------------------------
+
+
+@profile_settings(ci_max_examples=20, ci_stateful_step_count=15, deadline=None)
+class OQBudgetStateMachine(RuleBasedStateMachine):
+    """Stateful property tests for oq._QuantBudget conservation and hard-cap compliance."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.named_shapes: dict[str, tuple[int, ...]] = {
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.self_attn.k_proj": (128, 256),
+            "model.layers.0.mlp.down_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (64, 256),
+            "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 128),
+        }
+        self.paths = tuple(self.named_shapes.keys())
+        self.base_bits = 2
+        self.base_gs = 64
+        self.base_mode = "affine"
+        self.base = {
+            "bits": self.base_bits,
+            "group_size": self.base_gs,
+            "mode": self.base_mode,
+        }
+        self.total_params = sum(math.prod(s) for s in self.named_shapes.values())
+        init_bpw = oq._estimate_effective_bpw(
+            self.named_shapes,
+            self.base_bits,
+            self.base_gs,
+            self.base_mode,
+        )
+        self.boost_map: dict[str, dict] = {}
+        self.budget = oq._QuantBudget(
+            boost_map=self.boost_map,
+            base=dict(self.base),
+            total_params=self.total_params,
+            total_bits=init_bpw * self.total_params,
+            hard_cap_bpw=init_bpw + 2.5,
+        )
+
+    @rule(
+        idx=st.integers(min_value=0, max_value=4),
+        bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+        gs=st.sampled_from((64, 128)),
+    )
+    def try_set_tensor(self, idx: int, bits: int, gs: int) -> None:
+        path = self.paths[idx]
+        shape = self.named_shapes[path]
+        prev_bits = self.budget.total_bits
+        prev_map = {k: dict(v) for k, v in self.boost_map.items()}
+        accepted = self.budget.try_set(path, shape, bits, gs, "affine", check_cap=True)
+        if not accepted:
+            assert self.budget.total_bits == prev_bits
+            assert self.boost_map == prev_map
+        else:
+            assert self.budget.total_bits > prev_bits
+            assert self.boost_map[path] == {
+                "bits": bits,
+                "group_size": gs,
+                "mode": "affine",
+            }
+
+    @rule(
+        indices=st.lists(
+            st.integers(min_value=0, max_value=4),
+            min_size=1,
+            max_size=3,
+            unique=True,
+        ),
+        bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
+        gs=st.sampled_from((64, 128)),
+    )
+    def try_group_tensors(self, indices: list[int], bits: int, gs: int) -> None:
+        items = [(self.paths[i], self.named_shapes[self.paths[i]]) for i in indices]
+        prev_bits = self.budget.total_bits
+        prev_map = {k: dict(v) for k, v in self.boost_map.items()}
+        accepted = self.budget.try_group(items, bits, gs, "affine")
+        if not accepted:
+            assert self.budget.total_bits == prev_bits
+            assert self.boost_map == prev_map
+        else:
+            assert self.budget.total_bits > prev_bits
+
+    @rule(
+        indices=st.lists(
+            st.integers(min_value=0, max_value=4),
+            min_size=1,
+            max_size=3,
+            unique=True,
+        ),
+        supported=st.sets(
+            st.sampled_from((2, 3, 4, 5, 6, 8)),
+            min_size=1,
+            max_size=6,
+        ),
+    )
+    def raise_ladder_tensors(self, indices: list[int], supported: set[int]) -> None:
+        items = [(self.paths[i], self.named_shapes[self.paths[i]]) for i in indices]
+        supported_tuple = tuple(sorted(supported))
+        before_bits = {p: int(self.budget.spec_for(p)["bits"]) for p, _ in items}
+        self.budget.raise_ladder(items, supported_tuple)
+        for p, _ in items:
+            after_b = int(self.budget.spec_for(p)["bits"])
+            assert after_b >= before_bits[p]
+            if after_b > before_bits[p]:
+                assert after_b in supported_tuple
+
+    @invariant()
+    def check_budget_conservation_and_hard_cap(self) -> None:
+        expected_bpw = oq._estimate_effective_bpw(
+            self.named_shapes,
+            self.base_bits,
+            self.base_gs,
+            self.base_mode,
+            overrides=self.boost_map,
+        )
+        assert math.isclose(self.budget.bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+        assert math.isclose(
+            self.budget.total_bits,
+            expected_bpw * self.total_params,
+            rel_tol=1e-9,
+            abs_tol=1e-5,
+        )
+        assert self.budget.bpw <= self.budget.hard_cap_bpw + 1e-12
+
+
+def test_prop_oq_budget_state_machine() -> None:
+    """Run OQBudgetStateMachine under the active profile_settings budget."""
+    run_state_machine_as_test(OQBudgetStateMachine)
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    topology=st.sampled_from(["dense", "moe", "muse_spark", "mtp_moe"]),
+    oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8]),
+    extra_target=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    extra_cap=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    fix_first=st.booleans(),
+)
+def test_prop_oq_budget_quant_plan_invariants(
+    topology: str,
+    oq_level,
+    extra_target: float,
+    extra_cap: float,
+    score0: float,
+    score1: float,
+    fix_first: bool,
+) -> None:
+    """_build_quant_plan conserves bits, protects fixed_overrides, respects supported_bits, fused groups, and MTP isolation."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    base_gs = oq._gs_for_mode(base_bits, oq._OQ_DEFAULT_GROUP_SIZE)
+    base_mode = oq._mode_for_bits(base_bits)
+    base_spec = {"bits": base_bits, "group_size": base_gs, "mode": base_mode}
+    scores = {"0": score0, "1": score1}
+
+    if topology == "dense":
+        config: dict[str, object] = {
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes: dict[str, tuple[int, ...]] = {
+            "model.embed_tokens": (128, 256),
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.mlp.gate_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.mlp.down_proj": (128, 256),
+            "lm_head": (128, 256),
+        }
+    elif topology == "muse_spark":
+        config = {
+            "model_type": "muse_spark",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes = {
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.self_attn.k_proj": (128, 256),
+            "model.layers.0.self_attn.v_proj": (128, 256),
+            "model.layers.0.self_attn.gate_proj": (128, 256),
+            "model.layers.0.self_attn.o_proj": (128, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.self_attn.k_proj": (128, 256),
+            "model.layers.1.self_attn.v_proj": (128, 256),
+            "model.layers.1.self_attn.gate_proj": (128, 256),
+            "lm_head": (128, 256),
+        }
+    else:
+        config = {
+            "model_type": "deepseek_v3",
+            "num_hidden_layers": 2,
+            "_oq_sensitivity_map": scores,
+        }
+        named_shapes = {
+            "model.embed_tokens": (128, 256),
+            "model.layers.0.self_attn.q_proj": (128, 256),
+            "model.layers.0.mlp.switch_mlp.down_proj": (2, 64, 256),
+            "model.layers.0.mlp.switch_mlp.gate_proj": (2, 64, 256),
+            "model.layers.1.self_attn.q_proj": (128, 256),
+            "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 256),
+            "model.layers.1.mlp.switch_mlp.up_proj": (2, 64, 256),
+            "lm_head": (128, 256),
+        }
+        if topology == "mtp_moe":
+            named_shapes["mtp.layers.0.self_attn.q_proj"] = (128, 256)
+            named_shapes["mtp.layers.0.mlp.down_proj"] = (128, 256)
+
+    fixed_overrides: dict[str, dict] = {}
+    if fix_first:
+        fixed_overrides["model.layers.1.self_attn.q_proj"] = dict(base_spec)
+
+    target_bpw = float(base_bits) + 0.4 + extra_target
+    hard_cap_bpw = target_bpw + 0.1 + extra_cap
+    plan = oq._build_quant_plan(
+        named_shapes,
+        config,
+        oq_level,
+        target_bpw=target_bpw,
+        hard_cap_bpw=hard_cap_bpw,
+        fixed_overrides=fixed_overrides,
+        supported_bits=oq._VALID_QUANT_BITS,
+    )
+
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in plan.boost_map
+    for spec in plan.boost_map.values():
+        assert spec["bits"] in oq._VALID_QUANT_BITS
+        assert spec["bits"] >= base_bits
+
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base_bits,
+        base_gs,
+        base_mode,
+        overrides={**fixed_overrides, **plan.boost_map},
+    )
+    assert math.isclose(plan.effective_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+
+    if topology == "muse_spark":
+        for layer_idx in (0, 1):
+            members = [
+                f"model.layers.{layer_idx}.self_attn.{proj}"
+                for proj in ("q_proj", "k_proj", "v_proj", "gate_proj")
+                if f"model.layers.{layer_idx}.self_attn.{proj}" not in fixed_overrides
+            ]
+            specs = [plan.boost_map.get(p, base_spec) for p in members]
+            assert all(s == specs[0] for s in specs)
+
+    if topology == "mtp_moe":
+        bb_shapes = {p: s for p, s in named_shapes.items() if not oq._is_mtp_tensor(p)}
+        bb_plan = oq._build_quant_plan(
+            bb_shapes,
+            config,
+            oq_level,
+            target_bpw=target_bpw,
+            hard_cap_bpw=hard_cap_bpw,
+            fixed_overrides=fixed_overrides,
+            supported_bits=oq._VALID_QUANT_BITS,
+        )
+        for bb_path in bb_shapes:
+            assert plan.boost_map.get(bb_path) == bb_plan.boost_map.get(bb_path)
+
+
+@profile_settings(ci_max_examples=15, deadline=None)
+@given(oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8]))
+def test_prop_oq_budget_quant_plan_rejects_unsupported_base_bits(
+    oq_level,
+) -> None:
+    """_build_quant_plan raises ValueError whenever base_bits is excluded from supported_bits."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    unsupported = tuple(b for b in oq._VALID_QUANT_BITS if b != base_bits)
+    shapes = {"model.layers.0.self_attn.q_proj": (128, 256)}
+    with pytest.raises(ValueError, match="not supported"):
+        oq._build_quant_plan(
+            shapes,
+            {"model_type": "llama", "num_hidden_layers": 1},
+            oq_level,
+            supported_bits=unsupported,
+        )
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    specs=st.lists(
+        st.tuples(
+            st.sampled_from((2, 3, 4, 5, 6, 8)),
+            st.sampled_from((64, 128)),
+        ),
+        min_size=4,
+        max_size=4,
+    ),
+    fixed_flags=st.lists(st.booleans(), min_size=4, max_size=4),
+)
+def test_prop_oq_budget_unify_shared_bits_invariants(
+    specs: list[tuple[int, int]],
+    fixed_flags: list[bool],
+) -> None:
+    """_unify_shared_bits unifies non-fixed fused members to widest (bits, -group_size), conserves added_bits, and is idempotent."""
+    projs = ("q_proj", "k_proj", "v_proj", "gate_proj")
+    named_shapes = {f"model.layers.0.self_attn.{p}": (128, 256) for p in projs}
+    config = {"model_type": "muse_spark"}
+    base = {"bits": 2, "group_size": 128, "mode": "affine"}
+    boost_map: dict[str, dict] = {}
+    fixed_overrides: dict[str, dict] = {}
+    for p, (bits, gs), is_fixed in zip(projs, specs, fixed_flags):
+        full_path = f"model.layers.0.self_attn.{p}"
+        spec = {"bits": bits, "group_size": gs, "mode": "affine"}
+        if is_fixed:
+            fixed_overrides[full_path] = spec
+        else:
+            boost_map[full_path] = spec
+
+    def total_bits() -> int:
+        total = 0
+        for path, shape in named_shapes.items():
+            eff = fixed_overrides.get(path) or {**base, **boost_map.get(path, {})}
+            total += 8 * oq._tensor_quantized_bytes(
+                shape, eff["bits"], eff["group_size"], eff["mode"]
+            )
+        return total
+
+    before = total_bits()
+    added = oq._unify_shared_bits(
+        named_shapes, config, boost_map, fixed_overrides, base
+    )
+    after = total_bits()
+    assert added == after - before
+
+    non_fixed = [
+        f"model.layers.0.self_attn.{p}"
+        for p, is_fixed in zip(projs, fixed_flags)
+        if not is_fixed
+    ]
+    if non_fixed:
+        eff_specs = [{**base, **boost_map.get(p, {})} for p in non_fixed]
+        assert all(s == eff_specs[0] for s in eff_specs)
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in boost_map
+
+    snap = {k: dict(v) for k, v in boost_map.items()}
+    assert (
+        oq._unify_shared_bits(named_shapes, config, boost_map, fixed_overrides, base)
+        == 0
+    )
+    assert boost_map == snap
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    oq_level=st.sampled_from([2, 2.5, 2.7, 3, 3.5, 4]),
+    base_bits=st.sampled_from([2, 3, 4]),
+    score0=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    score1=st.floats(
+        min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+    target_slack=st.floats(
+        min_value=-0.1, max_value=1.2, allow_nan=False, allow_infinity=False
+    ),
+    cap_slack=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
+    fix_down0=st.booleans(),
+)
+def test_prop_oq_budget_routed_layer_boosts_invariants(
+    oq_level: float,
+    base_bits: int,
+    score0: float,
+    score1: float,
+    target_slack: float,
+    cap_slack: float,
+    fix_down0: bool,
+) -> None:
+    """_apply_routed_layer_boosts conserves bits, respects gating/hard_cap/fixed_overrides, and only boosts to 3-bit."""
+    named_shapes: dict[str, tuple[int, ...]] = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (2, 64, 128),
+        "model.layers.0.mlp.switch_mlp.gate_proj": (2, 64, 128),
+        "model.layers.0.mlp.switch_mlp.up_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.down_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.gate_proj": (2, 64, 128),
+        "model.layers.1.mlp.switch_mlp.up_proj": (2, 64, 128),
+    }
+    config = {
+        "model_type": "mixtral",
+        "_oq_sensitivity_map": {"0": score0, "1": score1},
+    }
+    fixed_overrides: dict[str, dict] = {}
+    if fix_down0:
+        fixed_overrides["model.layers.0.mlp.switch_mlp.down_proj"] = {
+            "bits": base_bits,
+            "group_size": 64,
+            "mode": "affine",
+        }
+    total_params = sum(math.prod(s) for s in named_shapes.values())
+    init_bpw = oq._estimate_effective_bpw(
+        named_shapes, base_bits, 64, "affine", overrides=fixed_overrides
+    )
+    init_bits = init_bpw * total_params
+    target_bpw = init_bpw + target_slack
+    hard_cap_bpw = init_bpw + cap_slack
+    boost_map: dict[str, dict] = {}
+
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        named_shapes,
+        config,
+        oq_level,
+        boost_map,
+        fixed_overrides,
+        base_bits,
+        64,
+        "affine",
+        init_bits,
+        total_params,
+        init_bpw,
+        target_bpw,
+        hard_cap_bpw,
+    )
+
+    if oq_level not in oq._ROUTED_LAYER_BOOST_LEVELS or base_bits >= 3:
+        assert boost_map == {}
+        assert out_bits == init_bits
+        assert out_bpw == init_bpw
+        return
+
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in boost_map
+    for spec in boost_map.values():
+        assert spec["bits"] == 3
+    assert out_bpw <= hard_cap_bpw + 1e-12
+    expected_bpw = oq._estimate_effective_bpw(
+        named_shapes,
+        base_bits,
+        64,
+        "affine",
+        overrides={**fixed_overrides, **boost_map},
+    )
+    assert math.isclose(out_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(
+        out_bits, expected_bpw * total_params, rel_tol=1e-9, abs_tol=1e-5
+    )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    oq_level=st.sampled_from([2, 2.5, 3, 4, 5, 6]),
+    fix_head=st.booleans(),
+    extra_cap=st.floats(
+        min_value=0.2, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_prop_oq_budget_plan_mtp_head_invariants(
+    oq_level,
+    fix_head: bool,
+    extra_cap: float,
+) -> None:
+    """_plan_mtp_head never mutates backbone boost_map entries and conserves combined effective_bpw."""
+    base_bits = oq._base_bits_for_level(oq_level)
+    base_gs = oq._gs_for_mode(base_bits, oq._OQ_DEFAULT_GROUP_SIZE)
+    base_mode = oq._mode_for_bits(base_bits)
+    backbone_shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens": (128, 256),
+        "model.layers.0.self_attn.q_proj": (128, 256),
+        "model.layers.0.mlp.down_proj": (128, 256),
+        "lm_head": (128, 256),
+    }
+    head_shapes: dict[str, tuple[int, ...]] = {
+        "mtp.layers.0.self_attn.q_proj": (128, 256),
+        "mtp.layers.0.mlp.down_proj": (128, 256),
+    }
+    config = {"model_type": "deepseek_v3", "num_hidden_layers": 1}
+    fixed_overrides: dict[str, dict] = {}
+    if fix_head:
+        fixed_overrides["mtp.layers.0.mlp.down_proj"] = {
+            "bits": base_bits,
+            "group_size": base_gs,
+            "mode": base_mode,
+        }
+    bb_plan = oq._build_quant_plan(
+        backbone_shapes,
+        config,
+        oq_level,
+        target_bpw=float(base_bits) + 0.5,
+        hard_cap_bpw=float(base_bits) + 0.5 + extra_cap,
+        fixed_overrides=fixed_overrides,
+        supported_bits=oq._VALID_QUANT_BITS,
+    )
+    bb_snap = {k: dict(v) for k, v in bb_plan.boost_map.items()}
+    mtp_plan = oq._plan_mtp_head(
+        bb_plan,
+        backbone_shapes,
+        head_shapes,
+        config,
+        oq_level,
+        fixed_overrides,
+        oq._VALID_QUANT_BITS,
+    )
+
+    assert bb_plan.boost_map == bb_snap
+    for bb_path in backbone_shapes:
+        assert mtp_plan.boost_map.get(bb_path) == bb_snap.get(bb_path)
+    for fixed_path in fixed_overrides:
+        assert fixed_path not in mtp_plan.boost_map
+
+    combined_shapes = {**backbone_shapes, **head_shapes}
+    expected_bpw = oq._estimate_effective_bpw(
+        combined_shapes,
+        base_bits,
+        base_gs,
+        base_mode,
+        overrides={**fixed_overrides, **mtp_plan.boost_map},
+    )
+    assert math.isclose(
+        mtp_plan.effective_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9
+    )

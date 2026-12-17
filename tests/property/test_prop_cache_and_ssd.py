@@ -28,7 +28,12 @@ from hypothesis.stateful import (
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
+from omlx.cache.paged_cache import (
+    _TAIL_INDEX_PER_PARENT,
+    BlockHash,
+    PagedCacheManager,
+    compute_block_hash,
+)
 from omlx.cache.paged_ssd_cache import (
     GDNCheckpointIndex,
     GDNCheckpointMetadata,
@@ -603,6 +608,419 @@ def test_boundary_snapshot_store_roundtrip_and_pending_drain(
             mx.eval(lk, lv)
             assert mx.array_equal(lk, k).item()
             assert mx.array_equal(lv, v).item()
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class BoundarySnapshotSSDStoreStateMachine(RuleBasedStateMachine):
+    """Stateful model check for BoundarySnapshotSSDStore lifecycle and inline backpressure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_bss_sm_"))
+        self.store = BoundarySnapshotSSDStore(self.tmp_dir, pending_max_bytes=128)
+        self.expected: dict[tuple[str, int], list[float]] = {}
+
+    def teardown(self) -> None:
+        try:
+            self.store.shutdown()
+        finally:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _extract_kv(
+        snap: list[tuple[mx.array, mx.array]],
+    ) -> tuple[list[dict], list[str]]:
+        return (
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (snap[0][0], snap[0][1]),
+                }
+            ],
+            ["KVCache"],
+        )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_snapshot(self, req_id: str, token_count: int, vals: list[float]) -> None:
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        existed = self.store.has(req_id, token_count)
+        ok = self.store.save(
+            req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+        )
+        assert ok is True
+        if not existed or key not in self.expected:
+            self.expected[key] = list(vals)
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([64, 80]),
+        vals=st.lists(
+            st.floats(
+                min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False
+            ),
+            min_size=8,
+            max_size=8,
+        ),
+    )
+    def save_inline_under_backpressure(
+        self, req_id: str, token_count: int, vals: list[float]
+    ) -> None:
+        """Force the byte-reservation timeout path into _write_inline without blocking."""
+        k = mx.array(vals, dtype=mx.float32).reshape(1, 1, 2, 4)
+        v = mx.array([x * 0.5 for x in vals], dtype=mx.float32).reshape(1, 1, 2, 4)
+        mx.eval(k, v)
+        key = (req_id, token_count)
+        if self.store.has(req_id, token_count):
+            return
+        sentinel_key = ("__bp_hold__", 0)
+        sentinel_pending = {"raw_size": 256, "reservation_released": False}
+        with self.store._pending_cond:
+            self.store._pending_writes[sentinel_key] = sentinel_pending
+            self.store._pending_bytes += 256
+        try:
+            with patch(
+                "omlx.cache.boundary_snapshot_store._PENDING_RESERVATION_TIMEOUT_S",
+                0.001,
+            ):
+                ok = self.store.save(
+                    req_id, token_count, [(k, v)], self._extract_kv, block_size=16
+                )
+            assert ok is True
+            self.expected[key] = list(vals)
+        finally:
+            with self.store._pending_cond:
+                self.store._remove_pending_if_current_locked(
+                    sentinel_key, sentinel_pending, release_reservation=True
+                )
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def load_and_verify(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        present = self.store.has(req_id, token_count)
+        assert present == (key in self.expected)
+        loaded = self.store.load(req_id, token_count)
+        if key not in self.expected:
+            assert loaded is None
+        else:
+            assert loaded is not None and len(loaded) == 1
+            lk, lv = loaded[0]["state"]
+            mx.eval(lk, lv)
+            expected_k = mx.array(self.expected[key], dtype=mx.float32).reshape(
+                1, 1, 2, 4
+            )
+            expected_v = mx.array(
+                [x * 0.5 for x in self.expected[key]], dtype=mx.float32
+            ).reshape(1, 1, 2, 4)
+            assert mx.array_equal(lk, expected_k).item()
+            assert mx.array_equal(lv, expected_v).item()
+
+    @rule(
+        req_id=st.sampled_from(["req-a", "req-b", "req-c"]),
+        token_count=st.sampled_from([16, 32, 48, 64, 80]),
+    )
+    def take_staged(self, req_id: str, token_count: int) -> None:
+        key = (req_id, token_count)
+        staged = self.store.take_staged_file(req_id, token_count, timeout_s=5.0)
+        if key not in self.expected:
+            assert staged is None
+        else:
+            assert staged is not None and staged.is_file()
+            try:
+                loaded = self.store.load_file(staged)
+                assert loaded is not None and len(loaded) == 1
+            finally:
+                staged.unlink(missing_ok=True)
+            self.expected.pop(key, None)
+            assert self.store.has(req_id, token_count) is False
+
+    @rule(req_id=st.sampled_from(["req-a", "req-b", "req-c"]))
+    def cleanup_req(self, req_id: str) -> None:
+        self.store.cleanup_request(req_id)
+        for k in [k for k in self.expected if k[0] == req_id]:
+            self.expected.pop(k, None)
+            assert self.store.has(k[0], k[1]) is False
+            assert self.store.load(k[0], k[1]) is None
+
+    @rule()
+    def cleanup_all(self) -> None:
+        self.store.cleanup_all()
+        self.expected.clear()
+        with self.store._cancelled_lock:
+            assert self.store._cancelled_requests == {}
+
+    @invariant()
+    def check_store_invariants(self) -> None:
+        assert self.store.pending_bytes >= 0
+        for req_id, token_count in self.expected:
+            assert self.store.has(req_id, token_count) is True
+        with self.store._cancelled_lock:
+            assert all(v > 0 for v in self.store._cancelled_requests.values())
+
+
+TestBoundarySnapshotSSDStoreStateMachine = BoundarySnapshotSSDStoreStateMachine.TestCase
+
+
+@given(
+    state_dtype=st.sampled_from(["fp32", "bf16", "int8", "rht_int8", "rht_int16"]),
+    dim=st.sampled_from([8, 16]),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_gdn_sidecar_all_dtypes_roundtrip_and_error_bounds(
+    state_dtype: str,
+    dim: int,
+    seed: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_codec_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            mx.random.seed(seed)
+            conv_state = mx.random.normal((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.random.normal((1, 2, dim), dtype=mx.float32)
+            mx.eval(conv_state, rec_state)
+
+            ok = store.save(
+                "req-gdn-rt",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            deadline = time.monotonic() + 5.0
+            while store.pending_bytes > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            loaded = store.load("req-gdn-rt", 16)
+            assert loaded is not None and len(loaded) == 1
+            l_conv, l_rec = loaded[0]["state"]
+            mx.eval(l_conv, l_rec)
+            assert l_conv.shape == conv_state.shape
+            assert l_rec.shape == rec_state.shape
+            assert l_rec.dtype == mx.float32
+            assert bool(mx.all(mx.isfinite(l_rec)).item())
+            assert mx.array_equal(l_conv, conv_state).item()
+
+            err_val = mx.max(mx.abs(l_rec - rec_state)).item()
+            if isinstance(err_val, complex):
+                err_val = err_val.real
+            max_err = float(err_val)
+            mag_val = mx.max(mx.abs(rec_state)).item()
+            if isinstance(mag_val, complex):
+                mag_val = mag_val.real
+            max_mag = max(float(mag_val), 1e-6)
+            rel_err = max_err / max_mag
+            if state_dtype == "fp32":
+                assert max_err == 0.0
+            elif state_dtype == "bf16":
+                assert rel_err <= 0.02
+            elif state_dtype == "rht_int16":
+                assert rel_err <= 0.005
+            else:
+                assert rel_err <= 0.08
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["rht_int8", "rht_int16"]),
+    dim=st.sampled_from([3, 5, 6, 7, 9, 10, 12]),
+)
+def test_gdn_rht_non_power_of_two_falls_back_to_fp32(
+    state_dtype: str,
+    dim: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_fb_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            conv_state = mx.ones((1, 2, 4), dtype=mx.float32)
+            rec_state = mx.arange(2 * dim, dtype=mx.float32).reshape(1, 2, dim)
+            mx.eval(conv_state, rec_state)
+            assert store._rht_supports(rec_state) is False
+            assert store.gdn_capability_fallbacks >= 1
+
+            ok = store.save(
+                "req-gdn-fb",
+                16,
+                [(conv_state, rec_state)],
+                lambda snap: (
+                    [
+                        {
+                            "class_name": "ArraysCache",
+                            "cache_type": "ArraysCache",
+                            "meta_state": (),
+                            "state": (snap[0][0], snap[0][1]),
+                        }
+                    ],
+                    ["ArraysCache"],
+                ),
+                block_size=16,
+            )
+            assert ok is True
+            loaded = store.load("req-gdn-fb", 16)
+            assert loaded is not None
+            _, l_rec = loaded[0]["state"]
+            mx.eval(l_rec)
+            assert mx.array_equal(l_rec, rec_state).item()
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    state_dtype=st.sampled_from(["bf16", "int8", "rht_int8", "rht_int16"]),
+    bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+    bad_idx=st.integers(min_value=0, max_value=7),
+)
+def test_gdn_verify_encode_checks_rejects_non_finite(
+    state_dtype: str,
+    bad_val: float,
+    bad_idx: int,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_nan_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype=state_dtype)
+        try:
+            row = [0.25] * 8
+            row[bad_idx] = bad_val
+            tensor = mx.array([[row]], dtype=mx.float32)
+            mx.eval(tensor)
+            checks: list[tuple[str, tuple[int, ...], object]] = []
+            store._encode_gdn_state(tensor, checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(checks)
+            assert store.gdn_encode_failures == 1
+        finally:
+            store.shutdown()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    tamper_kind=st.sampled_from(
+        [
+            "bad_orig_dtype",
+            "stray_rht_meta",
+            "bad_rht_seed",
+            "bad_rht_dim",
+            "missing_scale",
+            "zero_scale",
+            "nan_scale",
+            "wrong_scale_dtype",
+            "wrong_scale_shape",
+        ]
+    ),
+)
+def test_gdn_decode_state_rejects_metadata_and_scale_tampering(
+    tamper_kind: str,
+) -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gdn_tamper_"))
+    try:
+        store = BoundarySnapshotSSDStore(tmp_dir, gdn_sidecar_state_dtype="rht_int8")
+        try:
+            tensor_q = mx.zeros((1, 2, 8), dtype=mx.int8)
+            scale_ok = mx.ones((1, 2, 1), dtype=mx.float32)
+            mx.eval(tensor_q, scale_ok)
+            scale_key = "layer_0_state_1__scale"
+
+            if tamper_kind == "bad_orig_dtype":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float16",
+                }
+            elif tamper_kind == "stray_rht_meta":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                }
+            elif tamper_kind == "bad_rht_seed":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "7",
+                    "state_1_rht_dim": "8",
+                }
+            elif tamper_kind == "bad_rht_dim":
+                source = {scale_key: scale_ok}
+                info = {
+                    "state_1_storage_codec": "rht_int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "4",
+                }
+            elif tamper_kind == "missing_scale":
+                source = {}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "zero_scale":
+                source = {scale_key: mx.zeros((1, 2, 1), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "nan_scale":
+                source = {scale_key: mx.full((1, 2, 1), float("nan"), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            elif tamper_kind == "wrong_scale_dtype":
+                source = {scale_key: mx.ones((1, 2, 1), dtype=mx.float16)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+            else:  # wrong_scale_shape
+                source = {scale_key: mx.ones((1, 2, 2), dtype=mx.float32)}
+                info = {
+                    "state_1_storage_codec": "int8_rowwise_last_axis_v1",
+                    "state_1_original_dtype": "float32",
+                }
+
+            with pytest.raises(ValueError):
+                store._decode_gdn_state(source, info, 0, 1, tensor_q, from_raw=False)
+            assert store.gdn_decode_failures == 1
         finally:
             store.shutdown()
     finally:
@@ -1219,3 +1637,228 @@ class BatchedSSDSaveRollbackStateMachine(RuleBasedStateMachine):
 
 
 TestBatchedSSDSaveRollbackStateMachine = BatchedSSDSaveRollbackStateMachine.TestCase
+
+
+class PagedCacheManagerStateMachine(RuleBasedStateMachine):
+    """Stateful fuzzing of PagedCacheManager pool, refcount, tail cap, and eviction invariants."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mgr = PagedCacheManager(
+            block_size=4,
+            max_blocks=8,
+            initial_blocks=4,
+            model_name="prop-paged-sm",
+        )
+        self.hash_seq = 0
+        self.tail_seq = 0
+
+    @rule(
+        token_count=st.integers(min_value=0, max_value=4), register_hash=st.booleans()
+    )
+    def allocate(self, token_count: int, register_hash: bool) -> None:
+        block = self.mgr.allocate_block()
+        if block is None:
+            return
+        block.token_count = token_count
+        self.mgr.stats.total_tokens_cached += token_count
+        if register_hash:
+            self.hash_seq += 1
+            tokens = [
+                self.hash_seq,
+                self.hash_seq + 1,
+                self.hash_seq + 2,
+                self.hash_seq + 3,
+            ]
+            self.mgr.register_block_hash(block, tokens)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def increment_ref(self, idx: int) -> None:
+        self.mgr.increment_ref(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def free_block(self, idx: int) -> None:
+        self.mgr.free_block(idx)
+
+    @rule(idx=st.integers(min_value=0, max_value=9))
+    def release_for_eviction(self, idx: int) -> None:
+        self.mgr.release_for_eviction([idx])
+
+    @rule(idx=st.integers(min_value=0, max_value=7))
+    def touch_block(self, idx: int) -> None:
+        if idx < len(self.mgr.blocks):
+            self.mgr.touch([self.mgr.blocks[idx]])
+
+    @rule(idx=st.integers(min_value=-5, max_value=9))
+    def evict_permanently(self, idx: int) -> None:
+        evicted = self.mgr.evict_block_permanently(idx)
+        if idx < 0 or idx >= len(self.mgr.blocks):
+            assert evicted is False
+
+    @rule(
+        parent_idx=st.integers(min_value=0, max_value=2),
+        count=st.integers(min_value=1, max_value=8),
+        shared=st.booleans(),
+    )
+    def register_tail_blocks(self, parent_idx: int, count: int, shared: bool) -> None:
+        parent_hash = (
+            None if parent_idx == 0 else BlockHash(f"parent-{parent_idx}".encode())
+        )
+        for _ in range(count):
+            self.tail_seq += 1
+            tail_hash = BlockHash(f"tail-{self.tail_seq:06d}".encode())
+            self.mgr.register_tail_block(
+                parent_hash, tail_hash, token_count=2, shared=shared
+            )
+
+    @invariant()
+    def check_paged_cache_invariants(self) -> None:
+        stats = self.mgr.get_stats()
+        total = len(self.mgr.blocks)
+        assert stats.total_blocks == total
+        assert stats.allocated_blocks == len(self.mgr.allocated_blocks)
+        assert stats.free_blocks == self.mgr.free_block_queue.num_free_blocks
+        assert stats.allocated_blocks + stats.free_blocks == total
+
+        free_ids: set[int] = set()
+        node = self.mgr.free_block_queue.fake_head.next_free_block
+        while node is not None and node is not self.mgr.free_block_queue.fake_tail:
+            assert node.block_id not in free_ids
+            free_ids.add(node.block_id)
+            assert node.prev_free_block is not None
+            assert node.next_free_block is not None
+            node = node.next_free_block
+        assert len(free_ids) == self.mgr.free_block_queue.num_free_blocks
+
+        expected_tokens = 0
+        for block in self.mgr.blocks:
+            in_alloc = block.block_id in self.mgr.allocated_blocks
+            in_free = block.block_id in free_ids
+            assert in_alloc != in_free
+            assert (block.next_free_block is not None) == in_free
+            assert (block.prev_free_block is not None) == in_free
+            assert block.ref_count >= 0
+            if block.ref_count > 0:
+                assert in_alloc
+            if in_free:
+                assert block.ref_count == 0
+                assert block.token_count == 0
+                assert block.block_hash is None
+            else:
+                expected_tokens += block.token_count
+
+        assert stats.total_tokens_cached >= 0
+        assert stats.total_tokens_cached == expected_tokens
+
+        for tails in self.mgr._tail_index.values():
+            assert len(tails) <= _TAIL_INDEX_PER_PARENT
+
+
+TestPagedCacheManagerStateMachine = PagedCacheManagerStateMachine.TestCase
+
+
+@profile_settings(ci_max_examples=10)
+@given(
+    use_metadata=st.booleans(),
+    warm_idx=st.integers(min_value=0, max_value=2),
+    ram_only_blocks=st.integers(min_value=1, max_value=4),
+)
+def test_ssd_read_mtime_lru_reopen_and_hot_cache_only_close(
+    use_metadata: bool,
+    warm_idx: int,
+    ram_only_blocks: int,
+) -> None:
+    import logging
+    import os
+    import shutil
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_ssd_utime_"))
+    try:
+        cache_dir = tmp_dir / "ssd"
+        hashes = [bytes([i + 1]) * 32 for i in range(3)]
+        k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        v = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        mx.eval(k, v)
+
+        writer = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for h in hashes:
+                assert writer.save_block(h, [(k, v)], 8, model_name="prop-utime")
+        finally:
+            writer.close()
+
+        reader = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for idx, h in enumerate(hashes):
+                ts = 1_000_000_000 + idx * 100
+                meta = reader._index.get(h)
+                assert meta is not None
+                os.utime(meta.file_path, (ts, ts))
+            warm_hash = hashes[warm_idx]
+            if use_metadata:
+                loaded, _ = reader.load_block_with_metadata(warm_hash)
+                assert loaded is not None
+            else:
+                assert reader.load_block(warm_hash) is not None
+            warm_meta = reader._index.get(warm_hash)
+            assert warm_meta is not None
+            warm_path = Path(warm_meta.file_path)
+            one_block_limit = warm_path.stat().st_size + 64
+        finally:
+            reader.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=one_block_limit,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            assert reopened.has_block(warm_hash)
+            for idx, h in enumerate(hashes):
+                if idx != warm_idx:
+                    assert not reopened.has_block(h)
+        finally:
+            reopened.close()
+
+        ram_only = PagedSSDCacheManager(
+            cache_dir=tmp_dir / "ram_only",
+            max_size_bytes=1024 * 1024,
+            hot_cache_max_bytes=8 * 1024 * 1024,
+            hot_cache_only=True,
+            expected_model_name="prop-utime",
+        )
+        for i in range(ram_only_blocks):
+            assert ram_only.save_block(
+                bytes([100 + i]) * 32, [(k, v)], 8, model_name="prop-utime"
+            )
+        warnings_seen: list[str] = []
+
+        class _WarnCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.WARNING:
+                    warnings_seen.append(record.getMessage())
+
+        ssd_logger = logging.getLogger("omlx.cache.paged_ssd_cache")
+        handler = _WarnCapture()
+        ssd_logger.addHandler(handler)
+        try:
+            ram_only.close()
+        finally:
+            ssd_logger.removeHandler(handler)
+
+        assert len(ram_only._hot_cache) == 0
+        assert ram_only._hot_cache_total_bytes == 0
+        assert not any("Failed to flush" in msg for msg in warnings_seen)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

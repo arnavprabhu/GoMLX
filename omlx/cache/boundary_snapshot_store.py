@@ -925,6 +925,7 @@ class BoundarySnapshotSSDStore:
                         self._dec_cancelled(pw_key[0])
                     return False
                 if self._is_cancelled(pw_key[0]):
+                    self._dec_cancelled(pw_key[0])
                     return False
                 if (
                     not self._is_safe_snapshot_path(file_path)
@@ -992,6 +993,7 @@ class BoundarySnapshotSSDStore:
             return False
         finally:
             removed = False
+            drop_registry = False
             with self._pending_cond:
                 if not wrote_file:
                     removed = self._remove_pending_if_current_locked(
@@ -999,8 +1001,13 @@ class BoundarySnapshotSSDStore:
                         pending,
                         release_reservation=False,
                     )
+                    drop_registry = removed or pw_key not in self._pending_writes
                 self._release_pending_reservation_locked(pending)
-            if removed:
+            if drop_registry and (
+                removed
+                or not self._is_safe_snapshot_path(file_path)
+                or not file_path.is_file()
+            ):
                 self._drop_registry_entry(pw_key[0], pw_key[1])
 
     def _writer_loop(self) -> None:
@@ -1116,10 +1123,12 @@ class BoundarySnapshotSSDStore:
         # Skip writes for cancelled/cleaned-up requests.
         if self._is_cancelled(pw_key[0]):
             with self._pending_cond:
-                self._remove_pending_if_current_locked(
+                removed = self._remove_pending_if_current_locked(
                     pw_key, pending, release_reservation=False
                 )
                 self._release_pending_reservation_locked(pending)
+            if removed:
+                self._drop_registry_entry(pw_key[0], pw_key[1])
             try:
                 req_dir = file_path.parent
                 if req_dir.exists():
@@ -1158,9 +1167,11 @@ class BoundarySnapshotSSDStore:
                 except Exception:
                     pass
                 with self._pending_cond:
-                    self._remove_pending_if_current_locked(
+                    removed_cancel = self._remove_pending_if_current_locked(
                         pw_key, pending, release_reservation=False
                     )
+                if removed_cancel:
+                    self._drop_registry_entry(pw_key[0], pw_key[1])
                 self._dec_cancelled(pw_key[0])
                 return
 

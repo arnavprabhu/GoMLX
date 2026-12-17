@@ -5522,12 +5522,15 @@ def _unpack_affine_codes(packed, bits: int, group_size: int, in_dim: int):
 def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
     """Refine (experts, rows, in) codes against h (experts, in, in)."""
     n_exp, n_rows, n_in = w.shape
-    kernel = _code_refine_kernel()
-    err = mx.repeat(scales, group_size, axis=-1) * codes + mx.repeat(biases, group_size, axis=-1) - w
-    r = err @ h
-    before = last = mx.sum(err * r).item()
     s_full = mx.repeat(scales, group_size, axis=-1)
     b_full = mx.repeat(biases, group_size, axis=-1)
+    err = s_full * codes + b_full - w
+    r = err @ h
+    before = last = float(mx.sum(err * r).item())
+    if not math.isfinite(before):
+        return codes, before, last
+    base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
+    kernel = _code_refine_kernel()
     qmax = (1 << bits) - 1
     for _ in range(_OQE_REFINE_SWEEPS):
         blocks = []
@@ -5548,10 +5551,13 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
             if g % 8 == 7:
                 mx.eval(r, blocks)
-        codes = mx.concatenate(blocks, axis=-1)
-        objective = mx.sum((s_full * codes + b_full - w) * r).item()
-        done, last = (last - objective <= 1e-4 * abs(before)), objective
-        if done:
+        cand_codes = mx.concatenate(blocks, axis=-1)
+        objective = float(mx.sum((s_full * cand_codes + b_full - w) * r).item())
+        if not math.isfinite(objective) or objective > last:
+            break
+        prev_last = last
+        codes, last = cand_codes, objective
+        if prev_last - objective <= 1e-4 * base_scale:
             break
     return codes, before, last
 

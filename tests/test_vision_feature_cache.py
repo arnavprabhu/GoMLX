@@ -2,6 +2,7 @@
 """Tests for VisionFeatureSSDCache (memory LRU + SSD persistence)."""
 
 import logging
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -326,7 +327,9 @@ class TestSSDCache:
             if operation == "evict":
                 with ssd_cache._ssd_lock:
                     ssd_cache._max_size_bytes = 0
-                    ssd_cache._evict_ssd_if_needed()
+                    evicted = ssd_cache._evict_ssd_if_needed()
+                for evicted_key, oldest in evicted:
+                    ssd_cache._unlink_ssd_file_guarded(evicted_key, oldest.file_path)
                 message = "Failed to remove evicted vision cache file"
             else:
                 file_path.write_bytes(b"corrupted")
@@ -721,5 +724,132 @@ class TestMemoryByteLRU:
             assert cache._memory_bytes == 32
             assert cache.get("h0", "m") is None
             assert cache.get("h1", "m") is not None
+        finally:
+            cache.close()
+
+
+class TestVisionCacheLockRelease:
+    """Regression tests verifying VisionFeatureSSDCache releases _ssd_lock before unlinks."""
+
+    @staticmethod
+    def _is_lock_free(lock) -> bool:
+        result: list[bool] = []
+
+        def _probe() -> None:
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            result.append(acquired)
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=5.0)
+        return bool(result and result[0])
+
+    def test_eviction_releases_ssd_lock_during_exists_and_unlink(self, tmp_path):
+        """Eviction must release _ssd_lock before exists() and unlink() so get_grid() does not stall."""
+        cache = VisionFeatureSSDCache(
+            cache_dir=tmp_path / "vision_evict_lock",
+            max_size_bytes=1024 * 1024,
+            max_memory_entries=0,
+            max_memory_bytes=0,
+        )
+        try:
+            cache.put("img_old", "model_a", mx.ones((16, 16)), grid=[1, 4, 4])
+            cache.put("img_keep", "model_a", mx.ones((16, 16)), grid=[1, 8, 8])
+            assert _wait_until(lambda: _write_finished(cache, "img_old", "model_a"))
+            assert _wait_until(lambda: _write_finished(cache, "img_keep", "model_a"))
+
+            old_key = _composite_key("model_a", "img_old")
+            old_path = cache._ssd_index[old_key].file_path
+            assert old_path.exists()
+
+            # Set limit to force eviction of img_old on the next put.
+            cache._max_size_bytes = cache._ssd_total_size
+
+            exists_lock_free: list[bool] = []
+            unlink_lock_free: list[bool] = []
+            grid_observed: list[list[int] | None] = []
+            real_exists = Path.exists
+            real_unlink = Path.unlink
+
+            def spy_exists(self_path, *args, **kwargs):
+                if self_path == old_path:
+                    exists_lock_free.append(self._is_lock_free(cache._ssd_lock))
+                return real_exists(self_path, *args, **kwargs)
+
+            def spy_unlink(self_path, *args, **kwargs):
+                if self_path == old_path:
+                    unlink_lock_free.append(self._is_lock_free(cache._ssd_lock))
+                    # Concurrent get_grid() from another thread must not block.
+                    grid_holder: list[list[int] | None] = []
+                    t = threading.Thread(
+                        target=lambda: grid_holder.append(
+                            cache.get_grid("img_keep", "model_a")
+                        )
+                    )
+                    t.start()
+                    t.join(timeout=5.0)
+                    grid_observed.extend(grid_holder)
+                return real_unlink(self_path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "exists", autospec=True, side_effect=spy_exists),
+                patch.object(Path, "unlink", autospec=True, side_effect=spy_unlink),
+            ):
+                cache.put("img_new", "model_a", mx.ones((16, 16)), grid=[1, 2, 2])
+            assert _wait_until(lambda: _write_finished(cache, "img_new", "model_a"))
+
+            assert exists_lock_free == [True]
+            assert unlink_lock_free == [True]
+            assert grid_observed == [[1, 8, 8]]
+            assert not old_path.exists()
+        finally:
+            cache.close()
+
+    def test_concurrent_evict_and_resave_never_unlinks_new_file(self, tmp_path):
+        """A delayed eviction unlink must never delete a concurrently re-saved vision file."""
+        cache = VisionFeatureSSDCache(
+            cache_dir=tmp_path / "vision_race",
+            max_size_bytes=1024 * 1024,
+            max_memory_entries=0,
+            max_memory_bytes=0,
+        )
+        try:
+            cache.put("img_race", "model_a", mx.full((8, 8), 1.0))
+            assert _wait_until(lambda: _write_finished(cache, "img_race", "model_a"))
+            race_key = _composite_key("model_a", "img_race")
+            race_path = cache._ssd_index[race_key].file_path
+            assert race_path.exists()
+
+            # Force eviction of img_race when img_other is put.
+            cache._max_size_bytes = cache._ssd_total_size
+
+            real_unlink_guarded = cache._unlink_ssd_file_guarded
+            resaved = False
+
+            def delayed_unlink(k: str, p: Path) -> None:
+                nonlocal resaved
+                if k == race_key and not resaved:
+                    resaved = True
+                    # Before the delayed eviction unlink runs, re-save img_race
+                    # with new values and wait for _writer_loop to commit it.
+                    cache._max_size_bytes = 10 * 1024 * 1024
+                    cache.put("img_race", "model_a", mx.full((8, 8), 5.0))
+                    assert _wait_until(
+                        lambda: _write_finished(cache, "img_race", "model_a")
+                    )
+                real_unlink_guarded(k, p)
+
+            with patch.object(
+                cache, "_unlink_ssd_file_guarded", side_effect=delayed_unlink
+            ):
+                cache.put("img_other", "model_a", mx.full((8, 8), 2.0))
+
+            assert resaved is True
+            assert race_path.exists()
+            loaded = cache.get("img_race", "model_a")
+            assert loaded is not None
+            assert loaded[0, 0].item() == 5.0
         finally:
             cache.close()

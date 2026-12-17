@@ -49,6 +49,34 @@ _STEP_GROWN_KV_CACHE_TYPES: tuple[type, ...] = ()
 _REGULAR_SINGLETON_CACHE_TYPES: tuple[type, ...] = ()
 _TQ_SINGLETON_CACHE_TYPE: type[Any] | None = None
 
+
+@dataclass(frozen=True, slots=True)
+class _CacheKeys:
+    """Sorted (token_start, media_key) boundaries active across a prompt."""
+
+    ranges: tuple[tuple[int, str], ...] = ()
+
+
+_EMPTY_CACHE_KEYS = _CacheKeys()
+
+
+def _cache_keys(request: object) -> _CacheKeys:
+    ranges = getattr(request, "vlm_cache_key_ranges", None)
+    if ranges:
+        normalized: list[tuple[int, str]] = []
+        for start, key in sorted(ranges, key=lambda item: item[0]):
+            pos = max(0, int(start))
+            if normalized and normalized[-1][0] == pos:
+                normalized[-1] = (pos, key)
+            else:
+                normalized.append((pos, key))
+        return _CacheKeys(tuple(normalized))
+    image_hash = getattr(request, "vlm_image_hash", None)
+    if image_hash:
+        start = max(0, int(getattr(request, "vlm_cache_key_start", 0) or 0))
+        return _CacheKeys(((start, image_hash),))
+    return _EMPTY_CACHE_KEYS
+
 from .api.thinking import final_turn_start
 from .decode_activity import get_decode_activity
 from .exceptions import (
@@ -115,6 +143,13 @@ from .utils.tokenizer import create_streaming_detokenizer
 
 if TYPE_CHECKING:
     from .cache.prefix_cache import PrefixLookupResult
+    from .cache.type_registry import (
+        KNOWN_SLICEABLE_CACHE_TYPES as _KNOWN_SLICEABLE_CACHE_TYPES,
+    )
+    from .cache.type_registry import (
+        PACKED_KV_CACHE_TYPES as _TURBOQUANT_KV_CACHE_TYPES,
+    )
+    from .cache.type_registry import CacheTypeRegistry
 
 
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
@@ -999,12 +1034,7 @@ def _cache_layer_supports_singleton_passthrough(cache_obj: Any) -> bool:
 
 def _to_batched_cache_layer(cache_obj: Any) -> Any:
     _ensure_mlx_lm_loaded()
-    if (
-        _vlm_cache_loaded
-        or "mlx_vlm.models.cache" in sys.modules
-        or type(cache_obj).__module__.startswith("mlx_vlm")
-    ):
-        _ensure_vlm_cache_loaded()
+    _maybe_load_vlm_cache((cache_obj,))
     if (
         _tq_loaded
         or "mlx_vlm.turboquant" in sys.modules
@@ -1618,6 +1648,8 @@ _LAZY_CACHE_TYPE_EXPORTS = frozenset(
         "ModelCacheConfig",
         "CacheTypeRegistry",
         "HAS_CACHE_TYPE_HANDLERS",
+        "_KNOWN_SLICEABLE_CACHE_TYPES",
+        "_TURBOQUANT_KV_CACHE_TYPES",
     }
 )
 
@@ -1715,10 +1747,20 @@ def _ensure_cache_type_handlers_loaded() -> dict[str, Any]:
                 tr = importlib.import_module("omlx.cache.type_registry")
                 g.setdefault("ModelCacheConfig", hc.ModelCacheConfig)
                 g.setdefault("CacheTypeRegistry", tr.CacheTypeRegistry)
+                g.setdefault(
+                    "_KNOWN_SLICEABLE_CACHE_TYPES",
+                    tr.KNOWN_SLICEABLE_CACHE_TYPES,
+                )
+                g.setdefault(
+                    "_TURBOQUANT_KV_CACHE_TYPES",
+                    tr.PACKED_KV_CACHE_TYPES,
+                )
                 g.setdefault("HAS_CACHE_TYPE_HANDLERS", True)
             except ImportError:
                 g.setdefault("CacheTypeRegistry", None)
                 g.setdefault("ModelCacheConfig", None)
+                g.setdefault("_KNOWN_SLICEABLE_CACHE_TYPES", frozenset())
+                g.setdefault("_TURBOQUANT_KV_CACHE_TYPES", frozenset())
                 g.setdefault("HAS_CACHE_TYPE_HANDLERS", False)
     return g
 
@@ -1759,63 +1801,55 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Cache class names known to be sliceable (no boundary snapshots needed).
-# ChunkedKVCache is included once the batch=1 patch above installs its
-# extract/filter/size pass-throughs; without it Llama-4 requests fall
-# back to the snapshot path unnecessarily.
-_KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
-    {
-        "KVCache",
-        "BatchKVCache",
-        "QuantizedKVCache",
-        "TurboQuantKVCache",
-        "BatchTurboQuantKVCache",
-        "Affine4KVCache",
-        "BatchAffine4KVCache",
-        "Affine8KVCache",
-        "BatchAffine8KVCache",
-        "ChunkedKVCache",
-        "MiniMaxM3KVCache",
-        # Both QSA handlers support block slicing, so their growing KV and
-        # index state must not be copied into every boundary snapshot.
-        "QSAKVCache",
-        "QSAQuantizedKVCache",
-    }
-)
-
-
-_TURBOQUANT_KV_CACHE_TYPES = frozenset(
-    {
-        "TurboQuantKVCache",
-        "BatchTurboQuantKVCache",
-        "Affine4KVCache",
-        "BatchAffine4KVCache",
-        "Affine8KVCache",
-        "BatchAffine8KVCache",
-    }
-)
-
-
 # The one snapshot source allowed off the block grid.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
 
 
+def _has_vlm_cache(caches: Any) -> bool:
+    for c in caches or ():
+        if type(c).__module__.startswith("mlx_vlm"):
+            return True
+        sub = getattr(c, "caches", None)
+        if isinstance(sub, (list, tuple)) and _has_vlm_cache(sub):
+            return True
+    return False
+
+
+def _maybe_load_vlm_cache(caches: Any = None) -> Any:
+    if (
+        _vlm_cache_loaded
+        or "mlx_vlm.models.cache" in sys.modules
+        or (caches is not None and _has_vlm_cache(caches))
+    ):
+        return _ensure_vlm_cache_loaded()
+    return None
+
+
+def _vlm_aware_cache_types(
+    prompt_cache: Any,
+) -> tuple[tuple[type, ...], tuple[type, ...], tuple[type, ...]]:
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    vlm_mod = _maybe_load_vlm_cache(prompt_cache)
+    if vlm_mod is not None:
+        return (
+            (KVCache, vlm_mod.KVCache),
+            (ArraysCache, vlm_mod.ArraysCache),
+            (CacheList, vlm_mod.CacheList),
+        )
+    return ((KVCache,), (ArraysCache,), (CacheList,))
+
+
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
+    _ensure_cache_type_handlers_loaded()
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
     _ensure_mlx_lm_loaded()
-    vlm_kv = (
-        (_ensure_vlm_cache_loaded().KVCache,)
-        if (
-            _vlm_cache_loaded
-            or "mlx_vlm.models.cache" in sys.modules
-            or type(cache_obj).__module__.startswith("mlx_vlm")
-        )
-        else ()
-    )
+    vlm_mod = _maybe_load_vlm_cache((cache_obj,))
+    vlm_kv = (vlm_mod.KVCache,) if vlm_mod is not None else ()
     return isinstance(
         cache_obj, (_MLXKVCache, *vlm_kv)
     ) or _is_turboquant_kv_cache(cache_obj)
@@ -1902,6 +1936,7 @@ def _prompt_cache_needs_snapshots(prompt_cache: list[Any]) -> bool:
     are known-sliceable types (e.g. KVCache), boundary snapshots
     are unnecessary and can be skipped entirely.
     """
+    _ensure_cache_type_handlers_loaded()
     for cache_obj in prompt_cache:
         sub_caches = getattr(cache_obj, "caches", None)
         if isinstance(sub_caches, (list, tuple)):
@@ -1991,20 +2026,7 @@ def _cache_base_sizes(caches: list[Any]) -> int:
 
 def _step_grown_kv_cache_types(caches: Any = None) -> tuple[type, ...]:
     _ensure_mlx_lm_loaded()
-    if (
-        not _vlm_cache_loaded
-        and (
-            "mlx_vlm.models.cache" in sys.modules
-            or (
-                caches is not None
-                and any(
-                    type(c).__module__.startswith("mlx_vlm")
-                    for c in _iter_leaf_caches(caches)
-                )
-            )
-        )
-    ):
-        _ensure_vlm_cache_loaded()
+    _maybe_load_vlm_cache(caches)
     return _STEP_GROWN_KV_CACHE_TYPES
 
 
@@ -3227,7 +3249,9 @@ class Scheduler:
         # token where the new prompt diverges from what was cached.
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
-        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
+            deque(maxlen=4)
+        )
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -3821,6 +3845,7 @@ class Scheduler:
                     try:
                         _safe_sync_stream(self._stream)
                         self._remove_uid_from_active_batch(uid)
+                        self._release_vlm_mtp_uid(uid)
                         if hasattr(self.model, "unregister_rope_delta"):
                             self.model.unregister_rope_delta(uid)
                     except Exception as e:
@@ -4372,6 +4397,7 @@ class Scheduler:
     def _make_penalties_and_suppress_processors(
         self, sampling_params: SamplingParams
     ) -> list[Callable]:
+        _ensure_mlx_lm_loaded()
         logits_processors = make_logits_processors(
             repetition_penalty=(
                 sampling_params.repetition_penalty
@@ -4647,7 +4673,7 @@ class Scheduler:
         excluded because their attention paths need semantics TurboQuant's
         quantized cache states/kernels do not currently provide.
         """
-        from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+        _ensure_cache_type_handlers_loaded()
 
         if self._model_uses_mla():
             return False
@@ -4663,27 +4689,7 @@ class Scheduler:
         ):
             return False
 
-        vlm_mod = (
-            _ensure_vlm_cache_loaded()
-            if (
-                _vlm_cache_loaded
-                or "mlx_vlm.models.cache" in sys.modules
-                or any(
-                    type(c).__module__.startswith("mlx_vlm")
-                    for c in (prompt_cache or ())
-                )
-            )
-            else None
-        )
-        kv_types = (KVCache, vlm_mod.KVCache) if vlm_mod is not None else (KVCache,)
-        arrays_types = (
-            (ArraysCache, vlm_mod.ArraysCache)
-            if vlm_mod is not None
-            else (ArraysCache,)
-        )
-        cachelist_types = (
-            (CacheList, vlm_mod.CacheList) if vlm_mod is not None else (CacheList,)
-        )
+        kv_types, arrays_types, cachelist_types = _vlm_aware_cache_types(prompt_cache)
 
         def _ok(c: Any) -> bool:
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
@@ -4697,18 +4703,10 @@ class Scheduler:
             if isinstance(c, arrays_types):
                 return True
             class_name = type(c).__name__
-            if class_name in (
-                "SizedArraysCache",
-                "RotatingKVCache",
-                "BatchRotatingKVCache",
-                "PrefillReadyRotatingKVCache",
-                "BufferedRotatingKVCache",
-                "TurboQuantKVCache",
-                "BatchTurboQuantKVCache",
-                "Affine4KVCache",
-                "BatchAffine4KVCache",
-                "Affine8KVCache",
-                "BatchAffine8KVCache",
+            if CacheTypeRegistry is not None and (
+                CacheTypeRegistry.is_rotating_family(class_name)
+                or CacheTypeRegistry.is_arrays_family(class_name)
+                or CacheTypeRegistry.is_packed_kv_family(class_name)
             ):
                 return True
             if class_name in ("MiniMaxM3KVCache", "MiniMaxM3BatchKVCache"):
@@ -4741,26 +4739,9 @@ class Scheduler:
     def _apply_turboquant_kv_layers(
         scheduler_like: Any, prompt_cache: list[Any], *, from_cache: bool
     ) -> None:
-        from mlx_lm.models.cache import CacheList, KVCache
-
         from .turboquant_kv import quantized_cache_class
 
-        vlm_mod = (
-            _ensure_vlm_cache_loaded()
-            if (
-                _vlm_cache_loaded
-                or "mlx_vlm.models.cache" in sys.modules
-                or any(
-                    type(c).__module__.startswith("mlx_vlm")
-                    for c in (prompt_cache or ())
-                )
-            )
-            else None
-        )
-        kv_types = (KVCache, vlm_mod.KVCache) if vlm_mod is not None else (KVCache,)
-        cachelist_types = (
-            (CacheList, vlm_mod.CacheList) if vlm_mod is not None else (CacheList,)
-        )
+        kv_types, _arrays_types, cachelist_types = _vlm_aware_cache_types(prompt_cache)
 
         scheme = getattr(scheduler_like, "_turboquant_kv_scheme", "turboquant")
         cache_class = quantized_cache_class(scheme)
@@ -9317,6 +9298,7 @@ class Scheduler:
         next identical-prompt request rejected the cache and re-
         prefilled from scratch.
         """
+        _ensure_cache_type_handlers_loaded()
         snapshot_cache = [
             c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
             for c in prompt_cache
@@ -9453,6 +9435,7 @@ class Scheduler:
             return
         if total_tokens < self._minimum_prefill_prefix(request):
             return
+        _ensure_cache_type_handlers_loaded()
         snapshot_cache = [
             c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
             for c in prompt_cache
@@ -10171,6 +10154,7 @@ class Scheduler:
         ``_merge_boundary_with_full_cache`` refills them member-wise when
         a snapshot is promoted to a store source.
         """
+        _ensure_cache_type_handlers_loaded()
         extracted, tokens = self._extract_cache_states(snapshot_cache)
         for layer in extracted or []:
             if not isinstance(layer, dict):
@@ -10446,6 +10430,7 @@ class Scheduler:
                             break
                     # Only extract non-sliceable layers to avoid costly
                     # deep-copy accumulation (same rationale as prefill path).
+                    _ensure_cache_type_handlers_loaded()
                     snapshot = [
                         (
                             c
@@ -10881,6 +10866,7 @@ class Scheduler:
 
     @staticmethod
     def _is_sliceable_extracted_layer(layer_state: dict[str, Any]) -> bool:
+        _ensure_cache_type_handlers_loaded()
         type_name = Scheduler._extracted_layer_type_name(layer_state)
         if type_name in _KNOWN_SLICEABLE_CACHE_TYPES:
             return True
@@ -11667,12 +11653,41 @@ class Scheduler:
         return extracted, model_cache_config
 
     @staticmethod
-    def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    def _common_prefix_len(a: array | list[int], b: array | list[int]) -> int:
         n = min(len(a), len(b))
         for i in range(n):
             if a[i] != b[i]:
                 return i
         return n
+
+    @staticmethod
+    def _common_key_prefix_len(a: _CacheKeys, b: _CacheKeys, limit: int) -> int:
+        if limit <= 0:
+            return 0
+        a_ranges = a.ranges
+        b_ranges = b.ranges
+        if not a_ranges and not b_ranges:
+            return limit
+        ia = 0
+        ib = 0
+        na = len(a_ranges)
+        nb = len(b_ranges)
+        ka: str | None = None
+        kb: str | None = None
+        while True:
+            next_a = a_ranges[ia][0] if ia < na else limit
+            next_b = b_ranges[ib][0] if ib < nb else limit
+            pos = next_a if next_a < next_b else next_b
+            if pos >= limit:
+                return limit
+            while ia < na and a_ranges[ia][0] == pos:
+                ka = a_ranges[ia][1]
+                ia += 1
+            while ib < nb and b_ranges[ib][0] == pos:
+                kb = b_ranges[ib][1]
+                ib += 1
+            if ka != kb:
+                return pos
 
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
@@ -11723,9 +11738,16 @@ class Scheduler:
                 "unreused_common_prefix_tokens": 0,
             }
             return
+        req_keys = _cache_keys(request)
         best_id, best_seq, best_p = None, None, -1
-        for ref_id, seq in list(self._cache_probe_seqs):
-            p = self._common_prefix_len(prompt, seq)
+        for entry in list(self._cache_probe_seqs):
+            if len(entry) == 3:
+                ref_id, seq, ref_keys = entry
+            else:
+                ref_id, seq = entry
+                ref_keys = _EMPTY_CACHE_KEYS
+            token_p = Scheduler._common_prefix_len(prompt, seq)
+            p = Scheduler._common_key_prefix_len(req_keys, ref_keys, token_p)
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
         if best_seq is None:
@@ -12829,6 +12851,11 @@ class Scheduler:
                 proc_sampler.reset_processors()
             return None
 
+        if getattr(request, "_stop_output_state", None) is None:
+            build_state_machine = getattr(self, "_build_state_machine", None)
+            if callable(build_state_machine):
+                build_state_machine(request)
+
         uid = self._vlm_mtp_next_uid
         self._vlm_mtp_next_uid -= 1
         self._vlm_mtp_active[uid] = _VLMMTPDecodeState(
@@ -13225,6 +13252,16 @@ class Scheduler:
         with mx.stream(self._stream):
             self.batch_generator.remove([uid])
 
+    def _release_vlm_mtp_uid(self, uid: int) -> None:
+        if uid >= 0:
+            return
+        mtp_state = self._vlm_mtp_active.pop(uid, None)
+        if mtp_state is None:
+            return
+        close = getattr(mtp_state.generator, "close", None)
+        if callable(close):
+            close()
+
     def _check_pending_aborts_for_uids(self, uids: list[int]) -> list[int]:
         """Return UIDs that have pending aborts.
 
@@ -13483,12 +13520,7 @@ class Scheduler:
             self._remove_uid_from_active_batch(uid)
             if hasattr(self.model, "unregister_rope_delta"):
                 self.model.unregister_rope_delta(uid)
-            if uid < 0:
-                mtp_state = self._vlm_mtp_active.pop(uid, None)
-                if mtp_state is not None:
-                    close = getattr(mtp_state.generator, "close", None)
-                    if callable(close):
-                        close()
+            self._release_vlm_mtp_uid(uid)
             _unregister_uid_row(self.model, uid)
             del self.uid_to_request_id[uid]
             del self.request_id_to_uid[request.request_id]
@@ -15228,8 +15260,16 @@ class Scheduler:
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
                 detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
-                    detokenizer.add_token(response.token)
-                    new_text = detokenizer.last_segment
+                    try:
+                        detokenizer.add_token(response.token)
+                        new_text = detokenizer.last_segment
+                    except IndexError:
+                        logger.warning(
+                            "Detokenizer skipped out-of-range token id %s for request %s",
+                            response.token,
+                            request_id,
+                        )
+                        new_text = ""
                 else:
                     # Fallback to single-token decode
                     new_text = self.tokenizer.decode([response.token])
@@ -15849,6 +15889,7 @@ class Scheduler:
                                     (
                                         request.request_id,
                                         array("i", token_sequence_to_store),
+                                        _cache_keys(request),
                                     )
                                 )
                                 with self._phase_timer("store_cache_main_collect"):
@@ -16074,6 +16115,7 @@ class Scheduler:
             # fall back to immediate remove for back-compat behavior.
             if request_id in self.request_id_to_uid:
                 uid = self.request_id_to_uid[request_id]
+                self._release_vlm_mtp_uid(uid)
                 if store_future is not None:
                     self._pending_async_removes.append((uid, request_id, store_future))
                 else:
