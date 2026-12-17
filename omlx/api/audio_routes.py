@@ -1288,7 +1288,7 @@ async def _run_realtime_voice(
     resolved_model: str,
     pool,
 ) -> None:
-    items: list[str] = []
+    previous_item_id: str | None = None
     last_reply: str | None = None
 
     def reply_callbacks(response_id: str, item_id: str, announced: asyncio.Event):
@@ -1323,6 +1323,7 @@ async def _run_realtime_voice(
             )
 
         async def send_function_calls(result: ResponseResult) -> list[dict]:
+            nonlocal previous_item_id
             calls = []
             for index, call in enumerate(result.function_calls, start=1):
                 item = {
@@ -1353,7 +1354,7 @@ async def _run_realtime_voice(
                     }
                 )
                 await send({"type": "response.output_item.done", **where, "item": item})
-                items.append(item["id"])
+                previous_item_id = item["id"]
                 calls.append(item)
             return calls
 
@@ -1459,8 +1460,7 @@ async def _run_realtime_voice(
                 elif kind == "input_audio_buffer.commit":
                     session.commit()
                     item_id = _realtime_id("item")
-                    previous = items[-1] if items else None
-                    items.append(item_id)
+                    previous, previous_item_id = previous_item_id, item_id
                     await send(
                         {
                             "type": "input_audio_buffer.committed",
@@ -1474,7 +1474,7 @@ async def _run_realtime_voice(
                     session.start_response(
                         *reply_callbacks(response_id, item_id, announced)
                     )
-                    items.append(item_id)
+                    previous_item_id = item_id
                     last_reply = item_id
                     # The reply callbacks wait for these two events; a failed send must
                     # not leave them, and the session close behind them, waiting forever.
@@ -1537,8 +1537,7 @@ async def _run_realtime_voice(
                             "only user image messages and function_call_output items "
                             "can be added",
                         )
-                    previous = items[-1] if items else None
-                    items.append(added["id"])
+                    previous, previous_item_id = previous_item_id, added["id"]
                     await send(
                         {
                             "type": "conversation.item.added",
