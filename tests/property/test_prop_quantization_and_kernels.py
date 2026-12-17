@@ -1261,7 +1261,7 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert float(mx.min(scales).item()) >= 0.0
     if scales.dtype == mx.float16:
-        assert float(mx.max(scales).item()) <= 65504.0
+        assert float(np.asarray(mx.max(scales).item()).item()) <= 65504.0
     if scale_mag == 0.0:
         assert float(mx.max(scales).item()) == 0.0
 
@@ -1728,8 +1728,8 @@ def test_nonuniform_block_diagonal_hessian_refinement_monotonicity(
     mx.eval(pw_base, sc_base, pw_ref, sc_ref)
 
     assert bool(mx.all(mx.isfinite(sc_ref)).item())
-    assert float(mx.min(sc_ref).item()) >= 0.0
-    assert float(mx.max(sc_ref).item()) <= 65504.0
+    assert float(np.asarray(mx.min(sc_ref).item()).item()) >= 0.0
+    assert float(np.asarray(mx.max(sc_ref).item()).item()) <= 65504.0
 
     lut = _sym_lut_array(bits)
     w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n, g, 128))
@@ -1747,8 +1747,12 @@ def test_nonuniform_block_diagonal_hessian_refinement_monotonicity(
     e_after = (w_rot - lut[idx_ref] * sc_ref.astype(mx.float32)[..., None]).transpose(
         1, 0, 2
     )
-    obj_before = float(mx.sum(mx.matmul(e_before, h_blk) * e_before).item())
-    obj_after = float(mx.sum(mx.matmul(e_after, h_blk) * e_after).item())
+    obj_before = float(
+        np.asarray(mx.sum(mx.matmul(e_before, h_blk) * e_before).item()).item()
+    )
+    obj_after = float(
+        np.asarray(mx.sum(mx.matmul(e_after, h_blk) * e_after).item()).item()
+    )
     assert obj_after <= obj_before + 1e-3
 
 
