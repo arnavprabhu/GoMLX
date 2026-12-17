@@ -374,6 +374,7 @@ def test_oqh_reinvest_block_for_and_from_tensors_invariants(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
@@ -425,6 +426,7 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
         assert rel_rmse < 0.03
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",
@@ -925,6 +927,7 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@pytest.mark.native_kernel
 @profile_settings(ci_max_examples=8)
 @given(
     m_tok=st.sampled_from([16, 24, 32]),

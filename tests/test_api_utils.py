@@ -1224,6 +1224,323 @@ class TestConvertAnthropicToInternal:
         assert len(image_parts) == 1
         assert "iVBOR" in image_parts[0]["image_url"]["url"]
 
+    def test_interleaved_text_and_out_of_order_tool_results_native_and_harmony(self):
+        """Interleaved user text does not split tool runs or break call-order sorting."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id="call_1", name="fn_a", input={}),
+                        ContentBlockToolUse(id="call_2", name="fn_b", input={}),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockText(text="leading"),
+                        ContentBlockToolResult(tool_use_id="call_2", content="res2"),
+                        ContentBlockText(text="middle"),
+                        ContentBlockToolResult(tool_use_id="call_1", content="res1"),
+                    ],
+                ),
+            ],
+        )
+
+        native = convert_anthropic_to_internal(request, tokenizer=NativeToolTokenizer())
+        harmony = convert_anthropic_to_internal_harmony(request)
+
+        for converted in (native, harmony):
+            assert [m["role"] for m in converted] == [
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+            ]
+            assert [m["tool_call_id"] for m in converted[1:3]] == [
+                "call_1",
+                "call_2",
+            ]
+            assert [m["content"] for m in converted[1:3]] == ["res1", "res2"]
+            assert converted[3]["content"] == "leading\nmiddle"
+
+    def test_multiple_tool_results_with_image_stay_contiguous_native(self):
+        """VLM images from the first tool_result move to the trailing user message."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id="call_1", name="screenshot", input={}),
+                        ContentBlockToolUse(id="call_2", name="read_log", input={}),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "iVBOR",
+                                    },
+                                },
+                                {"type": "text", "text": "screenshot.png"},
+                            ],
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_2",
+                            "content": "ok",
+                        },
+                    ],
+                ),
+            ],
+        )
+
+        result = convert_anthropic_to_internal(
+            request,
+            tokenizer=NativeToolTokenizer(),
+            preserve_images=True,
+        )
+
+        assert [m["role"] for m in result] == ["assistant", "tool", "tool", "user"]
+        assert [m["tool_call_id"] for m in result[1:3]] == ["call_1", "call_2"]
+        assert result[1]["content"] == "screenshot.png"
+        assert result[2]["content"] == "ok"
+        assert isinstance(result[3]["content"], list)
+        image_parts = [p for p in result[3]["content"] if p.get("type") == "image_url"]
+        assert len(image_parts) == 1
+        assert "iVBOR" in image_parts[0]["image_url"]["url"]
+
+    def test_empty_native_user_turn_emits_empty_user_message(self):
+        """Empty native user turn with no tool_result or parts emits an empty user message."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content=[])],
+        )
+
+        result = convert_anthropic_to_internal(request, tokenizer=NativeToolTokenizer())
+        assert result == [{"role": "user", "content": ""}]
+
+    @pytest.mark.parametrize(
+        "raw_content,expected_harmony_ok",
+        [
+            ("permission denied", "permission denied"),
+            ("", ""),
+            ("0", 0),
+            ("false", False),
+            ("[]", []),
+            ("{}", {}),
+            ('""', ""),
+            ("0.0", 0.0),
+        ],
+    )
+    def test_tool_result_is_error_native_and_harmony(
+        self, raw_content, expected_harmony_ok
+    ):
+        """is_error=True marks errors in native and Harmony while False/None preserves payloads."""
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        def make_req(is_error):
+            return MessagesRequest(
+                model="claude-3",
+                max_tokens=1024,
+                messages=[
+                    AnthropicMessage(
+                        role="assistant",
+                        content=[ContentBlockToolUse(id="call_1", name="sh", input={})],
+                    ),
+                    AnthropicMessage(
+                        role="user",
+                        content=[
+                            ContentBlockToolResult(
+                                tool_use_id="call_1",
+                                content=raw_content,
+                                is_error=is_error,
+                            )
+                        ],
+                    ),
+                ],
+            )
+
+        native_err = convert_anthropic_to_internal(
+            make_req(True), tokenizer=NativeToolTokenizer()
+        )
+        native_ok = convert_anthropic_to_internal(
+            make_req(False), tokenizer=NativeToolTokenizer()
+        )
+        native_none = convert_anthropic_to_internal(
+            make_req(None), tokenizer=NativeToolTokenizer()
+        )
+
+        assert native_err[1]["content"] == f"[Tool Error]: {raw_content}"
+        assert native_ok[1]["content"] == raw_content
+        assert native_none[1]["content"] == raw_content
+        assert native_err[1]["content"] != native_ok[1]["content"]
+
+        harmony_err = extract_harmony_messages(
+            convert_anthropic_to_internal_harmony(make_req(True))
+        )
+        harmony_ok = extract_harmony_messages(
+            convert_anthropic_to_internal_harmony(make_req(False))
+        )
+        harmony_none = extract_harmony_messages(
+            convert_anthropic_to_internal_harmony(make_req(None))
+        )
+
+        assert harmony_err[1]["content"] == {
+            "is_error": True,
+            "error": expected_harmony_ok,
+        }
+        assert (
+            json.loads(json.dumps(harmony_err[1]["content"]))
+            == harmony_err[1]["content"]
+        )
+        assert harmony_ok[1]["content"] == expected_harmony_ok
+        assert type(harmony_ok[1]["content"]) is type(expected_harmony_ok)
+        assert harmony_none[1]["content"] == expected_harmony_ok
+        assert type(harmony_none[1]["content"]) is type(expected_harmony_ok)
+        assert harmony_err[1]["content"] != harmony_ok[1]["content"]
+
+    def test_tool_result_is_error_with_truncation_budget(self):
+        """Error marking respects max_tool_result_tokens and preserves truncation notices."""
+
+        class WordTokenizer:
+            has_tool_calling = True
+
+            def encode(self, text):
+                return text.split()
+
+            def decode(self, tokens):
+                return " ".join(tokens)
+
+        long_text = " ".join(f"tok{i}" for i in range(40))
+        long_json = json.dumps({"msg": long_text})
+        tok = WordTokenizer()
+
+        req_text = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[ContentBlockToolUse(id="c1", name="sh", input={})],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(
+                            tool_use_id="c1", content=long_text, is_error=True
+                        )
+                    ],
+                ),
+            ],
+        )
+        native = convert_anthropic_to_internal(
+            req_text, max_tool_result_tokens=8, tokenizer=tok
+        )
+        native_content = native[1]["content"]
+        assert native_content.startswith("[Tool Error]: ")
+        assert "<truncated " in native_content
+        body_before_notice = native_content.split("\n\n<truncated ", 1)[0]
+        assert len(tok.encode(body_before_notice)) <= 8
+
+        req_json = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[ContentBlockToolUse(id="c1", name="sh", input={})],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockToolResult(
+                            tool_use_id="c1", content=long_json, is_error=True
+                        )
+                    ],
+                ),
+            ],
+        )
+        harmony = convert_anthropic_to_internal_harmony(
+            req_json, max_tool_result_tokens=8, tokenizer=tok
+        )
+        harmony_content = harmony[1]["content"]
+        assert harmony_content["is_error"] is True
+        assert isinstance(harmony_content["error"], dict)
+        assert "Showing" in harmony_content["error"]["truncated"]
+
+    def test_gemma4_extract_attaches_tool_responses_with_leading_user_text(self):
+        """Gemma 4 attaches all tool_responses to the assistant turn despite leading user text."""
+        from omlx.adapter.gemma4 import extract_gemma4_messages
+
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        request = MessagesRequest(
+            model="gemma-4",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id="call_1", name="fn_a", input={}),
+                        ContentBlockToolUse(id="call_2", name="fn_b", input={}),
+                    ],
+                ),
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        ContentBlockText(text="Please continue"),
+                        ContentBlockToolResult(
+                            tool_use_id="call_2", content='{"b": 2}'
+                        ),
+                        ContentBlockToolResult(
+                            tool_use_id="call_1", content='{"a": 1}'
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        internal = convert_anthropic_to_internal(
+            request, tokenizer=NativeToolTokenizer()
+        )
+        gemma_msgs = extract_gemma4_messages(internal)
+
+        assert [m["role"] for m in gemma_msgs] == ["assistant", "user"]
+        assert gemma_msgs[0]["tool_responses"] == [
+            {"name": "fn_a", "response": {"a": 1}},
+            {"name": "fn_b", "response": {"b": 2}},
+        ]
+        assert gemma_msgs[1]["content"] == "Please continue"
+
     @pytest.mark.parametrize(
         "source_type,text",
         [
@@ -2633,15 +2950,177 @@ class TestAnthropicStreamLifecycleAndErrors:
         ]
         assert not any("[DONE]" in frame for frame in frames)
         events = self._parse_anthropic_sse(frames)
-        assert events[-2][0] == "error"
-        assert events[-2][1] == {
-            "type": "error",
-            "error": {
-                "type": "api_error",
-                "message": f"{phase} failure",
+        assert not any(name == "message_stop" for name, _ in events)
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": f"{phase} failure",
+                },
             },
+        )
+        if phase == "finalization":
+            assert events[-2] == (
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("open_block", ["thinking", "text"])
+    async def test_mid_stream_exception_closes_open_block_without_message_stop(
+        self, open_block
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.engine.base import GenerationOutput
+        from omlx.exceptions import RequestAbortedError
+
+        async def stream_chat(**kwargs):
+            chunk = "<think>reasoning" if open_block == "thinking" else "partial text"
+            yield GenerationOutput(
+                text=chunk,
+                new_text=chunk,
+                prompt_tokens=5,
+                completion_tokens=2,
+                finished=False,
+            )
+            raise RequestAbortedError("Model unloading", request_id="req-abort")
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="qwen3",
+            stream_chat=stream_chat,
+        )
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine, [{"role": "user", "content": "Hi"}], request
+            )
+        ]
+        events = self._parse_anthropic_sse(frames)
+        event_names = [name for name, _ in events]
+        assert "message_stop" not in event_names
+        assert events[-2] == (
+            "content_block_stop",
+            {"type": "content_block_stop", "index": 0},
+        )
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Model unloading",
+                },
+            },
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("open_block", [None, "thinking", "text"])
+    async def test_tool_failure_closes_open_block_skips_tool_use_and_message_stop(
+        self, monkeypatch, open_block
+    ):
+        from types import SimpleNamespace
+
+        from omlx import server
+        from omlx.api.openai_models import FunctionCall, ToolCall
+        from omlx.engine.base import GenerationOutput
+
+        async def stream_chat(**kwargs):
+            if open_block == "thinking":
+                chunk = "<think>planning</think>"
+            elif open_block == "text":
+                chunk = "calling tool"
+            else:
+                chunk = ""
+            yield GenerationOutput(
+                text=chunk,
+                new_text=chunk,
+                prompt_tokens=5,
+                completion_tokens=2,
+                finished=True,
+            )
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="qwen3",
+            stream_chat=stream_chat,
+        )
+        partial_tool_call = ToolCall(
+            id="call_partial",
+            type="function",
+            function=FunctionCall(name="search", arguments="{}"),
+        )
+        fake_tool_failure = {
+            "error": {
+                "message": "malformed tool call",
+                "code": "tool_call_parse_error",
+            }
         }
-        assert events[-1] == ("message_stop", {"type": "message_stop"})
+        monkeypatch.setattr(
+            server,
+            "_resolve_stream_terminal_phase",
+            lambda *args, **kwargs: (
+                "",
+                [partial_tool_call],
+                fake_tool_failure,
+                (),
+                None,
+                "",
+                "",
+            ),
+        )
+        request = MessagesRequest(
+            model="test-model",
+            max_tokens=32,
+            stream=True,
+            messages=[AnthropicMessage(role="user", content="Hi")],
+        )
+
+        frames = [
+            frame
+            async for frame in server.stream_anthropic_messages(
+                engine,
+                [{"role": "user", "content": "Hi"}],
+                request,
+                tools=[{"type": "function", "function": {"name": "search"}}],
+            )
+        ]
+        events = self._parse_anthropic_sse(frames)
+        event_names = [name for name, _ in events]
+        assert "message_stop" not in event_names
+        assert not any(
+            name == "content_block_start"
+            and data["content_block"]["type"] == "tool_use"
+            for name, data in events
+        )
+        if open_block is None:
+            assert event_names == ["message_start", "error"]
+        else:
+            assert events[-2] == (
+                "content_block_stop",
+                {"type": "content_block_stop", "index": 0},
+            )
+        assert events[-1] == (
+            "error",
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "malformed tool call",
+                },
+            },
+        )
 
 
 class TestExtractHarmonyMessages:

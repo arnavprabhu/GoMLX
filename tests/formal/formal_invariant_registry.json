@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 2,
     "total_runtime_invariants": 41,
-    "total_math_api_invariants": 57,
+    "total_math_api_invariants": 59,
     "total_quantization_invariants": 37,
-    "total_api_invariants": 20,
-    "total_invariants": 108,
+    "total_api_invariants": 22,
+    "total_invariants": 110,
     "total_speculative_invariants": 10
   },
   "invariants": {
@@ -182,7 +182,15 @@
       "production_symbols": [
         "SharedHotCacheBudget",
         "put",
-        "total_bytes"
+        "total_bytes",
+        "shrink_to",
+        "releasable_bytes",
+        "forget",
+        "forget_owner",
+        "touch",
+        "_leaf_heap",
+        "_children",
+        "_rebuild_leaf_heap"
       ]
     },
     "INV-CAC-07": {
@@ -548,7 +556,11 @@
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q2_turboquant_infer_head_dim",
       "production_target": "omlx/turboquant_kv.py",
       "production_symbols": [
-        "_infer_head_dim"
+        "_infer_packed_head_dim",
+        "_infer_head_dim",
+        "_rebuild_codecs",
+        "TurboQuantKVCache",
+        "BatchTurboQuantKVCache"
       ]
     },
     "INV-Q10": {
@@ -681,7 +693,7 @@
       "category": "quantization",
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q20_hessian_coordinate_descent_monotonicity",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q20_hessian_coordinate_descent_monotonicity",
       "production_target": "omlx/sym_block_int.py",
       "production_symbols": [
         "compute_block_hessian",
@@ -692,7 +704,7 @@
       "category": "quantization",
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax_bounds",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax",
       "production_target": "omlx/custom_kernels/quant_matmul/fast.py",
       "production_symbols": [
         "has_symbol",
@@ -707,7 +719,7 @@
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
       "production_target": "omlx/custom_kernels/quant_matmul/fast.py",
       "production_symbols": [
-        "has_symbol",
+        "sym_int_available",
         "sym_rmsnorm_a8_stage_a",
         "sym_qmv"
       ]
@@ -947,6 +959,32 @@
         "ToolCallStreamFilter",
         "feed",
         "finish"
+      ]
+    },
+    "INV-A21": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a21_quoted_tag_drain_offset_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a21_quoted_tag_drain_offset_conservation",
+      "production_target": "omlx/api/tool_calling.py",
+      "production_symbols": [
+        "ToolCallStreamFilter",
+        "_quoted_tool_call_stretch",
+        "_shift_json_scan",
+        "feed"
+      ]
+    },
+    "INV-A22": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a22_qwen4_drift_recovery_schema_and_fence_gating",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating",
+      "production_target": "omlx/api/tool_calling.py",
+      "production_symbols": [
+        "parse_qwen_tool_calls",
+        "_recover_trailing_qwen_calls",
+        "_in_code_example",
+        "_strict_call"
       ]
     },
     "INV-A8": {

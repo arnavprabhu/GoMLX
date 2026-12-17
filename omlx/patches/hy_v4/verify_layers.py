@@ -75,11 +75,13 @@ def _finish(layer, values, gate, streams, post, weight):
 
 _APPEND = r"""
     constexpr uint KV = 64, PE = 8, PAST = 511;
+    const uint rows = new_keys_shape[2];
+    const uint old_rows = old_keys_shape[2];
     const uint index = thread_position_in_grid.x;
-    if (index >= (PAST + ROWS) * (KV + PE)) return;
+    if (index >= (PAST + rows) * (KV + PE)) return;
     const uint row = index / (KV + PE);
     const uint col = index % (KV + PE);
-    const uint old_row = (row + start[0]) % OLD_ROWS;
+    const uint old_row = (row + start[0]) % old_rows;
     if (col < KV) {
         auto dst = reinterpret_cast<device uint4*>(out_keys);
         auto old = reinterpret_cast<const device uint4*>(old_keys);
@@ -111,7 +113,7 @@ def _append(old_keys, old_values, keys, values, start):
     total = 511 + rows
     return _append_kernel()(
         inputs=[old_keys, old_values, keys, values, start],
-        template=[("ROWS", rows), ("OLD_ROWS", old_keys.shape[2])],
+        template=[],
         grid=(total * 72, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, 1, total, 512), (1, 1, total, 64)],

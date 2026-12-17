@@ -3,8 +3,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -127,3 +132,49 @@ def test_unified_sanitize_keeps_mtp_head():
     )
     assert head_key in out
     assert "language_model.model.norm.weight" in out
+
+
+@pytest.mark.asyncio
+async def test_text_only_gemma4_prompt_prep_does_not_wait_for_mlx_executor():
+    from omlx.engine.vlm import VLMBatchedEngine
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blocked-mlx")
+    started = threading.Event()
+    release = threading.Event()
+    executor.submit(lambda: (started.set(), release.wait(timeout=10)))
+    assert started.wait(timeout=5)
+
+    engine = VLMBatchedEngine(model_name="gemma4-textonly")
+    engine._loaded = True
+    engine._vlm_model = SimpleNamespace(
+        config=SimpleNamespace(model_type="gemma4_unified")
+    )
+    tokenizer = MagicMock()
+    tokenizer.apply_chat_template.return_value = (
+        "<start_of_turn>user\nhi<end_of_turn>\n"
+    )
+    processor = MagicMock()
+    processor.apply_chat_template.return_value = (
+        tokenizer.apply_chat_template.return_value
+    )
+    processor.tokenizer = tokenizer
+    engine._processor = processor
+    engine._tokenizer = tokenizer
+    engine._engine = SimpleNamespace(_mlx_executor=executor)
+    try:
+        with patch(
+            "mlx_vlm.utils.prepare_inputs",
+            return_value={"input_ids": mx.array([[1, 2, 3]])},
+        ):
+            result = await asyncio.wait_for(
+                engine._prepare_vlm_chat_inputs(
+                    [{"role": "user", "content": "hi"}], None, {}
+                ),
+                timeout=1.0,
+            )
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert result[0] == [1, 2, 3]
+    assert result[1] is None

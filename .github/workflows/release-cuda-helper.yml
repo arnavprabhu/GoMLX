@@ -18,10 +18,44 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ghcr.io/arnavprabhu/omlx-cuda-helper
 
 jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image_name: ${{ steps.image.outputs.image_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify release version parity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            python3 scripts/check_release_version.py --tag "$RELEASE_TAG"
+          else
+            python3 scripts/check_release_version.py
+          fi
+
+      - name: Resolve GHCR image name
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ -z "$OWNER" ]; then
+            echo "Repository owner is empty" >&2
+            exit 1
+          fi
+          image_name="${REGISTRY}/${OWNER,,}/omlx-cuda-helper"
+          echo "Resolved GHCR image name: ${image_name}"
+          printf 'image_name=%s\n' "$image_name" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: verify-version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
@@ -62,7 +96,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             CMAKE_BUILD_PARALLEL_LEVEL=${{ matrix.cmake_parallel }}
-          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ needs.verify-version.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=cuda-helper-${{ matrix.arch_slug }}
           cache-to: type=gha,mode=max,scope=cuda-helper-${{ matrix.arch_slug }}
           provenance: false
@@ -90,7 +124,7 @@ jobs:
           retention-days: 1
 
   merge-and-attest:
-    needs: build
+    needs: [verify-version, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -122,6 +156,7 @@ jobs:
       - name: Create multi-arch manifest list and record digests
         id: merge
         env:
+          IMAGE_NAME: ${{ needs.verify-version.outputs.image_name }}
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
@@ -145,7 +180,11 @@ jobs:
           raw_tags=()
           if [ "$EVENT_NAME" = "release" ] && [ -n "$RELEASE_TAG" ]; then
             raw_tags+=("$RELEASE_TAG")
-            raw_tags+=("$helper_version")
+            if docker buildx imagetools inspect "${IMAGE_NAME}:${helper_version}" >/dev/null 2>&1; then
+              echo "::notice::Skipping existing GHCR tag ${IMAGE_NAME}:${helper_version} to preserve immutability."
+            else
+              raw_tags+=("$helper_version")
+            fi
             if [ "$IS_PRERELEASE" != "true" ]; then
               raw_tags+=("latest")
             fi
@@ -193,7 +232,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ env.IMAGE_NAME }}
+          subject-name: ${{ needs.verify-version.outputs.image_name }}
           subject-digest: ${{ steps.merge.outputs.digest }}
           push-to-registry: true
 
