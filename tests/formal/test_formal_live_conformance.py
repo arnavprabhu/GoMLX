@@ -712,9 +712,9 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
-    """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128) and INV-Q20 (Hessian monotonicity)."""
+    """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128)."""
     from omlx.custom_kernels.quant_matmul import fast
-    from omlx.sym_block_int import compute_block_hessian, pack_sym_weights
+    from omlx.sym_block_int import pack_sym_weights
 
     if not fast.sym_int_available():
         pytest.skip("sym_int native kernels unavailable")
@@ -736,20 +736,41 @@ def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
     mx.eval(rot, plain, ref_rot)
     assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.03
 
-    # INV-Q20: Hessian coordinate-descent refinement never increases quadratic error.
-    H = compute_block_hessian(mx.random.normal((32, 128)).astype(mx.bfloat16), hadamard=True)
+
+def test_live_inv_q20_hessian_coordinate_descent_monotonicity():
+    """Live conformance for INV-Q20: Hessian coordinate-descent refinement never increases quadratic error."""
+    from omlx.sym_block_int import (
+        _unpack_sym_codes,
+        compute_block_hessian,
+        pack_sym_weights,
+    )
+
+    mx.random.seed(99)
+    n_out, k_in = 64, 256
+    w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+    x_cal = mx.random.normal((32, k_in)).astype(mx.float32)
+    x_rot = mx.hadamard_transform(x_cal.reshape(32, 2, 128)).reshape(32, k_in)
+    h_blk = compute_block_hessian(x_rot, hadamard=False)
     pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False)
-    pw1, sc1 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False, hessian=H)
-    w_rot = fast.sym_fwht_128(w).astype(mx.float32)
-    e0 = w_rot - fast.sym_dequant(pw0, sc0, 4).astype(mx.float32)
-    e1 = w_rot - fast.sym_dequant(pw1, sc1, 4).astype(mx.float32)
-    obj0 = float(mx.sum(e0 * (e0 @ H[0])))
-    obj1 = float(mx.sum(e1 * (e1 @ H[0])))
+    pw1, sc1 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False, hessian=h_blk)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n_out, 2, 128)).reshape(
+        n_out, k_in
+    )
+    dq0 = _unpack_sym_codes(pw0, 4).astype(mx.float32) * mx.repeat(
+        sc0.astype(mx.float32), 128, axis=-1
+    )
+    dq1 = _unpack_sym_codes(pw1, 4).astype(mx.float32) * mx.repeat(
+        sc1.astype(mx.float32), 128, axis=-1
+    )
+    e0 = (w_rot - dq0).reshape(n_out, 2, 128).transpose(1, 0, 2)
+    e1 = (w_rot - dq1).reshape(n_out, 2, 128).transpose(1, 0, 2)
+    obj0 = float(mx.sum(e0 * mx.matmul(e0, h_blk)).item())
+    obj1 = float(mx.sum(e1 * mx.matmul(e1, h_blk)).item())
     assert obj1 <= obj0 + 1e-5
 
 
 def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
-    """Live conformance for INV-Q21 (sym_moe_tile_scan + sym_gather_qmm_nax) and INV-Q22 (verify8 + rmsnorm_a8)."""
+    """Live conformance for INV-Q22 (verify8 + rmsnorm_a8)."""
     from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import pack_sym_weights
 
@@ -784,41 +805,61 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     assert float(mx.min(sa)) >= 0.0
     assert int(mx.max(mx.abs(qa.astype(mx.int32) - qa_ref.astype(mx.int32)))) <= 1
 
-    # INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts
-    if fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax"):
-        E, N, K = 8, 128, 256
-        M_tok, top_k = 32, 4
-        R = M_tok * top_k
-        pws, scs = [], []
-        for _ in range(E):
-            pwi, sci = pack_sym_weights(
-                mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
-            )
-            pws.append(pwi)
-            scs.append(sci)
-        W = mx.contiguous(mx.stack(pws, axis=0))
-        S = mx.contiguous(mx.stack(scs, axis=0))
-        xm = mx.random.normal((M_tok, K)).astype(mx.bfloat16)
-        idx = mx.random.randint(0, E + 2, (M_tok, top_k)).astype(mx.uint32)
-        idx_flat = idx.reshape(-1)
-        order = mx.argsort(idx_flat).astype(mx.uint32)
-        sidx = mx.take(idx_flat, order, axis=0)
-        tmeta, tcnt = fast.sym_moe_tile_scan(sidx, E)
-        qa_m, sa_m = fast.sym_a8_stage_a(xm, hadamard=True)
-        got = fast.sym_gather_qmm_nax(
-            qa_m, sa_m, W, S, tmeta, tcnt, order, 4, routes_per_x=top_k, use_order=True
+
+def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
+    """Live conformance for INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import pack_sym_weights
+
+    if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
+        pytest.skip("sym_int NAX kernels unavailable")
+
+    mx.random.seed(2026)
+    num_experts, n_out, k_in = 8, 128, 256
+    m_tok, top_k = 32, 4
+    total_routes = m_tok * top_k
+    pws, scs = [], []
+    for _ in range(num_experts):
+        pwi, sci = pack_sym_weights(
+            mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
         )
-        ref = fast.sym_gather_qmv(
-            fast.sym_fwht_128(xm), W, S, idx_flat, 4, hadamard=False
-        )
-        mx.eval(got, ref, tcnt)
-        assert int(tcnt[0]) <= min(R, R // 32 + E + 1)
-        assert float(mx.max(mx.abs(mx.where((idx_flat >= E)[:, None], got, 0)))) == 0.0
-        rel = float(
-            mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
-            / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
-        )
-        assert rel < 0.02
+        pws.append(pwi)
+        scs.append(sci)
+    w_all = mx.contiguous(mx.stack(pws, axis=0))
+    s_all = mx.contiguous(mx.stack(scs, axis=0))
+    xm = mx.random.normal((m_tok, k_in)).astype(mx.bfloat16)
+    idx = mx.random.randint(0, num_experts + 2, (m_tok, top_k)).astype(mx.uint32)
+    idx_flat = idx.reshape(-1)
+    order = mx.argsort(idx_flat).astype(mx.uint32)
+    sidx = mx.take(idx_flat, order, axis=0)
+    tmeta, tcnt = fast.sym_moe_tile_scan(sidx, num_experts)
+    qa_m, sa_m = fast.sym_a8_stage_a(xm, hadamard=True)
+    got = fast.sym_gather_qmm_nax(
+        qa_m,
+        sa_m,
+        w_all,
+        s_all,
+        tmeta,
+        tcnt,
+        order,
+        4,
+        routes_per_x=top_k,
+        use_order=True,
+    )
+    ref = fast.sym_gather_qmv(
+        fast.sym_fwht_128(xm), w_all, s_all, idx_flat, 4, hadamard=False
+    )
+    mx.eval(got, ref, tcnt)
+    assert int(tcnt[0]) <= min(total_routes, total_routes // 32 + num_experts + 1)
+    assert (
+        float(mx.max(mx.abs(mx.where((idx_flat >= num_experts)[:, None], got, 0))))
+        == 0.0
+    )
+    rel = float(
+        mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+        / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
+    )
+    assert rel < 0.02
 
 
 def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
@@ -856,6 +897,9 @@ def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
             np.testing.assert_allclose(
                 np.array(dq), expected.astype(np.float32), atol=1e-2
             )
+        else:
+            with pytest.raises(RuntimeError):
+                qmm_fast.sym_dequant(packed, scales, bits)
 
         # Verify qmin endpoint (e.g., -8, -32, -128) packs and unpacks losslessly.
         q_exact = mx.array(vals.astype(np.int32)[None, :], dtype=mx.int32)
@@ -2381,6 +2425,9 @@ def test_live_inv_q3_fwht_128_involution_and_orthogonality():
         ffx_m = qmm_fast.sym_fwht_128(fx_m)
         mx.eval(ffx_m)
         assert float(mx.max(mx.abs(ffx_m.astype(mx.float32) - x))) < 0.05
+    else:
+        with pytest.raises(RuntimeError):
+            qmm_fast.sym_fwht_128(x.astype(mx.bfloat16))
 
 
 def test_live_inv_q5_sym_stacked_weights_homogeneity():
@@ -2505,18 +2552,68 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
         with pytest.raises(RuntimeError):
             qmm_fast.sym_moe_tile_scan(sorted_mx, num_experts)
 
-    if not qmm_fast.has_symbol("affine_gather_qmm_blocks"):
-        w = mx.array((rng.standard_normal((16, 64)) * 0.1).astype(np.float16))
-        wq, sc, bi = oq._quantize_chunked(w, group_size=64, bits=4, mode="affine")
-        mx.eval(wq, sc, bi)
+    block_rows: list[list[int]] = []
+    for e in range(num_experts):
+        cnt = int(np.sum(sorted_idx == e))
+        if cnt > 0:
+            start = int(np.searchsorted(sorted_idx, e, side="left"))
+            end = start + cnt
+            for row in range(start, end, bm):
+                block_rows.append([row, e, min(bm, end - row)])
+
+    x_gather = mx.array(
+        (rng.standard_normal((m_rows, 1, 128)) * 0.1).astype(np.float16)
+    )
+    w_gather = mx.array(
+        (rng.standard_normal((num_experts, 64, 128)) * 0.1).astype(np.float16)
+    )
+    wq, sc, bi = mx.quantize(w_gather, group_size=64, bits=4, mode="affine")
+    block_meta = mx.array(block_rows, dtype=mx.int32)
+    block_count = mx.array([len(block_rows)], dtype=mx.int32)
+    mx.eval(x_gather, wq, sc, bi, block_meta, block_count)
+
+    if qmm_fast.has_symbol("affine_gather_qmm_blocks"):
+        out = qmm_fast.affine_gather_qmm_blocks(
+            x_gather,
+            wq,
+            sc,
+            bi,
+            block_meta,
+            block_count,
+            64,
+            4,
+            variant=1,
+        )
+        ref = mx.gather_qmm(
+            x_gather,
+            wq,
+            sc,
+            bi,
+            rhs_indices=sorted_mx,
+            transpose=True,
+            group_size=64,
+            bits=4,
+            mode="affine",
+            sorted_indices=True,
+        )
+        mx.eval(out, ref)
+        assert tuple(out.shape) == (m_rows, 1, 64)
+        assert bool(mx.all(mx.isfinite(out)).item())
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+    else:
         with pytest.raises(RuntimeError):
             qmm_fast.affine_gather_qmm_blocks(
-                mx.zeros((4, 64), dtype=mx.float16),
+                x_gather,
                 wq,
                 sc,
                 bi,
-                mx.zeros((1, 4), dtype=mx.uint32),
-                mx.array([1], dtype=mx.uint32),
+                block_meta,
+                block_count,
                 64,
                 4,
             )
@@ -2639,11 +2736,11 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
 
-    from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import (
         _apply_foldable_rmsnorm_scaling,
         _shrink_sym_gram,
         _solve_bit_knapsack,
+        _unpack_sym_codes,
         pack_sym_weights,
     )
 
@@ -2742,31 +2839,49 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     )
     assert bool(mx.array_equal(y_moe_after, y_moe_before).item())
 
-    if fast.sym_int_available():
-        mx.random.seed(2027)
-        n_out, k_in = 64, 256
-        w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
-        x_b = mx.random.normal((96, k_in)).astype(mx.float32)
-        x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
-        xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
-        xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
-        h_qq = (xq_r.T @ xq_r) / 96.0
-        h_qb = (xq_r.T @ xb_r) / 96.0
-        h_reg = _shrink_sym_gram(h_qq, 1.0)
-        w_rot = mx.hadamard_transform(
-            w.astype(mx.float32).reshape(n_out, 2, 128)
-        ).reshape(n_out, k_in)
-        asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+    mx.random.seed(2027)
+    n_out, k_in = 64, 256
+    w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((96, k_in)).astype(mx.float32)
+    x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
+    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
+    h_qq = (xq_r.T @ xq_r) / 96.0
+    h_qb = (xq_r.T @ xb_r) / 96.0
+    h_reg = _shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n_out, 2, 128)).reshape(
+        n_out, k_in
+    )
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
 
-        pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    if mx.metal.is_available():
         pw1, sc1 = pack_sym_weights(
             w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
         )
-        d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
-        d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
-        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
-        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
-        assert obj1 <= obj0 + 1e-5
+    else:
+
+        def _cpu_noop_refine_kernel(*, inputs, **_kwargs):
+            u_blk = inputs[0]
+            return u_blk, mx.zeros_like(u_blk)
+
+        with patch.object(
+            oq, "_code_refine_kernel", return_value=_cpu_noop_refine_kernel
+        ):
+            pw1, sc1 = pack_sym_weights(
+                w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+            )
+    dq0 = _unpack_sym_codes(pw0, 4).astype(mx.float32) * mx.repeat(
+        sc0.astype(mx.float32), 128, axis=-1
+    )
+    dq1 = _unpack_sym_codes(pw1, 4).astype(mx.float32) * mx.repeat(
+        sc1.astype(mx.float32), 128, axis=-1
+    )
+    d0 = dq0 - w_rot
+    d1 = dq1 - w_rot
+    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    assert obj1 <= obj0 + 1e-5
 
     # Multi-step knapsack budget conservation
     sens = {
