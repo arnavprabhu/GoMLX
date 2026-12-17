@@ -31,12 +31,49 @@ function extractChatScript() {
 
 const CHAT_SCRIPT = extractChatScript();
 
-function createChatHarness(fetchImpl = null) {
+function createChatHarness(fetchImpl = null, serverChats = new Map()) {
     const storage = new Map();
     const localStorage = {
         getItem(k) { return storage.has(k) ? storage.get(k) : null; },
         setItem(k, v) { storage.set(k, String(v)); },
         removeItem(k) { storage.delete(k); },
+    };
+    const wrappedFetch = async (url, opts = {}) => {
+        if (typeof url === 'string' && url.startsWith('/admin/api/chats')) {
+            const method = (opts.method || 'GET').toUpperCase();
+            const okJson = (data) => ({ ok: true, status: 200, json: async () => data });
+            if (url === '/admin/api/chats' && method === 'GET') {
+                return okJson({
+                    chats: [...serverChats.values()].map(({ messages, ...meta }) => meta),
+                });
+            }
+            if (url.startsWith('/admin/api/chats/') && method === 'GET') {
+                const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+                const found = serverChats.get(id);
+                return found ? okJson(found) : { ok: false, status: 404, json: async () => ({}) };
+            }
+            if (url.startsWith('/admin/api/chats/') && method === 'PUT') {
+                const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+                const body = JSON.parse(opts.body || '{}');
+                serverChats.set(id, { ...body, id });
+                return okJson(serverChats.get(id));
+            }
+            if (url.startsWith('/admin/api/chats/') && method === 'PATCH') {
+                const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+                const cur = serverChats.get(id);
+                if (!cur) return { ok: false, status: 404, json: async () => ({}) };
+                const body = JSON.parse(opts.body || '{}');
+                serverChats.set(id, { ...cur, ...body });
+                return okJson(serverChats.get(id));
+            }
+            if (url.startsWith('/admin/api/chats/') && method === 'DELETE') {
+                const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+                serverChats.delete(id);
+                return okJson({ success: true });
+            }
+        }
+        if (fetchImpl) return fetchImpl(url, opts);
+        throw new Error('unexpected fetch: ' + url);
     };
     const windowObj = {
         innerWidth: 1280,
@@ -77,7 +114,7 @@ function createChatHarness(fetchImpl = null) {
         markedHighlight: { markedHighlight: (opts) => opts },
         hljs: { getLanguage: () => null, highlight: (s) => ({ value: s }), highlightAuto: (s) => ({ value: s }) },
         DOMPurify: { sanitize: (s) => s },
-        fetch: fetchImpl || (async () => { throw new Error('unexpected fetch'); }),
+        fetch: wrappedFetch,
     };
     vm.createContext(context);
     vm.runInContext(CHAT_SCRIPT, context);
@@ -95,7 +132,7 @@ function createChatHarness(fetchImpl = null) {
     app.scrollToBottom = () => {};
     app.forceScrollToBottom = () => {};
     app.getApiKey = () => 'test-key';
-    return { app, context, storage };
+    return { app, context, storage, serverChats };
 }
 
 function makeSseResponse(frames, status = 200) {
@@ -369,8 +406,9 @@ test('failed transcription entries keep _transcription=true and block retryFaile
     assert.equal(session.messages.length, 2);
 });
 
-test('structured error cards survive localStorage reload without polluting API context', () => {
-    const { app, storage } = createChatHarness();
+test('structured error cards survive server reload without polluting API context', async () => {
+    const sharedServerChats = new Map();
+    const { app } = createChatHarness(null, sharedServerChats);
     const session = app.getChatSession('chat-1', true);
     session.messages.push(
         { id: 'u1', role: 'user', content: 'Prompt that failed' },
@@ -391,21 +429,21 @@ test('structured error cards survive localStorage reload without polluting API c
     );
     app.messages = session.messages;
     app.saveCurrentChat('chat-1', session.messages, 'Qwen3-32B-4bit', '');
+    await Promise.all(Object.values(app._chatSaveChains));
 
-    // Reload into a fresh app instance sharing the same localStorage
-    const reloaded = createChatHarness();
-    for (const [k, v] of storage.entries()) {
-        reloaded.storage.set(k, v);
-    }
-    reloaded.app.loadChatHistory();
+    // Reload into a fresh app instance sharing the same server store
+    const reloaded = createChatHarness(null, sharedServerChats);
+    await reloaded.app.loadChatHistory();
+    await reloaded.app.loadChat('chat-1');
     const saved = reloaded.app.chatHistory.find(c => c.id === 'chat-1');
+    const reloadedSession = reloaded.app.getChatSession('chat-1', false);
     assert.ok(saved, 'Saved chat must exist after reload');
-    assert.equal(saved.messages[1]._error.message, 'Out of memory');
-    assert.equal(saved.messages[1]._error.status, 400);
+    assert.equal(reloadedSession.messages[1]._error.message, 'Out of memory');
+    assert.equal(reloadedSession.messages[1]._error.status, 400);
 
     // Next turn API payload excludes the persisted _error message
     const apiMessages = reloaded.app.buildMessagesForApi([
-        ...saved.messages,
+        ...reloadedSession.messages,
         { id: 'u2', role: 'user', content: 'Next prompt' },
     ], '');
     assert.deepEqual(

@@ -3249,8 +3249,8 @@
     }
 
     const CHAT_UNTITLED_I18N_KEY = 'chat.untitled_title';
-    const MAX_CHAT_HISTORY_SIZE = 100;
     const CHAT_HISTORY_STORAGE_KEY = 'omlx_chat_history';
+    const CHAT_ATTACHMENT_URL_PREFIX = '/admin/api/chats/attachments/';
     const API_KEY_STORAGE_KEY = 'omlx_chat_api_key';
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ALLOW_SVG_STORAGE_KEY = 'omlx-chat-allow-svg';
@@ -3329,6 +3329,8 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            _attachmentDataUrlCache: {},
+            _chatSaveChains: {},
             _thinkingDomSeq: 0,
             _adminModelsList: null,
             _adminModelsListPromise: null,
@@ -3712,7 +3714,17 @@
                     speculativeDraftModel: snap.speculativeDraftModel,
                     modelSettingsByModel: this.cloneData(session.modelSettingsByModel || {}),
                 };
-                this.saveChatHistory();
+                if (!this.isTemporaryChat(chatId)) {
+                    this.patchChatMetadataOnServer(chatId, {
+                        model: this.chatHistory[existingIndex].model,
+                        systemPrompt: this.chatHistory[existingIndex].systemPrompt,
+                        activeProfile: this.chatHistory[existingIndex].activeProfile,
+                        modelSettings: snap.modelSettings,
+                        speculativeEngine: snap.speculativeEngine,
+                        speculativeDraftModel: snap.speculativeDraftModel,
+                        modelSettingsByModel: this.chatHistory[existingIndex].modelSettingsByModel,
+                    });
+                }
             },
 
             emptyStats() {
@@ -4471,20 +4483,126 @@
                 return { ...(this.snapshotGenerationSettings() || {}) };
             },
 
+            extractAttachmentId(value) {
+                if (typeof value !== 'string') return null;
+                const trimmed = value.trim();
+                if (/^[0-9a-f]{64}$/.test(trimmed)) return trimmed;
+                if (trimmed.startsWith(CHAT_ATTACHMENT_URL_PREFIX)) {
+                    const rest = trimmed.slice(CHAT_ATTACHMENT_URL_PREFIX.length).split(/[/?#]/, 1)[0];
+                    if (/^[0-9a-f]{64}$/.test(rest)) return rest;
+                }
+                return null;
+            },
+
+            async blobToDataUrl(blob, fallbackMime = 'application/octet-stream') {
+                if (typeof FileReader !== 'undefined') {
+                    return await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result);
+                        reader.onerror = () => reject(reader.error || new Error('Failed to read attachment'));
+                        reader.readAsDataURL(blob);
+                    });
+                }
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                let binary = '';
+                for (let i = 0; i < bytes.length; i += 0x8000) {
+                    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                }
+                const mime = (blob.type || fallbackMime || 'application/octet-stream').split(';')[0].trim();
+                return `data:${mime};base64,${btoa(binary)}`;
+            },
+
+            async fetchAttachmentDataUrl(attachmentId, fallbackMime = '') {
+                const attId = this.extractAttachmentId(attachmentId);
+                if (!attId) return null;
+                if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+                if (this._attachmentDataUrlCache[attId]) {
+                    return this._attachmentDataUrlCache[attId];
+                }
+                if (typeof fetch !== 'function') return null;
+                const resp = await fetch(`${CHAT_ATTACHMENT_URL_PREFIX}${attId}`, {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) return null;
+                const blob = await resp.blob();
+                const mime = fallbackMime || resp.headers?.get?.('content-type') || blob.type || 'application/octet-stream';
+                const dataUrl = await this.blobToDataUrl(blob, mime);
+                this._attachmentDataUrlCache[attId] = dataUrl;
+                return dataUrl;
+            },
+
+            async hydrateMessagesAttachments(messages) {
+                if (!Array.isArray(messages) || !messages.length) return;
+                if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+                const needed = new Map();
+                for (const msg of messages) {
+                    if (!msg || !Array.isArray(msg.content)) continue;
+                    for (const part of msg.content) {
+                        if (!part || typeof part !== 'object') continue;
+                        if (part.type === 'image_url') {
+                            const img = part.image_url || {};
+                            if (typeof img.url === 'string' && img.url.startsWith('data:')) continue;
+                            const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                            if (attId && !this._attachmentDataUrlCache[attId]) {
+                                needed.set(attId, img.mime_type || '');
+                            }
+                        } else if (part.type === 'file') {
+                            const file = part.file || {};
+                            const inlineData = file.file_data || file.data;
+                            if (typeof inlineData === 'string' && inlineData.trim()) continue;
+                            const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                            if (attId && !this._attachmentDataUrlCache[attId]) {
+                                needed.set(attId, file.mime_type || '');
+                            }
+                        }
+                    }
+                }
+                if (!needed.size) return;
+                await Promise.all(
+                    [...needed.entries()].map(([attId, mime]) =>
+                        this.fetchAttachmentDataUrl(attId, mime).catch(() => null)
+                    )
+                );
+            },
+
             buildContentForApi(content) {
                 if (!Array.isArray(content)) return content ?? null;
+                const cache = this._attachmentDataUrlCache || {};
                 const parts = [];
                 for (const part of content) {
+                    if (part?.type === 'image_url') {
+                        const img = part.image_url || {};
+                        const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                        if (attId && cache[attId]) {
+                            parts.push({ type: 'image_url', image_url: { url: cache[attId] } });
+                            continue;
+                        }
+                        if (typeof img.url === 'string' && img.url.trim()) {
+                            parts.push(part);
+                        }
+                        continue;
+                    }
                     if (part?.type !== 'file') {
                         parts.push(part);
                         continue;
                     }
                     const file = part.file || {};
                     const data = file.file_data || file.data;
-                    if (typeof data !== 'string' || !data.trim()) {
+                    if (typeof data === 'string' && data.trim()) {
+                        parts.push(part);
                         continue;
                     }
-                    parts.push(part);
+                    const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                    if (attId && cache[attId]) {
+                        parts.push({
+                            type: 'file',
+                            file: {
+                                filename: file.filename || '',
+                                file_data: cache[attId],
+                            },
+                        });
+                    }
                 }
                 return parts.length ? parts : '';
             },
@@ -4908,7 +5026,7 @@
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
-            this.loadChatHistory();
+            await this.loadChatHistory();
             this.fetchMcpTools();
         }
 
@@ -5743,7 +5861,9 @@
             .filter(p => p.type === 'file' && p.file)
             .map(p => ({
                 filename: p.file.filename || window.t('chat.document_not_available'),
-                hasData: Boolean(p.file.file_data || p.file.data),
+                hasData: Boolean(
+                    p.file.file_data || p.file.data || p.file.attachment_id || p.file.attachment_url
+                ),
             }));
     },
 
@@ -5846,6 +5966,33 @@
     },
 
     exportChatAsMarkdown(chat) {
+        if (!chat) {
+            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_messages_to_export'));
+            return;
+        }
+        if (!Array.isArray(chat.messages) && chat.id) {
+            const session = this.chatSessions?.[chat.id];
+            if (session && Array.isArray(session.messages)) {
+                chat = { ...chat, messages: session.messages };
+            } else if (typeof fetch === 'function') {
+                return fetch(`/admin/api/chats/${encodeURIComponent(chat.id)}`, {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                })
+                    .then(r => (r.ok ? r.json() : null))
+                    .then(full => {
+                        if (!full) {
+                            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
+                            return;
+                        }
+                        this.exportChatAsMarkdown(full);
+                    })
+                    .catch(e => {
+                        console.error('Failed to fetch chat for Markdown export:', e);
+                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.error.export_failed'));
+                    });
+            }
+        }
         const markdown = this.formatChatAsMarkdown(chat);
         if (!markdown) {
             if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_messages_to_export'));
@@ -5862,13 +6009,24 @@
     },
 
     async downloadChats() {
-        // localStorage can hold an older snapshot after a quota failure.
-        const chats = this.chatHistory || [];
-        if (!chats.length) {
-            if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
-            return;
-        }
         try {
+            let chats = null;
+            if (typeof fetch === 'function') {
+                const resp = await fetch('/admin/api/chats/export', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Export failed (${resp.status})`);
+                }
+                chats = await resp.json();
+            } else {
+                chats = this.chatHistory || [];
+            }
+            if (!Array.isArray(chats) || !chats.length) {
+                if (typeof window !== 'undefined') window.omlxToast?.('info', window.t('chat.no_chats_to_export'));
+                return;
+            }
             const json = JSON.stringify(chats, null, 2);
             const blob = new Blob([json], { type: 'application/json' });
             this.downloadBlob(blob, 'omlx-chats.json');
@@ -5884,7 +6042,7 @@
         event.target.value = '';
         if (!file) return;
         const reader = new FileReader();
-        reader.onload = (e) => {
+        reader.onload = async (e) => {
             let imported;
             try {
                 imported = JSON.parse(e.target.result);
@@ -5899,28 +6057,41 @@
                 window.omlxToast?.('error', window.t('chat.error.import_invalid'));
                 return;
             }
-            const ts = (c) => {
-                const t = c?.updatedAt ? Date.parse(c.updatedAt) : 0;
-                return Number.isNaN(t) ? 0 : t;
-            };
-            const byId = new Map(this.chatHistory.map(c => [c.id, c]));
-            const changed = new Set();
+            const skipIds = [];
             for (const entry of valid) {
-                const existing = byId.get(entry.id);
-                if (existing) {
-                    // Never overwrite the open or streaming chat; its live state is the truth
-                    if (entry.id === this.currentChatId || this.isChatStreaming(entry.id)) continue;
-                    if (ts(entry) <= ts(existing)) continue;
-                    delete this.chatSessions[entry.id];
+                if (entry.id === this.currentChatId || this.isChatStreaming(entry.id)) {
+                    skipIds.push(entry.id);
                 }
-                byId.set(entry.id, entry);
-                changed.add(entry.id);
             }
-            this.chatHistory = [...byId.values()]
-                .sort((a, b) => ts(b) - ts(a))
-                .slice(0, MAX_CHAT_HISTORY_SIZE);
-            this.saveChatHistory();
-            window.omlxToast?.('success', window.t('chat.import_success').replace('{count}', changed.size));
+            try {
+                const resp = await fetch('/admin/api/chats/import', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        chats: valid,
+                        only_missing: false,
+                        skip_ids: skipIds,
+                    }),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Import failed (${resp.status})`);
+                }
+                const data = await resp.json();
+                for (const entry of valid) {
+                    if (!skipIds.includes(entry.id)) {
+                        delete this.chatSessions[entry.id];
+                    }
+                }
+                if (Array.isArray(data.chats)) {
+                    this.chatHistory = data.chats;
+                    this.sortChatHistory();
+                }
+                window.omlxToast?.('success', window.t('chat.import_success').replace('{count}', data.imported ?? 0));
+            } catch (err) {
+                console.error('Failed to import chats:', err);
+                window.omlxToast?.('error', window.t('chat.error.import_invalid'));
+            }
         };
         reader.onerror = () => window.omlxToast?.('error', window.t('chat.error.import_invalid'));
         reader.readAsText(file);
@@ -5970,8 +6141,6 @@
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
-            this.loadChatHistory();
-            this.fetchMcpTools();
         } catch (e) {
             console.error('Failed to load models after saving API key:', e);
             localStorage.removeItem(API_KEY_STORAGE_KEY);
@@ -5980,6 +6149,10 @@
             this.apiKeyError = e?.message || window.t('chat.models_error_description');
         } finally {
             this.apiKeyVerifying = false;
+        }
+        if (this.apiKeySet) {
+            await this.loadChatHistory();
+            this.fetchMcpTools();
         }
     },
 
@@ -6666,82 +6839,268 @@
         }
     },
 
-    loadChatHistory() {
+    async uploadAttachmentDataUrl(dataUrl, { filename = '', mimeType = '', kind = 'image' } = {}) {
+        if (typeof fetch !== 'function' || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
+            return null;
+        }
+        const resp = await fetch('/admin/api/chats/attachments', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+                data: dataUrl,
+                filename,
+                mime_type: mimeType,
+                kind,
+            }),
+        });
+        if (!resp.ok) {
+            throw new Error(`Attachment upload failed (${resp.status})`);
+        }
+        const saved = await resp.json();
+        if (saved?.id) {
+            if (!this._attachmentDataUrlCache) this._attachmentDataUrlCache = {};
+            this._attachmentDataUrlCache[saved.id] = dataUrl;
+        }
+        return saved;
+    },
+
+    async uploadMessageAttachments(messages) {
+        if (!Array.isArray(messages) || typeof fetch !== 'function') return;
+        for (const msg of messages) {
+            if (!msg || typeof msg !== 'object') continue;
+            if (Array.isArray(msg.content)) {
+                for (let i = 0; i < msg.content.length; i += 1) {
+                    const part = msg.content[i];
+                    if (!part || typeof part !== 'object') continue;
+                    if (part.type === 'image_url' && typeof part.image_url?.url === 'string' && part.image_url.url.startsWith('data:')) {
+                        const saved = await this.uploadAttachmentDataUrl(part.image_url.url, { kind: 'image' });
+                        if (saved?.id) {
+                            msg.content[i] = {
+                                type: 'image_url',
+                                image_url: {
+                                    url: saved.url,
+                                    attachment_id: saved.id,
+                                    mime_type: saved.mime_type,
+                                },
+                            };
+                        }
+                    } else if (part.type === 'file' && part.file) {
+                        const raw = part.file.file_data || part.file.data;
+                        if (typeof raw === 'string' && raw.startsWith('data:')) {
+                            const saved = await this.uploadAttachmentDataUrl(raw, {
+                                filename: part.file.filename || '',
+                                mimeType: part.file.mime_type || '',
+                                kind: 'document',
+                            });
+                            if (saved?.id) {
+                                msg.content[i] = {
+                                    type: 'file',
+                                    file: {
+                                        filename: part.file.filename || saved.filename || '',
+                                        mime_type: saved.mime_type || part.file.mime_type || '',
+                                        attachment_id: saved.id,
+                                        attachment_url: saved.url,
+                                    },
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(msg._images) && msg._images.length) {
+                for (let i = 0; i < msg._images.length; i += 1) {
+                    const url = msg._images[i];
+                    if (typeof url === 'string' && url.startsWith('data:')) {
+                        const saved = await this.uploadAttachmentDataUrl(url, { kind: 'tool_image' });
+                        if (saved?.url) {
+                            msg._images[i] = saved.url;
+                        }
+                    }
+                }
+                delete msg._imagesStripped;
+            }
+        }
+    },
+
+    persistChatToServer(chatData, liveMessages = null) {
+        if (!chatData?.id || this.chatHistoryPending || this.isTemporaryChat(chatData.id)) {
+            return Promise.resolve(null);
+        }
+        if (typeof fetch !== 'function') return Promise.resolve(null);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const chatId = chatData.id;
+        const snapshot = this.cloneData(chatData);
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                if (this.isTemporaryChat(chatId)) return null;
+                if (Array.isArray(liveMessages)) {
+                    await this.uploadMessageAttachments(liveMessages);
+                    snapshot.messages = liveMessages.map(m => this.messageForStorage(m));
+                }
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(snapshot),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Chat save failed (${resp.status})`);
+                }
+                return await resp.json();
+            })
+            .catch(e => {
+                console.error('Failed to save chat history:', e);
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), {
+                        dedupeKey: 'chat-history-save-error',
+                    });
+                }
+                return null;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    patchChatMetadataOnServer(chatId, patch) {
+        if (!chatId || this.chatHistoryPending || this.isTemporaryChat(chatId)) {
+            return Promise.resolve(null);
+        }
+        if (typeof fetch !== 'function') return Promise.resolve(null);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                if (this.isTemporaryChat(chatId)) return null;
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'PATCH',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(patch),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Chat metadata update failed (${resp.status})`);
+                }
+                return await resp.json();
+            })
+            .catch(e => {
+                console.error('Failed to update chat metadata:', e);
+                return null;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    deleteChatFromServer(chatId) {
+        if (!chatId || typeof fetch !== 'function') return Promise.resolve(false);
+        if (!this._chatSaveChains) this._chatSaveChains = {};
+        const prev = this._chatSaveChains[chatId] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                return resp.ok || resp.status === 404;
+            })
+            .catch(e => {
+                console.error('Failed to delete chat from server:', e);
+                return false;
+            });
+        this._chatSaveChains[chatId] = next;
+        return next;
+    },
+
+    async loadChatHistory() {
         // init() awaits the model list first, so a chat can start before this runs.
         const early = this.chatHistoryPending ? this.chatHistory.splice(0) : [];
         this.chatHistoryPending = false;
-        const history = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
-        if (history) {
+
+        // One-time migration of legacy localStorage chats to server SQLite.
+        const legacyRaw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
+            : null;
+        if (legacyRaw && typeof fetch === 'function') {
             try {
-                this.chatHistory = JSON.parse(history);
-                this.sortChatHistory();
-                let migrated = false;
-                for (const chat of this.chatHistory) {
-                    if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
-                        chat.title = this.untitledChatTitle();
-                        migrated = true;
+                const legacyParsed = JSON.parse(legacyRaw);
+                const legacyValid = Array.isArray(legacyParsed)
+                    ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
+                    : [];
+                if (legacyValid.length) {
+                    const migrateResp = await fetch('/admin/api/chats/import', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ chats: legacyValid, only_missing: true }),
+                    });
+                    if (migrateResp.ok) {
+                        localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                     }
-                    const gatewayId = this.resolveGatewayModelId(chat.model);
-                    if (gatewayId && gatewayId !== chat.model) {
-                        if (
-                            chat.modelSettingsByModel?.[chat.model]
-                            && !chat.modelSettingsByModel[gatewayId]
-                        ) {
-                            chat.modelSettingsByModel[gatewayId] =
-                                chat.modelSettingsByModel[chat.model];
-                        }
-                        chat.model = gatewayId;
-                        migrated = true;
-                    }
-                }
-                if (migrated) {
-                    this.saveChatHistory();
+                } else {
+                    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                 }
             } catch (e) {
+                console.error('Failed to migrate localStorage chat history:', e);
+            }
+        }
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch('/admin/api/chats', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (resp.ok) {
+                    const payload = await resp.json();
+                    this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
+                } else {
+                    this.chatHistory = [];
+                }
+            } catch (e) {
+                console.error('Failed to load chat history from server:', e);
                 this.chatHistory = [];
             }
         }
+
+        this.sortChatHistory();
+        for (const chat of this.chatHistory) {
+            const patch = {};
+            if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
+                chat.title = this.untitledChatTitle();
+                patch.title = chat.title;
+            }
+            const gatewayId = this.resolveGatewayModelId(chat.model);
+            if (gatewayId && gatewayId !== chat.model) {
+                if (
+                    chat.modelSettingsByModel?.[chat.model]
+                    && !chat.modelSettingsByModel[gatewayId]
+                ) {
+                    chat.modelSettingsByModel[gatewayId] =
+                        chat.modelSettingsByModel[chat.model];
+                    patch.modelSettingsByModel = chat.modelSettingsByModel;
+                }
+                chat.model = gatewayId;
+                patch.model = gatewayId;
+            }
+            if (Object.keys(patch).length) {
+                this.patchChatMetadataOnServer(chat.id, patch);
+            }
+        }
+
         const ids = new Set(this.chatHistory.map(c => c.id));
         const unsaved = early.filter(c => !ids.has(c.id));
         if (unsaved.length) {
             this.chatHistory.unshift(...unsaved);
             this.sortChatHistory();
-            this.saveChatHistory();
-        }
-    },
-
-    saveChatHistory() {
-        // Writing before the history is loaded would replace it.
-        if (this.chatHistoryPending) return;
-        const key = CHAT_HISTORY_STORAGE_KEY;
-        // Trim only the stored copy; the sidebar and export keep every chat.
-        const toStore = this.chatHistory.slice();
-        const persist = () => localStorage.setItem(key, JSON.stringify(toStore));
-        try {
-            persist();
-        } catch (e) {
-            if (e?.name !== 'QuotaExceededError' && !/quota/i.test(String(e?.message || ''))) {
-                console.error('Failed to save chat history:', e);
-                if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
-                return;
+            for (const entry of unsaved) {
+                const session = this.getChatSession(entry.id, false);
+                await this.persistChatToServer(entry, session?.messages || null);
             }
-            while (toStore.length > 1) {
-                toStore.pop();
-                try {
-                    persist();
-                    console.warn('Chat history trimmed to fit localStorage quota');
-                    if (typeof window !== 'undefined') window.omlxToast?.('warning', window.t('chat.toast.history_trimmed'), { dedupeKey: 'chat-history-trimmed' });
-                    return;
-                } catch (retryErr) {
-                    if (retryErr?.name !== 'QuotaExceededError' && !/quota/i.test(String(retryErr?.message || ''))) {
-                        console.error('Failed to save trimmed chat history:', retryErr);
-                        if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), { dedupeKey: 'chat-history-save-error' });
-                        return;
-                    }
-                }
-            }
-            console.error('Chat history too large for localStorage even after trimming');
-            if (typeof window !== 'undefined') window.omlxToast?.('error', window.t('chat.toast.history_quota_exceeded'), { dedupeKey: 'chat-history-quota' });
         }
     },
 
@@ -6777,8 +7136,9 @@
         const session = this.getChatSession(this.currentChatId, true);
         session.temporary = !session.temporary;
         if (session.temporary) {
-            this.chatHistory = this.chatHistory.filter(c => c.id !== this.currentChatId);
-            this.saveChatHistory();
+            const chatId = this.currentChatId;
+            this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
+            await this.deleteChatFromServer(chatId);
         } else {
             this.saveCurrentChat(this.currentChatId);
         }
@@ -6889,6 +7249,38 @@
             }
         }
 
+        if (!this.chatSessions[chatId] && typeof fetch === 'function') {
+            const existingMeta = this.chatHistory.find(c => c.id === chatId);
+            if (!Array.isArray(existingMeta?.messages)) {
+                try {
+                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (resp.ok) {
+                        const fullChat = await resp.json();
+                        const loadedMessages = this.cloneData(fullChat.messages || []) || [];
+                        this.ensureMessageIds(loadedMessages);
+                        this.chatSessions[chatId] = {
+                            messages: loadedMessages,
+                            model: fullChat.model || null,
+                            systemPrompt: fullChat.systemPrompt ?? '',
+                            activeProfile: fullChat.activeProfile ?? null,
+                            modelSettings: fullChat.modelSettings
+                                ? this.cloneData(fullChat.modelSettings) : null,
+                            speculativeEngine: fullChat.speculativeEngine ?? null,
+                            speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
+                            modelSettingsByModel: fullChat.modelSettingsByModel
+                                ? this.cloneData(fullChat.modelSettingsByModel) : {},
+                            contextTokens: fullChat.contextTokens ?? 0,
+                        };
+                    }
+                } catch (e) {
+                    console.error('Failed to load chat from server:', e);
+                }
+            }
+        }
+
         const session = this.getChatSession(chatId, true);
         if (session) {
             this.ensureMessageIds(session.messages);
@@ -6932,34 +7324,49 @@
         this.sidebarOpen = window.innerWidth >= 768;
     },
 
-    // Payloads too large for localStorage: base64 uploads inside content
-    // arrays, and images an MCP tool returned (~1MB each as a data URL). The
-    // image count survives so a reloaded chat can say one was there.
+    // Preserve server attachment references instead of stripping media payloads.
+    // Inline data URLs are uploaded to /admin/api/chats/attachments and replaced
+    // with content-addressed URLs/IDs; once referenced, redundant base64 file
+    // payloads are omitted from SQLite message JSON.
     messageForStorage(msg) {
-        let out = msg;
-        if (out._images?.length) {
-            const { _images, ...rest } = out;
-            out = { ...rest, _imagesStripped: _images.length };
-        }
-        if (!Array.isArray(out.content)) return out;
+        if (!msg || typeof msg !== 'object') return msg;
+        if (!Array.isArray(msg.content)) return msg;
         return {
-            ...out,
-            content: out.content.map(part => {
-                if (part.type === 'image_url') {
-                    return { type: 'image_url', image_url: { url: '' } };
+            ...msg,
+            content: msg.content.map(part => {
+                if (part?.type === 'image_url') {
+                    const img = part.image_url || {};
+                    const attId = this.extractAttachmentId(img.attachment_id || img.url);
+                    if (attId) {
+                        return {
+                            type: 'image_url',
+                            image_url: {
+                                url: `${CHAT_ATTACHMENT_URL_PREFIX}${attId}`,
+                                attachment_id: attId,
+                                ...(img.mime_type ? { mime_type: img.mime_type } : {}),
+                            },
+                        };
+                    }
+                    return part;
                 }
-                if (part.type === 'file') {
-                    return {
-                        type: 'file',
-                        file: {
-                            filename: part.file?.filename || '',
-                            mime_type: part.file?.mime_type || '',
-                            data: '',
-                        },
-                    };
+                if (part?.type === 'file') {
+                    const file = part.file || {};
+                    const attId = this.extractAttachmentId(file.attachment_id || file.attachment_url);
+                    if (attId) {
+                        return {
+                            type: 'file',
+                            file: {
+                                filename: file.filename || '',
+                                mime_type: file.mime_type || '',
+                                attachment_id: attId,
+                                attachment_url: `${CHAT_ATTACHMENT_URL_PREFIX}${attId}`,
+                            },
+                        };
+                    }
+                    return part;
                 }
                 return part;
-            })
+            }),
         };
     },
 
@@ -7035,9 +7442,7 @@
         }
 
         this.sortChatHistory();
-        // Keep only last MAX_CHAT_HISTORY_SIZE chats
-        this.chatHistory = this.chatHistory.slice(0, MAX_CHAT_HISTORY_SIZE);
-        this.saveChatHistory();
+        this.persistChatToServer(chatData, messagesToSave);
     },
 
     startRenamingChat(chat) {
@@ -7075,7 +7480,11 @@
         chat.title = this.renameDraft.trim() || this.untitledChatTitle();
         chat.manualTitle = true;
         chat.updatedAt = new Date().toISOString();
-        this.saveChatHistory();
+        this.patchChatMetadataOnServer(chatId, {
+            title: chat.title,
+            manualTitle: true,
+            updatedAt: chat.updatedAt,
+        });
         this.cancelRenamingChat();
     },
 
@@ -7752,6 +8161,7 @@
             context._apiVariantChainId = stream.targetMessageId;
         }
 
+        await this.hydrateMessagesAttachments(chatSession.messages);
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';
         this.setEngineStatus(context.chatId, { text: window.t('chat.status.starting') });
@@ -8525,7 +8935,8 @@
         };
 
         this.chatHistory.unshift(branchData);
-        this.saveChatHistory();
+        this.sortChatHistory();
+        this.persistChatToServer(branchData, branchMessages);
         this.loadChat(branchId);
     },
 
@@ -8730,7 +9141,7 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
-        this.saveChatHistory();
+        await this.deleteChatFromServer(chatId);
 
         if (!wasCurrent) return;
 
@@ -8778,7 +9189,17 @@
         this.chatHistory = [];
         this.chatSessions = {};
         this.streamSessions = {};
-        this.saveChatHistory();
+        if (typeof fetch === 'function') {
+            try {
+                await fetch('/admin/api/chats', {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+            } catch (e) {
+                console.error('Failed to clear chat history on server:', e);
+            }
+        }
         await this.startNewChat();
 
     },
@@ -9337,7 +9758,7 @@
         if (!chat) return;
         chat.pinned = !chat.pinned;
         this.sortChatHistory();
-        this.saveChatHistory();
+        this.patchChatMetadataOnServer(chatId, { pinned: chat.pinned });
     },
 
     imageLimitReached() {
