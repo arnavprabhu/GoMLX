@@ -8,7 +8,6 @@ settings.json so a restart resumes interrupted downloads.
 """
 
 import asyncio
-import enum
 import errno
 import fcntl
 import functools
@@ -26,6 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -435,7 +435,7 @@ def _list_models_stale_token_fallback(api: HfApi, kwargs: dict) -> tuple[list, b
         return list(api.list_models(token=False, **kwargs)), True
 
 
-class DownloadStatus(str, enum.Enum):
+class DownloadStatus(StrEnum):
     """Status of a download task."""
 
     PENDING = "pending"

@@ -7,8 +7,18 @@ import math
 import os
 import sys
 import time
+from collections.abc import Iterator
+from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
+
+readline: ModuleType | None
+try:
+    import readline as _readline_mod
+
+    readline = _readline_mod
+except ImportError:
+    readline = None
 
 import requests
 from rich.progress import (
@@ -164,16 +174,35 @@ def _extract_error_detail(resp: requests.Response) -> str:
     return resp.reason or f"HTTP {resp.status_code}"
 
 
-def _raise_for_http_error(resp: requests.Response) -> None:
+def _raise_for_http_error(
+    resp: requests.Response, *, has_api_key: bool = False
+) -> None:
     code = resp.status_code
     if code < 400:
         return
     detail = _extract_error_detail(resp)
     if code == 401:
-        raise CLIError(
-            f"Authentication failed (HTTP 401): {detail}. "
-            "Pass --api-key or set OMLX_API_KEY."
-        )
+        detail_lower = detail.lower()
+        if "no server api key" in detail_lower:
+            hint = (
+                "Remove --api-key / unset OMLX_API_KEY for local unconfigured "
+                "servers, or configure an API key on the server."
+            )
+        elif "no api key" in detail_lower or "direct loopback" in detail_lower:
+            hint = (
+                "Configure an API key on the server (via --api-key, OMLX_API_KEY, "
+                "or /admin/login), or connect directly over loopback."
+            )
+        elif "invalid api key" in detail_lower:
+            hint = (
+                "Check the value passed to --api-key or OMLX_API_KEY "
+                "(or omit it if the server has no API key configured)."
+            )
+        elif has_api_key:
+            hint = "Check the value passed to --api-key or OMLX_API_KEY."
+        else:
+            hint = "Pass --api-key or set OMLX_API_KEY."
+        raise CLIError(f"Authentication failed (HTTP 401): {detail}. {hint}")
     if code == 404:
         raise CLIError(f"Not found (HTTP 404): {detail}")
     if code == 409:
@@ -278,23 +307,29 @@ class CLIModelClient:
         method: str,
         path: str,
         *,
+        params: dict[str, str | int] | None = None,
+        extra_headers: dict[str, str] | None = None,
         json_body: dict | None = None,
         timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
     ) -> tuple[int, dict]:
         """Send an authenticated JSON request and return (status_code, payload)."""
         url = f"{self.base_url}{path}"
+        headers = self._headers()
+        if extra_headers:
+            headers.update(extra_headers)
         try:
             resp = requests.request(
                 method,
                 url,
-                headers=self._headers(),
+                headers=headers,
+                params=params,
                 json=json_body,
                 timeout=timeout,
             )
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
-        _raise_for_http_error(resp)
+        _raise_for_http_error(resp, has_api_key=bool(self._api_key))
         try:
             data = resp.json()
         except ValueError:
@@ -371,7 +406,7 @@ class CLIModelClient:
                 sys.stdout.flush()
 
         with resp:
-            _raise_for_http_error(resp)
+            _raise_for_http_error(resp, has_api_key=bool(self._api_key))
             try:
                 for raw_line in resp.iter_lines(decode_unicode=True):
                     if not raw_line:
@@ -481,6 +516,140 @@ def _model_size_label(model: dict) -> str:
     return "-"
 
 
+def _is_repo_id(repo_id: str) -> bool:
+    parts = repo_id.strip().split("/")
+    return len(parts) == 2 and not any(part in ("", ".", "..") for part in parts)
+
+
+def _format_params(params: object) -> str:
+    if not isinstance(params, (int, float)) or isinstance(params, bool) or params <= 0:
+        return "-"
+    value = float(params)
+    if value >= 1e9:
+        scaled = value / 1e9
+        return (
+            f"{scaled:.0f}B" if scaled >= 100 else f"{scaled:.1f}B".replace(".0B", "B")
+        )
+    if value >= 1e6:
+        scaled = value / 1e6
+        return (
+            f"{scaled:.0f}M" if scaled >= 100 else f"{scaled:.1f}M".replace(".0M", "M")
+        )
+    return f"{int(value)}"
+
+
+def _format_context_length(ctx: object) -> str:
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return str(ctx)
+    return "-"
+
+
+def _memory_fit_label(size_bytes: object, ceiling_bytes: int) -> str:
+    if (
+        ceiling_bytes <= 0
+        or not isinstance(size_bytes, (int, float))
+        or isinstance(size_bytes, bool)
+        or size_bytes <= 0
+    ):
+        return "unknown"
+    if size_bytes <= ceiling_bytes * 0.75:
+        return "fits"
+    if size_bytes <= ceiling_bytes:
+        return "tight"
+    return "too large"
+
+
+def _fetch_memory_ceiling(client: CLIModelClient) -> int:
+    try:
+        _, activity = client.request_json("GET", "/admin/api/activity")
+        active = activity.get("active_models", activity)
+        if isinstance(active, dict):
+            mem_max = active.get("model_memory_max")
+            if (
+                isinstance(mem_max, (int, float))
+                and not isinstance(mem_max, bool)
+                and mem_max > 0
+            ):
+                return int(mem_max)
+    except CLIError:
+        pass
+
+    try:
+        _, rec = client.request_json("GET", "/admin/api/hf/recommendations")
+        memory = rec.get("memory")
+        if isinstance(memory, dict):
+            scenarios = memory.get("scenarios")
+            if isinstance(scenarios, dict):
+                now = scenarios.get("now")
+                if isinstance(now, dict):
+                    usable = now.get("usable_bytes") or now.get("ceiling_bytes")
+                    if (
+                        isinstance(usable, (int, float))
+                        and not isinstance(usable, bool)
+                        and usable > 0
+                    ):
+                        return int(usable)
+            static = memory.get("static_ceiling_bytes")
+            if (
+                isinstance(static, (int, float))
+                and not isinstance(static, bool)
+                and static > 0
+            ):
+                return int(static)
+    except CLIError:
+        pass
+
+    return 0
+
+
+def _infer_search_format(model: dict, requested_format: str) -> str:
+    explicit = model.get("model_format") or model.get("format")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    repo_lower = str(model.get("repo_id") or model.get("name") or "").lower()
+    if "gguf" in repo_lower:
+        return "gguf"
+    if "mlx" in repo_lower:
+        return "mlx"
+    if requested_format in ("mlx", "gguf"):
+        return requested_format
+    return "-"
+
+
+def _search_hub(
+    client: CLIModelClient,
+    query: str,
+    *,
+    source: str = "hf",
+    model_format: str = "mlx",
+    sort: str = "trending",
+    limit: int = 20,
+) -> dict:
+    if source == "ms":
+        _, data = client.request_json(
+            "GET",
+            "/admin/api/ms/search",
+            params={
+                "q": query,
+                "sort": sort,
+                "limit": limit,
+                "mlx_only": "true" if model_format == "mlx" else "false",
+            },
+        )
+        return data
+    _, data = client.request_json(
+        "GET",
+        "/admin/api/hf/search",
+        params={
+            "q": query,
+            "sort": sort,
+            "limit": limit,
+            "model_format": model_format,
+        },
+    )
+    return data
+
+
 def _ls_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
@@ -493,6 +662,36 @@ def _ls_impl(args) -> int:
     models = data.get("models", [])
     if not models:
         print("No models found.")
+        return 0
+
+    if getattr(args, "detailed", False):
+        rows = [
+            [
+                m.get("id", ""),
+                m.get("model_format") or m.get("model_type") or "-",
+                m.get("config_model_type") or "-",
+                _format_context_length(m.get("model_context_length")),
+                _model_size_label(m),
+                _model_state_label(m),
+                m.get("source_repo_id") or m.get("source_type") or "-",
+            ]
+            for m in models
+        ]
+        print(
+            tabulate(
+                rows,
+                headers=[
+                    "ID",
+                    "FORMAT",
+                    "ARCHITECTURE",
+                    "CONTEXT",
+                    "SIZE",
+                    "STATE",
+                    "SOURCE",
+                ],
+                tablefmt="plain",
+            )
+        )
         return 0
 
     rows = [
@@ -713,14 +912,99 @@ def _pull_model(
 
 
 def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
+    raw_query = (args.repo_id or "").strip()
+    if not raw_query:
+        raise CLIError("Specify a repository ID or search query.")
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
     source = getattr(args, "source", "hf") or "hf"
     token = getattr(args, "token", "") or ""
+    if _is_repo_id(raw_query):
+        return _pull_model(
+            client,
+            raw_query,
+            source=source,
+            token=token,
+            poll_interval=poll_interval,
+        )
+
+    search_data = _search_hub(client, raw_query, source=source, limit=10)
+    raw_models = search_data.get("models", [])
+    candidates = [
+        m
+        for m in raw_models
+        if isinstance(m, dict) and _is_repo_id(str(m.get("repo_id") or ""))
+    ]
+    if not candidates:
+        raise CLIError(f"No models found matching '{raw_query}'.")
+
+    ceiling = _fetch_memory_ceiling(client)
+    rows = [
+        [
+            idx,
+            str(m["repo_id"]),
+            m.get("params_formatted") or _format_params(m.get("params")),
+            m.get("size_formatted")
+            or (
+                _format_bytes(m["size"])
+                if _is_non_negative_number(m.get("size")) and m["size"] > 0
+                else "-"
+            ),
+            _memory_fit_label(m.get("size"), ceiling),
+        ]
+        for idx, m in enumerate(candidates, start=1)
+    ]
+
+    if not sys.stdin.isatty():
+        print(
+            f"'{raw_query}' is not a full 'owner/model' repository ID. Matching candidates:",
+            file=sys.stderr,
+        )
+        print(
+            tabulate(
+                rows, headers=["#", "ID", "PARAMS", "SIZE", "FIT"], tablefmt="plain"
+            ),
+            file=sys.stderr,
+        )
+        print(
+            f"Re-run with a full repository ID, e.g.: omlx pull {candidates[0]['repo_id']}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        tabulate(rows, headers=["#", "ID", "PARAMS", "SIZE", "FIT"], tablefmt="plain")
+    )
+    try:
+        choice = input(
+            f"Select a model to pull [1-{len(candidates)}] (or q to cancel): "
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return 0
+
+    if not choice or choice.lower() in ("q", "quit"):
+        print("Aborted.")
+        return 0
+
+    try:
+        index = int(choice)
+    except ValueError as exc:
+        raise CLIError(
+            f"Invalid selection '{choice}'. Expected a number between 1 and {len(candidates)}."
+        ) from exc
+
+    if not 1 <= index <= len(candidates):
+        raise CLIError(
+            f"Selection out of range: {index}. Expected a number between 1 and {len(candidates)}."
+        )
+
+    chosen_repo_id = str(candidates[index - 1]["repo_id"])
     return _pull_model(
         client,
-        args.repo_id,
+        chosen_repo_id,
         source=source,
         token=token,
         poll_interval=poll_interval,
@@ -846,13 +1130,129 @@ def rm_command(args) -> int:
 
 
 _REPL_HELP_TEXT = """Available commands:
-  /set verbose   Toggle token usage and speed stats
-  /clear         Reset conversation history
-  /help          Show this help message
-  /exit, /quit   Exit interactive chat"""
+  /show                     Show current model and session settings
+  /set system <prompt>      Set or clear the system prompt
+  /set temperature <float>  Set sampling temperature (or 'default')
+  /set thinking <mode>      Set thinking mode (auto, show, hide, off)
+  /set verbose [on|off]     Toggle token usage and speed stats
+  /clear                    Reset conversation history
+  /help                     Show this help message
+  /bye, /exit, /quit        Exit interactive chat"""
+
+_THINKING_MODES = ("auto", "show", "hide", "off")
 
 
-def _run_impl(args) -> int:
+def _match_local_model(model_id: str, models: list[dict]) -> str | None:
+    local_ids = [
+        str(m["id"])
+        for m in models
+        if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    if model_id in local_ids:
+        return model_id
+    if "/" in model_id:
+        leaf = model_id.rsplit("/", 1)[-1]
+        if leaf and leaf in local_ids:
+            return leaf
+    return None
+
+
+def _ensure_model_available(
+    client: CLIModelClient,
+    model_id: str,
+    *,
+    source: str,
+    token: str,
+    no_pull: bool,
+    poll_interval: float,
+) -> tuple[str | None, int]:
+    _, data = client.request_json("GET", "/admin/api/models")
+    models = data.get("models", [])
+    matched = _match_local_model(model_id, models if isinstance(models, list) else [])
+    if matched is not None:
+        return matched, 0
+
+    if not _is_repo_id(model_id):
+        raise CLIError(
+            f"Model '{model_id}' not found locally. "
+            "Run `omlx ls` to see available models or pass a repository ID (e.g. org/model) to pull it."
+        )
+
+    if no_pull:
+        raise CLIError(
+            f"Model '{model_id}' not found locally and --no-pull was specified."
+        )
+
+    pull_rc = _pull_model(
+        client,
+        model_id,
+        source=source,
+        token=token,
+        poll_interval=poll_interval,
+    )
+    if pull_rc != 0:
+        return None, pull_rc
+
+    _, refreshed = client.request_json("GET", "/admin/api/models")
+    refreshed_models = refreshed.get("models", [])
+    matched = _match_local_model(
+        model_id, refreshed_models if isinstance(refreshed_models, list) else []
+    )
+    if matched is None:
+        raise CLIError(
+            f"Model '{model_id}' was pulled but could not be found in server models."
+        )
+    return matched, 0
+
+
+@contextlib.contextmanager
+def _repl_history() -> Iterator[None]:
+    if readline is None:
+        yield
+        return
+
+    history_path = os.path.expanduser("~/.omlx/run_history")
+    with contextlib.suppress(OSError):
+        readline.set_history_length(1000)
+        if os.path.exists(history_path):
+            readline.read_history_file(history_path)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(history_path), exist_ok=True)
+            readline.write_history_file(history_path)
+
+
+def _read_repl_input() -> str:
+    raw = input(">>> ")
+    stripped = raw.strip()
+    if not stripped.startswith('"""'):
+        return stripped
+
+    after_open = stripped[3:]
+    if '"""' in after_open:
+        return after_open.split('"""', 1)[0].strip()
+
+    lines: list[str] = []
+    if after_open:
+        lines.append(after_open)
+    while True:
+        try:
+            cont = input("... ")
+        except KeyboardInterrupt:
+            print()
+            return ""
+        if '"""' in cont:
+            before_close = cont.split('"""', 1)[0]
+            if before_close:
+                lines.append(before_close)
+            break
+        lines.append(cont)
+    return "\n".join(lines).strip()
+
+
+def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     max_tokens = getattr(args, "max_tokens", None)
     if max_tokens is not None and max_tokens <= 0:
         raise CLIError("--max-tokens must be a positive integer.")
@@ -860,7 +1260,21 @@ def _run_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    model_id = args.model_id
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    no_pull = bool(getattr(args, "no_pull", False))
+    resolved_model_id, rc = _ensure_model_available(
+        client,
+        args.model_id,
+        source=source,
+        token=token,
+        no_pull=no_pull,
+        poll_interval=poll_interval,
+    )
+    if rc != 0 or resolved_model_id is None:
+        return rc
+
+    model_id = resolved_model_id
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
@@ -898,70 +1312,457 @@ def _run_impl(args) -> int:
     messages = _base_messages()
     print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
-    while True:
-        try:
-            user_input = input(">>> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
+    with _repl_history():
+        while True:
+            try:
+                user_input = _read_repl_input()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
 
-        if not user_input:
-            continue
-        if user_input in ("/exit", "/quit"):
-            return 0
-        if user_input == "/clear":
-            messages = _base_messages()
-            print("Conversation cleared.")
-            continue
-        if user_input == "/help":
-            print(_REPL_HELP_TEXT)
-            continue
-        if user_input == "/set" or user_input.startswith("/set "):
-            parts = user_input.split()
-            option = parts[1].lower() if len(parts) >= 2 else ""
-            if option == "verbose" and len(parts) in (2, 3):
-                if len(parts) == 2:
-                    verbose = not verbose
-                elif parts[2].lower() in ("on", "true", "1"):
-                    verbose = True
-                elif parts[2].lower() in ("off", "false", "0"):
-                    verbose = False
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit", "/bye"):
+                return 0
+            if user_input == "/clear":
+                messages = _base_messages()
+                print("Conversation cleared.")
+                continue
+            if user_input == "/help":
+                print(_REPL_HELP_TEXT)
+                continue
+            if user_input == "/show":
+                print(f"model:       {model_id}")
+                print(f"system:      {system_prompt or '(none)'}")
+                print(
+                    f"temperature: {temperature if temperature is not None else '(default)'}"
+                )
+                print(f"thinking:    {thinking}")
+                if max_tokens is not None:
+                    print(f"max_tokens:  {max_tokens}")
+                print(f"verbose:     {'on' if verbose else 'off'}")
+                continue
+            if user_input == "/set" or user_input.startswith("/set "):
+                rest = user_input[4:].strip()
+                option, _, value = rest.partition(" ")
+                option = option.lower()
+                value = value.strip()
+                if option == "verbose":
+                    val_parts = value.split()
+                    if len(val_parts) == 0:
+                        verbose = not verbose
+                    elif len(val_parts) == 1 and val_parts[0].lower() in (
+                        "on",
+                        "true",
+                        "1",
+                    ):
+                        verbose = True
+                    elif len(val_parts) == 1 and val_parts[0].lower() in (
+                        "off",
+                        "false",
+                        "0",
+                    ):
+                        verbose = False
+                    else:
+                        print(
+                            f"Unknown /set option: {user_input}. Type /help for available commands."
+                        )
+                        continue
+                    print(
+                        "Verbose stats enabled."
+                        if verbose
+                        else "Verbose stats disabled."
+                    )
+                elif option == "system":
+                    if not value:
+                        system_prompt = None
+                        if messages and messages[0].get("role") == "system":
+                            messages.pop(0)
+                        print("System prompt cleared.")
+                    else:
+                        system_prompt = value
+                        if messages and messages[0].get("role") == "system":
+                            messages[0]["content"] = system_prompt
+                        else:
+                            messages.insert(
+                                0, {"role": "system", "content": system_prompt}
+                            )
+                        print("System prompt updated.")
+                elif option == "temperature":
+                    if not value:
+                        print("Usage: /set temperature <float|default>")
+                    elif value.lower() in ("default", "none"):
+                        temperature = None
+                        print("Temperature reset to default.")
+                    else:
+                        try:
+                            parsed_temp = float(value)
+                        except ValueError:
+                            print(
+                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                            )
+                            continue
+                        if not math.isfinite(parsed_temp) or parsed_temp < 0.0:
+                            print(
+                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                            )
+                            continue
+                        temperature = parsed_temp
+                        print(f"Temperature set to {temperature}.")
+                elif option == "thinking":
+                    mode = value.lower()
+                    if mode in _THINKING_MODES:
+                        thinking = mode
+                        print(f"Thinking mode set to {thinking}.")
+                    else:
+                        print(
+                            f"Invalid thinking mode: {value or '(missing)'}. "
+                            f"Choose from: {', '.join(_THINKING_MODES)}."
+                        )
                 else:
                     print(
                         f"Unknown /set option: {user_input}. Type /help for available commands."
                     )
-                    continue
-                print(
-                    "Verbose stats enabled." if verbose else "Verbose stats disabled."
+                continue
+
+            messages.append({"role": "user", "content": user_input})
+            try:
+                assistant_reply = client.stream_chat(
+                    model_id,
+                    messages,
+                    thinking=thinking,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    verbose=verbose,
                 )
-            else:
-                print(
-                    f"Unknown /set option: {user_input}. Type /help for available commands."
-                )
-            continue
+            except KeyboardInterrupt:
+                print()
+                messages.pop()
+                continue
+            except CLIError as exc:
+                print(f"Error: {exc.message}", file=sys.stderr)
+                messages.pop()
+                continue
 
-        messages.append({"role": "user", "content": user_input})
-        try:
-            assistant_reply = client.stream_chat(
-                model_id,
-                messages,
-                thinking=thinking,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                verbose=verbose,
-            )
-        except KeyboardInterrupt:
-            print()
-            messages.pop()
-            continue
-        except CLIError as exc:
-            print(f"Error: {exc.message}", file=sys.stderr)
-            messages.pop()
-            continue
-
-        messages.append({"role": "assistant", "content": assistant_reply})
+            messages.append({"role": "assistant", "content": assistant_reply})
 
 
-def run_command(args) -> int:
+def run_command(args, *, poll_interval: float = 0.5) -> int:
     """Run one-shot or interactive streaming chat against a model."""
-    return _run_with_error_handling(_run_impl, args)
+    return _run_with_error_handling(
+        lambda a: _run_impl(a, poll_interval=poll_interval), args
+    )
+
+
+def _search_impl(args) -> int:
+    query = (args.query or "").strip()
+    if not query:
+        raise CLIError("Search query cannot be empty.")
+    limit = getattr(args, "limit", 20)
+    if not isinstance(limit, int) or limit <= 0:
+        raise CLIError("--limit must be a positive integer.")
+
+    source = getattr(args, "source", "hf") or "hf"
+    model_format = getattr(args, "format", "mlx") or "mlx"
+    sort = getattr(args, "sort", "trending") or "trending"
+
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+    data = _search_hub(
+        client,
+        query,
+        source=source,
+        model_format=model_format,
+        sort=sort,
+        limit=limit,
+    )
+    ceiling = _fetch_memory_ceiling(client)
+
+    raw_models = data.get("models", [])
+    annotated: list[dict] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["memory_fit"] = _memory_fit_label(entry.get("size"), ceiling)
+        annotated.append(entry)
+
+    if getattr(args, "json", False):
+        payload = dict(data)
+        payload["models"] = annotated
+        payload["memory_ceiling_bytes"] = ceiling
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not annotated:
+        print(f"No models found matching '{query}'.")
+        return 0
+
+    rows = [
+        [
+            str(m.get("repo_id") or m.get("name") or ""),
+            _infer_search_format(m, model_format),
+            m.get("params_formatted") or _format_params(m.get("params")),
+            m.get("size_formatted")
+            or (
+                _format_bytes(m["size"])
+                if _is_non_negative_number(m.get("size")) and m["size"] > 0
+                else "-"
+            ),
+            m["memory_fit"],
+        ]
+        for m in annotated
+    ]
+    print(
+        tabulate(
+            rows,
+            headers=["ID", "FORMAT", "PARAMS", "SIZE", "FIT"],
+            tablefmt="plain",
+        )
+    )
+    return 0
+
+
+def search_command(args) -> int:
+    """Search models on HuggingFace or ModelScope with memory-fit previews."""
+    return _run_with_error_handling(_search_impl, args)
+
+
+_HF_RECOMMENDED_SECTIONS = (
+    ("best", "Best fit"),
+    ("bigger", "Bigger"),
+    ("precise", "Higher precision"),
+    ("faster", "Faster"),
+    ("unlock", "Unlock with higher memory limit"),
+)
+
+
+def _recommended_impl(args) -> int:
+    source = getattr(args, "source", "hf") or "hf"
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    if source == "ms":
+        _, data = client.request_json("GET", "/admin/api/ms/recommended")
+    else:
+        _, data = client.request_json("GET", "/admin/api/hf/recommendations")
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return 0
+
+    disk = data.get("disk")
+    if isinstance(disk, dict) and _is_non_negative_number(disk.get("free_bytes")):
+        model_dir = disk.get("model_dir")
+        disk_suffix = f" ({model_dir})" if model_dir else ""
+        print(f"Free disk: {_format_bytes(disk['free_bytes'])}{disk_suffix}")
+
+    if source == "ms":
+        printed_any = False
+        for key, title in (("trending", "Trending"), ("popular", "Popular")):
+            items = data.get(key) or []
+            if not items:
+                continue
+            if printed_any or isinstance(disk, dict):
+                print()
+            printed_any = True
+            print(f"{title}:")
+            rows = [
+                [
+                    str(m.get("repo_id") or m.get("name") or ""),
+                    m.get("params_formatted") or _format_params(m.get("params")),
+                    m.get("size_formatted")
+                    or (
+                        _format_bytes(m["size"])
+                        if _is_non_negative_number(m.get("size")) and m["size"] > 0
+                        else "-"
+                    ),
+                    m.get("downloads", 0),
+                ]
+                for m in items
+                if isinstance(m, dict)
+            ]
+            print(
+                tabulate(
+                    rows,
+                    headers=["ID", "PARAMS", "SIZE", "DOWNLOADS"],
+                    tablefmt="plain",
+                )
+            )
+        if not printed_any:
+            print("No recommended models found.")
+        return 0
+
+    sections = data.get("sections")
+    if not isinstance(sections, dict):
+        print("No recommended models found.")
+        return 0
+
+    printed_any = False
+    for key, title in _HF_RECOMMENDED_SECTIONS:
+        items = sections.get(key) or []
+        if not items:
+            continue
+        if printed_any or isinstance(disk, dict):
+            print()
+        printed_any = True
+        print(f"{title}:")
+        rows = []
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            dl_bytes = m.get("download_bytes")
+            size_label = (
+                _format_bytes(dl_bytes)
+                if _is_non_negative_number(dl_bytes) and dl_bytes > 0
+                else "-"
+            )
+            tps = m.get("tokens_per_second")
+            speed_label = (
+                f"{float(tps):.1f} tok/s"
+                if isinstance(tps, (int, float))
+                and not isinstance(tps, bool)
+                and tps > 0
+                else "-"
+            )
+            rows.append(
+                [
+                    str(m.get("repo_id") or m.get("name") or ""),
+                    str(m.get("quant_label") or "-"),
+                    size_label,
+                    speed_label,
+                    _format_context_length(m.get("max_context")),
+                ]
+            )
+        print(
+            tabulate(
+                rows,
+                headers=["ID", "QUANT", "SIZE", "SPEED", "CONTEXT"],
+                tablefmt="plain",
+            )
+        )
+
+    if not printed_any:
+        print("No recommended models found.")
+    return 0
+
+
+def recommended_command(args) -> int:
+    """List hardware-fit recommended models from the running server."""
+    return _run_with_error_handling(_recommended_impl, args)
+
+
+def _show_impl(args) -> int:
+    model_id = (args.model_id or "").strip()
+    if not model_id:
+        raise CLIError("Specify a model ID or remote 'owner/model' repository ID.")
+
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    as_json = bool(getattr(args, "json", False))
+
+    client = CLIModelClient.from_args(args)
+    client.check_health()
+
+    _, models_data = client.request_json("GET", "/admin/api/models")
+    local_models = models_data.get("models", [])
+    local_match = next(
+        (m for m in local_models if isinstance(m, dict) and m.get("id") == model_id),
+        None,
+    )
+
+    if local_match is not None:
+        if as_json:
+            print(json.dumps(local_match, indent=2))
+            return 0
+        fields = [
+            ("ID", str(local_match.get("id") or model_id)),
+            (
+                "Format",
+                str(
+                    local_match.get("model_format")
+                    or local_match.get("model_type")
+                    or "-"
+                ),
+            ),
+            ("Architecture", str(local_match.get("config_model_type") or "-")),
+            (
+                "Context",
+                _format_context_length(local_match.get("model_context_length")),
+            ),
+            ("Size", _model_size_label(local_match)),
+            ("State", _model_state_label(local_match)),
+            (
+                "Source",
+                str(
+                    local_match.get("source_repo_id")
+                    or local_match.get("source_type")
+                    or "-"
+                ),
+            ),
+        ]
+        if local_match.get("model_path"):
+            fields.append(("Path", str(local_match["model_path"])))
+        print(tabulate(fields, tablefmt="plain"))
+        return 0
+
+    if not _is_repo_id(model_id):
+        raise CLIError(
+            f"Model '{model_id}' not found locally. "
+            "Pass a remote 'owner/model' repository ID to inspect hub metadata."
+        )
+
+    if source == "ms":
+        _, info = client.request_json(
+            "GET",
+            "/admin/api/ms/model-info",
+            params={"model_id": model_id},
+        )
+    else:
+        extra_headers = {"x-hf-token": token} if token else None
+        _, info = client.request_json(
+            "GET",
+            "/admin/api/hf/model-info",
+            params={"repo_id": model_id},
+            extra_headers=extra_headers,
+        )
+
+    if as_json:
+        print(json.dumps(info, indent=2))
+        return 0
+
+    params_label = info.get("params_formatted") or _format_params(info.get("params"))
+    size_val = info.get("size")
+    size_label = info.get("size_formatted") or (
+        _format_bytes(size_val)
+        if _is_non_negative_number(size_val) and size_val > 0
+        else "-"
+    )
+    dl_all = info.get("download_all_size")
+    if _is_non_negative_number(dl_all):
+        download_label = _format_bytes(dl_all)
+    else:
+        download_label = size_label
+    disk_free = info.get("disk_free")
+    disk_label = _format_bytes(disk_free) if _is_non_negative_number(disk_free) else "-"
+    raw_tags = info.get("tags") or []
+    tags_label = ", ".join(str(t) for t in raw_tags) if raw_tags else "-"
+
+    fields = [
+        ("Repository", str(info.get("repo_id") or model_id)),
+        ("Source", "ModelScope" if source == "ms" else "HuggingFace"),
+        ("Parameters", str(params_label)),
+        ("Size", str(size_label)),
+        ("Download size", str(download_label)),
+        ("Free disk", str(disk_label)),
+        ("Tags", tags_label),
+    ]
+    if info.get("pipeline_tag"):
+        fields.insert(2, ("Pipeline", str(info["pipeline_tag"])))
+    print(tabulate(fields, tablefmt="plain"))
+    return 0
+
+
+def show_command(args) -> int:
+    """Show detailed metadata for a local model or remote repository."""
+    return _run_with_error_handling(_show_impl, args)

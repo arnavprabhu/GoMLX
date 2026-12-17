@@ -6,7 +6,6 @@ processing, following the same pattern as hf_downloader.py.
 """
 
 import asyncio
-import enum
 import json
 import logging
 import math
@@ -17,6 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date
+from enum import StrEnum
 from pathlib import Path
 from typing import Optional
 
@@ -335,7 +335,7 @@ def _generate_model_card(
     return "\n".join(lines) + "\n"
 
 
-class UploadStatus(str, enum.Enum):
+class UploadStatus(StrEnum):
     """Status of an upload task."""
 
     PENDING = "pending"
