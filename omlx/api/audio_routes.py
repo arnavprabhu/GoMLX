@@ -11,6 +11,7 @@ This module provides OpenAI-compatible audio endpoints:
 import asyncio
 import base64
 import contextlib
+import importlib
 import io
 import json
 import logging
@@ -19,9 +20,10 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import AsyncIterator, Optional
+from typing import Annotated, Optional
 
 import anyio
 from fastapi import (
@@ -49,8 +51,6 @@ from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
-
-import importlib
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SPEECH_MODEL_TYPES": ("..engine.lfm3_speech", "SPEECH_MODEL_TYPES"),
@@ -616,16 +616,16 @@ async def _stream_transcription_events(
 
 @router.post("/v1/audio/transcriptions", response_model=AudioTranscriptionResponse)
 async def create_transcription(
-    file: UploadFile = File(...),
-    model: str = Form(...),
-    language: Optional[str] = Form(None),
-    prompt: Optional[str] = Form(None),
-    response_format: str = Form("json"),
-    temperature: float = Form(0.0),
-    stream: bool = Form(False),
-    max_tokens: Optional[int] = Form(None, gt=0),
-    word_timestamps: bool = Form(False),
-    chunking_strategy: str | None = Form(None),
+    file: Annotated[UploadFile, File()],
+    model: Annotated[str, Form()],
+    language: Annotated[str | None, Form()] = None,
+    prompt: Annotated[str | None, Form()] = None,
+    response_format: Annotated[str, Form()] = "json",
+    temperature: Annotated[float, Form()] = 0.0,
+    stream: Annotated[bool, Form()] = False,
+    max_tokens: Annotated[int | None, Form(gt=0)] = None,
+    word_timestamps: Annotated[bool, Form()] = False,
+    chunking_strategy: Annotated[str | None, Form()] = None,
 ):
     """OpenAI-compatible audio transcription endpoint (Speech-to-Text).
 
@@ -936,7 +936,7 @@ async def realtime_transcription(websocket: WebSocket) -> None:
 
     try:
         async with _leased_ws_engine(model_id) as (_, engine, resolved_model):
-            from ..engine.stt import STTEngine
+            from ..engine.stt import RealtimeBufferOverflowError, STTEngine
 
             if not isinstance(engine, STTEngine):
                 await _reject(
@@ -974,7 +974,13 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                         return
                     data = message.get("bytes")
                     if data:
-                        session.feed_pcm16(data)
+                        try:
+                            session.feed_pcm16(data)
+                        except RealtimeBufferOverflowError as exc:
+                            client_gone = True
+                            stop_event.set()
+                            await _reject(str(exc), close_code=1009)
+                            return
                         continue
                     text = message.get("text")
                     if text:
@@ -995,11 +1001,14 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                         {"type": "transcript.delta", "delta": delta}
                     )
 
-            receiver = asyncio.create_task(_receiver())
+            receiver: asyncio.Task[None] | None = None
             try:
                 await websocket.send_json({"type": "ready"})
+                receiver = asyncio.create_task(_receiver())
                 while not stop_event.is_set():
                     deltas = await session.poll()
+                    if client_gone:
+                        break
                     if deltas:
                         await _send_deltas(deltas)
                     else:
@@ -1022,9 +1031,10 @@ async def realtime_transcription(websocket: WebSocket) -> None:
                     await websocket.send_json({"type": "error", "detail": str(exc)})
                     await websocket.close(code=1011)
             finally:
-                receiver.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await receiver
+                if receiver is not None:
+                    receiver.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await receiver
                 with anyio.CancelScope(shield=True):
                     await session.release()
     except _WsEngineSetupError as exc:
@@ -1331,7 +1341,7 @@ async def _run_realtime_voice(
     resolved_model: str,
     pool,
 ) -> None:
-    items: list[str] = []
+    previous_item_id: str | None = None
     last_reply: str | None = None
 
     def reply_callbacks(response_id: str, item_id: str, announced: asyncio.Event):
@@ -1366,6 +1376,7 @@ async def _run_realtime_voice(
             )
 
         async def send_function_calls(result: ResponseResult) -> list[dict]:
+            nonlocal previous_item_id
             calls = []
             for index, call in enumerate(result.function_calls, start=1):
                 item = {
@@ -1396,7 +1407,7 @@ async def _run_realtime_voice(
                     }
                 )
                 await send({"type": "response.output_item.done", **where, "item": item})
-                items.append(item["id"])
+                previous_item_id = item["id"]
                 calls.append(item)
             return calls
 
@@ -1502,8 +1513,7 @@ async def _run_realtime_voice(
                 elif kind == "input_audio_buffer.commit":
                     session.commit()
                     item_id = _realtime_id("item")
-                    previous = items[-1] if items else None
-                    items.append(item_id)
+                    previous, previous_item_id = previous_item_id, item_id
                     await send(
                         {
                             "type": "input_audio_buffer.committed",
@@ -1517,7 +1527,7 @@ async def _run_realtime_voice(
                     session.start_response(
                         *reply_callbacks(response_id, item_id, announced)
                     )
-                    items.append(item_id)
+                    previous_item_id = item_id
                     last_reply = item_id
                     # The reply callbacks wait for these two events; a failed send must
                     # not leave them, and the session close behind them, waiting forever.
@@ -1580,8 +1590,7 @@ async def _run_realtime_voice(
                             "only user image messages and function_call_output items "
                             "can be added",
                         )
-                    previous = items[-1] if items else None
-                    items.append(added["id"])
+                    previous, previous_item_id = previous_item_id, added["id"]
                     await send(
                         {
                             "type": "conversation.item.added",
@@ -1823,8 +1832,8 @@ async def create_speech(request: AudioSpeechRequest):
 
 @router.post("/v1/audio/process")
 async def process_audio(
-    file: UploadFile = File(...),
-    model: str = Form(...),
+    file: Annotated[UploadFile, File()],
+    model: Annotated[str, Form()],
 ):
     """Audio processing endpoint (speech enhancement, source separation, STS).
 
