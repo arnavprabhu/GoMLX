@@ -301,9 +301,7 @@ def format_json_error_body(
         return error_body_for_protocol(resolved, str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
         if resolved is StreamProtocol.ANTHROPIC:
-            body = anthropic_error_body(str(exc), error_type="api_error")
-            body["error"]["code"] = "scheduler_queue_full"
-            return body
+            return anthropic_error_body(str(exc), error_type="api_error")
         return error_body_for_protocol(resolved, str(exc), 409)
     if isinstance(exc, SchedulerQueueFullError):
         if resolved is StreamProtocol.ANTHROPIC:

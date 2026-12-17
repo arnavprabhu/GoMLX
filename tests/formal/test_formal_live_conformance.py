@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,7 +36,14 @@ from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import PrefillTransientTracker, Scheduler
 from omlx.sym_block_int import pack_sym_weights
-from omlx.turboquant_kv import TurboQuantMSEState, _infer_head_dim
+from omlx.turboquant_kv import (
+    BatchTurboQuantKVCache,
+    TurboQuantKVCache,
+    TurboQuantMSEState,
+    _infer_head_dim,
+    _infer_packed_head_dim,
+    _rebuild_codecs,
+)
 from scripts.repack_ternary_t5 import pack_t5
 
 from ._z3_helpers import (
@@ -204,6 +213,162 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert (other_owner, b"shared") not in multi_victims
     assert multi_victims == [(owner, b"shared")]
 
+    # 6) touch rootedness transitions: unrooted blocks evict before older rooted leaves,
+    #    and regaining/losing a parent flips rootedness and order sign on touch.
+    root_budget = SharedHotCacheBudget(120)
+    root_budget.put(owner, b"old_rooted", 50, parent_hash=None)
+    root_budget.put(owner, b"orphan_child", 40, parent_hash=b"missing_parent")
+    orphan_entry = root_budget._entries[(id(owner), b"orphan_child")]
+    assert orphan_entry.rooted is False
+    assert orphan_entry.order < 0
+    # Inserting a new block that overflows must evict the unrooted block before old_rooted.
+    unrooted_victims = root_budget.put(owner, b"new_rooted", 50, parent_hash=None)
+    assert unrooted_victims == [(owner, b"orphan_child")]
+    assert root_budget.total_bytes == 100
+
+    # Transition unrooted -> rooted -> unrooted via touch.
+    trans_budget = SharedHotCacheBudget(200)
+    trans_budget.put(owner, b"child", 30, parent_hash=b"parent")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is False
+    assert trans_budget._entries[(id(owner), b"child")].order < 0
+    trans_budget.put(owner, b"parent", 30, parent_hash=None)
+    trans_budget.touch(owner, b"child")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is True
+    assert trans_budget._entries[(id(owner), b"child")].order > 0
+    trans_budget.forget(owner, b"parent")
+    trans_budget.touch(owner, b"child")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is False
+    assert trans_budget._entries[(id(owner), b"child")].order < 0
+
+    # 7) put overwriting an existing (owner, block_hash) with a different parent_hash or oversized size_bytes
+    ow_budget = SharedHotCacheBudget(200)
+    ow_budget.put(owner, b"p1", 30, parent_hash=None)
+    ow_budget.put(owner, b"p2", 30, parent_hash=None)
+    ow_budget.put(owner, b"c", 40, parent_hash=b"p1")
+    assert ow_budget._children[(id(owner), b"p1")] == 1
+    assert (id(owner), b"p2") not in ow_budget._children
+    ow_budget.put(owner, b"c", 50, parent_hash=b"p2")
+    assert (id(owner), b"p1") not in ow_budget._children
+    assert ow_budget._children[(id(owner), b"p2")] == 1
+    assert ow_budget.total_bytes == 110
+    # Oversized overwrite removes old entry and decrements p2's child count.
+    ow_victims = ow_budget.put(owner, b"c", 250, parent_hash=b"p2")
+    assert ow_victims == [(owner, b"c")]
+    assert (id(owner), b"p2") not in ow_budget._children
+    assert ow_budget.total_bytes == 60
+
+    # 8) shrink_to with protected_hashes deferral, shared block_hash across owners,
+    #    releasable_bytes, fallback eviction when all leaves are protected,
+    #    deferred-leaf restoration, and callbacks invoked outside _lock.
+    lock_free_checks: list[bool] = []
+    callback_events: list[tuple[str, str, bytes]] = []
+
+    def _is_budget_lock_free(b: SharedHotCacheBudget) -> bool:
+        acquired = False
+
+        def _probe() -> None:
+            nonlocal acquired
+            if b._lock.acquire(blocking=False):
+                acquired = True
+                b._lock.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join()
+        return acquired
+
+    def _make_owner(name: str, b: SharedHotCacheBudget, store: dict[bytes, str]):
+        def _remove(bh: bytes, update_budget: bool = True):
+            assert update_budget is False
+            lock_free_checks.append(_is_budget_lock_free(b))
+            callback_events.append((name, "remove", bh))
+            return store.pop(bh, None)
+
+        def _handle(bh: bytes, evicted):
+            lock_free_checks.append(_is_budget_lock_free(b))
+            callback_events.append((name, "handle", bh))
+
+        return SimpleNamespace(
+            _hot_cache_remove=_remove,
+            _handle_hot_cache_eviction=_handle,
+        )
+
+    shrink_budget = SharedHotCacheBudget(300)
+    store_a = {b"root_a": "va0", b"shared_leaf": "va1"}
+    store_b = {b"shared_leaf": "vb1", b"free_b": "vb2"}
+    owner_a = _make_owner("a", shrink_budget, store_a)
+    owner_b = _make_owner("b", shrink_budget, store_b)
+
+    shrink_budget.put(owner_a, b"root_a", 50, parent_hash=None)
+    shrink_budget.put(owner_a, b"shared_leaf", 60, parent_hash=b"root_a")
+    shrink_budget.put(owner_b, b"shared_leaf", 70, parent_hash=None)
+    shrink_budget.put(owner_b, b"free_b", 40, parent_hash=None)
+    assert shrink_budget.total_bytes == 220
+
+    # Shared block_hash protection excludes both owners' shared_leaf entries.
+    protected = {b"shared_leaf"}
+    assert shrink_budget.releasable_bytes(protected) == 90
+
+    # Shrink to 130: evicts unprotected leaf free_b (40) first, then falls back to
+    # unprotected internal root_a (50) while deferring and preserving both shared_leaf entries.
+    freed = shrink_budget.shrink_to(130, protected_hashes=protected)
+    assert freed == 90
+    assert shrink_budget.total_bytes == 130
+    assert (id(owner_a), b"shared_leaf") in shrink_budget._entries
+    assert (id(owner_b), b"shared_leaf") in shrink_budget._entries
+    assert (id(owner_a), b"root_a") not in shrink_budget._entries
+    assert (id(owner_b), b"free_b") not in shrink_budget._entries
+    assert lock_free_checks and all(lock_free_checks)
+    assert callback_events == [
+        ("b", "remove", b"free_b"),
+        ("b", "handle", b"free_b"),
+        ("a", "remove", b"root_a"),
+        ("a", "handle", b"root_a"),
+    ]
+
+    # Deferred leaves must have been restored into _leaf_heap by _evict_until's finally block,
+    # so unprotecting them allows normal leaf eviction down to 0.
+    valid_heap_keys = {
+        key
+        for order, key in shrink_budget._leaf_heap
+        if key in shrink_budget._entries
+        and shrink_budget._entries[key].order == order
+        and key not in shrink_budget._children
+    }
+    assert valid_heap_keys == {
+        (id(owner_a), b"shared_leaf"),
+        (id(owner_b), b"shared_leaf"),
+    }
+    freed_rest = shrink_budget.shrink_to(0, protected_hashes=set())
+    assert freed_rest == 130
+    assert shrink_budget.total_bytes == 0
+
+    # 9) forget_owner isolation and _rebuild_leaf_heap compaction after repeated touches
+    compact_budget = SharedHotCacheBudget(300)
+    compact_budget.put(owner_a, b"a1", 40, parent_hash=None)
+    compact_budget.put(owner_a, b"a2", 40, parent_hash=b"a1")
+    compact_budget.put(owner_b, b"b1", 50, parent_hash=None)
+    assert compact_budget._children == Counter(
+        {
+            (id(owner_a), None): 1,
+            (id(owner_a), b"a1"): 1,
+            (id(owner_b), None): 1,
+        }
+    )
+
+    # Repeated touches create stale heap entries and trigger _rebuild_leaf_heap compaction.
+    for _ in range(80):
+        compact_budget.touch(owner_a, b"a2")
+    assert len(compact_budget._leaf_heap) <= max(64, 4 * len(compact_budget._entries))
+    compact_budget._rebuild_leaf_heap()
+    assert len(compact_budget._leaf_heap) == 2
+
+    compact_budget.forget_owner(owner_a)
+    assert compact_budget.total_bytes == 50
+    assert list(compact_budget._entries.keys()) == [(id(owner_b), b"b1")]
+    assert compact_budget._children == Counter({(id(owner_b), None): 1})
+    assert len(compact_budget._leaf_heap) <= max(64, 4 * len(compact_budget._entries))
+
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():
     """BUG-05 live: _guard_prefill_chunk must not reject a fitting chunk below min_chunk_tokens."""
@@ -316,21 +481,94 @@ def test_live_bug_q1_sym_dequant_noncontiguous():
 
 
 def test_live_bug_q2_turboquant_infer_head_dim():
-    """BUG-Q2 live: _infer_head_dim on bits=2, head_dim=72 (packed_width=5) must be 72, not 80."""
-    s = z3.Solver()
-    hd, bits = z3.Ints("hd bits")
-    s.add(hd == 72, bits == 2)
-    pw = z3_ceil_div(hd * bits, 32)
-    s.add((pw * 32) / bits != hd)
-    m = assert_sat_counterexample(s, "BUG-Q2-live-synth")
-    packed_width = (eval_int(m, hd) * eval_int(m, bits) + 31) // 32  # 5
+    """BUG-Q2 / INV-Q9 live: ambiguous packed widths reject without explicit head_dim, exact with it."""
+    # Synthesize colliding pairs at 2-bit (72 vs 80), 1-bit (40 vs 48), and 3-bit (56 vs 64).
+    collision_cases = [
+        (2, 72, 80),
+        (1, 40, 48),
+        (3, 56, 64),
+    ]
+    for bits_val, hd_a, hd_b in collision_cases:
+        s = z3.Solver()
+        a, b = z3.Ints("a b")
+        s.add(a == hd_a, b == hd_b)
+        s.add(z3_ceil_div(a * bits_val, 32) == z3_ceil_div(b * bits_val, 32))
+        m = assert_sat_counterexample(s, f"BUG-Q2-collision-{bits_val}b")
+        pw = (eval_int(m, a) * bits_val + 31) // 32
 
-    state = TurboQuantMSEState(
+        with pytest.raises(ValueError, match="Ambiguous"):
+            _infer_packed_head_dim(pw, bits_val)
+
+        state = TurboQuantMSEState(
+            norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
+            indices=mx.zeros((1, 1, 1, pw), dtype=mx.uint32),
+        )
+        with pytest.raises(ValueError, match="Ambiguous"):
+            _infer_head_dim(state, bits_val)
+
+        for expected_hd in (hd_a, hd_b):
+            assert _infer_head_dim(state, bits_val, head_dim=expected_hd) == expected_hd
+
+    # Unambiguous widths (all 4-bit and unique 3-bit like head_dim=72 -> pw=7) infer cleanly.
+    for hd in (72, 80, 128):
+        pw4 = (hd * 4 + 31) // 32
+        state4 = TurboQuantMSEState(
+            norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
+            indices=mx.zeros((1, 1, 1, pw4), dtype=mx.uint32),
+        )
+        assert _infer_head_dim(state4, 4) == hd
+
+    state3_72 = TurboQuantMSEState(
         norms=mx.zeros((1, 1, 1, 1), dtype=mx.float16),
-        indices=mx.zeros((1, 1, 1, packed_width), dtype=mx.uint32),
+        indices=mx.zeros((1, 1, 1, (72 * 3 + 31) // 32), dtype=mx.uint32),
     )
-    inferred = _infer_head_dim(state, 2)
-    assert inferred == 72, f"BUG-Q2 unfixed: _infer_head_dim returned {inferred} != 72"
+    assert _infer_head_dim(state3_72, 3) == 72
+
+    # Single-request TurboQuantKVCache persists head_dim in meta_state[5] and _rebuild_codecs uses it.
+    tq = TurboQuantKVCache(bits=2.0, seed=0)
+    k80 = mx.ones((1, 1, 4, 80), dtype=mx.float32)
+    v80 = mx.ones((1, 1, 4, 80), dtype=mx.float32)
+    tq.update_and_fetch(k80, v80)
+    ms = tq.meta_state
+    assert len(ms) >= 6 and int(ms[5]) == 80
+    ks, vs = tq.state
+
+    tq_no_dim = TurboQuantKVCache(bits=2.0, seed=0)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        _rebuild_codecs(tq_no_dim, ks, vs)
+
+    tq_restored = TurboQuantKVCache(bits=2.0, seed=0)
+    tq_restored.meta_state = ms
+    _rebuild_codecs(tq_restored, ks, vs)
+    assert tq_restored._head_dim == 80
+    assert tq_restored.key_codec.dim == 80
+
+    # BatchTurboQuantKVCache lifecycle conformance at colliding head_dim=80, bits=2.0.
+    batch = BatchTurboQuantKVCache(left_padding=[0, 2], bits=2.0, seed=0)
+    batch.prepare(right_padding=[0, 1])
+    out_k, out_v = batch.update_and_fetch(
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(out_k, out_v)
+    batch.finalize()
+    batch.trim_rows([1, 0])
+    batch._align_row_ends()
+    other = BatchTurboQuantKVCache(left_padding=[0], bits=2.0, seed=0)
+    ok, ov = other.update_and_fetch(
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+    )
+    mx.eval(ok, ov)
+    batch.extend(other)
+    singles = [batch.extract(i) for i in range(3)]
+    assert all(s._head_dim == 80 for s in singles)
+    merged = BatchTurboQuantKVCache.merge(singles)
+    assert merged._head_dim == 80
+    assert merged._ends() == [
+        int(merged.left_padding[i].item()) + int(merged.offset[i].item())
+        for i in range(3)
+    ]
 
 
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
@@ -715,9 +953,9 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
-    """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128) and INV-Q20 (Hessian monotonicity)."""
+    """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128)."""
     from omlx.custom_kernels.quant_matmul import fast
-    from omlx.sym_block_int import compute_block_hessian, pack_sym_weights
+    from omlx.sym_block_int import pack_sym_weights
 
     if not fast.sym_int_available():
         pytest.skip("sym_int native kernels unavailable")
@@ -739,20 +977,41 @@ def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
     mx.eval(rot, plain, ref_rot)
     assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.03
 
-    # INV-Q20: Hessian coordinate-descent refinement never increases quadratic error.
-    H = compute_block_hessian(mx.random.normal((32, 128)).astype(mx.bfloat16), hadamard=True)
+
+def test_live_inv_q20_hessian_coordinate_descent_monotonicity():
+    """Live conformance for INV-Q20: Hessian coordinate-descent refinement never increases quadratic error."""
+    from omlx.sym_block_int import (
+        _unpack_sym_codes,
+        compute_block_hessian,
+        pack_sym_weights,
+    )
+
+    mx.random.seed(99)
+    n_out, k_in = 64, 256
+    w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+    x_cal = mx.random.normal((32, k_in)).astype(mx.float32)
+    x_rot = mx.hadamard_transform(x_cal.reshape(32, 2, 128)).reshape(32, k_in)
+    h_blk = compute_block_hessian(x_rot, hadamard=False)
     pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False)
-    pw1, sc1 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False, hessian=H)
-    w_rot = fast.sym_fwht_128(w).astype(mx.float32)
-    e0 = w_rot - fast.sym_dequant(pw0, sc0, 4).astype(mx.float32)
-    e1 = w_rot - fast.sym_dequant(pw1, sc1, 4).astype(mx.float32)
-    obj0 = float(mx.sum(e0 * (e0 @ H[0])))
-    obj1 = float(mx.sum(e1 * (e1 @ H[0])))
+    pw1, sc1 = pack_sym_weights(w, 4, hadamard=True, mse_clip=False, hessian=h_blk)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n_out, 2, 128)).reshape(
+        n_out, k_in
+    )
+    dq0 = _unpack_sym_codes(pw0, 4).astype(mx.float32) * mx.repeat(
+        sc0.astype(mx.float32), 128, axis=-1
+    )
+    dq1 = _unpack_sym_codes(pw1, 4).astype(mx.float32) * mx.repeat(
+        sc1.astype(mx.float32), 128, axis=-1
+    )
+    e0 = (w_rot - dq0).reshape(n_out, 2, 128).transpose(1, 0, 2)
+    e1 = (w_rot - dq1).reshape(n_out, 2, 128).transpose(1, 0, 2)
+    obj0 = float(mx.sum(e0 * mx.matmul(e0, h_blk)).item())
+    obj1 = float(mx.sum(e1 * mx.matmul(e1, h_blk)).item())
     assert obj1 <= obj0 + 1e-5
 
 
 def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
-    """Live conformance for INV-Q21 (sym_moe_tile_scan + sym_gather_qmm_nax) and INV-Q22 (verify8 + rmsnorm_a8)."""
+    """Live conformance for INV-Q22 (verify8 + rmsnorm_a8)."""
     from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import pack_sym_weights
 
@@ -787,41 +1046,61 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     assert float(mx.min(sa)) >= 0.0
     assert int(mx.max(mx.abs(qa.astype(mx.int32) - qa_ref.astype(mx.int32)))) <= 1
 
-    # INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts
-    if fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax"):
-        E, N, K = 8, 128, 256
-        M_tok, top_k = 32, 4
-        R = M_tok * top_k
-        pws, scs = [], []
-        for _ in range(E):
-            pwi, sci = pack_sym_weights(
-                mx.random.normal((N, K)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
-            )
-            pws.append(pwi)
-            scs.append(sci)
-        W = mx.contiguous(mx.stack(pws, axis=0))
-        S = mx.contiguous(mx.stack(scs, axis=0))
-        xm = mx.random.normal((M_tok, K)).astype(mx.bfloat16)
-        idx = mx.random.randint(0, E + 2, (M_tok, top_k)).astype(mx.uint32)
-        idx_flat = idx.reshape(-1)
-        order = mx.argsort(idx_flat).astype(mx.uint32)
-        sidx = mx.take(idx_flat, order, axis=0)
-        tmeta, tcnt = fast.sym_moe_tile_scan(sidx, E)
-        qa_m, sa_m = fast.sym_a8_stage_a(xm, hadamard=True)
-        got = fast.sym_gather_qmm_nax(
-            qa_m, sa_m, W, S, tmeta, tcnt, order, 4, routes_per_x=top_k, use_order=True
+
+def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
+    """Live conformance for INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts."""
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.sym_block_int import pack_sym_weights
+
+    if not (fast.sym_int_nax_available() and fast.has_symbol("sym_gather_qmm_nax")):
+        pytest.skip("sym_int NAX kernels unavailable")
+
+    mx.random.seed(2026)
+    num_experts, n_out, k_in = 8, 128, 256
+    m_tok, top_k = 32, 4
+    total_routes = m_tok * top_k
+    pws, scs = [], []
+    for _ in range(num_experts):
+        pwi, sci = pack_sym_weights(
+            mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05, 4, hadamard=True
         )
-        ref = fast.sym_gather_qmv(
-            fast.sym_fwht_128(xm), W, S, idx_flat, 4, hadamard=False
-        )
-        mx.eval(got, ref, tcnt)
-        assert int(tcnt[0]) <= min(R, R // 32 + E + 1)
-        assert float(mx.max(mx.abs(mx.where((idx_flat >= E)[:, None], got, 0)))) == 0.0
-        rel = float(
-            mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
-            / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
-        )
-        assert rel < 0.02
+        pws.append(pwi)
+        scs.append(sci)
+    w_all = mx.contiguous(mx.stack(pws, axis=0))
+    s_all = mx.contiguous(mx.stack(scs, axis=0))
+    xm = mx.random.normal((m_tok, k_in)).astype(mx.bfloat16)
+    idx = mx.random.randint(0, num_experts + 2, (m_tok, top_k)).astype(mx.uint32)
+    idx_flat = idx.reshape(-1)
+    order = mx.argsort(idx_flat).astype(mx.uint32)
+    sidx = mx.take(idx_flat, order, axis=0)
+    tmeta, tcnt = fast.sym_moe_tile_scan(sidx, num_experts)
+    qa_m, sa_m = fast.sym_a8_stage_a(xm, hadamard=True)
+    got = fast.sym_gather_qmm_nax(
+        qa_m,
+        sa_m,
+        w_all,
+        s_all,
+        tmeta,
+        tcnt,
+        order,
+        4,
+        routes_per_x=top_k,
+        use_order=True,
+    )
+    ref = fast.sym_gather_qmv(
+        fast.sym_fwht_128(xm), w_all, s_all, idx_flat, 4, hadamard=False
+    )
+    mx.eval(got, ref, tcnt)
+    assert int(tcnt[0]) <= min(total_routes, total_routes // 32 + num_experts + 1)
+    assert (
+        float(mx.max(mx.abs(mx.where((idx_flat >= num_experts)[:, None], got, 0))))
+        == 0.0
+    )
+    rel = float(
+        mx.sqrt(mx.mean((got.astype(mx.float32) - ref.astype(mx.float32)) ** 2))
+        / mx.sqrt(mx.mean(ref.astype(mx.float32) ** 2))
+    )
+    assert rel < 0.02
 
 
 def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
@@ -859,6 +1138,9 @@ def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
             np.testing.assert_allclose(
                 np.array(dq), expected.astype(np.float32), atol=1e-2
             )
+        else:
+            with pytest.raises(RuntimeError):
+                qmm_fast.sym_dequant(packed, scales, bits)
 
         # Verify qmin endpoint (e.g., -8, -32, -128) packs and unpacks losslessly.
         q_exact = mx.array(vals.astype(np.int32)[None, :], dtype=mx.int32)
@@ -894,6 +1176,19 @@ def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
             assert float(mx.min(sc).item()) == 0.0
             assert float(mx.max(sc).item()) == 0.0
             assert int(mx.max(mx.abs(codes)).item()) == 0
+
+    # Masked 4-bit lane isolation: out-of-range codes in lane 0 cannot corrupt neighbors.
+    from omlx.sym_block_int import _pack_sym_uint_indices
+
+    base_u4 = np.arange(128, dtype=np.int32) % 16
+    p_clean = _pack_sym_uint_indices(mx.array(base_u4[None, :]), 4)
+    c_clean = np.array(_unpack_sym_codes(p_clean, 4))[0]
+    for bad_code in (-1, 16, 255):
+        dirty_u4 = base_u4.copy()
+        dirty_u4[0] = bad_code
+        p_dirty = _pack_sym_uint_indices(mx.array(dirty_u4[None, :]), 4)
+        c_dirty = np.array(_unpack_sym_codes(p_dirty, 4))[0]
+        np.testing.assert_array_equal(c_dirty[1:], c_clean[1:])
 
 
 def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
@@ -1076,7 +1371,37 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
             "l0": 25
         }
 
-    # Non-finite scale refit candidate (float16 overflow) must be rejected cleanly.
+    # (a5) Two-phase knapsack equal-width tier upgrades (4->14, 2->22, 3->23) at
+    # minimum budget incur zero extra half-bit cost and select lower-error tiers.
+    for tiers, min_bpw, expected_b in (
+        ((4, 14, 6, 8), 4.125, 14),
+        ((2, 22, 3, 6), 2.125, 22),
+        ((3, 23, 14, 6), 3.125, 23),
+    ):
+        errs_eq = {b: 1.0 - 0.1 * idx for idx, b in enumerate(tiers)}
+        assert _solve_bit_knapsack(
+            {"l0": (errs_eq, 128)}, target_bpw=min_bpw, tiers=tiers
+        ) == {"l0": expected_b}
+
+    # (a6) _hessian_refine_full_gpu clips adversarial out-of-range mock codes to [qmin, qmax].
+    for bad_u in (-5.0, 25.0):
+        u3_oob = mx.full((1, 4, 128), bad_u, dtype=mx.float32)
+        with patch.object(oq, "_refine_code_block", return_value=(u3_oob, 10.0, 1.0)):
+            q_clipped, _ = _hessian_refine_full_gpu(
+                wf,
+                scales_f,
+                q_init,
+                h_eye,
+                bits=4,
+                scale_dtype=mx.float16,
+                rounds=1,
+                refit_scales=False,
+            )
+            mx.eval(q_clipped)
+            q_np = np.array(q_clipped)
+            assert int(q_np.min()) >= -8 and int(q_np.max()) <= 7
+
+    # Float16 scale refit clamps large candidates to 65504.0 while rejecting NaN candidates.
     wf_huge = mx.full((2, 1, 128), 1e5, dtype=mx.float32)
     scales_small = mx.ones((2, 1), dtype=mx.float32)
     q_ones = mx.ones((2, 1, 128), dtype=mx.int32)
@@ -1094,7 +1419,24 @@ def test_live_inv_q23_hessian_rollback_knapsack_and_stacked_input_dims():
         )
         mx.eval(s_refit)
         assert bool(mx.all(mx.isfinite(s_refit)).item())
-        np.testing.assert_array_equal(np.array(s_refit), np.array(scales_small))
+        np.testing.assert_array_equal(
+            np.array(s_refit), np.full((2, 1), 65504.0, dtype=np.float32)
+        )
+
+    wf_nan = mx.full((2, 1, 128), float("nan"), dtype=mx.float32)
+    with patch.object(oq, "_refine_code_block", return_value=(u3_ident, 1.0, 1.0)):
+        _, s_refit_nan = _hessian_refine_full_gpu(
+            wf_nan,
+            scales_small,
+            q_ones,
+            h_eye,
+            bits=4,
+            scale_dtype=mx.float16,
+            rounds=1,
+            refit_scales=True,
+        )
+        mx.eval(s_refit_nan)
+        np.testing.assert_array_equal(np.array(s_refit_nan), np.array(scales_small))
 
     # (b) plan_sym_bits_by_sensitivity includes switch layers and performs direct 4->8 upgrades.
     class SwitchLinear(nn.Module):
@@ -2360,6 +2702,26 @@ def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
     mx.eval(pw_v, sc_v)
     assert float(mx.min(sc_v)) > 0.0
 
+    # Large-magnitude FWHT-128 weights with float16 scales clamp to 65504.0 with zero NaNs.
+    from omlx.sym_block_int import _unpack_sym_codes
+
+    w_large = mx.full((4, 128), 45000.0, dtype=mx.bfloat16)
+    for b in (2, 3, 4, 5, 14, 22):
+        pw_l, sc_l = pack_sym_weights(
+            w_large, bits=b, hadamard=True, scale_dtype=mx.float16
+        )
+        mx.eval(pw_l, sc_l)
+        assert sc_l.dtype == mx.float16
+        assert bool(mx.all(mx.isfinite(sc_l)).item())
+        assert float(mx.min(sc_l).item()) >= 0.0
+        assert float(mx.max(sc_l).item()) <= 65504.0
+        if b == 4:
+            dq_l = _unpack_sym_codes(pw_l, 4).astype(mx.float32) * mx.repeat(
+                sc_l.astype(mx.float32), 128, axis=-1
+            )
+            mx.eval(dq_l)
+            assert bool(mx.all(mx.isfinite(dq_l)).item())
+
 
 def test_live_inv_q3_fwht_128_involution_and_orthogonality():
     """Live conformance for INV-Q3: FWHT-128 butterfly is an involution and isometry."""
@@ -2392,6 +2754,9 @@ def test_live_inv_q3_fwht_128_involution_and_orthogonality():
         ffx_m = qmm_fast.sym_fwht_128(fx_m)
         mx.eval(ffx_m)
         assert float(mx.max(mx.abs(ffx_m.astype(mx.float32) - x))) < 0.05
+    else:
+        with pytest.raises(RuntimeError):
+            qmm_fast.sym_fwht_128(x.astype(mx.bfloat16))
 
 
 def test_live_inv_q5_sym_stacked_weights_homogeneity():
@@ -2516,18 +2881,68 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
         with pytest.raises(RuntimeError):
             qmm_fast.sym_moe_tile_scan(sorted_mx, num_experts)
 
-    if not qmm_fast.has_symbol("affine_gather_qmm_blocks"):
-        w = mx.array((rng.standard_normal((16, 64)) * 0.1).astype(np.float16))
-        wq, sc, bi = oq._quantize_chunked(w, group_size=64, bits=4, mode="affine")
-        mx.eval(wq, sc, bi)
+    block_rows: list[list[int]] = []
+    for e in range(num_experts):
+        cnt = int(np.sum(sorted_idx == e))
+        if cnt > 0:
+            start = int(np.searchsorted(sorted_idx, e, side="left"))
+            end = start + cnt
+            for row in range(start, end, bm):
+                block_rows.append([row, e, min(bm, end - row)])
+
+    x_gather = mx.array(
+        (rng.standard_normal((m_rows, 1, 128)) * 0.1).astype(np.float16)
+    )
+    w_gather = mx.array(
+        (rng.standard_normal((num_experts, 64, 128)) * 0.1).astype(np.float16)
+    )
+    wq, sc, bi = mx.quantize(w_gather, group_size=64, bits=4, mode="affine")
+    block_meta = mx.array(block_rows, dtype=mx.int32)
+    block_count = mx.array([len(block_rows)], dtype=mx.int32)
+    mx.eval(x_gather, wq, sc, bi, block_meta, block_count)
+
+    if qmm_fast.has_symbol("affine_gather_qmm_blocks"):
+        out = qmm_fast.affine_gather_qmm_blocks(
+            x_gather,
+            wq,
+            sc,
+            bi,
+            block_meta,
+            block_count,
+            64,
+            4,
+            variant=1,
+        )
+        ref = mx.gather_qmm(
+            x_gather,
+            wq,
+            sc,
+            bi,
+            rhs_indices=sorted_mx,
+            transpose=True,
+            group_size=64,
+            bits=4,
+            mode="affine",
+            sorted_indices=True,
+        )
+        mx.eval(out, ref)
+        assert tuple(out.shape) == (m_rows, 1, 64)
+        assert bool(mx.all(mx.isfinite(out)).item())
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+    else:
         with pytest.raises(RuntimeError):
             qmm_fast.affine_gather_qmm_blocks(
-                mx.zeros((4, 64), dtype=mx.float16),
+                x_gather,
                 wq,
                 sc,
                 bi,
-                mx.zeros((1, 4), dtype=mx.uint32),
-                mx.array([1], dtype=mx.uint32),
+                block_meta,
+                block_count,
                 64,
                 4,
             )
@@ -2650,11 +3065,11 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
 
-    from omlx.custom_kernels.quant_matmul import fast
     from omlx.sym_block_int import (
         _apply_foldable_rmsnorm_scaling,
         _shrink_sym_gram,
         _solve_bit_knapsack,
+        _unpack_sym_codes,
         pack_sym_weights,
     )
 
@@ -2753,31 +3168,49 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     )
     assert bool(mx.array_equal(y_moe_after, y_moe_before).item())
 
-    if fast.sym_int_available():
-        mx.random.seed(2027)
-        n_out, k_in = 64, 256
-        w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
-        x_b = mx.random.normal((96, k_in)).astype(mx.float32)
-        x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
-        xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
-        xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
-        h_qq = (xq_r.T @ xq_r) / 96.0
-        h_qb = (xq_r.T @ xb_r) / 96.0
-        h_reg = _shrink_sym_gram(h_qq, 1.0)
-        w_rot = mx.hadamard_transform(
-            w.astype(mx.float32).reshape(n_out, 2, 128)
-        ).reshape(n_out, k_in)
-        asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
+    mx.random.seed(2027)
+    n_out, k_in = 64, 256
+    w = mx.random.normal((n_out, k_in)).astype(mx.bfloat16) * 0.05
+    x_b = mx.random.normal((96, k_in)).astype(mx.float32)
+    x_q = x_b + 0.1 * mx.random.normal((96, k_in)).astype(mx.float32)
+    xb_r = mx.hadamard_transform(x_b.reshape(96, 2, 128)).reshape(96, k_in)
+    xq_r = mx.hadamard_transform(x_q.reshape(96, 2, 128)).reshape(96, k_in)
+    h_qq = (xq_r.T @ xq_r) / 96.0
+    h_qb = (xq_r.T @ xb_r) / 96.0
+    h_reg = _shrink_sym_gram(h_qq, 1.0)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n_out, 2, 128)).reshape(
+        n_out, k_in
+    )
+    asym_rhs = 0.5 * (w_rot @ (h_qb.T - h_qq))
 
-        pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    pw0, sc0 = pack_sym_weights(w, 4, hadamard=True, mse_clip=True)
+    if mx.metal.is_available():
         pw1, sc1 = pack_sym_weights(
             w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
         )
-        d0 = fast.sym_dequant(pw0, sc0, 4).astype(mx.float32) - w_rot
-        d1 = fast.sym_dequant(pw1, sc1, 4).astype(mx.float32) - w_rot
-        obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
-        obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
-        assert obj1 <= obj0 + 1e-5
+    else:
+
+        def _cpu_noop_refine_kernel(*, inputs, **_kwargs):
+            u_blk = inputs[0]
+            return u_blk, mx.zeros_like(u_blk)
+
+        with patch.object(
+            oq, "_code_refine_kernel", return_value=_cpu_noop_refine_kernel
+        ):
+            pw1, sc1 = pack_sym_weights(
+                w, 4, hadamard=True, mse_clip=True, hessian=h_reg, asym_rhs=asym_rhs
+            )
+    dq0 = _unpack_sym_codes(pw0, 4).astype(mx.float32) * mx.repeat(
+        sc0.astype(mx.float32), 128, axis=-1
+    )
+    dq1 = _unpack_sym_codes(pw1, 4).astype(mx.float32) * mx.repeat(
+        sc1.astype(mx.float32), 128, axis=-1
+    )
+    d0 = dq0 - w_rot
+    d1 = dq1 - w_rot
+    obj0 = float(mx.sum(d0 * (d0 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    obj1 = float(mx.sum(d1 * (d1 @ h_reg[0] - 2.0 * asym_rhs)).item())
+    assert obj1 <= obj0 + 1e-5
 
     # Multi-step knapsack budget conservation
     sens = {
@@ -2797,9 +3230,56 @@ def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
     from omlx.sym_block_int import (
         SymBlockLinear,
         SymSwitchLinear,
+        _pack_sym_uint_indices,
         _shrink_sym_gram,
+        _sym_lut_array,
+        compute_block_hessian,
         pack_sym_weights,
     )
+    from tests.property.test_prop_quantization_and_kernels import (
+        _unpack_nonuniform_indices_cpu,
+    )
+
+    # CPU-runnable lane isolation for 2-bit and 14-bit packers under out-of-range codes.
+    for iso_bits, bad_vals in ((2, (-1, 4, 16)), (14, (-1, 16, 255))):
+        n_lev = 4 if iso_bits == 2 else 16
+        base_u = np.arange(128, dtype=np.int32) % n_lev
+        p_clean = _pack_sym_uint_indices(mx.array(base_u[None, :]), iso_bits)
+        u_clean = _unpack_nonuniform_indices_cpu(p_clean, iso_bits)[0]
+        for bv in bad_vals:
+            dirty_u = base_u.copy()
+            dirty_u[0] = bv
+            p_dirty = _pack_sym_uint_indices(mx.array(dirty_u[None, :]), iso_bits)
+            u_dirty = _unpack_nonuniform_indices_cpu(p_dirty, iso_bits)[0]
+            np.testing.assert_array_equal(u_dirty[1:], u_clean[1:])
+
+    # CPU-runnable block-diagonal (G, 128, 128) Hessian refinement on non-uniform tiers.
+    mx.random.seed(2029)
+    w_nu = mx.random.normal((8, 256), dtype=mx.float32).astype(mx.bfloat16) * 0.2
+    x_nu = mx.random.normal((32, 256), dtype=mx.float32)
+    x_nu_rot = mx.hadamard_transform(x_nu.reshape(32, 2, 128)).reshape(32, 256)
+    h_blk = compute_block_hessian(x_nu_rot, hadamard=False)
+    w_nu_rot = mx.hadamard_transform(w_nu.astype(mx.float32).reshape(8, 2, 128))
+    for nu_bits in (2, 3, 5, 14):
+        lut = _sym_lut_array(nu_bits)
+        pw0, sc0 = pack_sym_weights(w_nu, nu_bits, hadamard=True, mse_clip=False)
+        pw1, sc1 = pack_sym_weights(
+            w_nu, nu_bits, hadamard=True, mse_clip=False, hessian=h_blk
+        )
+        mx.eval(pw0, sc0, pw1, sc1)
+        idx0 = mx.array(_unpack_nonuniform_indices_cpu(pw0, nu_bits).reshape(8, 2, 128))
+        idx1 = mx.array(_unpack_nonuniform_indices_cpu(pw1, nu_bits).reshape(8, 2, 128))
+        e0 = (w_nu_rot - lut[idx0] * sc0.astype(mx.float32)[..., None]).transpose(
+            1, 0, 2
+        )
+        e1 = (w_nu_rot - lut[idx1] * sc1.astype(mx.float32)[..., None]).transpose(
+            1, 0, 2
+        )
+        obj0 = float(mx.sum(mx.matmul(e0, h_blk) * e0).item())
+        obj1 = float(mx.sum(mx.matmul(e1, h_blk) * e1).item())
+        assert (
+            obj1 <= obj0 + 1e-4
+        ), f"bits={nu_bits}: block CD increased objective {obj1} > {obj0}"
 
     if not fast.sym_int_available():
         pytest.skip("sym_int native kernels unavailable")
@@ -4714,8 +5194,130 @@ def test_live_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
     assert plan_without.total_tracker_prefill_count == sys_val + len(sel_without)
 
 
-def test_live_inv_a21_multimodal_cache_keys_prefix_and_junction_bound():
-    """INV-A21 live: Z3-synthesized multimodal divergence clamps _common_key_prefix_len and junction_end."""
+def test_live_inv_a21_quoted_tag_drain_offset_conservation():
+    """INV-A21 live: ToolCallStreamFilter drains quoted stretches linearly and conserves bytes."""
+    from omlx.api.tool_calling import (
+        ToolCallStreamFilter,
+        _quoted_tool_call_stretch,
+        _QuotedStretchCursor,
+    )
+
+    s = z3.Solver()
+    pad_len, chunk_sz = z3.Ints("pad_len_a21 chunk_sz_a21")
+    s.add(pad_len >= 32, pad_len <= 256, chunk_sz >= 1, chunk_sz <= 16)
+    m = assert_sat_counterexample(s, "INV-A21-live-synth")
+    pad_val = eval_int(m, pad_len)
+    chunk_val = eval_int(m, chunk_sz)
+
+    tok = SimpleNamespace(
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        chat_template="",
+    )
+    prose = "Note `<tool_call>` " + ("a" * pad_val) + " `</tool_call>` done."
+    flt_single = ToolCallStreamFilter(tok, tools=["write"])
+    out_single = flt_single.feed(prose) + flt_single.finish()
+
+    flt_split = ToolCallStreamFilter(tok, tools=["write"])
+    out_split = (
+        "".join(
+            flt_split.feed(prose[i : i + chunk_val])
+            for i in range(0, len(prose), chunk_val)
+        )
+        + flt_split.finish()
+    )
+    assert out_single == prose
+    assert out_split == prose
+    assert flt_split.take_recovery_candidate() == ""
+
+    flt_shift = ToolCallStreamFilter(tok, tools=["write"])
+    flt_shift._head_off = pad_val
+    flt_shift._quoted_off = pad_val
+    flt_shift._shift_json_scan(pad_val)
+    assert flt_shift._head_off == 0 and flt_shift._quoted_off == 0
+
+    cursor = _QuotedStretchCursor()
+    status, end_idx = _quoted_tool_call_stretch(
+        prose, prose.index("<tool_call>"), cursor
+    )
+    assert status == "closed" and end_idx is not None
+
+
+def test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
+    """INV-A22 live: parse_qwen_tool_calls gates drift recovery on stop, code fences, and schema."""
+    import json
+
+    from omlx.api.tool_calling import (
+        _in_code_example,
+        _recover_trailing_qwen_calls,
+        _strict_call,
+        parse_qwen_tool_calls,
+    )
+
+    s = z3.Solver()
+    count_v = z3.Int("count_a22")
+    s.add(count_v >= 1, count_v <= 100)
+    m = assert_sat_counterexample(s, "INV-A22-live-synth")
+    count_val = eval_int(m, count_v)
+
+    tok = SimpleNamespace(
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        chat_template="",
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "count": {"type": "integer"},
+                    },
+                    "required": ["content", "count"],
+                },
+            },
+        }
+    ]
+    valid = (
+        f'Saving.\n<function_calls><invoke name="write">'
+        f'<parameter name="content">ok</parameter>'
+        f'<parameter name="count">{count_val}</parameter>'
+        f"</invoke></function_calls>"
+    )
+    cleaned, calls, errors = parse_qwen_tool_calls(valid, tok, tools, "stop")
+    assert errors == ()
+    assert cleaned == "Saving."
+    assert calls is not None and len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {
+        "content": "ok",
+        "count": count_val,
+    }
+
+    r_cleaned, r_calls, r_errors = _recover_trailing_qwen_calls(valid, tools)
+    assert r_errors == () and r_cleaned == "Saving." and r_calls is not None
+
+    fenced = f"Example:\n```xml\n{valid}\n```"
+    assert _in_code_example(fenced, fenced.index("<function_calls>")) is True
+    cleaned_f, calls_f, errors_f = parse_qwen_tool_calls(fenced, tok, tools, "stop")
+    assert calls_f is None and errors_f == () and cleaned_f == fenced
+
+    schemas = {"write": tools[0]["function"]["parameters"]}
+    assert _strict_call("write", {"content": "ok", "count": "oops"}, schemas) is None
+    bad_type = (
+        'Saving.\n<function_calls><invoke name="write">'
+        '<parameter name="content">ok</parameter>'
+        '<parameter name="count">oops</parameter>'
+        "</invoke></function_calls>"
+    )
+    _, calls_b, errors_b = parse_qwen_tool_calls(bad_type, tok, tools, "stop")
+    assert calls_b is None and errors_b == ("malformed",)
+
+
+def test_live_inv_a23_multimodal_cache_keys_prefix_and_junction_bound():
+    """INV-A23 live: Z3-synthesized multimodal divergence clamps _common_key_prefix_len and junction_end."""
     from collections import deque
     from types import SimpleNamespace
 
@@ -4724,7 +5326,7 @@ def test_live_inv_a21_multimodal_cache_keys_prefix_and_junction_bound():
     s = z3.Solver()
     tok_prefix, key_div = z3.Ints("tok_prefix_live key_div_live")
     s.add(tok_prefix >= 2600, tok_prefix <= 3000, key_div >= 2200, key_div < tok_prefix)
-    m = assert_sat_counterexample(s, "INV-A21-live-synth")
+    m = assert_sat_counterexample(s, "INV-A23-live-synth")
     tp_val = eval_int(m, tok_prefix)
     kd_val = eval_int(m, key_div)
 
@@ -4754,15 +5356,15 @@ def test_live_inv_a21_multimodal_cache_keys_prefix_and_junction_bound():
     assert getattr(req, "junction_end", 0) <= kd_val
 
 
-def test_live_inv_a22_detokenizer_out_of_range_token_bounds_guard():
-    """INV-A22 live: Z3-synthesized OOB token ID returns empty text and keeps batch alive."""
+def test_live_inv_a24_detokenizer_out_of_range_token_bounds_guard():
+    """INV-A24 live: Z3-synthesized OOB token ID returns empty text and keeps batch alive."""
     from types import SimpleNamespace
 
     from omlx.request import Request, RequestStatus, SamplingParams
     from omlx.scheduler import Scheduler
 
     s = z3.Solver()
-    vocab_size, oob_tok, good_tok = z3.Ints("vs_a22 oob_a22 good_a22")
+    vocab_size, oob_tok, good_tok = z3.Ints("vs_a24 oob_a24 good_a24")
     s.add(
         vocab_size >= 16,
         vocab_size <= 64,
@@ -4771,7 +5373,7 @@ def test_live_inv_a22_detokenizer_out_of_range_token_bounds_guard():
         good_tok >= 0,
         good_tok < vocab_size,
     )
-    m = assert_sat_counterexample(s, "INV-A22-live-synth")
+    m = assert_sat_counterexample(s, "INV-A24-live-synth")
     vs_val = eval_int(m, vocab_size)
     oob_val = eval_int(m, oob_tok)
     good_val = eval_int(m, good_tok)
@@ -4800,7 +5402,7 @@ def test_live_inv_a22_detokenizer_out_of_range_token_bounds_guard():
     )
     sched = Scheduler(model=model, tokenizer=tok)
     req = Request(
-        request_id="req-live-a22",
+        request_id="req-live-a24",
         prompt="hi",
         prompt_token_ids=[1, 2],
         sampling_params=SamplingParams(max_tokens=8),
@@ -4821,14 +5423,14 @@ def test_live_inv_a22_detokenizer_out_of_range_token_bounds_guard():
     assert out_good[0].new_text == f"t{good_val}"
 
 
-def test_live_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
-    """INV-A23 live: _load_block_impl touches mtime for reopen LRU and close() skips RAM-only flush."""
+def test_live_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
+    """INV-A25 live: _load_block_impl touches mtime for reopen LRU and close() skips RAM-only flush."""
     import logging
     import os
 
     from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 
-    cache_dir = tmp_path / "live_a23_ssd"
+    cache_dir = tmp_path / "live_a25_ssd"
     hash_a = b"1" * 32
     hash_b = b"2" * 32
     k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
@@ -4839,11 +5441,11 @@ def test_live_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
         cache_dir=cache_dir,
         max_size_bytes=64 << 20,
         hot_cache_max_bytes=0,
-        expected_model_name="live-a23",
+        expected_model_name="live-a25",
     )
     try:
-        assert mgr.save_block(hash_a, [(k, v)], 8, model_name="live-a23")
-        assert mgr.save_block(hash_b, [(k, v)], 8, model_name="live-a23")
+        assert mgr.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
+        assert mgr.save_block(hash_b, [(k, v)], 8, model_name="live-a25")
     finally:
         mgr.close()
 
@@ -4851,7 +5453,7 @@ def test_live_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
         cache_dir=cache_dir,
         max_size_bytes=64 << 20,
         hot_cache_max_bytes=0,
-        expected_model_name="live-a23",
+        expected_model_name="live-a25",
     )
     try:
         path_a = reader._index.get(hash_a).file_path
@@ -4868,7 +5470,7 @@ def test_live_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
         cache_dir=cache_dir,
         max_size_bytes=tight_limit,
         hot_cache_max_bytes=0,
-        expected_model_name="live-a23",
+        expected_model_name="live-a25",
     )
     try:
         assert reopened.has_block(hash_a)
@@ -4877,13 +5479,13 @@ def test_live_inv_a23_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
         reopened.close()
 
     ram_only = PagedSSDCacheManager(
-        cache_dir=tmp_path / "live_a23_ram",
+        cache_dir=tmp_path / "live_a25_ram",
         max_size_bytes=1024 * 1024,
         hot_cache_max_bytes=4 * 1024 * 1024,
         hot_cache_only=True,
-        expected_model_name="live-a23",
+        expected_model_name="live-a25",
     )
-    assert ram_only.save_block(hash_a, [(k, v)], 8, model_name="live-a23")
+    assert ram_only.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
     records: list[str] = []
 
     class _Capture(logging.Handler):
