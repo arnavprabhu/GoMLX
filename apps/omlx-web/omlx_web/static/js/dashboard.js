@@ -379,6 +379,10 @@
             models: [],
             modelActionErrors: {},
             reloading: false,
+            managerModelsLoadState: 'loading',
+            managerModelsRefreshing: false,
+            managerModelsError: '',
+            _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
@@ -646,7 +650,6 @@
             hfDiskReserved: 0,
             queueRemoveMenuTaskId: null,
             hfModels: [],
-            hfModelsLoaded: false,
             hfError: '',
             hfSuccess: '',
             hfTokenInvalid: false,
@@ -1088,7 +1091,11 @@
                     this.stopLogRefresh();
                 }
                 if (value === 'models') {
-                    const loads = [this.loadModels(), this.loadHFModels(), this.loadHFTasks(), this.loadOQTasks()];
+                    const loads = [
+                        this.refreshManagerModels({ silent: this.unifiedManagerModels.length > 0 }),
+                        this.loadHFTasks(),
+                        this.loadOQTasks(),
+                    ];
                     this.startManagerStatusRefresh();
                     if (this.modelsTab === 'downloader' && !this.hfRecommendedLoaded) {
                         loads.push(this.loadRecommendedModels());
@@ -2242,8 +2249,45 @@
             },
 
             async loadModels() {
-                const res = await this._apiJson('/admin/api/models');
+                const res = await this._apiJson('/admin/api/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
                 if (res.ok) this.models = res.data.models || [];
+                return res;
+            },
+
+            async refreshManagerModels({ silent = false } = {}) {
+                if (this.managerModelsRefreshing) return;
+                const seq = (this._managerRefreshSeq || 0) + 1;
+                this._managerRefreshSeq = seq;
+                if (!silent) {
+                    this.managerModelsRefreshing = true;
+                    if (this.unifiedManagerModels.length === 0) {
+                        this.managerModelsLoadState = 'loading';
+                        this.managerModelsError = '';
+                    }
+                }
+                try {
+                    const [modelsRes, hfRes] = await Promise.all([
+                        this.loadModels(),
+                        this.loadHFModels(),
+                    ]);
+                    if (seq !== this._managerRefreshSeq) return;
+                    if (modelsRes?.redirected || hfRes?.redirected) return;
+                    const failedRes = (modelsRes && modelsRes.ok === false ? modelsRes : null)
+                        || (hfRes && hfRes.ok === false ? hfRes : null);
+                    if (failedRes) {
+                        this.managerModelsError = failedRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    if (!silent) this.managerModelsRefreshing = false;
+                }
             },
 
             async reloadModels() {
@@ -2253,7 +2297,7 @@
                     const res = await this._apiJson('/admin/api/reload', {
                         method: 'POST', fallbackErrorKey: 'js.error.reload_failed', alertError: true,
                     });
-                    if (res.ok) await Promise.all([this.loadModels(), this.loadHFModels()]);
+                    if (res.ok) await this.refreshManagerModels({ silent: true });
                 } finally {
                     this.reloading = false;
                 }
@@ -5414,9 +5458,29 @@
             dashRemoveBlock(id) {
                 const el = this._dashBlockEl(id);
                 if (!dashGrid || !this.dashEditing || !el?.gridstackNode) return;
+                if (id === 'serving_stats') this.dashTilePickerOpen = false;
                 this._dashPark(el);
                 this.dashPlacedIds = this.dashPlacedIds.filter(placed => placed !== id);
                 dashGrid.compact();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_removed')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const trayBtn = document.querySelector(
+                            `.dash-tray-pill[data-block="${id}"] button.dash-tray-add`,
+                        );
+                        if (trayBtn && !trayBtn.disabled) {
+                            trayBtn.focus();
+                            return;
+                        }
+                        const fallback = this.$refs.dashGrid?.querySelector(
+                            '.dash-block:not(.dash-block-parked) .dash-block-actions button:not([disabled])',
+                        );
+                        fallback?.focus?.();
+                    });
+                }
             },
             _dashAfterLayoutChange() {
                 this.$nextTick(() => {
@@ -7750,12 +7814,7 @@
                 }
 
                 const blob = new Blob([content], { type: mime });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                window.omlxCommon.downloadBlob(blob, filename);
             },
 
             // Log viewer functions
@@ -7904,12 +7963,7 @@
                         response.headers.get('Content-Disposition'),
                         this.logFile || 'server.log'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to download log:', err);
                     this.logError = window.t('js.error.download_log_failed');
@@ -7938,12 +7992,7 @@
                         response.headers.get('Content-Disposition'),
                         'omlx-diagnostics.zip'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to export diagnostics:', err);
                     this.logError = window.t('js.error.export_diagnostics_failed');
@@ -8465,7 +8514,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.loadModels();
+                        this.refreshManagerModels({ silent: true });
                     }
                 }, 5000);
             },
@@ -8921,16 +8970,10 @@
                         groups: window.OmlxCustomTheme.GROUPS,
                         version,
                     });
-                    const link = document.createElement('a');
                     const now = new Date();
                     const pad = value => String(value).padStart(2, '0');
                     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`;
-                    link.href = URL.createObjectURL(blob);
-                    link.download = `omlx-theme-${stamp}.png`;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    window.omlxCommon.downloadBlob(blob, `omlx-theme-${stamp}.png`, { revokeDelayMs: 1000 });
                 } catch (error) {
                     console.error('Failed to save the theme image:', error);
                     this.themeImageError = window.t('settings.theme.image_failed');
@@ -9148,8 +9191,7 @@
                 if (!hasActive) {
                     this[stopFn]();
                     if (this[tasksKey].some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     }
                 }
             },
@@ -9177,11 +9219,14 @@
             },
 
             async loadHFModels() {
-                const { ok, data } = await this._apiJson('/admin/api/hf/models');
-                if (ok) {
-                    this.hfModels = data.models || [];
-                    this.hfModelsLoaded = true;
+                const res = await this._apiJson('/admin/api/hf/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
+                if (res.ok) {
+                    this.hfModels = res.data.models || [];
                 }
+                return res;
             },
 
             // Folders the downloader writes, which an update check can compare.
@@ -9260,8 +9305,7 @@
                         method: 'DELETE',
                     });
                     if (response.ok) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     } else {
                         const data = await response.json();
                         this.hfError = data.detail || window.t('js.error.delete_model_failed');
@@ -9540,8 +9584,7 @@
                 if (!hasActive) {
                     this.stopOQRefresh();
                     if (this.oqTasks.some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                         await this.loadOQModels();
                     }
                 }

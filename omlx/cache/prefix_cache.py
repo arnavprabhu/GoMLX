@@ -27,8 +27,10 @@ except ImportError:
     HAS_MLX = False
 
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
+from .deepseek_v41_delta import ReplayBlock as V41ReplayBlock
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -1111,6 +1113,7 @@ class BlockAwarePrefixCache(CacheManager):
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -1680,6 +1683,15 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         tail_in_table = True
                     continue
+
+            if should_stop is not None and should_stop():
+                logger.info(
+                    "Stopping prefix store for %s at %d tokens: the caller asked "
+                    "to stop",
+                    request_id,
+                    global_start,
+                )
+                break
 
             # Allocate new block
             if first_new_block_idx is None:
@@ -4179,6 +4191,7 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         last_block_meta_states: Any,
         valid_token_count: int,
+        replay: V41ReplayBlock | None = None,
     ) -> Any | None:
         last_block_layer_data = all_block_data[-1][layer_idx]
         if (
@@ -4225,6 +4238,7 @@ class BlockAwarePrefixCache(CacheManager):
                 [block[layer_idx] for block in all_block_data],
                 [metas[layer_idx] for metas in all_block_meta_states],
                 valid_token_count,
+                replay=replay,
             )
 
         if (
@@ -4315,6 +4329,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -4405,6 +4422,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
 
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    last_block_meta_states,
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
+
             reconstructed_caches: list[Any] = []
             healed_tq_layers = 0
             pending_settle: list[tuple[int, list[Any]]] = []
@@ -4465,6 +4498,7 @@ class BlockAwarePrefixCache(CacheManager):
                         first_block_meta_states,
                         last_block_meta_states,
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
 
                 if cache is None:
@@ -4897,28 +4931,6 @@ class BlockAwarePrefixCache(CacheManager):
         if not cache_data:
             return False
 
-        # Cache types that support per-block KV slicing. When cache type
-        # metadata is present, do not let non-KV hybrid states define the
-        # expected seq_len for KVCache layers.
-        sliceable_types = {
-            "KVCache",
-            "BatchKVCache",
-            "TurboQuantKVCache",
-            "BatchTurboQuantKVCache",
-            "Affine4KVCache",
-            "BatchAffine4KVCache",
-            "Affine8KVCache",
-            "BatchAffine8KVCache",
-            "MiniMaxM3KVCache",
-        }
-        non_sliceable_types = {
-            "ArraysCache",
-            "RotatingKVCache",
-            "BatchRotatingKVCache",
-            "CacheList",
-            "MiniMaxM3BatchKVCache",
-        }
-
         expected_seq_len = None
 
         for layer_idx, layer_data in enumerate(cache_data):
@@ -4927,6 +4939,10 @@ class BlockAwarePrefixCache(CacheManager):
                 cache_type = None
                 if layer_cache_types and layer_idx < len(layer_cache_types):
                     cache_type = layer_cache_types[layer_idx]
+                is_non_sliceable = (
+                    cache_type is not None
+                    and not CacheTypeRegistry.is_known_sliceable(cache_type)
+                )
 
                 # CacheList: sub-cache list format, skip standard (keys, values) unpacking
                 if cache_type == "CacheList":
@@ -4950,7 +4966,7 @@ class BlockAwarePrefixCache(CacheManager):
                     elements = layer_data[2]
                     # Non-sliceable layers may hold a single array (LFM2's
                     # conv-only ArraysCache) and skip the KV checks below.
-                    min_elements = 1 if cache_type in non_sliceable_types else 2
+                    min_elements = 1 if is_non_sliceable else 2
                     if (
                         not isinstance(elements, (list, tuple))
                         or len(elements) < min_elements
@@ -4960,7 +4976,7 @@ class BlockAwarePrefixCache(CacheManager):
                             "invalid N-tuple state"
                         )
                         return False
-                    if cache_type in non_sliceable_types:
+                    if is_non_sliceable:
                         continue
                     keys, values = elements[0], elements[1]
                 else:
@@ -4969,9 +4985,7 @@ class BlockAwarePrefixCache(CacheManager):
                 # Skip seq_len check for non-sliceable types (e.g., ArraysCache, RotatingKVCache)
                 # This includes placeholder entries (1D tensors from non-last blocks)
                 # used by the last-block-only RotatingKVCache storage strategy
-                if cache_type in non_sliceable_types:
-                    continue
-                if layer_cache_types and cache_type not in sliceable_types:
+                if is_non_sliceable:
                     continue
 
                 # Check for None after non-sliceable N-tuple caches have been

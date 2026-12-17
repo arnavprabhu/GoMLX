@@ -18,6 +18,7 @@ rollback, positioned sampling) is exercised without model weights.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -728,3 +729,252 @@ async def test_contract_error_isolated_in_engine_loop(
     finally:
         await engine.stop()
         engine.close()
+
+
+class _StopMTPDetokenizer:
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+        self.tokens: list[int] = []
+        self.text = ""
+        self.last_segment = ""
+
+    def add_token(self, token: int) -> None:
+        self.tokens.append(token)
+        piece = self._tokenizer.decode([token])
+        self.last_segment = piece
+        self.text += piece
+
+    def finalize(self) -> None:
+        self.last_segment = ""
+
+
+class _StopMTPTokenizer:
+    eos_token_id = 0
+    think_start = "<think>"
+    think_end = "</think>"
+    think_start_id = 10
+    think_end_id = 11
+
+    def __init__(self):
+        self._pieces = {
+            0: "",
+            10: "<think>",
+            11: "</think>",
+            12: "ST",
+            13: "OP",
+            14: "ok ",
+            15: "!",
+        }
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text == "STOP":
+            return [12, 13]
+        if text == "<think>":
+            return [10]
+        if text == "</think>":
+            return [11]
+        return []
+
+    def decode(self, token_ids: list[int]) -> str:
+        return "".join(self._pieces.get(int(t), "") for t in token_ids)
+
+
+class _FakeStopMTPVLM:
+    def __init__(self):
+        self._language_model = SimpleNamespace(
+            rollback_speculative_cache=lambda *a, **k: None
+        )
+
+    def __call__(self, tokens, cache=None, **kwargs):
+        return SimpleNamespace(
+            logits=mx.zeros((1, 1, VOCAB)),
+            hidden_states=mx.zeros((1, 1, 4)),
+            shared_kv_states={},
+        )
+
+
+def _make_vlm_mtp_stop_scheduler(monkeypatch, token_streams):
+    tok = _StopMTPTokenizer()
+    sched = Scheduler(model=_FakeStopMTPVLM(), tokenizer=tok)
+    sched._vlm_mtp_drafter = SimpleNamespace(model=object())
+    sched._get_detokenizer = lambda rid: sched._request_detokenizers.setdefault(
+        rid, _StopMTPDetokenizer(tok)
+    )
+    stream_iter = iter(token_streams)
+    closed: list[bool] = []
+
+    def fake_decode(**kwargs):
+        tokens = list(next(stream_iter))
+
+        def gen():
+            try:
+                yield from tokens
+            finally:
+                closed.append(True)
+
+        return gen()
+
+    monkeypatch.setattr(scheduler_mod, "run_vlm_mtp_decode", fake_decode)
+    return sched, closed
+
+
+def _register_routed_mtp_request(sched, request, uid):
+    request.status = RequestStatus.RUNNING
+    sched.requests[request.request_id] = request
+    sched.running[request.request_id] = request
+    sched.uid_to_request_id[uid] = request.request_id
+    sched.request_id_to_uid[request.request_id] = uid
+
+
+class TestVLMMTPStopStateAndCleanup:
+    def test_route_initializes_stop_state_buffers_and_skips_reasoning(
+        self, monkeypatch
+    ):
+        sched, closed = _make_vlm_mtp_stop_scheduler(
+            monkeypatch,
+            [[10, 12, 13, 11, 14, 12, 13, 15], [14]],
+        )
+        req = Request(
+            request_id="mtp-stop-1",
+            prompt="p",
+            sampling_params=SamplingParams(
+                max_tokens=16, stop=["STOP"], stop_skips_reasoning=True
+            ),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        uid = sched._route_to_vlm_mtp(
+            req,
+            [SimpleNamespace(state=mx.zeros(1), offset=2)],
+            [2],
+            _argmax_sampler,
+        )
+        assert uid == -1
+        stop_state = getattr(req, "_stop_output_state", None)
+        assert stop_state is not None
+        assert stop_state.strings == {(12, 13): "STOP"}
+        assert stop_state.think is not None
+        _register_routed_mtp_request(sched, req, uid)
+
+        emitted_texts: list[str] = []
+        finished_ids: set[str] = set()
+        last_output = None
+        for step in range(7):
+            responses = sched._step_vlm_mtp()
+            outputs, step_finished = sched._process_batch_responses(responses)
+            emitted_texts.extend(out.new_text for out in outputs if out.new_text)
+            if outputs:
+                last_output = outputs[-1]
+            if step < 6:
+                assert not step_finished
+                if step == 5:
+                    assert not outputs
+            else:
+                finished_ids = step_finished
+
+        assert finished_ids == {"mtp-stop-1"}
+        assert last_output is not None
+        assert last_output.finish_reason == "stop"
+        assert last_output.output_text == "<think>STOP</think>ok "
+        assert "".join(emitted_texts) == "<think>STOP</think>ok "
+        assert uid in sched._vlm_mtp_active
+
+        sched._cleanup_finished(finished_ids)
+        assert uid not in sched._vlm_mtp_active
+        assert closed == [True]
+        assert uid not in sched.uid_to_request_id
+        assert "mtp-stop-1" not in sched.request_id_to_uid
+
+        req2 = Request(
+            request_id="mtp-stop-2",
+            prompt="p2",
+            sampling_params=SamplingParams(max_tokens=8),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        uid2 = sched._route_to_vlm_mtp(
+            req2,
+            [SimpleNamespace(state=mx.zeros(1), offset=2)],
+            [2],
+            _argmax_sampler,
+        )
+        assert uid2 == -2
+        assert uid2 in sched._vlm_mtp_active
+
+    def test_route_preserves_existing_stop_output_state(self, monkeypatch):
+        sched, _ = _make_vlm_mtp_stop_scheduler(monkeypatch, [[14]])
+        req = Request(
+            request_id="mtp-preinit",
+            prompt="p",
+            sampling_params=SamplingParams(max_tokens=8, stop=["STOP"]),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        existing = SimpleNamespace(strings={(12, 13): "STOP"}, think=None)
+        req._stop_output_state = existing
+        uid = sched._route_to_vlm_mtp(
+            req,
+            [SimpleNamespace(state=mx.zeros(1), offset=2)],
+            [2],
+            _argmax_sampler,
+        )
+        assert uid == -1
+        assert req._stop_output_state is existing
+
+    def test_cleanup_finished_async_store_releases_mtp_before_drain(self, monkeypatch):
+        sched, closed = _make_vlm_mtp_stop_scheduler(monkeypatch, [[14, 15], [14]])
+        req = Request(
+            request_id="mtp-async-1",
+            prompt="p",
+            sampling_params=SamplingParams(max_tokens=8, stop=["STOP"]),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        uid = sched._route_to_vlm_mtp(
+            req,
+            [SimpleNamespace(state=mx.zeros(1), offset=2)],
+            [2],
+            _argmax_sampler,
+        )
+        assert uid == -1
+        _register_routed_mtp_request(sched, req, uid)
+        assert len(sched._step_vlm_mtp()) == 1
+
+        req._extracted_cache = [SimpleNamespace(state=[])]
+        sched._unreconstructible_cache_model = False
+        sched.block_aware_cache = SimpleNamespace(
+            clear_request_entry=lambda rid: None,
+        )
+        pending_future: concurrent.futures.Future = concurrent.futures.Future()
+        sched._store_cache_executor = SimpleNamespace(
+            submit=lambda *args, **kwargs: pending_future
+        )
+        sched._get_boundary_store_override = lambda *args, **kwargs: None
+
+        sched._cleanup_finished({req.request_id})
+        assert uid not in sched._vlm_mtp_active
+        assert closed == [True]
+        assert sched._step_vlm_mtp() == []
+        assert len(sched._pending_async_removes) == 1
+
+        pending_future.set_result(None)
+        assert sched._drain_pending_async_removes()
+        assert uid not in sched.uid_to_request_id
+        assert req.request_id not in sched.request_id_to_uid
+        assert not sched._vlm_mtp_active
+
+        req2 = Request(
+            request_id="mtp-async-2",
+            prompt="p2",
+            sampling_params=SamplingParams(max_tokens=8),
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        uid2 = sched._route_to_vlm_mtp(
+            req2,
+            [SimpleNamespace(state=mx.zeros(1), offset=2)],
+            [2],
+            _argmax_sampler,
+        )
+        assert uid2 == -2
+        assert uid2 in sched._vlm_mtp_active

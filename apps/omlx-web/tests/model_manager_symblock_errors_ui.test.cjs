@@ -116,7 +116,7 @@ test('templates wire interactive status, LoRA/virtual guards, inline errors, and
     const uiHtml = fs.readFileSync(path.join(WEB_DIR, 'templates/components/ui.html'), 'utf8');
 
     assert.match(modelsHtml, /@click\.stop="loadModel\(model\.name\)"/);
-    assert.match(modelsHtml, /@click\.stop="unloadModel\(model\.name\)"/);
+    assert.match(modelsHtml, /@click\.stop="hover = false; unloadModel\(model\.name\)"/);
     assert.match(modelsHtml, /model\.model_format !== 'lora'/);
     assert.match(modelsHtml, /!managerModelInfo\(model\.name\)\?\.virtual/);
     assert.match(modelsHtml, /ui\.icon_button\('settings-2', 'openModelSettingsFromManager\(model\.name\)'/);
