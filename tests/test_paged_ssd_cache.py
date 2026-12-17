@@ -13,6 +13,7 @@ import logging
 import os
 import queue
 import shutil
+import struct
 import threading
 import time
 import weakref
@@ -2361,9 +2362,9 @@ class TestAsyncWriteAndTimeoutLoad:
             assert values.shape == (1, 8, 64, 64)
 
 
-# =============================================================================
+# ======================================================================
 # Async Background Write Tests
-# =============================================================================
+# ======================================================================
 
 
 @pytest.mark.skipif(not _has_mlx(), reason="MLX not available")
@@ -2892,9 +2893,7 @@ class TestEffectiveMaxSize:
         assert effective == 50 * 1024**3
         assert "Failed to check disk usage" in caplog.text
 
-    def test_hot_cache_only_missing_dir_no_warning(
-        self, tmp_path: Path, caplog
-    ):
+    def test_hot_cache_only_missing_dir_no_warning(self, tmp_path: Path, caplog):
         """Hot-cache-only mode skips directory init, so the SSD dir legitimately
         does not exist; disk-usage polling must not warn or even query it
         (regression: repeated "Failed to check disk usage" warnings for the
@@ -3278,8 +3277,7 @@ class TestPreloadMatchedBlocks:
                 manager, "_hot_cache_put", side_effect=RuntimeError("boom")
             ):
                 assert (
-                    manager._promote_pending_write_to_hot_cache(b"hash", entry)
-                    is False
+                    manager._promote_pending_write_to_hot_cache(b"hash", entry) is False
                 )
             assert manager.get_stats().hot_cache_promotion_failures == 1
         finally:
@@ -5361,9 +5359,7 @@ class TestBatchedSaveAndCachedTypeSerialization:
         finally:
             mgr.close()
 
-    def test_save_blocks_runs_one_mx_eval_per_chunk(
-        self, tmp_path: Path, monkeypatch
-    ):
+    def test_save_blocks_runs_one_mx_eval_per_chunk(self, tmp_path: Path, monkeypatch):
         import mlx.core as mx
         import omlx.cache.paged_ssd_cache as ssd_mod
 
@@ -5408,6 +5404,334 @@ class TestBatchedSaveAndCachedTypeSerialization:
                 loaded_k, loaded_v = loaded[0]
                 assert loaded_k[0, 0, 0, 0].item() == float(idx)
                 assert loaded_v[0, 0, 0, 0].item() == float(idx + 100)
+        finally:
+            mgr.close()
+
+
+class TestFastHeaderScanAndIndexSkip:
+    def test_pure_python_header_matches_mx_load_metadata(self, tmp_path: Path):
+        mx = pytest.importorskip("mlx.core")
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _read_safetensors_metadata_no_mx,
+        )
+
+        block_hash = bytes.fromhex("ab" * 32)
+        parent_hash = bytes.fromhex("cd" * 32)
+        cache_dir = tmp_path / "ssd"
+        subdir = cache_dir / "a"
+        subdir.mkdir(parents=True)
+        file_path = subdir / f"{block_hash.hex()}.safetensors"
+
+        raw = b"\x00" * 32
+        expected_meta = {
+            "block_hash": block_hash.hex(),
+            "parent_hash": parent_hash.hex(),
+            "tail_terminal": "1",
+            "token_count": "64",
+            "num_layers": "2",
+            "model_name": "parity-model",
+            "block_size": "64",
+            "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+            "layer_cache_types": json.dumps(["KVCache", "ArraysCache"]),
+            "layer_meta_states": json.dumps([[], [1, 2]]),
+        }
+        _write_safetensors_no_mx(
+            str(file_path),
+            {
+                "layer_0_k": (raw, "F16", [1, 1, 4, 4]),
+                "layer_0_v": (raw, "F16", [1, 1, 4, 4]),
+            },
+            expected_meta,
+        )
+
+        _, mx_meta = mx.load(str(file_path), return_metadata=True)
+        parsed = _read_safetensors_metadata_no_mx(file_path)
+        assert parsed is not None
+        py_meta, py_stat = parsed
+        assert py_meta == mx_meta
+        assert py_stat.st_size == file_path.stat().st_size
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            expected_model_name="parity-model",
+            expected_num_layers=2,
+            expected_block_size=64,
+        )
+        try:
+            meta = mgr._index.get(block_hash)
+            assert meta is not None
+            assert meta.block_hash == block_hash
+            assert meta.parent_hash == parent_hash
+            assert meta.tail_terminal is True
+            assert meta.token_count == 64
+            assert meta.layer_cache_types == ["KVCache", "ArraysCache"]
+            assert meta.layer_meta_states == [(), (1, 2)]
+            assert meta.file_size == py_stat.st_size
+        finally:
+            mgr.close()
+
+    def test_read_file_metadata_rejects_corrupt_and_out_of_bounds_files(
+        self, tmp_path: Path
+    ):
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _MAX_SAFETENSORS_HEADER_BYTES,
+        )
+
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=64 << 20,
+            expected_model_name="test-model",
+        )
+        valid_meta = {
+            "block_hash": "11" * 32,
+            "token_count": "16",
+            "num_layers": "1",
+            "model_name": "test-model",
+            "block_size": "16",
+            "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+        }
+
+        def write_raw(name: str, payload: bytes) -> Path:
+            path = tmp_path / name
+            path.write_bytes(payload)
+            return path
+
+        def pack_header(header_obj: object, body: bytes = b"") -> bytes:
+            header_bytes = json.dumps(header_obj).encode("utf-8")
+            return struct.pack("<Q", len(header_bytes)) + header_bytes + body
+
+        try:
+            cases = [
+                write_raw("short_len.safetensors", b"\x01\x02"),
+                write_raw(
+                    "truncated_hdr.safetensors",
+                    struct.pack("<Q", 200) + b'{"__metadata__":{}}',
+                ),
+                write_raw(
+                    "oversized_hdr.safetensors",
+                    struct.pack("<Q", _MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}",
+                ),
+                write_raw("non_dict_hdr.safetensors", pack_header([1, 2, 3])),
+                write_raw("missing_meta.safetensors", pack_header({})),
+                write_raw(
+                    "non_dict_meta.safetensors", pack_header({"__metadata__": "bad"})
+                ),
+                write_raw(
+                    "non_str_meta_val.safetensors",
+                    pack_header({"__metadata__": {"block_hash": 123}}),
+                ),
+                write_raw(
+                    "bad_version.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "omlx_cache_format_version": "0",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "bad_layer_types.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "layer_cache_types": "{not-json",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "bad_layer_meta.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": {
+                                **valid_meta,
+                                "layer_meta_states": "{not-json",
+                            }
+                        }
+                    ),
+                ),
+                write_raw(
+                    "oob_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [4],
+                                "data_offsets": [0, 64],
+                            },
+                        },
+                        body=b"\x00" * 8,
+                    ),
+                ),
+                write_raw(
+                    "inverted_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": "F16", "shape": [4], "data_offsets": [8, 4]},
+                        },
+                        body=b"\x00" * 16,
+                    ),
+                ),
+                write_raw(
+                    "bool_offsets.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [1],
+                                "data_offsets": [False, True],
+                            },
+                        },
+                        body=b"\x00" * 16,
+                    ),
+                ),
+            ]
+            for path in cases:
+                assert mgr._read_file_metadata(path) is None, path.name
+        finally:
+            mgr.close()
+
+    def test_warm_scan_stem_skip_avoids_file_opens_and_preserves_lru(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION
+
+        cache_dir = tmp_path / "shared_ssd"
+        hashes = [bytes([i + 1]) * 32 for i in range(3)]
+        raw = b"\x00" * 16
+        for h in hashes:
+            subdir = cache_dir / h.hex()[:1]
+            subdir.mkdir(parents=True, exist_ok=True)
+            _write_safetensors_no_mx(
+                str(subdir / f"{h.hex()}.safetensors"),
+                {"layer_0_k": (raw, "F16", [1, 1, 2, 4])},
+                {
+                    "block_hash": h.hex(),
+                    "token_count": "16",
+                    "num_layers": "1",
+                    "model_name": "shared-model",
+                    "block_size": "16",
+                    "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+                },
+            )
+
+        mgr1 = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            expected_model_name="shared-model",
+            expected_num_layers=1,
+            expected_block_size=16,
+        )
+        try:
+            # Give each block a distinct last_access order in the shared directory index.
+            for idx, h in enumerate(hashes):
+                entry = mgr1._directory_index.get(h)
+                assert entry is not None
+                entry.last_access = 1000.0 + idx * 10.0
+            mgr1._directory_index.sort_lru_by_last_access()
+            expected_total_size = mgr1._directory_index.total_size
+
+            def fail_read(self, file_path: Path):
+                raise AssertionError(f"Warm scan should not open {file_path}")
+
+            exists_checked: list[Path] = []
+            real_exists = Path.exists
+
+            def spy_exists(path_self: Path) -> bool:
+                if path_self.suffix == ".safetensors":
+                    exists_checked.append(path_self)
+                return real_exists(path_self)
+
+            monkeypatch.setattr(PagedSSDCacheManager, "_read_file_metadata", fail_read)
+            monkeypatch.setattr(Path, "exists", spy_exists)
+
+            mgr2 = PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=64 << 20,
+                expected_model_name="shared-model",
+                expected_num_layers=1,
+                expected_block_size=16,
+            )
+            try:
+                assert mgr2._index.count == 3
+                assert mgr2._index.total_size == expected_total_size
+                assert mgr2._directory_index.total_size == expected_total_size
+                assert exists_checked == []
+                lru_hashes = [
+                    m.block_hash for m in mgr2._directory_index.get_lru_entries(3)
+                ]
+                assert lru_hashes == hashes
+                for idx, h in enumerate(hashes):
+                    meta = mgr2._index.get(h)
+                    assert meta is not None
+                    assert meta.last_access == 1000.0 + idx * 10.0
+            finally:
+                mgr2.close()
+        finally:
+            mgr1.close()
+
+    def test_scan_cleans_stale_tmp_and_preserves_unreadable_orphans(
+        self, tmp_path: Path, caplog
+    ):
+        from omlx.cache.paged_ssd_cache import (
+            _CACHE_FORMAT_VERSION,
+            _STALE_TMP_CLEANUP_SECONDS,
+        )
+
+        cache_dir = tmp_path / "orphan_ssd"
+        subdir = cache_dir / "a"
+        subdir.mkdir(parents=True)
+
+        stale_tmp = subdir / "aaaa_tmp_12345678.safetensors"
+        stale_tmp.write_bytes(b"torn")
+        old_ts = time.time() - _STALE_TMP_CLEANUP_SECONDS - 60.0
+        os.utime(stale_tmp, (old_ts, old_ts))
+
+        fresh_tmp = subdir / "bbbb_tmp_87654321.safetensors"
+        fresh_tmp.write_bytes(b"writing")
+
+        non_hex_corrupt = subdir / "not_a_hex_block.safetensors"
+        non_hex_corrupt.write_bytes(b"corrupt")
+
+        valid_hash = bytes.fromhex("aa" * 32)
+        _write_safetensors_no_mx(
+            str(subdir / f"{valid_hash.hex()}.safetensors"),
+            {"layer_0_k": (b"\x00" * 16, "F16", [1, 1, 2, 4])},
+            {
+                "block_hash": valid_hash.hex(),
+                "token_count": "16",
+                "num_layers": "1",
+                "model_name": "orphan-model",
+                "block_size": "16",
+                "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+            },
+        )
+
+        with caplog.at_level(logging.INFO, logger="omlx.cache.paged_ssd_cache"):
+            mgr = PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=64 << 20,
+                expected_model_name="orphan-model",
+                expected_num_layers=1,
+                expected_block_size=16,
+            )
+        try:
+            assert not stale_tmp.exists()
+            assert fresh_tmp.exists()
+            assert non_hex_corrupt.exists()
+            assert mgr._index.count == 1
+            assert mgr._index.get(valid_hash) is not None
+            assert "removed_torn_tmp=1" in caplog.text
+            assert "unreadable_orphans=2" in caplog.text
         finally:
             mgr.close()
 
