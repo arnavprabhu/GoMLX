@@ -229,7 +229,7 @@ dev = [
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
     "pbs-installer>=2026.10.26",
-    "uv==0.13.5",
+    "uv==0.13.15",
 ]
 web-ui = [
     # pytest 9.2 ignores xdist 3.8's loadgroup node id suffix (see ci.yml).
