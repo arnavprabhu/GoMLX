@@ -1399,7 +1399,7 @@
                                         </button>
                                         <span x-show="templateDeleteConfirm === tmpl.name" x-cloak class="flex items-center gap-1">
                                             <button type="button" @click="deleteTemplate(tmpl.name)"
-                                                    class="px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
+                                                    class="px-1.5 py-0.5 text-caption solid-danger rounded-lg">{{ t('models.manager.delete_yes') }}</button>
                                             <button type="button" @click="templateDeleteConfirm = null"
                                                     class="px-1.5 py-0.5 text-caption text-neutral-600">{{ t('models.manager.delete_no') }}</button>
                                         </span>
@@ -1461,7 +1461,7 @@
                                                 @focus="showTip($event.currentTarget, profileTooltip(p))"
                                                 @blur="hideTip(true)"
                                                 :class="activeProfileName === p.name
-                                                    ? 'bg-emerald-500 text-white border border-emerald-500'
+                                                    ? 'solid-success border'
                                                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'"
                                                 class="px-2.5 py-1 text-xs rounded-full transition-all flex items-center gap-1">
                                             <span x-show="p.expose_as_model"
@@ -1490,7 +1490,7 @@
                                         </button>
                                         <span x-show="profileDeleteConfirm === p.name" x-cloak class="flex items-center gap-1">
                                             <button type="button" @click="deleteProfile(p.name)"
-                                                    class="px-1.5 py-0.5 text-caption text-white bg-red-500 rounded-lg">{{ t('models.manager.delete_yes') }}</button>
+                                                    class="px-1.5 py-0.5 text-caption solid-danger rounded-lg">{{ t('models.manager.delete_yes') }}</button>
                                             <button type="button" @click="profileDeleteConfirm = null"
                                                     class="px-1.5 py-0.5 text-caption text-neutral-600">{{ t('models.manager.delete_no') }}</button>
                                         </span>
@@ -1648,7 +1648,7 @@
                                 <button type="button" @click="closeSettingsApply()"
                                         class="px-4 py-1.5 text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-200 rounded-full transition-all">{{ t('models.manager.delete_no') }}</button>
                                 <button type="button" @click="runSettingsApply()"
-                                        class="px-4 py-1.5 bg-red-500 text-white text-xs font-semibold rounded-full hover:bg-red-600 transition-all">{{ t('models.manager.delete_yes') }}</button>
+                                        class="px-4 py-1.5 solid-danger text-xs font-semibold rounded-full transition-all">{{ t('models.manager.delete_yes') }}</button>
                             </div>
                         </div>
 
