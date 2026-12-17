@@ -982,6 +982,34 @@ def test_block_selection_kernel_matches_argpartition(language, blocks):
     assert mx.array_equal(selected, expected).item()
 
 
+def test_block_selection_kernel_reuses_template_across_blocks(language, monkeypatch):
+    import mlx_vlm.models.minimax_m3_vl.msa as msa
+
+    kernel = msa._MSA_SMALL_L_SELECT
+    templates = []
+
+    def capture(**kwargs):
+        templates.append(kwargs["template"])
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(msa, "_MSA_SMALL_L_SELECT", capture)
+    rng = np.random.default_rng(7)
+    choices = np.array([-1e30, -1e29, -3.0, -2.0, -1.0, 0.0, np.inf], dtype=np.float32)
+    for blocks in (17, 40, 125, 256, 1000, 4096):
+        for k in (1, min(16, blocks), blocks):
+            negated = mx.array(rng.choice(choices, size=(2, 4, 3, blocks)))
+            expected = mx.argpartition(negated, kth=k - 1, axis=-1)[..., :k].astype(
+                mx.int32
+            )
+            selected = msa.small_l_select_blocks(negated, k)
+            assert selected is not None
+            assert mx.array_equal(selected, expected).item()
+    assert templates
+    assert all(template == templates[0] for template in templates)
+    names = {name for name, _ in templates[0]}
+    assert not ({"NB", "TOPK", "TG"} & names)
+
+
 @pytest.mark.parametrize(
     "length,tiles",
     [(1, ((16, 32),)), (5, ((16, 32), (8, 32), (4, 32), (8, 64)))],
@@ -1123,3 +1151,202 @@ def test_nax_msa_attention_matches_float_reference(language, q_start, length, to
     err = out.astype(mx.float32) - ref
     assert mx.sqrt((err * err).mean()).item() < 1e-4
     assert mx.abs(err).max().item() < 4e-3
+
+
+def test_msa_prefill_kernels_reuse_templates_across_chunks(language, monkeypatch):
+    from mlx_vlm.models.minimax_m3_vl import msa
+
+    if msa._MSA_CSR_K1_STEEL_MMA is None:
+        pytest.skip("needs Metal with MLX steel attention headers")
+    k1 = msa._MSA_CSR_K1_STEEL_MMA
+    k2 = msa._MSA_CSR_K2
+    k1_templates, k2_templates = [], []
+
+    def wrap_k1(**kwargs):
+        k1_templates.append(kwargs["template"])
+        return k1(**kwargs)
+
+    def wrap_k2(**kwargs):
+        k2_templates.append(kwargs["template"])
+        return k2(**kwargs)
+
+    monkeypatch.setattr(msa, "_MSA_CSR_K1_STEEL_MMA", wrap_k1)
+    monkeypatch.setattr(msa, "_MSA_CSR_K2", wrap_k2)
+    rng = np.random.default_rng(5)
+    scale = 128**-0.5
+    cases = [(128, 8, 256), (160, 16, 256), (192, 32, 384), (256, 64, 512)]
+    for q_start, total_q, total_k in cases:
+        q = mx.array(rng.standard_normal((total_q, 16, 128)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        k = mx.array(rng.standard_normal((total_k, 1, 128)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        v = mx.array(rng.standard_normal((total_k, 1, 128)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        q2k = mx.array(
+            np.tile(np.array([0, 1], dtype=np.int32), (1, total_q, 1)).reshape(
+                1, total_q, 2
+            )
+        )
+        out = msa.msa_sparse_attention_b1(
+            q,
+            k,
+            v,
+            q2k,
+            q_start=q_start,
+            scale=scale,
+            block_size=128,
+            full_splits=False,
+        )
+        cols = min(total_k, 256)
+        q_abs = q_start + np.arange(total_q)
+        visible = np.arange(cols)[None, :] <= q_abs[:, None]
+        qf, kf, vf = q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32)
+        scores = (qf @ kf[:cols, 0].T) * scale
+        scores = mx.where(mx.array(visible)[:, None, :], scores, -mx.inf)
+        ref = mx.softmax(scores, axis=-1) @ vf[:cols, 0]
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref),
+            atol=3e-2,
+            rtol=2e-2,
+        )
+    assert k1_templates and k2_templates
+    assert all(template == k1_templates[0] for template in k1_templates)
+    assert all(template == k2_templates[0] for template in k2_templates)
+    k1_names = {name for name, _ in k1_templates[0]}
+    assert not ({"TOTAL_Q", "TOTAL_K", "NNZ_CAP", "TOTAL_ROWS", "Q_START"} & k1_names)
+    assert "TOTAL_Q" not in {name for name, _ in k2_templates[0]}
+
+
+def _native_msa_block_topk_reference(
+    idx_q, idx_k, q_start, scale, block_size, topk, init_blocks, local_blocks
+):
+    q = np.array(idx_q.astype(mx.float32))
+    k = np.array(idx_k.astype(mx.float32))
+    batch, heads, length, _ = q.shape
+    total = k.shape[2]
+    num_blocks = (total + block_size - 1) // block_size
+    scores = (q @ k.swapaxes(-1, -2)) * np.float32(scale)
+    pad = num_blocks * block_size - total
+    if pad:
+        scores = np.pad(
+            scores, ((0, 0), (0, 0), (0, 0), (0, pad)), constant_values=-np.inf
+        )
+    cols = np.arange(num_blocks * block_size)[None, :]
+    qpos = (q_start + np.arange(length))[:, None]
+    scores = np.where(cols <= qpos[None, None, :, :], scores, -np.inf)
+    scores = np.where(np.isnan(scores), -np.inf, scores)
+    blocks = scores.reshape(batch, heads, length, num_blocks, block_size).max(-1)
+    out = np.full((batch, heads, length, topk), -1, dtype=np.int32)
+    for b in range(batch):
+        for h in range(heads):
+            for t in range(length):
+                q_abs = q_start + t
+                cur = q_abs // block_size
+                local_start = max(cur - local_blocks + 1, 0) if local_blocks > 0 else 0
+                candidates = []
+                for blk in range(min(cur, num_blocks - 1) + 1):
+                    score = float(blocks[b, h, t, blk])
+                    if init_blocks > 0 and blk < init_blocks:
+                        score = 1.0e30
+                    if local_blocks > 0 and local_start <= blk <= cur:
+                        score = 1.0e29
+                    candidates.append((score, blk))
+                candidates.sort(key=lambda item: (-item[0], item[1]))
+                selected = sorted(blk for _, blk in candidates[:topk])
+                out[b, h, t, : len(selected)] = selected
+    return out
+
+
+def _crafted_native_msa_inputs(batch, heads, length, total, dim, dtype):
+    num_blocks = (total + 127) // 128
+    q = np.zeros((batch, heads, length, dim), dtype=np.float32)
+    q[..., 0] = 1.0
+    pattern = np.array([3.0, -2.0, 1.0, 3.0, 0.0, 2.0, -1.0, 4.0], dtype=np.float32)
+    values = pattern[np.arange(num_blocks) % len(pattern)]
+    k = np.zeros((batch, 1, total, dim), dtype=np.float32)
+    k[..., 0] = values[np.arange(total) // 128]
+    if num_blocks > 5:
+        k[:, 0, 5 * 128, 0] = np.nan
+    if num_blocks > 7:
+        k[:, 0, 7 * 128 : 8 * 128, 0] = np.nan
+    return mx.array(q, dtype=dtype), mx.array(k, dtype=dtype)
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize(
+    "length,total,q_start,init_blocks,local_blocks",
+    [
+        (4, 17 * 128, 0, 0, 0),
+        (256, 24 * 128, 20 * 128, 0, 0),
+        (8, 24 * 128, 15 * 128, 9, 6),
+    ],
+)
+def test_native_msa_block_topk_matches_reference(
+    dtype, length, total, q_start, init_blocks, local_blocks
+):
+    from omlx.custom_kernels.sparse_index import fast as sparse_fast
+
+    q, k = _crafted_native_msa_inputs(1, 4, length, total, 128, dtype)
+    got = sparse_fast.msa_block_topk(
+        q,
+        k,
+        q_start=q_start,
+        scale=1.0,
+        block_size=128,
+        topk=16,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+    )
+    expected = _native_msa_block_topk_reference(
+        q, k, q_start, 1.0, 128, 16, init_blocks, local_blocks
+    )
+    assert np.array_equal(np.array(got), expected)
+
+
+@needs_nax
+def test_native_msa_block_topk_scans_more_than_one_block_per_thread():
+    from omlx.custom_kernels.sparse_index import fast as sparse_fast
+
+    q, k = _crafted_native_msa_inputs(1, 4, 2, 300 * 128, 128, mx.bfloat16)
+    q_start = 299 * 128
+    got = sparse_fast.msa_block_topk(
+        q,
+        k,
+        q_start=q_start,
+        scale=1.0,
+        block_size=128,
+        topk=16,
+        init_blocks=0,
+        local_blocks=2,
+    )
+    expected = _native_msa_block_topk_reference(q, k, q_start, 1.0, 128, 16, 0, 2)
+    assert np.array_equal(np.array(got), expected)
+
+
+@needs_nax
+def test_native_msa_block_topk_random_scores_match_reference():
+    from omlx.custom_kernels.sparse_index import fast as sparse_fast
+
+    rng = np.random.default_rng(19)
+    iq = mx.array(rng.standard_normal((1, 4, 96, 128)).astype(np.float32), mx.bfloat16)
+    ik = mx.array(
+        rng.standard_normal((1, 1, 2144, 128)).astype(np.float32), mx.bfloat16
+    )
+    scale = 128**-0.5
+    got = sparse_fast.msa_block_topk(
+        iq,
+        ik,
+        q_start=2048,
+        scale=scale,
+        block_size=128,
+        topk=16,
+        init_blocks=0,
+        local_blocks=1,
+    )
+    expected = _native_msa_block_topk_reference(iq, ik, 2048, scale, 128, 16, 0, 1)
+    assert np.array_equal(np.array(got), expected)
