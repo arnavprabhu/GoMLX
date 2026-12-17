@@ -154,11 +154,12 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
-# _settle_restored_layer). Active for restores of at least 65536 cached
+# _settle_restored_layers). Active for restores of at least 65536 cached
 # tokens; drops each block's superseded top-level ArraysCache snapshot and
-# clears the MLX buffer pool only above 4GiB. The eager per-layer eval always
-# applies (the KV concat would otherwise need 2x its size at the first
-# prefill step); the snapshot drop matters when blocks are materialized on
+# clears the MLX buffer pool only above 4GiB. Layers are evaluated in batches
+# of up to this many (or sooner when pending result bytes reach the flush
+# threshold), which keeps the lazy concat's peak bounded while avoiding a GPU
+# barrier per layer; the snapshot drop matters when blocks are materialized on
 # load -- hot-cache promotion on, or blocks served from the hot or
 # pending-write tier.
 # Values measured, not tuned: the flush threshold fired rarely across the M5U
@@ -166,6 +167,7 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 # gate keeps repeated small restore churn on the lazy path.
 _RESTORE_POOL_FLUSH_BYTES = 4 * 1024**3
 _RESTORE_BOUND_MIN_TOKENS = 65536
+_RESTORE_SETTLE_BATCH_LAYERS = 8
 
 # Depth bound for collecting a rebuilt cache object's arrays (CacheList ->
 # SizedArraysCache -> ArraysCache -> list -> array is four levels).
@@ -382,6 +384,28 @@ class BlockAwarePrefixCache(CacheManager):
         cache.release_cache(request_id)
     """
 
+    _STAT_FIELDS: tuple[tuple[str, str, int | None], ...] = (
+        ("_hits", "hits", 0),
+        ("_misses", "misses", 0),
+        ("_tokens_saved", "tokens_saved", 0),
+        ("_partial_block_skips", "partial_block_skips", 0),
+        ("_partial_tokens_skipped", "partial_tokens_skipped", 0),
+        ("_tokens_matched_total", "tokens_matched_total", 0),
+        ("_tokens_requested_total", "tokens_requested_total", 0),
+        ("_last_partial_tokens_skipped", "last_partial_tokens_skipped", 0),
+        ("_last_tokens_to_next_block", "last_tokens_to_next_block", 0),
+        ("_exact_prefix_hits", "exact_prefix_hits", 0),
+        ("_exact_prefix_misses", "exact_prefix_misses", 0),
+        ("_exact_prefix_tokens_restored", "exact_prefix_tokens_restored", 0),
+        ("_exact_prefix_stores", "exact_prefix_stores", 0),
+        ("_exact_prefix_store_failures", "exact_prefix_store_failures", 0),
+        ("_tail_blocks_stored", "tail_blocks_stored", 0),
+        ("_tail_block_hits", "tail_block_hits", 0),
+        ("_gdn_checkpoint_loads", "gdn_checkpoint_loads", 0),
+        ("_gdn_checkpoint_walkbacks", "gdn_checkpoint_walkbacks", 0),
+        ("_last_gdn_restore", "gdn_last_restore", None),
+    )
+
     def __init__(
         self,
         model: Any,
@@ -463,26 +487,12 @@ class BlockAwarePrefixCache(CacheManager):
         self._mtp_prefix_snapshot_lock = threading.RLock()
 
         # Statistics
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore: dict[str, Any] | None = None
+        self._reset_local_stats()
         self._gdn_dequantization_counter: Callable[[], int] | None = None
+
+    def _reset_local_stats(self) -> None:
+        for attr_name, _, default in self._STAT_FIELDS:
+            setattr(self, attr_name, default)
 
     def set_gdn_checkpoint_loader(
         self,
@@ -4393,24 +4403,9 @@ class BlockAwarePrefixCache(CacheManager):
 
             reconstructed_caches: list[Any] = []
             healed_tq_layers = 0
+            pending_settle: list[tuple[int, list[Any]]] = []
+            pending_settle_bytes = 0
             for layer_idx in range(num_layers):
-                if bound_transient and layer_idx > 0:
-                    if len(reconstructed_caches) != layer_idx:
-                        logger.warning(
-                            "Layer %d: reconstructed %d caches, expected %d; "
-                            "skipping the bounded-restore settle",
-                            layer_idx,
-                            len(reconstructed_caches),
-                            layer_idx,
-                        )
-                    else:
-                        self._settle_restored_layer(
-                            all_block_data,
-                            layer_idx - 1,
-                            reconstructed_caches[-1],
-                            flush_bytes,
-                        )
-
                 cache_type_name = (
                     layer_cache_types[layer_idx]
                     if layer_cache_types and layer_idx < len(layer_cache_types)
@@ -4471,13 +4466,25 @@ class BlockAwarePrefixCache(CacheManager):
                 if cache is None:
                     return None
                 reconstructed_caches.append(cache)
+                if bound_transient:
+                    layer_arrays = _restored_cache_arrays(cache)
+                    pending_settle.append((layer_idx, layer_arrays))
+                    pending_settle_bytes += sum(arr.nbytes for arr in layer_arrays)
+                    if (
+                        len(pending_settle) >= _RESTORE_SETTLE_BATCH_LAYERS
+                        or pending_settle_bytes >= flush_bytes
+                    ):
+                        self._settle_restored_layers(
+                            all_block_data, pending_settle, flush_bytes
+                        )
+                        pending_settle = []
+                        pending_settle_bytes = 0
+                    elif layer_idx < num_layers - 1:
+                        self._flush_restore_pool_if_over(flush_bytes)
 
-            if bound_transient and len(reconstructed_caches) == num_layers:
-                self._settle_restored_layer(
-                    all_block_data,
-                    num_layers - 1,
-                    reconstructed_caches[-1],
-                    flush_bytes,
+            if bound_transient and pending_settle:
+                self._settle_restored_layers(
+                    all_block_data, pending_settle, flush_bytes
                 )
 
             if len(reconstructed_caches) != num_layers:
@@ -4629,30 +4636,29 @@ class BlockAwarePrefixCache(CacheManager):
             logger.debug("Restore pool flush failed", exc_info=True)
             return False
 
-    def _settle_restored_layer(
+    def _settle_restored_layers(
         self,
         all_block_data: list[list[Any]],
-        layer_idx: int,
-        cache: Any,
+        layers: list[tuple[int, list[Any]]],
         flush_bytes: int,
     ) -> None:
-        """Materialize one rebuilt layer and release the block tensors it used.
+        """Materialize a batch of rebuilt layers and release their block tensors.
 
-        Evaluating right away turns the lazy concat into a copy while only
-        this layer's block slices are alive; the slots in the private block
-        lists are nulled and the reconstruct loop drops its per-iteration
-        references, so the slice buffers return to the pool for the next
-        layer's flush check. (The layer settled here is fully reclaimable
-        only after the loop locals are cleared; the pool clear itself never
-        frees buffers live arrays still reference.) Values are unchanged:
-        the same graph is evaluated now instead of at the first prefill step.
+        Evaluating the batch together turns the lazy concats into copies while
+        only their block slices are alive, then the private block-list slots
+        are nulled so the slice buffers return to the pool for the next flush
+        check. (Settled layers are fully reclaimable only after the loop
+        locals are cleared; the pool clear itself never frees buffers live
+        arrays still reference.) Values are unchanged: the same graph is
+        evaluated now instead of at the first prefill step.
         """
-        arrays = _restored_cache_arrays(cache)
+        arrays = [arr for _, layer_arrays in layers for arr in layer_arrays]
         if arrays:
             mx.eval(arrays)
         for block_data in all_block_data:
-            if layer_idx < len(block_data):
-                block_data[layer_idx] = None
+            for layer_idx, _ in layers:
+                if layer_idx < len(block_data):
+                    block_data[layer_idx] = None
         self._flush_restore_pool_if_over(flush_bytes)
 
     @staticmethod
@@ -5213,25 +5219,17 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             PrefixCacheStats with cache metrics.
         """
+        stat_values = {
+            field_name: getattr(self, attr_name)
+            for attr_name, field_name, _ in self._STAT_FIELDS
+        }
+        last_gdn_restore = stat_values["gdn_last_restore"]
+        if last_gdn_restore is not None:
+            stat_values["gdn_last_restore"] = dict(last_gdn_restore)
         return PrefixCacheStats(
-            hits=self._hits,
-            misses=self._misses,
             evictions=self.paged_cache.stats.evictions,
-            tokens_saved=self._tokens_saved,
-            partial_block_skips=self._partial_block_skips,
-            partial_tokens_skipped=self._partial_tokens_skipped,
             block_size=self.block_size,
-            last_partial_tokens_skipped=self._last_partial_tokens_skipped,
-            last_tokens_to_next_block=self._last_tokens_to_next_block,
-            tokens_matched_total=self._tokens_matched_total,
-            tokens_requested_total=self._tokens_requested_total,
-            exact_prefix_hits=self._exact_prefix_hits,
-            exact_prefix_misses=self._exact_prefix_misses,
-            exact_prefix_tokens_restored=self._exact_prefix_tokens_restored,
-            exact_prefix_stores=self._exact_prefix_stores,
-            exact_prefix_store_failures=self._exact_prefix_store_failures,
-            tail_blocks_stored=self._tail_blocks_stored,
-            tail_block_hits=self._tail_block_hits,
+            **stat_values,
         )
 
     def get_stats_dict(self) -> dict[str, Any]:
@@ -5243,62 +5241,15 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             Dictionary with cache statistics.
         """
-        paged_stats = self.paged_cache.get_memory_usage()
-        return {
-            "hits": self._hits,
-            "misses": self._misses,
-            "hit_rate": (
-                self._hits / (self._hits + self._misses)
-                if (self._hits + self._misses) > 0
-                else 0
-            ),
-            "tokens_saved": self._tokens_saved,
-            "partial_block_skips": self._partial_block_skips,
-            "partial_tokens_skipped": self._partial_tokens_skipped,
-            "block_size": self.block_size,
-            "last_partial_tokens_skipped": self._last_partial_tokens_skipped,
-            "last_tokens_to_next_block": self._last_tokens_to_next_block,
-            "tokens_matched_total": self._tokens_matched_total,
-            "tokens_requested_total": self._tokens_requested_total,
-            "exact_prefix_hits": self._exact_prefix_hits,
-            "exact_prefix_misses": self._exact_prefix_misses,
-            "exact_prefix_tokens_restored": self._exact_prefix_tokens_restored,
-            "exact_prefix_stores": self._exact_prefix_stores,
-            "exact_prefix_store_failures": self._exact_prefix_store_failures,
-            "tail_blocks_stored": self._tail_blocks_stored,
-            "tail_block_hits": self._tail_block_hits,
-            "gdn_checkpoint_loads": self._gdn_checkpoint_loads,
-            "gdn_checkpoint_walkbacks": self._gdn_checkpoint_walkbacks,
-            "gdn_last_restore": (
-                dict(self._last_gdn_restore)
-                if self._last_gdn_restore is not None
-                else None
-            ),
-            "active_requests": len(self._request_tables),
-            **paged_stats,
-        }
+        stats_dict = self.get_stats().to_dict()
+        stats_dict.pop("_total_queries", None)
+        stats_dict["active_requests"] = len(self._request_tables)
+        stats_dict.update(self.paged_cache.get_memory_usage())
+        return stats_dict
 
     def reset_stats(self) -> None:
         """Reset statistics."""
-        self._hits = 0
-        self._misses = 0
-        self._tokens_saved = 0
-        self._partial_block_skips = 0
-        self._partial_tokens_skipped = 0
-        self._tokens_matched_total = 0
-        self._tokens_requested_total = 0
-        self._last_partial_tokens_skipped = 0
-        self._last_tokens_to_next_block = 0
-        self._exact_prefix_hits = 0
-        self._exact_prefix_misses = 0
-        self._exact_prefix_tokens_restored = 0
-        self._exact_prefix_stores = 0
-        self._exact_prefix_store_failures = 0
-        self._tail_blocks_stored = 0
-        self._tail_block_hits = 0
-        self._gdn_checkpoint_loads = 0
-        self._gdn_checkpoint_walkbacks = 0
-        self._last_gdn_restore = None
+        self._reset_local_stats()
         self.paged_cache.reset_stats()
 
     def clear(self) -> int:

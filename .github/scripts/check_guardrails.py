@@ -15,8 +15,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tokenize
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -486,7 +489,9 @@ def _is_excluded(rel_path: str, exclude_patterns: list[str]) -> bool:
     return False
 
 
-def _changed_python_files(repo_root: Path, diff_data: DiffData) -> list[str]:
+def _changed_python_files(
+    repo_root: Path, diff_data: DiffData, *, staged: bool = False
+) -> list[str]:
     exclude_patterns = _load_exclude_patterns(repo_root)
     return sorted(
         rel
@@ -494,113 +499,203 @@ def _changed_python_files(repo_root: Path, diff_data: DiffData) -> list[str]:
         if status != "deleted"
         and rel.endswith(".py")
         and not _is_excluded(rel, exclude_patterns)
-        and (repo_root / rel).is_file()
+        and (staged or (repo_root / rel).is_file())
     )
 
 
-def _check_ruff(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = _changed_python_files(repo_root, diff_data)
+@contextmanager
+def _materialize_staged_files(repo_root: Path, files: list[str]) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="gomlx-guardrails-staged-") as tmp_dir:
+        staged_root = Path(tmp_dir).resolve()
+        for rel in files:
+            proc = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "show", f":{rel}"],
+                cwd=repo_root,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(stderr or f"git show :{rel} failed")
+            dest = staged_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(proc.stdout)
+        yield staged_root
+
+
+def _mypy_env_with_repo_root(repo_root: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    existing = env.get("MYPYPATH")
+    env["MYPYPATH"] = (
+        f"{repo_root}{os.pathsep}{existing}" if existing else str(repo_root)
+    )
+    return env
+
+
+def _check_ruff(
+    repo_root: Path, diff_data: DiffData, *, staged: bool = False
+) -> list[str]:
+    py_files = _changed_python_files(repo_root, diff_data, staged=staged)
     if not py_files:
         return []
     tool = _tool_argv("ruff")
     if tool is None:
         return ["ruff is not installed; install dev tools with `pip install ruff mypy`"]
 
-    proc = subprocess.run(
-        [
-            *tool,
-            "check",
-            "--output-format",
-            "json",
-            "--no-fix",
-            "--force-exclude",
-            *py_files,
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
+    staging_ctx = (
+        _materialize_staged_files(repo_root, py_files) if staged else nullcontext(None)
     )
-    raw = proc.stdout.strip()
-    if not raw:
-        if proc.returncode not in (0, 1):
-            return [f"ruff failed (exit {proc.returncode}): {proc.stderr.strip()}"]
-        return []
-
-    diagnostics = json.loads(raw)
-    violations: list[str] = []
-    for diag in diagnostics:
-        filename = diag.get("filename", "")
-        try:
-            rel = Path(filename).resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            rel = Path(filename).as_posix()
-        location = diag.get("location") or {}
-        end_location = diag.get("end_location")
-        row = int(location.get("row", 0))
-        col = int(location.get("column", 0))
-        raw_end_row = (
-            end_location.get("row") if isinstance(end_location, dict) else None
+    with staging_ctx as staged_root:
+        check_root = staged_root if staged_root is not None else repo_root
+        config_args: list[str] = []
+        if staged_root is not None:
+            pyproject = repo_root / "pyproject.toml"
+            if pyproject.is_file():
+                config_args = ["--config", str(pyproject)]
+        proc = subprocess.run(
+            [
+                *tool,
+                "check",
+                *config_args,
+                "--output-format",
+                "json",
+                "--no-fix",
+                "--force-exclude",
+                *py_files,
+            ],
+            cwd=check_root,
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        end_row = raw_end_row if isinstance(raw_end_row, int) else row
-        if end_row < row:
-            end_row = row
-        added_in_file = diff_data.added_lines.get(rel, {})
-        if any(row <= lineno <= end_row for lineno in added_in_file):
-            code = diag.get("code", "RUFF")
-            message = diag.get("message", "")
-            violations.append(f"{rel}:{row}:{col}: {code} {message}")
-    return sorted(violations)
+        raw = proc.stdout.strip()
+        if not raw:
+            if proc.returncode not in (0, 1):
+                return [f"ruff failed (exit {proc.returncode}): {proc.stderr.strip()}"]
+            return []
+
+        diagnostics = json.loads(raw)
+        violations: list[str] = []
+        root_resolved = check_root.resolve()
+        for diag in diagnostics:
+            filename = diag.get("filename", "")
+            try:
+                rel = Path(filename).resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = Path(filename).as_posix()
+            location = diag.get("location") or {}
+            end_location = diag.get("end_location")
+            row = int(location.get("row", 0))
+            col = int(location.get("column", 0))
+            raw_end_row = (
+                end_location.get("row") if isinstance(end_location, dict) else None
+            )
+            end_row = raw_end_row if isinstance(raw_end_row, int) else row
+            if end_row < row:
+                end_row = row
+            added_in_file = diff_data.added_lines.get(rel, {})
+            if any(row <= lineno <= end_row for lineno in added_in_file):
+                code = diag.get("code", "RUFF")
+                message = diag.get("message", "")
+                violations.append(f"{rel}:{row}:{col}: {code} {message}")
+        return sorted(violations)
 
 
-def _check_mypy(repo_root: Path, diff_data: DiffData) -> list[str]:
-    py_files = _changed_python_files(repo_root, diff_data)
+def _check_mypy(
+    repo_root: Path, diff_data: DiffData, *, staged: bool = False
+) -> list[str]:
+    py_files = _changed_python_files(repo_root, diff_data, staged=staged)
     if not py_files:
         return []
     tool = _tool_argv("mypy")
     if tool is None:
         return ["mypy is not installed; install dev tools with `pip install ruff mypy`"]
 
-    proc = subprocess.run(
-        [
-            *tool,
-            "--explicit-package-bases",
-            "--follow-imports=silent",
-            "--show-error-codes",
-            "--no-error-summary",
-            "--no-color-output",
-            *py_files,
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
+    base_args = [
+        *tool,
+        "--explicit-package-bases",
+        "--follow-imports=silent",
+        "--show-error-codes",
+        "--no-error-summary",
+        "--no-color-output",
+    ]
+    staging_ctx = (
+        _materialize_staged_files(repo_root, py_files) if staged else nullcontext(None)
     )
-    violations: list[str] = []
-    for line in proc.stdout.splitlines():
-        match = _MYPY_ERROR_RE.match(line.strip())
-        if not match:
-            continue
-        raw_path = match.group("path")
-        try:
-            rel = (
-                (repo_root / raw_path)
-                .resolve()
-                .relative_to(repo_root.resolve())
-                .as_posix()
-            )
-        except ValueError:
-            rel = Path(raw_path).as_posix()
-        lineno = int(match.group("line"))
-        if lineno in diff_data.added_lines.get(rel, {}):
-            violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
+    with staging_ctx as staged_root:
+        invocations: list[tuple[list[str], Path, dict[str, str] | None, Path]] = []
+        if staged_root is None:
+            invocations.append(([*base_args, *py_files], repo_root, None, repo_root))
+        else:
+            existing_files = [rel for rel in py_files if (repo_root / rel).is_file()]
+            deleted_files = [rel for rel in py_files if not (repo_root / rel).is_file()]
+            if existing_files:
+                shadow_args: list[str] = []
+                for rel in existing_files:
+                    shadow_args.extend(["--shadow-file", rel, str(staged_root / rel)])
+                invocations.append(
+                    (
+                        [*base_args, *shadow_args, *existing_files],
+                        repo_root,
+                        None,
+                        repo_root,
+                    )
+                )
+            if deleted_files:
+                config_args: list[str] = []
+                pyproject = repo_root / "pyproject.toml"
+                if pyproject.is_file():
+                    config_args = ["--config-file", str(pyproject)]
+                invocations.append(
+                    (
+                        [*base_args, *config_args, *deleted_files],
+                        staged_root,
+                        _mypy_env_with_repo_root(repo_root),
+                        staged_root,
+                    )
+                )
 
-    if not violations and proc.returncode not in (0, 1):
-        detail = "\n".join(
-            part for part in (proc.stderr.strip(), proc.stdout.strip()) if part
-        )
-        return [f"mypy failed (exit {proc.returncode}): {detail}"]
-    return sorted(violations)
+        violations: list[str] = []
+        fatal_errors: list[str] = []
+        for cmd, cwd, env, path_root in invocations:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            found_in_run = False
+            root_resolved = path_root.resolve()
+            for line in proc.stdout.splitlines():
+                match = _MYPY_ERROR_RE.match(line.strip())
+                if not match:
+                    continue
+                raw_path = match.group("path")
+                try:
+                    rel = (
+                        (path_root / raw_path)
+                        .resolve()
+                        .relative_to(root_resolved)
+                        .as_posix()
+                    )
+                except ValueError:
+                    rel = Path(raw_path).as_posix()
+                lineno = int(match.group("line"))
+                if lineno in diff_data.added_lines.get(rel, {}):
+                    violations.append(f"{rel}:{lineno}: error: {match.group('msg')}")
+                    found_in_run = True
+
+            if not found_in_run and proc.returncode not in (0, 1):
+                detail = "\n".join(
+                    part for part in (proc.stderr.strip(), proc.stdout.strip()) if part
+                )
+                fatal_errors.append(f"mypy failed (exit {proc.returncode}): {detail}")
+
+        if not violations and fatal_errors:
+            return fatal_errors
+        return sorted(violations)
 
 
 def _check_protected_capabilities(
@@ -617,9 +712,27 @@ def _check_protected_capabilities(
     return impacts
 
 
-def _iter_production_python_files(repo_root: Path, policy: Policy) -> list[str]:
+def _iter_production_python_files(
+    repo_root: Path, policy: Policy, *, staged: bool = False
+) -> list[str]:
     """Return sorted repo-relative POSIX paths of production Python files."""
     skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    if staged:
+        proc = _run_git(
+            repo_root, "-c", "core.quotepath=false", "ls-files", "--cached", check=False
+        )
+        if proc.returncode != 0:
+            return []
+        collected_staged: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            rel = PurePosixPath(raw_line.strip()).as_posix()
+            if not rel or not _is_production_python(rel, policy.production_roots):
+                continue
+            if any(part in skip_dirs for part in PurePosixPath(rel).parts):
+                continue
+            collected_staged.append(rel)
+        return sorted(set(collected_staged))
+
     collected: list[str] = []
     for root_name in policy.production_roots:
         root_dir = repo_root / root_name
@@ -635,12 +748,25 @@ def _iter_production_python_files(repo_root: Path, policy: Policy) -> list[str]:
     return sorted(set(collected))
 
 
-def _normalize_python_lines(file_path: Path) -> list[tuple[int, str]]:
+def _normalize_python_lines(
+    repo_root: Path, rel: str, *, staged: bool = False
+) -> list[tuple[int, str]]:
     """Return (1-based line number, normalized line) pairs for non-empty, non-comment lines."""
-    try:
-        text = file_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
+    if staged:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "show", f":{rel}"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        text = proc.stdout.decode("utf-8", errors="replace")
+    else:
+        try:
+            text = (repo_root / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
     normalized: list[tuple[int, str]] = []
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
@@ -659,6 +785,8 @@ def _check_duplicate_code(
     repo_root: Path,
     policy: Policy,
     diff_data: DiffData,
+    *,
+    staged: bool = False,
 ) -> list[str]:
     """Flag duplicate normalized sliding windows overlapping added production Python lines."""
     window_size = policy.duplicate_window_lines
@@ -680,7 +808,7 @@ def _check_duplicate_code(
     target_first_lines: set[str] = set()
 
     for src_rel in sorted(changed_added):
-        src_norm = _normalize_python_lines(repo_root / src_rel)
+        src_norm = _normalize_python_lines(repo_root, src_rel, staged=staged)
         if len(src_norm) < window_size:
             continue
         file_norm_lines[src_rel] = src_norm
@@ -697,13 +825,13 @@ def _check_duplicate_code(
     if not target_windows:
         return []
 
-    all_prod_files = _iter_production_python_files(repo_root, policy)
+    all_prod_files = _iter_production_python_files(repo_root, policy, staged=staged)
     window_index: dict[str, list[tuple[str, int]]] = {}
 
     for rel in all_prod_files:
         norm = file_norm_lines.get(rel)
         if norm is None:
-            norm = _normalize_python_lines(repo_root / rel)
+            norm = _normalize_python_lines(repo_root, rel, staged=staged)
             if len(norm) < window_size:
                 continue
             file_norm_lines[rel] = norm
@@ -788,10 +916,12 @@ def run_checks(
     result.suppression_violations, result.flag_violations = _check_ratchets(
         repo_root, policy, diff_data, staged=staged
     )
-    result.duplicate_violations = _check_duplicate_code(repo_root, policy, diff_data)
+    result.duplicate_violations = _check_duplicate_code(
+        repo_root, policy, diff_data, staged=staged
+    )
     if not skip_tools:
-        result.ruff_violations = _check_ruff(repo_root, diff_data)
-        result.mypy_violations = _check_mypy(repo_root, diff_data)
+        result.ruff_violations = _check_ruff(repo_root, diff_data, staged=staged)
+        result.mypy_violations = _check_mypy(repo_root, diff_data, staged=staged)
     result.protected_impacts = _check_protected_capabilities(policy, diff_data)
     return result
 
