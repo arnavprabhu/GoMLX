@@ -744,7 +744,10 @@ def _validate_cd_sweep_step(
             mx.all(sgn_ok), obj_arr, mx.array(float("nan"), dtype=mx.float32)
         )
 
-    obj = float(obj_arr.item())
+    obj_value = obj_arr.item()
+    if isinstance(obj_value, complex):
+        obj_value = obj_value.real
+    obj = float(obj_value)
     if not math.isfinite(obj) or obj > last:
         return False, True, last
     converged = (last - obj) <= 1e-4 * base_scale

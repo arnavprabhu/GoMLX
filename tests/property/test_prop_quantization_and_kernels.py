@@ -2513,7 +2513,10 @@ class V4AndVQQuantizerStateMachine(RuleBasedStateMachine):
             mx.eval(rhs_b)
             for idx_e, ne in enumerate(self.counts):
                 if ne <= 0:
-                    assert float(mx.max(mx.abs(rhs_b[idx_e])).item()) == 0.0
+                    assert (
+                        float(np.asarray(mx.max(mx.abs(rhs_b[idx_e])).item()).item())
+                        == 0.0
+                    )
 
     @rule()
     def step_pack_batched_experts_v4(self) -> None:
@@ -2590,10 +2593,10 @@ class V4AndVQQuantizerStateMachine(RuleBasedStateMachine):
         idx, sgn, qv = _sym_vq._assign_vq_nearest(vals, cb, cb_norm2, vdim)
         packed = _sym_vq.pack_vq_words(idx, sgn, self.vq_bits)
         mx.eval(idx, sgn, qv, packed)
-        assert int(mx.min(idx).item()) >= 0
-        assert int(mx.max(idx).item()) <= n_code - 1
-        assert int(mx.min(sgn).item()) >= 0
-        assert int(mx.max(sgn).item()) <= (1 << vdim) - 1
+        assert int(np.asarray(mx.min(idx).item()).item()) >= 0
+        assert int(np.asarray(mx.max(idx).item()).item()) <= n_code - 1
+        assert int(np.asarray(mx.min(sgn).item()).item()) >= 0
+        assert int(np.asarray(mx.max(sgn).item()).item()) <= (1 << vdim) - 1
         assert packed.shape == (
             self.n_out,
             sbi._sym_pack_words(self.k_in, self.vq_bits),
