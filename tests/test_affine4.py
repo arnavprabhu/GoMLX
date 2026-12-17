@@ -280,6 +280,7 @@ def test_native_long_uniform_attention_stays_finite(
     [
         (72, 4, 33, "causal", True, Affine8KVCache),
         (96, 4, 33, "causal", True, Affine4KVCache),
+        (192, 4, 33, "causal", True, Affine8KVCache),
         (256, 6, 5, "causal", True, Affine4KVCache),
         (256, 6, 6, "causal", None, Affine8KVCache),
         (80, 4, 8, "causal", None, Affine8KVCache),
@@ -313,15 +314,139 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
 
 
 @pytest.mark.parametrize(
-    "dim,repeats,rows,mask,force_fused,cache_class",
+    "dtype,dim,rows,mask_kind",
     [
-        (128, 8, 33, "causal", True, Affine8KVCache),
-        (64, 4, 33, None, True, Affine4KVCache),
-        (80, 4, 8, "causal", None, Affine8KVCache),
+        (mx.float16, 128, 33, "causal"),
+        (mx.float16, 192, 33, "causal"),
+        (mx.bfloat16, 128, 33, None),
+        (mx.float16, 128, 33, "bool"),
+    ],
+)
+def test_query_dtype_prefill_forces_fused_sdpa(
+    monkeypatch, dtype, dim, rows, mask_kind
+):
+    if not mx.metal.is_available():
+        pytest.skip("Fused prefill requires Metal")
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 513, dim), dtype),
+        random((1, 2, 513, dim), dtype, 1),
+    )
+    queries = random((1, 8, rows, dim), dtype, 2)
+    mask = mask_kind
+    if mask_kind == "bool":
+        mask = mx.arange(513)[None, None, None, :] >= 17
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    original = mx.fast.scaled_dot_product_attention
+    calls = []
+
+    def capture(q, k, v, **kwargs):
+        calls.append((q.dtype, k.dtype, kwargs.get("force_fused")))
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", capture)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert calls == [(dtype, dtype, True)]
+    close(
+        output,
+        dense(cache, queries, mask),
+        atol=8e-3 if dtype == mx.bfloat16 else 4e-3,
+        rtol=8e-3 if dtype == mx.bfloat16 else 4e-3,
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_batch_left_padded_bool_mask_uses_fused_sdpa(monkeypatch, dtype):
+    if not mx.metal.is_available():
+        pytest.skip("Fused prefill requires Metal")
+    cache = BatchAffine8KVCache([37, 0])
+    cache.update_and_fetch(
+        random((2, 2, 513, 128), dtype),
+        random((2, 2, 513, 128), dtype, 1),
+    )
+    queries = random((2, 12, 33, 128), dtype, 2)
+    mask = cache._attention_mask("causal", 33, 513)
+    assert isinstance(mask, mx.array) and mask.dtype == mx.bool_
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    original = mx.fast.scaled_dot_product_attention
+    calls = []
+
+    def capture(q, k, v, **kwargs):
+        calls.append((q.dtype, k.dtype, kwargs.get("force_fused")))
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", capture)
+    output = cache.attention(queries, scale=128**-0.5, mask="causal")
+    assert calls == [(dtype, dtype, True)]
+    close(output, dense(cache, queries, mask), atol=8e-3, rtol=8e-3)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_decode_without_tensor_ops_uses_fused_sdpa(monkeypatch, dtype):
+    if not mx.metal.is_available():
+        pytest.skip("Fused decode requires Metal")
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 513, 128), dtype),
+        random((1, 2, 513, 128), dtype, 1),
+    )
+    queries = random((1, 8, 1, 128), dtype, 2)
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    original = mx.fast.scaled_dot_product_attention
+    calls = []
+
+    def capture(q, k, v, **kwargs):
+        calls.append((q.dtype, k.dtype, kwargs.get("force_fused")))
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", capture)
+    output = cache.attention(queries, scale=128**-0.5)
+    assert calls == [(dtype, dtype, True)]
+    close(
+        output,
+        dense(cache, queries),
+        atol=8e-3 if dtype == mx.bfloat16 else 4e-3,
+        rtol=8e-3 if dtype == mx.bfloat16 else 4e-3,
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_portable_fallback_uses_query_dtype(monkeypatch, dtype):
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 23, 96), dtype),
+        random((1, 2, 23, 96), dtype, 1),
+    )
+    queries = random((1, 4, 3, 96), dtype, 2)
+    original = mx.fast.scaled_dot_product_attention
+    calls = []
+
+    def capture(q, k, v, **kwargs):
+        calls.append((q.dtype, k.dtype, v.dtype))
+        return original(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", capture)
+    output = cache.attention(queries, scale=96**-0.5, mask="causal")
+    assert calls == [(dtype, dtype, dtype)]
+    close(
+        output,
+        dense(cache, queries, "causal"),
+        atol=8e-3 if dtype == mx.bfloat16 else 3e-3,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,dim,repeats,rows,mask,force_fused,cache_class",
+    [
+        (mx.bfloat16, 128, 8, 33, "causal", True, Affine8KVCache),
+        (mx.bfloat16, 64, 4, 33, None, True, Affine4KVCache),
+        (mx.bfloat16, 80, 4, 8, "causal", None, Affine8KVCache),
+        (mx.float16, 128, 8, 33, "causal", True, Affine8KVCache),
     ],
 )
 def test_bf16_prefill_with_sinks_keeps_sinks(
-    monkeypatch, dim, repeats, rows, mask, force_fused, cache_class
+    monkeypatch, dtype, dim, repeats, rows, mask, force_fused, cache_class
 ):
     # Models with attention sinks used to skip this branch and dequantize the whole
     # cache to fp32 per chunk; the portable fallback inside it also dropped the sinks.
@@ -329,10 +454,10 @@ def test_bf16_prefill_with_sinks_keeps_sinks(
         pytest.skip("Fused prefill requires Metal")
     cache = cache_class()
     cache.update_and_fetch(
-        random((1, 2, 513, dim), mx.bfloat16),
-        random((1, 2, 513, dim), mx.bfloat16, 1),
+        random((1, 2, 513, dim), dtype),
+        random((1, 2, 513, dim), dtype, 1),
     )
-    queries = random((1, 2 * repeats, rows, dim), mx.bfloat16, 2)
+    queries = random((1, 2 * repeats, rows, dim), dtype, 2)
     # Large sinks take most of the softmax mass, so a dropped sink fails.
     sinks = mx.linspace(4, 9, 2 * repeats)
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
@@ -352,7 +477,7 @@ def test_bf16_prefill_with_sinks_keeps_sinks(
 
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", capture)
     output = cache.attention(queries, scale=dim**-0.5, mask=mask, sinks=sinks)
-    assert calls == [(mx.bfloat16, mx.bfloat16, force_fused, True)]
+    assert calls == [(dtype, dtype, force_fused, True)]
     close(output, dense(cache, queries, mask, sinks), atol=8e-3, rtol=8e-3)
 
 
@@ -683,12 +808,19 @@ def test_batch_left_padding_is_read_from_the_device_once_per_assignment(monkeypa
 
     for _ in range(3):
         assert cache._attention_mask(None, 1, 16) is None
-    assert len(reads) == 1
+    assert len(reads) == 0
 
     cache.left_padding += mx.array([3, 0])
     mask = cache._attention_mask(None, 1, 16)
-    assert len(reads) == 2
+    assert len(reads) == 1
     assert mask[:, 0, 0, :].tolist() == [[False] * 3 + [True] * 13, [True] * 16]
+    for _ in range(2):
+        cache._attention_mask(None, 1, 16)
+    assert len(reads) == 1
+
+    padded = BatchAffine8KVCache([3, 0])
+    padded._attention_mask(None, 1, 16)
+    assert len(reads) == 1
 
 
 def _row_reference(cache, queries, ends, causal=False):

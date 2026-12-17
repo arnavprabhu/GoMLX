@@ -273,3 +273,41 @@ def test_rounded_attention_routes_large_candidate_lists_to_the_fused_kernel(monk
     out = packed_attention.rounded_packed_attention(*args)
     assert len(calls) == 1
     assert mx.array_equal(out, three_kernel_attention(*args)).item()
+
+
+def test_fused_attention_reuses_template_across_block_counts(monkeypatch):
+    real_kernel = packed_attention._kernel
+    templates = []
+
+    def spy(stage):
+        kernel = real_kernel(stage)
+
+        def call(**kwargs):
+            templates.append((stage, tuple(kwargs.get("template") or ())))
+            return kernel(**kwargs)
+
+        return call
+
+    monkeypatch.setattr(packed_attention, "_kernel", spy)
+    cases = [
+        (16, 48),
+        (64, 192),
+        (256, 512),
+        (496, 528),
+        (1100, 0),
+        (1500, 548),
+    ]
+    for w, c in cases:
+        args = _inputs(5 + w + c, 2, 8, 128, 128, 1024, w, c)
+        got = packed_attention._fused_attention(*args)
+        ref = three_kernel_attention(*args)
+        mx.eval(got, ref)
+        assert mx.array_equal(got, ref).item(), (w, c)
+    fused = [template for stage, template in templates if stage == "fused"]
+    names = {name for name, _ in fused[0]}
+    assert "NB" not in names
+    chunk_32 = [template for template in fused if ("CHUNK", 32) in template]
+    chunk_64 = [template for template in fused if ("CHUNK", 64) in template]
+    assert chunk_32 and chunk_64
+    assert len(set(chunk_32)) == 1
+    assert len(set(chunk_64)) == 1
