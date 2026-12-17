@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from omlx._distribution import (
+    CUDA_HELPER_IMAGE,
     DEFAULT_REPO_SLUG,
     HOMEBREW_INSTALL_COMMAND,
     HOMEBREW_KERNEL_REINSTALL_COMMAND,
@@ -31,9 +32,7 @@ from omlx._distribution import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Match upstream repo slug jundot/omlx without matching the Docker Hub image
-# jundot/omlx-cuda-helper.
-UPSTREAM_REPO_RE = re.compile(r"jundot/omlx(?![-\w])", re.IGNORECASE)
+UPSTREAM_REPO_RE = re.compile(r"jundot/omlx", re.IGNORECASE)
 UPSTREAM_TEAM_ID_RE = re.compile(r"PSK5Q5T46L")
 HARDCODED_OMLX_RE = re.compile(r"(?<![A-Za-z])oMLX")
 HARDCODED_BREW_UPGRADE_RE = re.compile(r"\bbrew\s+upgrade\s+omlx\b")
@@ -60,6 +59,13 @@ SWIFT_ALLOWED_LINE_PATTERNS = (
     re.compile(r"\.oMLX-update\.app"),
 )
 
+PYTHON_ALLOWED_LINE_PATTERNS = (
+    re.compile(r'Application Support"\s*/\s*"oMLX"'),
+    re.compile(r'Path\("/Applications/oMLX\.app"\)'),
+    re.compile(r'\["pgrep",\s*"-af",\s*"oMLX"\]'),
+    re.compile(r"oMLX\.app\b"),
+)
+
 USER_FACING_FILES = [
     "README.md",
     "README.zh.md",
@@ -69,8 +75,10 @@ USER_FACING_FILES = [
     "README.fr.md",
     "SECURITY.md",
     "packaging/README.md",
+    "apps/omlx-cuda-helper/README.md",
     "Formula/omlx.rb",
     "omlx/cli.py",
+    "omlx/prefill_helper/agent.py",
     "omlx/custom_kernels/__init__.py",
     "omlx/admin/routes.py",
     "omlx/admin/hf_uploader.py",
@@ -258,6 +266,35 @@ def find_hardcoded_omlx_in_swift_ui(rel_path: str, text: str) -> list[str]:
     return violations
 
 
+def find_hardcoded_omlx_in_python(rel_path: str, text: str) -> list[str]:
+    """Return hardcoded oMLX matches in user-facing Python modules."""
+    violations: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        code_part = line.split("#", 1)[0]
+        if not HARDCODED_OMLX_RE.search(code_part):
+            continue
+        if any(pattern.search(code_part) for pattern in PYTHON_ALLOWED_LINE_PATTERNS):
+            continue
+        violations.append(
+            f"{rel_path}:{line_no}: hardcoded oMLX in Python -> {stripped}"
+        )
+    return violations
+
+
+def find_hardcoded_omlx_in_markdown(rel_path: str, text: str) -> list[str]:
+    """Return hardcoded oMLX matches in user-facing Markdown documentation."""
+    violations: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if HARDCODED_OMLX_RE.search(line):
+            violations.append(
+                f"{rel_path}:{line_no}: hardcoded oMLX in Markdown -> {line.strip()}"
+            )
+    return violations
+
+
 def _collect_target_files() -> list[Path]:
     paths: list[Path] = []
     for rel in USER_FACING_FILES:
@@ -274,12 +311,16 @@ class TestDistributionMetadata:
         assert PRODUCT_NAME == "GoMLX"
         assert DEFAULT_REPO_SLUG == "arnavprabhu/GoMLX"
         assert REPO_URL == "https://github.com/arnavprabhu/GoMLX"
+        assert CUDA_HELPER_IMAGE == "ghcr.io/arnavprabhu/omlx-cuda-helper"
         assert HOMEBREW_INSTALL_COMMAND == "brew install --HEAD arnavprabhu/GoMLX/omlx"
         assert (
             HOMEBREW_KERNEL_REINSTALL_COMMAND
             == "brew reinstall --HEAD arnavprabhu/GoMLX/omlx --with-custom-kernel"
         )
-        assert HOMEBREW_UPGRADE_COMMAND == "brew upgrade arnavprabhu/GoMLX/omlx"
+        assert (
+            HOMEBREW_UPGRADE_COMMAND
+            == "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx"
+        )
 
     def test_releases_api_url_default_and_env_override(self, monkeypatch):
         monkeypatch.delenv(RELEASE_REPO_ENV_VAR, raising=False)
@@ -317,10 +358,18 @@ class TestUpstreamReferenceGuardrails:
             "apps/omlx-mac/Sources/Updater/AppUpdater.swift",
             'certificate leaf[subject.OU] = "PSK5Q5T46L"',
         )
-        # Docker image name for the CUDA helper is intentionally allowed.
-        assert not find_forbidden_upstream_references(
+        # Upstream Docker Hub CUDA helper image must also be rejected.
+        assert find_forbidden_upstream_references(
             "apps/omlx-web/omlx_web/static/js/cluster.js",
             "const image = 'jundot/omlx-cuda-helper';",
+        )
+        assert find_forbidden_upstream_references(
+            "omlx/prefill_helper/agent.py",
+            '"docker pull jundot/omlx-cuda-helper"',
+        )
+        assert find_forbidden_upstream_references(
+            "apps/omlx-cuda-helper/README.md",
+            "docker pull jundot/omlx-cuda-helper",
         )
 
 
@@ -357,6 +406,10 @@ class TestReadmeAndPackagingIdentity:
         assert (
             'head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"' in formula
         )
+        assert "brew install --HEAD arnavprabhu/GoMLX/omlx" in formula
+        assert "brew install omlx" not in formula
+        assert "--with-custom-kernel requires GoMLX custom kernel sources" in formula
+        assert "--with-custom-kernel requires oMLX custom kernel sources" not in formula
 
     def test_pyproject_preserves_upstream_url(self):
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -460,6 +513,25 @@ class TestProductBrandingGuardrails:
             violations
         )
 
+    def test_no_hardcoded_omlx_in_cli_and_prefill_helper_agent(self):
+        violations: list[str] = []
+        for rel in ("omlx/cli.py", "omlx/prefill_helper/agent.py"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            violations.extend(find_hardcoded_omlx_in_python(rel, text))
+        assert not violations, "Hardcoded oMLX in Python CLI/agent:\n" + "\n".join(
+            violations
+        )
+
+    def test_no_hardcoded_omlx_in_cuda_helper_readme(self):
+        rel = "apps/omlx-cuda-helper/README.md"
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        violations = find_hardcoded_omlx_in_markdown(rel, text)
+        assert not violations, "Hardcoded oMLX in CUDA helper README:\n" + "\n".join(
+            violations
+        )
+        assert CUDA_HELPER_IMAGE in text
+        assert "jundot/omlx-cuda-helper" not in text
+
     def test_guardrails_detect_simulated_regressions(self):
         assert find_hardcoded_omlx_in_template(
             "apps/omlx-web/omlx_web/templates/login.html",
@@ -556,6 +628,27 @@ class TestProductBrandingGuardrails:
             'let dir = base.appendingPathComponent("oMLX", isDirectory: true)',
         )
 
+        assert find_hardcoded_omlx_in_python(
+            "omlx/cli.py",
+            'print("oMLX native Metal kernel diagnostics")',
+        )
+        assert find_hardcoded_omlx_in_python(
+            "omlx/prefill_helper/agent.py",
+            'return "This oMLX comes with helper"',
+        )
+        assert not find_hardcoded_omlx_in_python(
+            "omlx/cli.py",
+            'app_path = Path("/Applications/oMLX.app")',
+        )
+        assert find_hardcoded_omlx_in_markdown(
+            "apps/omlx-cuda-helper/README.md",
+            "A Prefill Accelerator helper for oMLX.",
+        )
+        assert not find_hardcoded_omlx_in_markdown(
+            "apps/omlx-cuda-helper/README.md",
+            "A Prefill Accelerator helper for GoMLX.",
+        )
+
 
 class TestWebBrandingRendering:
     def test_default_and_custom_product_name_render_across_surfaces_and_locales(self):
@@ -599,6 +692,10 @@ class TestWebBrandingRendering:
             assert ">GoMLX</h1>" in login_html
             assert 'alt="oMLX"' not in login_html
             assert ">oMLX</h1>" not in login_html
+            assert "window._distribution =" in login_html
+            assert CUDA_HELPER_IMAGE in login_html
+            assert HOMEBREW_INSTALL_COMMAND in login_html
+            assert HOMEBREW_UPGRADE_COMMAND in login_html
 
             navbar_html = webui.templates.get_template("dashboard/_navbar.html").render(
                 {"request": _make_request("/admin/dashboard")}
@@ -610,7 +707,8 @@ class TestWebBrandingRendering:
             cluster_html = webui.templates.get_template(
                 "dashboard/_cluster.html"
             ).render({"request": _make_request("/admin/dashboard")})
-            assert "brew upgrade arnavprabhu/GoMLX/omlx" in cluster_html
+            assert HOMEBREW_INSTALL_COMMAND in cluster_html
+            assert HOMEBREW_UPGRADE_COMMAND in cluster_html
             assert "brew upgrade omlx" not in cluster_html
 
             chat_html = webui.templates.get_template("chat.html").render(
