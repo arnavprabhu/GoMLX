@@ -1700,6 +1700,21 @@ class _BatchedEngineBase(BaseEngine):
             except Exception:
                 logger.debug("%s patch not applied", label, exc_info=True)
 
+    def _apply_gdn_prefill_patch(self) -> None:
+        gdn_prefill_enabled = getattr(
+            self._model_settings,
+            "gdn_prefill_enabled",
+            getattr(self._model_settings, "gdn_chunked_prefill_enabled", True),
+        )
+        if gdn_prefill_enabled is False:
+            return
+        try:
+            from ..patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
+
+            apply_qwen35_gdn_prefill_patch()
+        except Exception:
+            logger.debug("GDN prefill patch not applied", exc_info=True)
+
     def _wire_scheduler_offload_and_tq(
         self,
         scheduler: Any,
