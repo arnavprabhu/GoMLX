@@ -717,7 +717,8 @@ async def test_start_route_uses_model_trust_remote_code(
     monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
 
     result = await admin_routes.start_oq_quantization(
-        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+        admin_routes.OQStartRequest(model_path=str(source), oq_level=4),
+        is_admin=True,
     )
     await manager._active_tasks[result["task"]["task_id"]]
 
@@ -1381,7 +1382,8 @@ class TestQuantOptionDefaults:
         )
 
         res_default = await admin_routes.start_oq_quantization(
-            admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+            admin_routes.OQStartRequest(model_path=str(source), oq_level=4),
+            is_admin=True,
         )
         await manager._active_tasks[res_default["task"]["task_id"]]
         assert res_default["task"]["hadamard"] is False
@@ -1389,7 +1391,8 @@ class TestQuantOptionDefaults:
         res_explicit = await admin_routes.start_oq_quantization(
             admin_routes.OQStartRequest(
                 model_path=str(source), oq_level=4, hadamard=True
-            )
+            ),
+            is_admin=True,
         )
         await manager._active_tasks[res_explicit["task"]["task_id"]]
         assert res_explicit["task"]["hadamard"] is True
