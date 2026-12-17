@@ -487,6 +487,46 @@ class TestResponseFormat:
         )
         assert "PydanticDeprecatedSince20" not in result.stderr
 
+    def test_json_schema_defaults_optional_fields(self):
+        """ResponseFormatJsonSchema defaults name and schema when omitted."""
+        schema_spec = ResponseFormatJsonSchema()
+
+        assert schema_spec.name == "response"
+        assert schema_spec.schema_ == {}
+
+    def test_chat_request_rejects_malformed_response_format(self):
+        """ChatCompletionRequest validates response_format against ResponseFormat."""
+        with pytest.raises(ValidationError) as exc_info:
+            ChatCompletionRequest.model_validate(
+                {
+                    "model": "gpt-4",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": "not-a-dict",
+                    },
+                }
+            )
+
+        assert any(
+            err["loc"] == ("response_format", "json_schema")
+            for err in exc_info.value.errors()
+        )
+
+    def test_chat_request_accepts_null_json_schema(self):
+        """ChatCompletionRequest still permits response_format with json_schema=None."""
+        req = ChatCompletionRequest.model_validate(
+            {
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "response_format": {"type": "json_schema", "json_schema": None},
+            }
+        )
+
+        assert isinstance(req.response_format, ResponseFormat)
+        assert req.response_format.type == "json_schema"
+        assert req.response_format.json_schema is None
+
 
 class TestChatCompletionRequest:
     """Tests for ChatCompletionRequest model."""
