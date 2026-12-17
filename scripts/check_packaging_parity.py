@@ -78,23 +78,25 @@ def check_mlx_audio_parity(repo_root: Path) -> list[str]:
 
 
 def check_build_wheels_no_hardcoded_pins(repo_root: Path) -> list[str]:
-    """Verify build-wheels.yml reads [build-system].requires instead of hardcoding nanobind or mlx."""
+    """Verify build-wheels.yml and build-dmg.yml read [build-system].requires without hardcoded pins."""
     errors: list[str] = []
-    workflow_path = repo_root / ".github" / "workflows" / "build-wheels.yml"
-    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    for workflow_name in ("build-wheels.yml", "build-dmg.yml"):
+        workflow_rel = f".github/workflows/{workflow_name}"
+        workflow_path = repo_root / workflow_rel
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
 
-    for lineno, line in enumerate(lines, start=1):
-        code = line.split("#", 1)[0]
-        if _HARDCODED_WHEEL_PIN_RE.search(code):
+        for lineno, line in enumerate(lines, start=1):
+            code = line.split("#", 1)[0]
+            if _HARDCODED_WHEEL_PIN_RE.search(code):
+                errors.append(
+                    f"{workflow_rel}:{lineno}: hardcoded nanobind/mlx pin is not allowed: {line.strip()}"
+                )
+
+        content = "\n".join(lines)
+        if "build-system" not in content or "pyproject.toml" not in content:
             errors.append(
-                f".github/workflows/build-wheels.yml:{lineno}: hardcoded nanobind/mlx pin is not allowed: {line.strip()}"
+                f"{workflow_rel} must read [build-system].requires from pyproject.toml"
             )
-
-    content = "\n".join(lines)
-    if "build-system" not in content or "pyproject.toml" not in content:
-        errors.append(
-            ".github/workflows/build-wheels.yml must read [build-system].requires from pyproject.toml"
-        )
 
     return errors
 
