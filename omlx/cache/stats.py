@@ -97,6 +97,9 @@ class PrefixCacheStats(BaseCacheStats):
     exact_prefix_store_failures: int = 0
     tail_blocks_stored: int = 0
     tail_block_hits: int = 0
+    gdn_checkpoint_loads: int = 0
+    gdn_checkpoint_walkbacks: int = 0
+    gdn_last_restore: dict[str, Any] | None = None
     _total_queries: int = field(default=0, repr=False)
 
     @property
@@ -129,6 +132,9 @@ class PrefixCacheStats(BaseCacheStats):
         self.exact_prefix_store_failures = 0
         self.tail_blocks_stored = 0
         self.tail_block_hits = 0
+        self.gdn_checkpoint_loads = 0
+        self.gdn_checkpoint_walkbacks = 0
+        self.gdn_last_restore = None
         self._total_queries = 0
 
 

@@ -41,6 +41,8 @@ layer saved at 100K.
 from __future__ import annotations
 
 import logging
+import threading
+import weakref
 from typing import Any
 
 import mlx.core as mx
@@ -156,6 +158,84 @@ def _padded_causal_mask_shape(mask, batch: int, length: int, k_size: int) -> boo
     )
 
 
+_MASK_CHECK_MEMO_SIZE = 8
+
+
+class _MaskCheckMemo(threading.local):
+    def __init__(self) -> None:
+        self.entries: list[
+            tuple[
+                int,
+                weakref.ref[mx.array],
+                int,
+                weakref.ref[mx.array],
+                int,
+                int,
+                bool,
+                tuple[int, ...],
+            ]
+        ] = []
+
+
+_MASK_CHECK_MEMO = _MaskCheckMemo()
+
+
+def _mask_is_left_padded_causal(mask, offset, left_padding, length):
+    entries = _MASK_CHECK_MEMO.entries
+    mask_id = id(mask)
+    padding_id = id(left_padding)
+    for entry in reversed(entries):
+        (
+            entry_mask_id,
+            mask_ref,
+            entry_padding_id,
+            padding_ref,
+            entry_offset,
+            entry_length,
+            same,
+            pads,
+        ) = entry
+        if (
+            entry_mask_id == mask_id
+            and entry_padding_id == padding_id
+            and entry_offset == offset
+            and entry_length == length
+            and mask_ref() is mask
+            and padding_ref() is left_padding
+        ):
+            return same, pads
+
+    expected = create_causal_mask(length, offset=offset, left_padding=left_padding)
+    same_arr = mx.array_equal(mask, expected)
+    # One small host read per validated mask, like mlx-vlm's decode pads.
+    mx.eval(same_arr, left_padding)
+    same = bool(same_arr.item())
+    pads = tuple(int(p) for p in left_padding.tolist())
+
+    def _drop(ref: weakref.ref[mx.array]) -> None:
+        entries[:] = [
+            entry for entry in entries if entry[1] is not ref and entry[3] is not ref
+        ]
+
+    mask_ref = weakref.ref(mask, _drop)
+    padding_ref = weakref.ref(left_padding, _drop)
+    entries.append(
+        (
+            mask_id,
+            mask_ref,
+            padding_id,
+            padding_ref,
+            offset,
+            length,
+            same,
+            pads,
+        )
+    )
+    if len(entries) > _MASK_CHECK_MEMO_SIZE:
+        del entries[0]
+    return same, pads
+
+
 def _loop_causal(q, k, v, scale):
     """Causal attention one query at a time, like the verifier's own fallback."""
     prefix = k.shape[2] - q.shape[2]
@@ -249,14 +329,10 @@ def apply_qwen35_padded_row_attention_patch() -> bool:
         ):
             # The per-row route drops the mask and slices each row's keys
             # from its pad: only valid if the mask is exactly that.
-            expected = create_causal_mask(
-                length, offset=cache._idx, left_padding=cache.left_padding
+            same, pads = _mask_is_left_padded_causal(
+                mask, cache._idx, cache.left_padding, length
             )
-            same = mx.array_equal(mask, expected)
-            # One small host read per forward, like mlx-vlm's decode pads.
-            mx.eval(same, cache.left_padding)
-            pads = tuple(int(p) for p in cache.left_padding.tolist())
-            if same.item() and len(pads) == h.shape[0] and (t or max(pads) > 0):
+            if same and len(pads) == h.shape[0] and (t or max(pads) > 0):
                 setattr(cache, _ROWS_ATTR, (pads, cache._idx, length, mask.shape))
                 return mask
         if t and length > 1:
