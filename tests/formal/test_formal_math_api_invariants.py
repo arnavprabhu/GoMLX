@@ -4758,3 +4758,66 @@ def test_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate():
         violation=violation_close,
         mutated_violation=mutated_violation_close,
     )
+
+
+def test_inv_a26_admin_trace_exclusion_and_cache_header_precedence():
+    """INV-A26: Admin paths never log trace bodies and X-oMLX-Cache: off overrides X-oMLX-Cache-Store."""
+    is_admin_path, is_root_admin_path, trace_enabled, is_post = z3.Bools(
+        "is_admin_path is_root_admin_path trace_enabled is_post"
+    )
+    cache_off, store_off = z3.Bools("cache_off store_off")
+
+    excluded = z3.Or(is_admin_path, is_root_admin_path)
+    logs_body = z3.And(trace_enabled, is_post, z3.Not(excluded))
+
+    out_bypass = cache_off
+    out_skip_store = z3.And(z3.Not(cache_off), store_off)
+
+    premises = [z3.BoolVal(True)]
+    violation = z3.Or(
+        z3.And(z3.Or(is_admin_path, is_root_admin_path), logs_body),
+        z3.And(cache_off, z3.Not(out_bypass)),
+        z3.And(cache_off, out_skip_store),
+        z3.And(z3.Not(cache_off), store_off, z3.Not(out_skip_store)),
+    )
+    # Mutation: omit root_path + '/admin/' exclusion and check store_off before cache_off.
+    mut_logs_body = z3.And(trace_enabled, is_post, z3.Not(is_admin_path))
+    mut_out_bypass = z3.And(z3.Not(store_off), cache_off)
+    mut_out_skip_store = store_off
+    mutated_violation = z3.Or(
+        z3.And(z3.Or(is_admin_path, is_root_admin_path), mut_logs_body),
+        z3.And(cache_off, z3.Not(mut_out_bypass)),
+        z3.And(cache_off, mut_out_skip_store),
+        z3.And(z3.Not(cache_off), store_off, z3.Not(mut_out_skip_store)),
+    )
+    assert_proven_invariant(
+        name="INV-A26-admin-trace-and-cache-header",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a27_pinned_remote_code_verification_soundness():
+    """INV-A27: Pinned load with trust_remote_code=False requires same folder and all imported files pinned."""
+    same_folder, entry_pinned, rel_imports_pinned = z3.Bools(
+        "same_folder entry_pinned rel_imports_pinned"
+    )
+    allowed = z3.And(same_folder, entry_pinned, rel_imports_pinned)
+    unsafe = z3.Or(
+        z3.Not(same_folder),
+        z3.Not(entry_pinned),
+        z3.Not(rel_imports_pinned),
+    )
+
+    premises = [z3.BoolVal(True)]
+    violation = z3.And(allowed, unsafe)
+    # Mutation: check only entry_pinned and ignore relative imports.
+    mut_allowed = z3.And(same_folder, entry_pinned)
+    mutated_violation = z3.And(mut_allowed, unsafe)
+    assert_proven_invariant(
+        name="INV-A27-pinned-remote-code-soundness",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
