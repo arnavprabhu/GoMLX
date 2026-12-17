@@ -3147,6 +3147,8 @@ async def _with_sse_keepalive(
     the generator yields.
     """
     ait = generator.__aiter__()
+    anext = ait.__anext__
+    loop = asyncio.get_running_loop()
     task = None
     keepalive_elapsed = 0.0
     next_disconnect_check = (
@@ -3164,6 +3166,37 @@ async def _with_sse_keepalive(
                 "Client disconnected during streaming (is_disconnected), cancelling"
             )
         return disconnected
+
+    async def resume_anext(awaitable, yielded):
+        while True:
+            try:
+                if yielded is None:
+                    await asyncio.sleep(0)
+                    value = None
+                else:
+                    if getattr(yielded, "_asyncio_future_blocking", False):
+                        yielded._asyncio_future_blocking = False
+                    value = await yielded
+            except BaseException as exc:
+                try:
+                    yielded = awaitable.throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+            else:
+                try:
+                    yielded = awaitable.send(value)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+
+    async def await_anext(awaitable):
+        try:
+            return await awaitable
+        except StopAsyncIteration:
+            return _KEEPALIVE_SENTINEL
 
     # Send initial keepalive immediately so clients with short read
     # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
@@ -3185,54 +3218,80 @@ async def _with_sse_keepalive(
                 if await client_disconnected():
                     get_server_metrics().record_stream_abort("client_disconnect")
                     return
-            task = asyncio.ensure_future(_safe_anext(ait))
+            task = None
+            failure = None
+            result = ""
             keepalive_elapsed = 0.0
-            while not task.done():
-                # Use shorter poll interval for disconnect detection,
-                # accumulate time for keepalive emission
-                wait_time = disconnect_poll if http_request else interval
-                done, _ = await asyncio.wait({task}, timeout=wait_time)
-                if done:
-                    break
-                # Check for client disconnect
-                if http_request is not None:
-                    next_disconnect_check = time.monotonic() + disconnect_poll
-                    if await client_disconnected():
-                        get_server_metrics().record_stream_abort("client_disconnect")
-                        return
-                # Send keepalive at the configured interval
-                keepalive_elapsed += wait_time
-                if keepalive_elapsed >= interval:
-                    keepalive_elapsed = 0.0
-                    if keepalive_chunk is not None:
-                        chunk = (
-                            keepalive_chunk()
-                            if callable(keepalive_chunk)
-                            else keepalive_chunk
-                        )
-                        if chunk is not None:
-                            yield chunk
-            if task.done():
-                finished_task = task
-                task = None
-                try:
-                    result = finished_task.result()
-                except Exception as e:
-                    _record_stream_exception(e)
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                    elif isinstance(e, (RequestAbortedError, HTTPException)):
-                        logger.warning(f"SSE generator aborted/failed: {e}")
+            try:
+                awaitable = anext()
+                send = getattr(awaitable, "send", None)
+                if send is None:
+                    task = loop.create_task(await_anext(awaitable))
+                else:
+                    try:
+                        yielded = send(None)
+                    except StopIteration as stop:
+                        if stop.value is _KEEPALIVE_SENTINEL:
+                            return
+                        result = stop.value
                     else:
-                        logger.error(f"SSE generator error: {e}")
-                    for frame in format_sse_error_frames(
-                        protocol, e, responses_state=responses_state
-                    ):
-                        yield frame
-                    return
-                if result is _KEEPALIVE_SENTINEL:
-                    return
-                yield result
+                        task = loop.create_task(resume_anext(awaitable, yielded))
+            except StopAsyncIteration:
+                return
+            except Exception as e:
+                failure = e
+            if task is not None:
+                while not task.done():
+                    # Use shorter poll interval for disconnect detection,
+                    # accumulate time for keepalive emission
+                    wait_time = disconnect_poll if http_request else interval
+                    done, _ = await asyncio.wait({task}, timeout=wait_time)
+                    if done:
+                        break
+                    # Check for client disconnect
+                    if http_request is not None:
+                        next_disconnect_check = time.monotonic() + disconnect_poll
+                        if await client_disconnected():
+                            get_server_metrics().record_stream_abort(
+                                "client_disconnect"
+                            )
+                            return
+                    # Send keepalive at the configured interval
+                    keepalive_elapsed += wait_time
+                    if keepalive_elapsed >= interval:
+                        keepalive_elapsed = 0.0
+                        if keepalive_chunk is not None:
+                            chunk = (
+                                keepalive_chunk()
+                                if callable(keepalive_chunk)
+                                else keepalive_chunk
+                            )
+                            if chunk is not None:
+                                yield chunk
+                if task.done():
+                    finished_task = task
+                    task = None
+                    try:
+                        result = finished_task.result()
+                    except Exception as e:
+                        failure = e
+                    else:
+                        if result is _KEEPALIVE_SENTINEL:
+                            return
+            if failure is not None:
+                _record_stream_exception(failure)
+                if isinstance(failure, PrefillMemoryExceededError):
+                    logger.warning(f"SSE generator prefill rejected: {failure}")
+                elif isinstance(failure, (RequestAbortedError, HTTPException)):
+                    logger.warning(f"SSE generator aborted/failed: {failure}")
+                else:
+                    logger.error(f"SSE generator error: {failure}")
+                for frame in format_sse_error_frames(
+                    protocol, failure, responses_state=responses_state
+                ):
+                    yield frame
+                return
+            yield result
     finally:
         # Starlette's cancelled response scope would cancel this cleanup again
         # and cut it short, e.g. closing an upstream connection.
