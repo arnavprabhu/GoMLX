@@ -1668,6 +1668,109 @@ class TestStreaming:
         assert body["ignore_eos"] is True
         assert "thinking_token_budget" not in body
 
+    async def test_stream_accumulates_text_and_tool_call_deltas(self, tmp_path):
+        def handler(request):
+            body = json.loads(request.content)
+            if body.get("tools"):
+                chunks = (
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "function": {
+                                                "name": "get_",
+                                                "arguments": "",
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {
+                                                "name": "weather",
+                                                "arguments": '{"ci',
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {"arguments": 'ty": "Paris"}'},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                )
+            else:
+                chunks = (
+                    {"choices": [{"delta": {"content": "Hel"}}]},
+                    {"choices": [{"delta": {"content": "lo, "}}]},
+                    {"choices": [{"delta": {"content": "world!"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                )
+            return httpx.Response(200, content=_sse(*chunks))
+
+        engine = _engine(tmp_path)
+        engine._client = httpx.AsyncClient(
+            base_url="http://splash", transport=httpx.MockTransport(handler)
+        )
+
+        content = [
+            o async for o in engine.stream_chat([{"role": "user", "content": "hi"}])
+        ]
+        final = content[-1]
+        assert [o.new_text for o in content[:-1]] == ["Hel", "lo, ", "world!"]
+        assert all(o.text == "" and not o.finished for o in content[:-1])
+        assert (final.finished, final.text) == (True, "Hello, world!")
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        calls = [
+            o
+            async for o in engine.stream_chat(
+                [{"role": "user", "content": "weather?"}], tools=tools
+            )
+        ]
+        final = calls[-1]
+        assert all(o.text == "" for o in calls)
+        assert final.tool_calls == [
+            {
+                "id": "call_1",
+                "name": "get_weather",
+                "arguments": '{"city": "Paris"}',
+            }
+        ]
+
 
 # -- process lifecycle -------------------------------------------------------------
 
