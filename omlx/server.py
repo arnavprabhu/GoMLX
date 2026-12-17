@@ -1009,6 +1009,35 @@ app.include_router(admin_router)
 _cluster_routes_registered = False
 
 
+def _get_cluster_model_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(raw_dirs: Any) -> None:
+        if not raw_dirs:
+            return
+        for raw_dir in raw_dirs:
+            if not str(raw_dir).strip():
+                continue
+            try:
+                resolved = Path(raw_dir).expanduser().resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                dirs.append(resolved)
+
+    global_settings = _server_state.global_settings
+    if global_settings is not None and hasattr(
+        global_settings, "get_effective_model_dirs"
+    ):
+        _add(global_settings.get_effective_model_dirs())
+    pool = _server_state.engine_pool
+    if pool is not None:
+        _add(getattr(pool, "_model_dirs", None))
+    return dirs
+
+
 def _register_cluster_routes() -> None:
     """Register experimental routes only for an opted-in server process."""
 
@@ -1018,7 +1047,11 @@ def _register_cluster_routes() -> None:
     from .cluster.routes import router as cluster_router
     from .cluster.routes import set_cluster_getters
 
-    set_cluster_getters(get_engine_pool, lambda: _server_state.settings_manager)
+    set_cluster_getters(
+        get_engine_pool,
+        lambda: _server_state.settings_manager,
+        _get_cluster_model_dirs,
+    )
     app.include_router(
         cluster_router,
         dependencies=[
@@ -2623,6 +2656,27 @@ async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs)
     if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
+
+
+async def _compile_grammar_off_loop(
+    engine: BaseEngine,
+    structured_outputs: object | None = None,
+    response_format: object | None = None,
+    chat_template_kwargs: dict | None = None,
+    reasoning_parser: str | None = None,
+    tools: object | None = None,
+) -> object | None:
+    if _build_format_element(structured_outputs, response_format) is None:
+        return None
+    return await asyncio.to_thread(
+        _compile_grammar_for_request,
+        engine,
+        structured_outputs=structured_outputs,
+        response_format=response_format,
+        chat_template_kwargs=chat_template_kwargs,
+        reasoning_parser=reasoning_parser,
+        tools=tools,
+    )
 
 
 class _ContextLengthExceededError(HTTPException):
@@ -5479,7 +5533,7 @@ async def _prepare_structured_output(
     compiled_grammar = (
         None
         if native_rf is not None
-        else _compile_grammar_for_request(
+        else await _compile_grammar_off_loop(
             engine,
             structured_outputs=norm_structured,
             response_format=rf_for_grammar,
@@ -5854,7 +5908,7 @@ async def create_completion(
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
-        compiled_grammar = _compile_grammar_for_request(
+        compiled_grammar = await _compile_grammar_off_loop(
             engine,
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
