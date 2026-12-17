@@ -691,6 +691,111 @@ class MtpParkAndDepthStateMachine(RuleBasedStateMachine):
 TestMtpParkAndDepthStateMachine = MtpParkAndDepthStateMachine.TestCase
 
 
+@given(
+    init_len=st.integers(min_value=1, max_value=32),
+    steps=st.integers(min_value=2, max_value=8),
+    extra_cap=st.integers(min_value=1, max_value=300),
+    trim_frac=st.integers(min_value=0, max_value=8),
+)
+def test_rotating_kv_cache_prefill_in_place_verify_write_invariants(
+    init_len: int,
+    steps: int,
+    extra_cap: int,
+    trim_frac: int,
+) -> None:
+    import mlx.core as mx
+    from mlx_lm.models.cache import RotatingKVCache
+
+    from omlx.patches.mlx_lm_mtp import cache_rollback
+
+    cache_rollback.apply()
+    max_size = init_len + steps + extra_cap
+    cache = RotatingKVCache(max_size=max_size)
+    ref = RotatingKVCache(max_size=max_size)
+
+    seed_k = mx.arange(init_len * 2, dtype=mx.float32).reshape(1, 1, init_len, 2)
+    seed_v = seed_k + 10.0
+    cache.update_and_fetch(seed_k, seed_v)
+    ref.update_and_fetch(seed_k, seed_v)
+    init_cap = int(cache.keys.shape[2])
+
+    blk_k = mx.arange(steps * 2, dtype=mx.float32).reshape(1, 1, steps, 2) + 100.0
+    blk_v = blk_k + 10.0
+    cache_rollback.set_undo_armed(True)
+    try:
+        got_k, got_v = cache.update_and_fetch(blk_k, blk_v)
+    finally:
+        cache_rollback.set_undo_armed(False)
+    exp_k, exp_v = ref.update_and_fetch(blk_k, blk_v)
+
+    assert cache.__dict__["_mtp_undo"] is None
+    assert cache.offset == init_len + steps
+    assert cache._idx == cache.offset
+    cap = int(cache.keys.shape[2])
+    assert cache.offset <= cap <= max_size
+    if cap > init_cap and cap != max_size:
+        assert (cap - init_cap) % RotatingKVCache.step == 0
+    assert mx.array_equal(got_k, exp_k).item()
+    assert mx.array_equal(got_v, exp_v).item()
+
+    n_trim = min(trim_frac, steps)
+    assert cache.trim(n_trim) == n_trim
+    assert ref.trim(n_trim) == n_trim
+    assert cache.offset == init_len + steps - n_trim
+    assert cache._idx == cache.offset
+
+
+@given(
+    depth=st.integers(min_value=2, max_value=4),
+    accept_pairs=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=4),
+            st.integers(min_value=0, max_value=4),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_unbounded_tail_mixed_batch_row_end_agreement_invariants(
+    depth: int,
+    accept_pairs: list[tuple[int, int]],
+) -> None:
+    import mlx.core as mx
+    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.speculative import cache_state
+
+    from omlx.patches import qwen35_deferred_realign as deferred
+    from omlx.patches.mlx_lm_mtp import fused_batch
+    from omlx.turboquant_kv import quantized_cache_class
+
+    deferred.apply_qwen35_deferred_realign_patch()
+    aff_rows = []
+    for n in (24, 18):
+        row = quantized_cache_class("affine8")(bits=8)
+        k = mx.ones((1, 2, n, 64))
+        row.update_and_fetch(k, k)
+        aff_rows.append(row)
+    aff = type(aff_rows[0]).merge(aff_rows)
+    plain = BatchKVCache([0, 6])
+    seed = mx.ones((2, 2, 24, 64))
+    plain.update_and_fetch(seed, seed)
+    plain.__dict__[deferred.MARK] = True
+    caches = [aff, plain]
+
+    for a0, a1 in accept_pairs:
+        acc = [min(a0, depth), min(a1, depth)]
+        blk = mx.ones((2, 2, depth + 1, 64))
+        aff.update_and_fetch(blk, blk)
+        plain.update_and_fetch(blk, blk)
+        with fused_batch._ragged_trim_rows(caches, acc, depth):
+            assert plain.__dict__.get(deferred.UNBOUNDED_TAIL) is True
+            cache_state._trim_append_caches(caches, [v + 1 for v in acc], depth + 1)
+        assert deferred.UNBOUNDED_TAIL not in plain.__dict__
+        assert fused_batch._mixed_rows_agree(caches) is True
+        assert fused_batch._align_mixed_rows_if_needed(caches) is False
+        assert fused_batch._mixed_row_ends(aff) == fused_batch._mixed_row_ends(plain)
+
+
 # ---------------------------------------------------------------------------
 # Family 7.2: DFlash Tree Verification, Compaction & Depth Control
 # ---------------------------------------------------------------------------
@@ -1105,14 +1210,29 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
         assert sel.vocab == len(scripts)
         assert sel.rows < len(scripts)
         assert (sel.rows + sel.pad) % vocabulary._LOGIT_WIDTH_STEP == 0
-        # CJK range must not be included when only latin tokens were seen.
+        all_ids = np.asarray(sel.ids).tolist()
+        assert len(all_ids) == sel.rows + sel.pad
+        valid_ids = all_ids[: sel.rows]
+        pad_ids = all_ids[sel.rows :]
+        assert len(set(valid_ids)) == sel.rows
+        assert all(tok >= 0 for tok in valid_ids)
+        assert all(tok == -1 for tok in pad_ids)
+        assert all_ids.count(0) == 1
+        # CJK range must not be included anywhere in the full padded selection.
         cjk_probe = latin_len + block
-        assert cjk_probe not in set(sel.ids[: sel.rows].tolist())
+        assert cjk_probe not in set(all_ids)
     elif query_mode == "latin_and_hangul":
         hangul_id = latin_len + cjk_len
         sel = vocab.select([[0], [hangul_id]])
         assert sel is not None
-        selected_set = set(sel.ids[: sel.rows].tolist())
+        all_ids = np.asarray(sel.ids).tolist()
+        assert len(all_ids) == sel.rows + sel.pad
+        valid_ids = all_ids[: sel.rows]
+        pad_ids = all_ids[sel.rows :]
+        assert len(set(valid_ids)) == sel.rows
+        assert all(tok == -1 for tok in pad_ids)
+        assert all_ids.count(0) == 1
+        selected_set = set(all_ids)
         assert 0 in selected_set
         assert hangul_id in selected_set
         assert (latin_len + block) not in selected_set
@@ -1128,10 +1248,406 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
     assert vocabulary.DraftVocabulary.build(biased_head, None) is None
 
 
+def _prop_cpu_select_kernel(*, inputs, **_kwargs):
+    cand, unary, proj, anchors, pcb, scb, params, _uniforms = inputs
+    length = cand.shape[1]
+    pred = anchors.reshape(-1)
+    cap = params[:, 4:5]
+    temp = params[:, 0:1]
+    toks, logqs = [], []
+    for p in range(length):
+        c = cand[:, p]
+        u = unary[:, p].astype(mx.float32)
+        valid = mx.logical_and(c >= 0, mx.isfinite(u))
+        safe_c = mx.where(valid, c, 0)
+        edge = mx.sum(
+            pcb[pred][:, None].astype(mx.float32)
+            * proj[:, p, None].astype(mx.float32)
+            * scb[safe_c].astype(mx.float32),
+            axis=-1,
+        )
+        raw = mx.where(valid, u + edge, -float("inf"))
+        capped = cap * mx.tanh(raw / mx.maximum(cap, 1e-6))
+        score = mx.where(mx.logical_and(valid, cap > 0.0), capped, raw)
+        scaled = mx.where(temp > 0.0, score / mx.maximum(temp, 1e-6), score)
+        q = mx.where(
+            temp > 0.0,
+            scaled - mx.logsumexp(scaled, axis=-1, keepdims=True),
+            -float("inf"),
+        )
+        pick = mx.argmax(mx.where(temp > 0.0, q, score), axis=-1)
+        pred = mx.take_along_axis(c, pick[:, None], axis=-1).squeeze(-1)
+        toks.append(pred)
+        logqs.append(q)
+    return mx.stack(toks, axis=1).astype(mx.int32), mx.stack(logqs, axis=1).astype(
+        mx.float32
+    )
+
+
+@given(
+    valid_vocab_size=st.sampled_from([40, 80, 120]),
+    post_softcap=st.sampled_from([None, 30.0]),
+    stochastic=st.booleans(),
+    dup_lp1=st.floats(
+        min_value=-6.0, max_value=-0.5, allow_nan=False, allow_infinity=False
+    ),
+    dup_lp2=st.one_of(
+        st.just(-float("inf")),
+        st.floats(
+            min_value=-6.0, max_value=-0.5, allow_nan=False, allow_infinity=False
+        ),
+    ),
+)
+def test_dflash_select_fused_and_sparse_verify_invariants(
+    valid_vocab_size: int,
+    post_softcap: float | None,
+    stochastic: bool,
+    dup_lp1: float,
+    dup_lp2: float,
+) -> None:
+    import math
+
+    from omlx.speculative.dflash import selection, vocabulary
+
+    vocab_size = 128
+    # Pruned selection has 64 valid rows (0..31 and 96..127) + 64 sentinel -1 pad cols.
+    valid_ids_np = np.concatenate(
+        [np.arange(0, 32, dtype=np.int32), np.arange(96, 128, dtype=np.int32)]
+    )
+    padded_ids_np = np.concatenate([valid_ids_np, np.full((64,), -1, dtype=np.int32)])
+    rows = vocabulary.Selection(
+        operands=[],
+        ids=mx.array(padded_ids_np),
+        rows=len(valid_ids_np),
+        pad=64,
+        vocab=vocab_size,
+    )
+    rank = 32
+    selector = SimpleNamespace(
+        top_k=16,
+        hidden_projection=lambda h: mx.zeros(
+            (h.shape[0], h.shape[1], rank), dtype=mx.float32
+        ),
+        predecessor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+        successor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+    )
+    states = mx.zeros((1, 2, 16), dtype=mx.float32)
+    anchors = mx.array([0], dtype=mx.int32)
+    logits = mx.full((1, 2, len(padded_ids_np)), -5.0, dtype=mx.float32)
+    # Give high logit to an out-of-range tail token (id=125 at col 61) and a valid token (id=17 at col 17).
+    logits[:, :, 61] = 40.0
+    logits[:, :, 17] = 15.0
+    # Also test a valid column at index >= valid_vocab_size when valid_vocab_size == 40.
+    # Put token 35 at col 45 by constructing a second selection when valid_vocab_size == 40.
+    sampler = (
+        SimpleNamespace(temp=1.0, top_p=0.0, top_k=0, min_p=0.0) if stochastic else None
+    )
+
+    if not mx.metal.is_available():
+        ctx_k = patch.object(
+            selection, "select_kernel", return_value=_prop_cpu_select_kernel
+        )
+        ctx_t = patch.object(
+            selection,
+            "top_k_indices",
+            side_effect=lambda values, k: mx.argsort(-values, axis=-1)[..., :k].astype(
+                mx.uint32
+            ),
+        )
+    else:
+        ctx_k = patch.object(selection, "select_kernel", wraps=selection.select_kernel)
+        ctx_t = patch.object(selection, "top_k_indices", wraps=selection.top_k_indices)
+
+    with ctx_k, ctx_t:
+        ((tokens, accept),) = selection.select_fused(
+            selector,
+            states,
+            logits,
+            anchors,
+            [sampler],
+            post_softcap=post_softcap,
+            valid_vocab_size=valid_vocab_size,
+            rows=rows,
+        )
+    picked_ids = tokens.reshape(-1).tolist()
+    assert all(0 <= tok < valid_vocab_size for tok in picked_ids)
+    if valid_vocab_size <= 125:
+        assert 125 not in picked_ids
+    if stochastic:
+        assert isinstance(accept, mtp_bg.SparseDraftQ)
+        for pos in range(len(accept)):
+            pos_ids = accept.ids[pos].tolist()
+            pos_lp = accept.logq[pos].tolist()
+            for cid, lp_val in zip(pos_ids, pos_lp):
+                if cid < 0 or cid >= valid_vocab_size:
+                    assert lp_val == -float("inf")
+
+    # SparseDraftQ + _verify_on_support invariants with negative sentinels and duplicate IDs.
+    sparse = mtp_bg.SparseDraftQ(
+        mx.array([[0, 0, -1, 5]], dtype=mx.int32),
+        mx.array([[dup_lp1, dup_lp2, -0.2, -0.4]], dtype=mx.float32),
+        vocab_size,
+    )
+    dense = sparse[0]
+    expected_q0 = math.log(
+        math.exp(dup_lp1) + (0.0 if dup_lp2 == -float("inf") else math.exp(dup_lp2))
+    )
+    assert math.isclose(float(dense[0].item()), expected_q0, abs_tol=1e-4)
+    assert math.isclose(float(dense[5].item()), -0.4, abs_tol=1e-4)
+    assert float(dense[vocab_size - 1].item()) == -float("inf")
+
+    ids = mx.array([[0, 5], [0, 5]], dtype=mx.int32)
+    logp = mx.array([[-0.7, -0.6866], [-0.5, -0.9327]], dtype=mx.float32)
+    out = mtp_bg._verify_on_support(ids, logp, mx.array([0], dtype=mx.int32), sparse)
+    assert out.shape == (4,)
+    assert 0 <= int(out[0].item()) <= 1
+
+
+class _PropRaggedCache:
+    """Minimal ragged-trim KV cache leaf implementing the fused_batch contract."""
+
+    _omlx_ragged_trim = True
+
+    def __init__(self, row_ends: list[int]) -> None:
+        self.row_ends = list(row_ends)
+        self.is_speculating = False
+
+    def _ends(self) -> list[int]:
+        return list(self.row_ends)
+
+    def trim_rows(self, drops: list[int]) -> None:
+        self.row_ends = [max(0, end - int(d)) for end, d in zip(self.row_ends, drops)]
+
+    def _align_row_ends(self) -> None:
+        max_end = max(self.row_ends)
+        self.row_ends = [max_end for _ in self.row_ends]
+
+
+class DFlashPredraftAndMixedKVStateMachine(RuleBasedStateMachine):
+    """Stateful model of DFlashDrafter predraft/adopt/discard and fused_batch mixed-KV alignment."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from collections.abc import Callable
+
+        import mlx.nn as nn
+        from mlx_lm.models.cache import BatchKVCache
+        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+        from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+        from omlx.speculative import dflash as dd
+        from omlx.speculative.dflash import kernels
+
+        self._stop_patches: list[Callable[[], object]] = []
+        if not mx.metal.is_available():
+            p1 = patch.object(
+                kernels, "conv_prepare", side_effect=lambda c, h: c.prepare(h)
+            )
+            p2 = patch.object(
+                kernels, "conv_finish", side_effect=lambda c, h, d: c.finish(h, d)
+            )
+            p1.start()
+            p2.start()
+            self._stop_patches.extend([p1.stop, p2.stop])
+
+        cfg = DFlash2Config.from_dict(
+            {
+                "model_type": "qwen3",
+                "hidden_size": 16,
+                "intermediate_size": 24,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "vocab_size": 32,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 128,
+                "num_target_layers": 2,
+                "sliding_window": 12,
+                "layer_types": ["sliding_attention"],
+                "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+                "tie_word_embeddings": False,
+                "dflash_config": {
+                    "block_size": 4,
+                    "conv_group_size": 8,
+                    "conv_kernel_size": 2,
+                    "mask_token_id": 31,
+                    "selector_rank": 8,
+                    "selector_top_k": 4,
+                    "target_layer_ids": [0, 1],
+                },
+            }
+        )
+        model = DFlash2DraftModel(cfg)
+        embed = nn.Embedding(32, 16)
+        lm_head = nn.Linear(16, 32, bias=False)
+        target = SimpleNamespace(
+            language_model=SimpleNamespace(
+                config={
+                    "text_config": {
+                        "hidden_size": 16,
+                        "num_hidden_layers": 2,
+                        "vocab_size": 32,
+                    }
+                },
+                model=SimpleNamespace(layers=[object(), object()], embed_tokens=embed),
+                lm_head=lm_head,
+                rollback_speculative_cache=lambda *a, **kw: None,
+            )
+        )
+        model.bind(target)
+        mx.eval(model.parameters(), embed.parameters(), lm_head.parameters())
+
+        self.drafter = dd.DFlashDrafter(model, block_size=4, source_path="prop-sm")
+        self.states = [
+            SimpleNamespace(uid=1, drafts=None, draft_lps=[], draft_accept_lps=[]),
+            SimpleNamespace(uid=2, drafts=None, draft_lps=[], draft_accept_lps=[]),
+        ]
+        self.total_observed = {1: 0, 2: 0}
+        self.predraft_active = False
+        self.predraft_cap_len = 0
+
+        # Mixed-layer KV cache state (2 batch rows).
+        self.plain_kv = BatchKVCache([0, 0])
+        self.plain_kv._idx = 4
+        self.plain_kv.offset = mx.array([4, 4], dtype=mx.int32)
+        self.ragged_kv = _PropRaggedCache([4, 4])
+        self.caches = [self.plain_kv, self.ragged_kv]
+        self.logical_ends = [4, 4]
+
+    def teardown(self) -> None:
+        for stop in reversed(self._stop_patches):
+            stop()
+        self._stop_patches.clear()
+        super().teardown()
+
+    @rule(uid=st.sampled_from([1, 2]), n_tokens=st.integers(min_value=1, max_value=6))
+    def seed_context(self, uid: int, n_tokens: int) -> None:
+        if self.predraft_active:
+            return
+        cap = [mx.zeros((1, n_tokens, 16), dtype=mx.float32) for _ in range(2)]
+        self.drafter.seed(uid, cap)
+        self.total_observed[uid] += n_tokens
+
+    @rule(cap_len=st.integers(min_value=1, max_value=4))
+    def predraft_cohort(self, cap_len: int) -> None:
+        if self.predraft_active:
+            return
+        items = []
+        for st_obj in self.states:
+            cap = [mx.zeros((1, cap_len, 16), dtype=mx.float32) for _ in range(2)]
+            items.append(
+                (
+                    None,
+                    st_obj,
+                    cap,
+                    mx.array([cap_len], dtype=mx.int32),
+                    mx.array([1], dtype=mx.int32),
+                )
+            )
+        ok = self.drafter.predraft_batch(items)
+        if ok:
+            self.predraft_active = True
+            self.predraft_cap_len = cap_len
+        else:
+            # Must only reject when pending + captured exceeds ring_slots.
+            assert any(
+                self.drafter._row(s.uid).pending_len + cap_len > self.drafter.ring_slots
+                for s in self.states
+            )
+
+    @rule(
+        c1=st.integers(min_value=1, max_value=4),
+        c2=st.integers(min_value=1, max_value=4),
+    )
+    def adopt_predraft(self, c1: int, c2: int) -> None:
+        if not self.predraft_active:
+            return
+        counts = [min(c1, self.predraft_cap_len), min(c2, self.predraft_cap_len)]
+        self.drafter.adopt_predraft_batch(self.states, counts)
+        self.total_observed[1] += counts[0]
+        self.total_observed[2] += counts[1]
+        self.predraft_active = False
+        self.predraft_cap_len = 0
+        for st_obj in self.states:
+            assert st_obj.drafts is not None
+            assert int(st_obj.drafts.shape[0]) == 3
+
+    @rule()
+    def discard_predraft(self) -> None:
+        self.drafter.discard_predraft()
+        self.predraft_active = False
+        self.predraft_cap_len = 0
+
+    @rule(step=st.integers(min_value=1, max_value=4))
+    def mixed_kv_append(self, step: int) -> None:
+        self.plain_kv._idx = int(self.plain_kv._idx) + step
+        self.plain_kv.offset = self.plain_kv.offset + step
+        self.ragged_kv.row_ends = [e + step for e in self.ragged_kv.row_ends]
+        self.logical_ends = [e + step for e in self.logical_ends]
+
+    @rule(
+        depth=st.integers(min_value=1, max_value=3),
+        a0=st.integers(min_value=0, max_value=3),
+        a1=st.integers(min_value=0, max_value=3),
+    )
+    def mixed_kv_ragged_trim(self, depth: int, a0: int, a1: int) -> None:
+        if min(self.logical_ends) <= depth:
+            return
+        accepted = [min(a0, depth), min(a1, depth)]
+        drops = [max(0, depth - a) for a in accepted]
+        with mtp_fused_batch._ragged_trim_rows(self.caches, accepted, depth):
+            assert self.ragged_kv.is_speculating is True
+        assert getattr(self.ragged_kv, "is_speculating", False) is False
+        # Mirror deferred tail on the plain BatchKVCache.
+        prev_tail = list(self.plain_kv.__dict__.get("_omlx_tail") or [0, 0])
+        new_tail = [t + d for t, d in zip(prev_tail, drops)]
+        if any(new_tail):
+            self.plain_kv.__dict__["_omlx_tail"] = new_tail
+        else:
+            self.plain_kv.__dict__.pop("_omlx_tail", None)
+        self.logical_ends = [e - d for e, d in zip(self.logical_ends, drops)]
+        # Realign / trim common tail via production fused_batch entry point.
+        mtp_fused_batch._align_mixed_rows_if_needed(self.caches)
+
+    @invariant()
+    def check_dflash_and_mixed_kv_invariants(self) -> None:
+        for st_obj in self.states:
+            row = self.drafter._row(st_obj.uid)
+            rest_len = 0 if row.restored is None else int(row.restored.shape[1])
+            assert rest_len + row.pending_len <= self.drafter.ring_slots
+            assert sum(int(c.shape[1]) for c in row.pending) == row.pending_len
+            assert (
+                row.fed + rest_len + row.pending_len == self.total_observed[st_obj.uid]
+            )
+        assert (self.drafter._predraft is not None) == self.predraft_active
+
+        # Mixed-layer KV agreement invariant.
+        assert mtp_fused_batch._mixed_rows_agree(self.caches) is True
+        assert mtp_fused_batch._mixed_row_ends(self.plain_kv) == tuple(
+            self.logical_ends
+        )
+        assert mtp_fused_batch._mixed_row_ends(self.ragged_kv) == tuple(
+            self.logical_ends
+        )
+        tail = self.plain_kv.__dict__.get("_omlx_tail")
+        if tail:
+            assert min(tail) == 0
+
+
+TestDFlashPredraftAndMixedKVStateMachine = DFlashPredraftAndMixedKVStateMachine.TestCase
+
+
 @given(
     cfg_scale=st.one_of(
         st.none(),
-        st.floats(min_value=0.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.0, max_value=100.0, allow_nan=False, allow_infinity=False
+        ),
     ),
     accepts_cfg=st.booleans(),
     stream=st.booleans(),
@@ -1229,3 +1745,57 @@ def test_prop_splash_nvfp4_kv_bytes_ordering_and_gating(
     assert target.kv_format_for("nvfp4") == expected
     assert target.kv_format_for("int8") == "int8"
     assert target.kv_format_for("bf16") == "bf16"
+
+
+@profile_settings(ci_max_examples=30)
+@given(
+    offsets=st.lists(
+        st.integers(min_value=2, max_value=64), min_size=2, max_size=6, unique=True
+    ),
+)
+def test_deepseek_v41_dspark_batched_offset_forwarding_invariants(
+    offsets: list[int],
+) -> None:
+    """Property: batched DSpark activation forwards each row's own cache_offset to take_primed."""
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+    from omlx.patches.mlx_lm_mtp.deepseek_v4_dspark import (
+        _PRIME_CTX_ATTR,
+        DSparkContextCache,
+        _DSparkPrimeContext,
+        take_primed,
+    )
+
+    for row_idx, off in enumerate(offsets):
+        ctx_cache = DSparkContextCache(max_size=64)
+        ctx_cache.offset = off
+
+        class _Host:
+            def mtp_take_primed(
+                self,
+                cache: object,
+                main_token: object,
+                cache_offset: int | None = None,
+            ) -> tuple[list[DSparkContextCache], int] | None:
+                return take_primed(self, None, main_token, target_offset=cache_offset)
+
+        host = _Host()
+        setattr(host, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_cache], off))
+        primed = prompt_priming._take_primed(
+            host,
+            [],
+            mx.array([row_idx + 1]),
+            cache_offset=off + 1,
+        )
+        assert primed is not None
+        assert primed[1] == off
+
+        # A foreign row's post-activation offset must be rejected.
+        other = offsets[(row_idx + 1) % len(offsets)]
+        setattr(host, _PRIME_CTX_ATTR, _DSparkPrimeContext([ctx_cache], off))
+        rejected = prompt_priming._take_primed(
+            host,
+            [],
+            mx.array([row_idx + 1]),
+            cache_offset=other + 1,
+        )
+        assert rejected is None

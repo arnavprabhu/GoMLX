@@ -571,6 +571,12 @@ def _load_text_model_with_tokenizer_fallback(
     from mlx_vlm.utils import get_model_path, load_model, load_processor
     from transformers import AutoTokenizer
 
+    from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
+    from ..utils.model_loading import _patch_mlx_vlm_model_file_trust
+
+    _patch_mlx_vlm_model_file_trust()
+    apply_trusted_remote_code_patch()
+
     model_path = get_model_path(model_name)
     model = load_model(
         model_path,
@@ -2099,8 +2105,15 @@ class VLMBatchedEngine(_BatchedEngineBase):
         from mlx_vlm.utils import load as vlm_load
 
         from ..engine_core import AsyncEngineCore, EngineConfig
+        from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
         from ..scheduler import SchedulerConfig
-        from ..utils.model_loading import maybe_load_custom_quantization
+        from ..utils.model_loading import (
+            _patch_mlx_vlm_model_file_trust,
+            maybe_load_custom_quantization,
+        )
+
+        _patch_mlx_vlm_model_file_trust()
+        apply_trusted_remote_code_patch()
 
         # Apply pre-load patches (MTP runtime patch, etc.) before the model
         # is instantiated, so the patched ``__init__`` runs. ``maybe_apply``
@@ -2588,6 +2601,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
+                        causal_pipeline=getattr(
+                            self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                        )
+                        is not None,
                     )
                     monitor = getattr(scheduler, "memory_monitor", None)
                     if monitor is not None:
@@ -4865,6 +4882,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )

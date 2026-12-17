@@ -3103,3 +3103,38 @@ for alias, canonical in _GOMLX_SUBMODULES.items():
     )
     assert result.returncode == 0, result.stderr or result.stdout
 
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["language_model.model.mtp.", "model.mtp."],
+)
+def test_qwen4_mtp_weight_prefixes_detected_and_bound(tmp_path, monkeypatch, prefix):
+    """MTP weights stored under language_model.model.mtp.* or model.mtp.* are detected and bound."""
+    import json
+
+    from omlx.utils import model_loading
+
+    assert "language_model.model.mtp." in model_loading._MTP_WEIGHT_PREFIXES
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {f"{prefix}fc_hidden.weight": "model.safetensors"}})
+    )
+    assert model_loading._checkpoint_qwen4_mtp_weight_prefix(tmp_path) == prefix
+    assert model_loading._checkpoint_has_mtp_weights(tmp_path) is True
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_exp = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+    monkeypatch.setattr(
+        qwen4_exp,
+        "get_mtp_runtime",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    config = _tiny_config("qwen_sparse_attention")
+    config.text_config.ple_layer_ids = []
+    model = qwen4_exp.Model(config)
+    raw = {
+        "model.layers.0.input_layernorm.weight": mx.ones((32,), dtype=mx.float32),
+        f"{prefix}fc_hidden.weight": mx.ones((32, 32), dtype=mx.float32),
+    }
+    sanitized = model.sanitize(raw)
+    assert "mtp.fc_hidden.weight" in sanitized
+    assert f"{prefix}fc_hidden.weight" not in sanitized

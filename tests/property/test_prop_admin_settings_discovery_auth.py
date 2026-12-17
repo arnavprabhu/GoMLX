@@ -1253,6 +1253,117 @@ def test_admin_settings_budget_fields_and_recommended_max_memory(
             assert rec_max == 16 * gib
 
 
+@profile_settings(ci_max_examples=25)
+@given(
+    root_segment=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=0,
+        max_size=12,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/-_"
+        ),
+        min_size=0,
+        max_size=24,
+    ),
+    secret=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd")),
+        min_size=6,
+        max_size=20,
+    ),
+)
+def test_debug_request_logging_excludes_admin_and_root_path_admin(
+    root_segment: str, suffix: str, secret: str
+) -> None:
+    """Trace-level POST logging never buffers or records /admin/ or root_path+/admin/ bodies."""
+    import asyncio
+    import logging
+
+    from omlx.server import DebugRequestLoggingMiddleware
+
+    root_path = f"/{root_segment}" if root_segment else ""
+    path = f"{root_path}/admin/{suffix.lstrip('/')}"
+    body = f'{{"secret":"{secret}"}}'.encode()
+
+    server_logger = logging.getLogger("omlx.server")
+    captured: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    handler = _ListHandler()
+    prev_level = server_logger.level
+    server_logger.setLevel(5)
+    server_logger.addHandler(handler)
+    try:
+        received: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            msg = await receive()
+            received.append(msg["body"])
+
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def noop_send(msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": root_path,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        asyncio.run(DebugRequestLoggingMiddleware(inner_app)(scope, receive, noop_send))
+        assert received == [body]
+        assert all(secret not in line for line in captured)
+    finally:
+        server_logger.removeHandler(handler)
+        server_logger.setLevel(prev_level)
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    cache_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+    store_val=st.one_of(
+        st.none(),
+        st.sampled_from(["off", "OFF", "Off", " off ", "on", "true", "false", ""]),
+    ),
+)
+def test_cache_kwargs_header_precedence_and_case_insensitivity(
+    cache_val: str | None, store_val: str | None
+) -> None:
+    """X-oMLX-Cache: off takes strict precedence over X-oMLX-Cache-Store: off."""
+    from starlette.requests import Request as StarletteRequest
+
+    from omlx.server import _cache_kwargs
+
+    raw_headers: list[tuple[bytes, bytes]] = []
+    if cache_val is not None:
+        raw_headers.append((b"x-omlx-cache", cache_val.encode()))
+    if store_val is not None:
+        raw_headers.append((b"x-omlx-cache-store", store_val.encode()))
+    req = StarletteRequest({"type": "http", "headers": raw_headers})
+    result = _cache_kwargs(req)
+
+    cache_is_off = cache_val is not None and cache_val.strip().lower() == "off"
+    store_is_off = store_val is not None and store_val.strip().lower() == "off"
+    if cache_is_off:
+        assert result == {"bypass_prefix_cache": True}
+    elif store_is_off:
+        assert result == {"skip_cache_store": True}
+    else:
+        assert result == {}
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     image_mime=st.sampled_from(sorted(ALLOWED_IMAGE_MIME_TYPES)),
@@ -1366,3 +1477,50 @@ def test_chat_store_mime_validation_data_url_and_rollback_invariants(
         assert not orphan_blob.exists()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    causal_pipeline=st.booleans(),
+    fused_down=st.booleans(),
+    cpu_enabled=st.booleans(),
+    dual_ane=st.booleans(),
+    gdn=st.booleans(),
+    fraction=st.sampled_from([0.25, 0.50, 0.85, 1.0]),
+)
+def test_ane_causal_pipeline_mutual_exclusion_invariants(
+    causal_pipeline: bool,
+    fused_down: bool,
+    cpu_enabled: bool,
+    dual_ane: bool,
+    gdn: bool,
+    fraction: float,
+) -> None:
+    """validate_ane_prefill and _ane_prefill_budget_error enforce causal pipeline fraction and mutual exclusion."""
+    from omlx.model_settings import validate_ane_prefill
+
+    settings_dict: dict[str, object] = {
+        "qwen35_ane_prefill_enabled": True,
+        "qwen35_ane_prefill_causal_pipeline": causal_pipeline,
+        "qwen35_ane_prefill_fused_down": fused_down,
+        "qwen35_ane_prefill_cpu_enabled": cpu_enabled,
+        "qwen35_ane_prefill_dual_ane": dual_ane,
+        "qwen35_ane_prefill_gdn": gdn,
+        "qwen35_ane_prefill_fraction": fraction,
+        "qwen35_ane_prefill_cpu_fraction": 0.10,
+        "qwen35_ane_prefill_gdn_fraction": 0.50,
+        "qwen35_ane_prefill_cpu_gdn_fraction": 0.0,
+    }
+    route_err = admin_routes._ane_prefill_budget_error(settings_dict, "qwen3_5")
+    if (not causal_pipeline) and fraction > 0.90:
+        with pytest.raises(ValueError, match="MLP ANE fraction"):
+            validate_ane_prefill(settings_dict, "qwen3_5")
+    else:
+        validate_ane_prefill(settings_dict, "qwen3_5")
+
+    if causal_pipeline:
+        must_reject = fused_down or cpu_enabled or (not dual_ane) or (not gdn)
+        if must_reject:
+            assert route_err is not None
+        else:
+            assert route_err is None
