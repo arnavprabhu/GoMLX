@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -203,6 +205,162 @@ def test_live_bug_04_shared_hot_cache_budget():
     assert multi_budget.total_bytes == 60 <= max_bytes
     assert (other_owner, b"shared") not in multi_victims
     assert multi_victims == [(owner, b"shared")]
+
+    # 6) touch rootedness transitions: unrooted blocks evict before older rooted leaves,
+    #    and regaining/losing a parent flips rootedness and order sign on touch.
+    root_budget = SharedHotCacheBudget(120)
+    root_budget.put(owner, b"old_rooted", 50, parent_hash=None)
+    root_budget.put(owner, b"orphan_child", 40, parent_hash=b"missing_parent")
+    orphan_entry = root_budget._entries[(id(owner), b"orphan_child")]
+    assert orphan_entry.rooted is False
+    assert orphan_entry.order < 0
+    # Inserting a new block that overflows must evict the unrooted block before old_rooted.
+    unrooted_victims = root_budget.put(owner, b"new_rooted", 50, parent_hash=None)
+    assert unrooted_victims == [(owner, b"orphan_child")]
+    assert root_budget.total_bytes == 100
+
+    # Transition unrooted -> rooted -> unrooted via touch.
+    trans_budget = SharedHotCacheBudget(200)
+    trans_budget.put(owner, b"child", 30, parent_hash=b"parent")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is False
+    assert trans_budget._entries[(id(owner), b"child")].order < 0
+    trans_budget.put(owner, b"parent", 30, parent_hash=None)
+    trans_budget.touch(owner, b"child")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is True
+    assert trans_budget._entries[(id(owner), b"child")].order > 0
+    trans_budget.forget(owner, b"parent")
+    trans_budget.touch(owner, b"child")
+    assert trans_budget._entries[(id(owner), b"child")].rooted is False
+    assert trans_budget._entries[(id(owner), b"child")].order < 0
+
+    # 7) put overwriting an existing (owner, block_hash) with a different parent_hash or oversized size_bytes
+    ow_budget = SharedHotCacheBudget(200)
+    ow_budget.put(owner, b"p1", 30, parent_hash=None)
+    ow_budget.put(owner, b"p2", 30, parent_hash=None)
+    ow_budget.put(owner, b"c", 40, parent_hash=b"p1")
+    assert ow_budget._children[(id(owner), b"p1")] == 1
+    assert (id(owner), b"p2") not in ow_budget._children
+    ow_budget.put(owner, b"c", 50, parent_hash=b"p2")
+    assert (id(owner), b"p1") not in ow_budget._children
+    assert ow_budget._children[(id(owner), b"p2")] == 1
+    assert ow_budget.total_bytes == 110
+    # Oversized overwrite removes old entry and decrements p2's child count.
+    ow_victims = ow_budget.put(owner, b"c", 250, parent_hash=b"p2")
+    assert ow_victims == [(owner, b"c")]
+    assert (id(owner), b"p2") not in ow_budget._children
+    assert ow_budget.total_bytes == 60
+
+    # 8) shrink_to with protected_hashes deferral, shared block_hash across owners,
+    #    releasable_bytes, fallback eviction when all leaves are protected,
+    #    deferred-leaf restoration, and callbacks invoked outside _lock.
+    lock_free_checks: list[bool] = []
+    callback_events: list[tuple[str, str, bytes]] = []
+
+    def _is_budget_lock_free(b: SharedHotCacheBudget) -> bool:
+        acquired = False
+
+        def _probe() -> None:
+            nonlocal acquired
+            if b._lock.acquire(blocking=False):
+                acquired = True
+                b._lock.release()
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join()
+        return acquired
+
+    def _make_owner(name: str, b: SharedHotCacheBudget, store: dict[bytes, str]):
+        def _remove(bh: bytes, update_budget: bool = True):
+            assert update_budget is False
+            lock_free_checks.append(_is_budget_lock_free(b))
+            callback_events.append((name, "remove", bh))
+            return store.pop(bh, None)
+
+        def _handle(bh: bytes, evicted):
+            lock_free_checks.append(_is_budget_lock_free(b))
+            callback_events.append((name, "handle", bh))
+
+        return SimpleNamespace(
+            _hot_cache_remove=_remove,
+            _handle_hot_cache_eviction=_handle,
+        )
+
+    shrink_budget = SharedHotCacheBudget(300)
+    store_a = {b"root_a": "va0", b"shared_leaf": "va1"}
+    store_b = {b"shared_leaf": "vb1", b"free_b": "vb2"}
+    owner_a = _make_owner("a", shrink_budget, store_a)
+    owner_b = _make_owner("b", shrink_budget, store_b)
+
+    shrink_budget.put(owner_a, b"root_a", 50, parent_hash=None)
+    shrink_budget.put(owner_a, b"shared_leaf", 60, parent_hash=b"root_a")
+    shrink_budget.put(owner_b, b"shared_leaf", 70, parent_hash=None)
+    shrink_budget.put(owner_b, b"free_b", 40, parent_hash=None)
+    assert shrink_budget.total_bytes == 220
+
+    # Shared block_hash protection excludes both owners' shared_leaf entries.
+    protected = {b"shared_leaf"}
+    assert shrink_budget.releasable_bytes(protected) == 90
+
+    # Shrink to 130: evicts unprotected leaf free_b (40) first, then falls back to
+    # unprotected internal root_a (50) while deferring and preserving both shared_leaf entries.
+    freed = shrink_budget.shrink_to(130, protected_hashes=protected)
+    assert freed == 90
+    assert shrink_budget.total_bytes == 130
+    assert (id(owner_a), b"shared_leaf") in shrink_budget._entries
+    assert (id(owner_b), b"shared_leaf") in shrink_budget._entries
+    assert (id(owner_a), b"root_a") not in shrink_budget._entries
+    assert (id(owner_b), b"free_b") not in shrink_budget._entries
+    assert lock_free_checks and all(lock_free_checks)
+    assert callback_events == [
+        ("b", "remove", b"free_b"),
+        ("b", "handle", b"free_b"),
+        ("a", "remove", b"root_a"),
+        ("a", "handle", b"root_a"),
+    ]
+
+    # Deferred leaves must have been restored into _leaf_heap by _evict_until's finally block,
+    # so unprotecting them allows normal leaf eviction down to 0.
+    valid_heap_keys = {
+        key
+        for order, key in shrink_budget._leaf_heap
+        if key in shrink_budget._entries
+        and shrink_budget._entries[key].order == order
+        and key not in shrink_budget._children
+    }
+    assert valid_heap_keys == {
+        (id(owner_a), b"shared_leaf"),
+        (id(owner_b), b"shared_leaf"),
+    }
+    freed_rest = shrink_budget.shrink_to(0, protected_hashes=set())
+    assert freed_rest == 130
+    assert shrink_budget.total_bytes == 0
+
+    # 9) forget_owner isolation and _rebuild_leaf_heap compaction after repeated touches
+    compact_budget = SharedHotCacheBudget(300)
+    compact_budget.put(owner_a, b"a1", 40, parent_hash=None)
+    compact_budget.put(owner_a, b"a2", 40, parent_hash=b"a1")
+    compact_budget.put(owner_b, b"b1", 50, parent_hash=None)
+    assert compact_budget._children == Counter(
+        {
+            (id(owner_a), None): 1,
+            (id(owner_a), b"a1"): 1,
+            (id(owner_b), None): 1,
+        }
+    )
+
+    # Repeated touches create stale heap entries and trigger _rebuild_leaf_heap compaction.
+    for _ in range(80):
+        compact_budget.touch(owner_a, b"a2")
+    assert len(compact_budget._leaf_heap) <= max(64, 4 * len(compact_budget._entries))
+    compact_budget._rebuild_leaf_heap()
+    assert len(compact_budget._leaf_heap) == 2
+
+    compact_budget.forget_owner(owner_a)
+    assert compact_budget.total_bytes == 50
+    assert list(compact_budget._entries.keys()) == [(id(owner_b), b"b1")]
+    assert compact_budget._children == Counter({(id(owner_b), None): 1})
+    assert len(compact_budget._leaf_heap) <= max(64, 4 * len(compact_budget._entries))
 
 
 def test_live_bug_05_guard_prefill_chunk_small_chunk():

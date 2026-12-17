@@ -7,6 +7,7 @@ import math
 import shutil
 import tempfile
 import time
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,6 @@ from hypothesis.stateful import (
     precondition,
     rule,
 )
-from .conftest import profile_settings
 
 from omlx.affine4 import Affine4Codec, Affine8Codec, BatchAffine4KVCache
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
@@ -41,6 +41,8 @@ from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.patches.kv_roll import reserve_append_room
 from omlx.turboquant_kv import BatchTurboQuantKVCache
+
+from .conftest import profile_settings
 
 # ---------------------------------------------------------------------------
 # Family 2.1: SSD Cache Async Write Ordering, Eviction & Corruption Recovery
@@ -186,51 +188,254 @@ def test_paged_ssd_cache_roundtrip_and_corruption_recovery(
 # ---------------------------------------------------------------------------
 
 
+class _MockBudgetOwner:
+    """Lightweight hot-cache owner recording shrink_to eviction callbacks."""
+
+    def __init__(
+        self, owner_idx: int, eviction_log: list[tuple[int, bytes, int]]
+    ) -> None:
+        self.owner_idx = owner_idx
+        self.cached: dict[bytes, int] = {}
+        self._eviction_log = eviction_log
+
+    def _hot_cache_remove(
+        self, block_hash: bytes, update_budget: bool = True
+    ) -> int | None:
+        assert update_budget is False
+        return self.cached.pop(block_hash, None)
+
+    def _handle_hot_cache_eviction(self, block_hash: bytes, evicted: int) -> None:
+        self._eviction_log.append((self.owner_idx, block_hash, evicted))
+
+
+@profile_settings(ci_max_examples=25, ci_stateful_step_count=15)
 class SharedHotCacheBudgetStateMachine(RuleBasedStateMachine):
-    entries = Bundle("entries")
+    hashes = Bundle("hashes")
 
     def __init__(self) -> None:
         super().__init__()
         self.max_bytes = 1000
         self.budget = SharedHotCacheBudget(max_bytes=self.max_bytes)
-        self.owner = object()
-        self.sizes: dict[bytes, int] = {}
-        self.parents: dict[bytes, bytes | None] = {}
+        self.eviction_log: list[tuple[int, bytes, int]] = []
+        self.owners = [
+            _MockBudgetOwner(0, self.eviction_log),
+            _MockBudgetOwner(1, self.eviction_log),
+            _MockBudgetOwner(2, self.eviction_log),
+        ]
+        self.owner_idx_by_id = {id(o): o.owner_idx for o in self.owners}
+        self.sizes: dict[tuple[int, bytes], int] = {}
+        self.parents: dict[tuple[int, bytes], bytes | None] = {}
         self.seq = 0
 
+    def _would_create_cycle(
+        self, owner_idx: int, block_hash: bytes, parent_hash: bytes | None
+    ) -> bool:
+        cur = parent_hash
+        seen: set[bytes] = {block_hash}
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            cur = self.parents.get((owner_idx, cur))
+        return False
+
+    def _assert_leaf_first_evictions(
+        self,
+        victims: list[tuple[int, bytes]],
+        protected_hashes: set[bytes],
+    ) -> None:
+        """Replay victims against pre-eviction model and assert leaf-first eviction."""
+        for owner_idx, vh in victims:
+            assert vh not in protected_hashes
+            key = (owner_idx, vh)
+            assert key in self.sizes
+            active_parents = {
+                (oid, p) for (oid, _bh), p in self.parents.items() if p is not None
+            }
+            unprotected_leaves = {
+                k
+                for k in self.sizes
+                if k[1] not in protected_hashes and k not in active_parents
+            }
+            if unprotected_leaves:
+                assert (
+                    key in unprotected_leaves
+                ), f"Evicted non-leaf {key} while unprotected leaves {unprotected_leaves} existed"
+            self.sizes.pop(key)
+            self.parents.pop(key)
+
     @rule(
-        target=entries,
+        target=hashes,
+        owner_idx=st.integers(min_value=0, max_value=2),
         size=st.integers(min_value=50, max_value=1200),
-        parent=st.one_of(st.none(), entries),
+        parent_mode=st.sampled_from(["none", "existing", "unrooted"]),
+        existing_hash=st.one_of(st.none(), hashes),
+        overwrite_existing=st.booleans(),
     )
-    def put_entry(self, size: int, parent: bytes | None) -> bytes:
-        self.seq += 1
-        h = f"h-{self.seq}".encode()
-        parent_in_cache = parent if (parent is not None and parent in self.sizes) else None
-        victims = self.budget.put(self.owner, h, size, parent_hash=parent_in_cache)
-        self.sizes[h] = size
-        self.parents[h] = parent_in_cache
-        for _own, vh in victims:
-            self.sizes.pop(vh, None)
-            self.parents.pop(vh, None)
+    def put_entry(
+        self,
+        owner_idx: int,
+        size: int,
+        parent_mode: str,
+        existing_hash: bytes | None,
+        overwrite_existing: bool,
+    ) -> bytes:
+        owner = self.owners[owner_idx]
+        if overwrite_existing and existing_hash is not None:
+            h = existing_hash
+        else:
+            self.seq += 1
+            h = f"h-{self.seq}".encode()
+
+        if parent_mode == "existing" and existing_hash is not None:
+            parent_hash: bytes | None = (
+                existing_hash
+                if (owner_idx, existing_hash) in self.sizes
+                and not self._would_create_cycle(owner_idx, h, existing_hash)
+                else None
+            )
+        elif parent_mode == "unrooted":
+            parent_hash = f"missing-{self.seq}".encode()
+        else:
+            parent_hash = None
+
+        victims = self.budget.put(owner, h, size, parent_hash=parent_hash)
+
+        # Mirror _pop(key) on overwrite before oversized check
+        self.sizes.pop((owner_idx, h), None)
+        self.parents.pop((owner_idx, h), None)
+        owner.cached.pop(h, None)
+
+        if size > self.max_bytes:
+            assert victims == [(owner, h)]
+            return h
+
+        self.sizes[(owner_idx, h)] = size
+        self.parents[(owner_idx, h)] = parent_hash
+        owner.cached[h] = size
+
+        victim_keys = [(self.owner_idx_by_id[id(own)], vh) for own, vh in victims]
+        self._assert_leaf_first_evictions(victim_keys, protected_hashes=set())
+        for v_owner_idx, vh in victim_keys:
+            self.owners[v_owner_idx].cached.pop(vh, None)
         return h
 
-    @rule(h=entries)
-    def touch_entry(self, h: bytes) -> None:
-        if h in self.sizes:
-            self.budget.touch(self.owner, h)
+    @rule(
+        owner_idx=st.integers(min_value=0, max_value=2),
+        h=hashes,
+        repeat=st.sampled_from([1, 1, 1, 70]),
+    )
+    def touch_entry(self, owner_idx: int, h: bytes, repeat: int) -> None:
+        owner = self.owners[owner_idx]
+        for _ in range(repeat):
+            self.budget.touch(owner, h)
 
-    @rule(h=entries)
-    def forget_entry(self, h: bytes) -> None:
-        self.budget.forget(self.owner, h)
-        self.sizes.pop(h, None)
-        self.parents.pop(h, None)
+    @rule(owner_idx=st.integers(min_value=0, max_value=2), h=hashes)
+    def forget_entry(self, owner_idx: int, h: bytes) -> None:
+        owner = self.owners[owner_idx]
+        self.budget.forget(owner, h)
+        self.sizes.pop((owner_idx, h), None)
+        self.parents.pop((owner_idx, h), None)
+        owner.cached.pop(h, None)
+
+    @rule(owner_idx=st.integers(min_value=0, max_value=2))
+    def forget_owner(self, owner_idx: int) -> None:
+        owner = self.owners[owner_idx]
+        self.budget.forget_owner(owner)
+        for key in [k for k in self.sizes if k[0] == owner_idx]:
+            self.sizes.pop(key, None)
+            self.parents.pop(key, None)
+        owner.cached.clear()
+
+    @rule(
+        target_bytes=st.integers(min_value=0, max_value=1100),
+        protected_list=st.lists(hashes, max_size=3),
+    )
+    def shrink_to(self, target_bytes: int, protected_list: list[bytes]) -> None:
+        protected = set(protected_list)
+        before_total = sum(self.sizes.values())
+        releasable = self.budget.releasable_bytes(protected)
+        expected_releasable = sum(
+            sz for (_oid, bh), sz in self.sizes.items() if bh not in protected
+        )
+        assert releasable == expected_releasable
+
+        self.eviction_log.clear()
+
+        freed = self.budget.shrink_to(target_bytes, protected_hashes=protected)
+
+        evicted_keys = [(oid, bh) for oid, bh, _sz in self.eviction_log]
+        evicted_sum = sum(sz for _oid, _bh, sz in self.eviction_log)
+
+        assert freed == evicted_sum
+        assert freed <= releasable
+        assert self.budget.total_bytes == before_total - freed
+
+        self._assert_leaf_first_evictions(evicted_keys, protected_hashes=protected)
+
+        remaining_unprotected = [k for k in self.sizes if k[1] not in protected]
+        if self.budget.total_bytes > target_bytes:
+            assert not remaining_unprotected
 
     @invariant()
     def check_budget_and_tail_eviction(self) -> None:
-        assert self.budget.total_bytes == sum(self.sizes.values())
-        assert self.budget.remaining_bytes == max(0, self.max_bytes - self.budget.total_bytes)
+        expected_total = sum(self.sizes.values())
+        assert self.budget.total_bytes == expected_total
+        assert self.budget.remaining_bytes == max(0, self.max_bytes - expected_total)
         assert self.budget.total_bytes <= self.max_bytes
+
+        # _entries exact correspondence with model
+        expected_entry_keys = {(id(self.owners[oid]), bh) for oid, bh in self.sizes}
+        assert set(self.budget._entries.keys()) == expected_entry_keys
+        for (oid, bh), sz in self.sizes.items():
+            entry = self.budget._entries[(id(self.owners[oid]), bh)]
+            assert entry.size_bytes == sz
+            assert entry.parent_hash == self.parents[(oid, bh)]
+
+        # _children exactness (no stale or zero-count entries)
+        expected_children = Counter(
+            (key[0], entry.parent_hash) for key, entry in self.budget._entries.items()
+        )
+        assert self.budget._children == expected_children
+        assert all(count > 0 for count in self.budget._children.values())
+
+        # _leaf_heap size bound, min-heap property, and live-leaf coherence
+        heap = self.budget._leaf_heap
+        assert len(heap) <= max(64, 4 * len(self.budget._entries))
+        for i in range(len(heap)):
+            left = 2 * i + 1
+            right = 2 * i + 2
+            if left < len(heap):
+                assert heap[i] <= heap[left]
+            if right < len(heap):
+                assert heap[i] <= heap[right]
+
+        expected_leaves = {
+            (entry.order, key)
+            for key, entry in self.budget._entries.items()
+            if key not in self.budget._children
+        }
+        valid_heap_leaves = {
+            (order, key)
+            for order, key in heap
+            if key in self.budget._entries
+            and self.budget._entries[key].order == order
+            and key not in self.budget._children
+        }
+        assert valid_heap_leaves == expected_leaves
+
+        # releasable_bytes accuracy
+        assert self.budget.releasable_bytes(set()) == expected_total
+        all_hashes = {bh for _oid, bh in self.sizes}
+        assert self.budget.releasable_bytes(all_hashes) == 0
+        if all_hashes:
+            sample_protected = {next(iter(all_hashes))}
+            expected_partial = sum(
+                sz
+                for (_oid, bh), sz in self.sizes.items()
+                if bh not in sample_protected
+            )
+            assert self.budget.releasable_bytes(sample_protected) == expected_partial
 
 
 TestSharedHotCacheBudgetStateMachine = SharedHotCacheBudgetStateMachine.TestCase
