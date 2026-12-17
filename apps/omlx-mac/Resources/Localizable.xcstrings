@@ -63423,7 +63423,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Probe a trusted SSH peer in known_hosts. SSH keys and credentials are never stored by oMLX."
+            "value" : "Probe a trusted SSH peer in known_hosts. SSH keys and credentials are never stored by %@"
           }
         }
       }
@@ -63700,6 +63700,294 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Connected to %@."
+          }
+        }
+      }
+     },
+    "cluster.pair.placeholder_ssh" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "user@macbook.local"
+          }
+        }
+      }
+    },
+    "cluster.pair.placeholder_route" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return route IP (optional)"
+          }
+        }
+      }
+    },
+    "cluster.status.restart_required" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Required"
+          }
+        }
+      }
+    },
+    "cluster.status.active" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active"
+          }
+        }
+      }
+    },
+    "cluster.member.this_mac" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (This Mac)"
+          }
+        }
+      }
+    },
+    "cluster.member.role" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Role: %@"
+          }
+        }
+      }
+    },
+    "cluster.member.unified_memory" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ unified memory"
+          }
+        }
+      }
+    },
+    "cluster.member.budget" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Budget %@"
+          }
+        }
+      }
+    },
+    "cluster.model.fits" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fits"
+          }
+        }
+      }
+    },
+    "cluster.model.too_large" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Too large"
+          }
+        }
+      }
+    },
+    "cluster.strategy.auto" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto"
+          }
+        }
+      }
+    },
+    "cluster.strategy.pipeline" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pipeline"
+          }
+        }
+      }
+    },
+    "cluster.strategy.tensor" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tensor"
+          }
+        }
+      }
+    },
+    "cluster.profile.balanced" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Balanced"
+          }
+        }
+      }
+    },
+    "cluster.profile.interactive" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interactive"
+          }
+        }
+      }
+    },
+    "cluster.profile.throughput" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Throughput"
+          }
+        }
+      }
+    },
+    "cluster.preview.rank" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rank %lld \u00b7 %@"
+          }
+        }
+      }
+    },
+    "cluster.preview.layers" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld layers"
+          }
+        }
+      }
+    },
+    "cluster.preview.preflight_failed" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preflight check failed"
+          }
+        }
+      }
+    },
+    "cluster.stage.status" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Staging weights: %@"
+          }
+        }
+      }
+    },
+    "cluster.deployment.mode_tensor_split" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tensor split"
+          }
+        }
+      }
+    },
+    "cluster.deployment.mode_pipeline_split" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pipeline split"
+          }
+        }
+      }
+    },
+    "cluster.deployment.layers_on" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld layers on %@"
+          }
+        }
+      }
+    },
+    "cluster.deployment.loading" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading"
           }
         }
       }

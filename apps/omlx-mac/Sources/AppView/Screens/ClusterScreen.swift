@@ -109,7 +109,7 @@ struct ClusterScreen: View {
                     FreeRow(isLast: true) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(String(localized: "cluster.pair.hint",
-                                        defaultValue: "Probe a trusted SSH peer in known_hosts. SSH keys and credentials are never stored by oMLX.",
+                                        defaultValue: "Probe a trusted SSH peer in known_hosts. SSH keys and credentials are never stored by \(DistributionConfig.productName()).",
                                         comment: "Security hint above peer probe inputs"))
                                 .font(.omlxText(11.5))
                                 .foregroundStyle(theme.textSecondary)
@@ -117,13 +117,17 @@ struct ClusterScreen: View {
                             HStack(spacing: 8) {
                                 TextInput(
                                     text: $vm.probeHostText,
-                                    placeholder: "user@macbook.local",
+                                    placeholder: String(localized: "cluster.pair.placeholder_ssh",
+                                                        defaultValue: "user@macbook.local",
+                                                        comment: "Placeholder for the SSH peer username and host"),
                                     mono: true,
                                     width: .controlWide
                                 )
                                 TextInput(
                                     text: $vm.probeRouteToText,
-                                    placeholder: "Return route IP (optional)",
+                                    placeholder: String(localized: "cluster.pair.placeholder_route",
+                                                        defaultValue: "Return route IP (optional)",
+                                                        comment: "Placeholder for the optional return route IP when probing a peer"),
                                     mono: true,
                                     width: .controlMedium
                                 )
@@ -149,10 +153,22 @@ struct ClusterScreen: View {
 
     private var runtimeStatusPill: StatusPill.Status {
         if vm.needsRestart {
-            return .custom(color: theme.amberDot, label: "Restart Required", fillBg: true)
+            return .custom(
+                color: theme.amberDot,
+                label: String(localized: "cluster.status.restart_required",
+                              defaultValue: "Restart Required",
+                              comment: "Runtime status pill label when the server needs a restart"),
+                fillBg: true
+            )
         }
         if vm.distributedInferenceActive {
-            return .custom(color: theme.greenDot, label: "Active", fillBg: true)
+            return .custom(
+                color: theme.greenDot,
+                label: String(localized: "cluster.status.active",
+                              defaultValue: "Active",
+                              comment: "Status pill label when distributed inference is active"),
+                fillBg: true
+            )
         }
         return .stopped
     }
@@ -185,7 +201,11 @@ struct ClusterScreen: View {
                     ForEach(Array(vm.members.enumerated()), id: \.element.id) { index, member in
                         let isLast = index == vm.members.count - 1
                         Row(
-                            label: member.isLocal ? "\(member.displayName) (This Mac)" : member.displayName,
+                            label: member.isLocal
+                                ? String(localized: "cluster.member.this_mac",
+                                         defaultValue: "\(member.displayName) (This Mac)",
+                                         comment: "Row label for the local Mac in the paired Macs list")
+                                : member.displayName,
                             sublabel: memberSublabel(member),
                             isLast: isLast
                         ) {
@@ -199,7 +219,14 @@ struct ClusterScreen: View {
                                             }
                                         ),
                                         width: .controlMedium,
-                                        options: vm.nodeRoles.map { ($0.key, "Role: \($0.label)") }
+                                        options: vm.nodeRoles.map {
+                                            (
+                                                $0.key,
+                                                String(localized: "cluster.member.role",
+                                                       defaultValue: "Role: \($0.label)",
+                                                       comment: "Popup option label for assigning a role to a paired Mac")
+                                            )
+                                        }
                                     )
                                     .disabled(!vm.distributedInferenceActive)
                                 }
@@ -227,10 +254,14 @@ struct ClusterScreen: View {
         }
         parts.append(vm.roleLabel(for: member.role))
         if member.capacityBytes > 0 {
-            parts.append("\(ClusterScreenVM.formatGB(member.capacityBytes)) unified memory")
+            parts.append(String(localized: "cluster.member.unified_memory",
+                                defaultValue: "\(ClusterScreenVM.formatGB(member.capacityBytes)) unified memory",
+                                comment: "Sublabel fragment showing a Mac's unified memory capacity"))
         }
         if member.usableBytes > 0 {
-            parts.append("Budget \(ClusterScreenVM.formatGB(member.usableBytes))")
+            parts.append(String(localized: "cluster.member.budget",
+                                defaultValue: "Budget \(ClusterScreenVM.formatGB(member.usableBytes))",
+                                comment: "Sublabel fragment showing a Mac's usable memory budget"))
         }
         return parts.joined(separator: " · ")
     }
@@ -306,7 +337,15 @@ struct ClusterScreen: View {
                             width: .controlWide,
                             options: vm.inventoryModels.map { model in
                                 let fit = vm.catalogueFit(for: model.resolvedPath)
-                                let suffix = fit.map { $0.fits ? " · Fits" : " · Too large" } ?? ""
+                                let suffix = fit.map {
+                                    $0.fits
+                                        ? " · " + String(localized: "cluster.model.fits",
+                                                         defaultValue: "Fits",
+                                                         comment: "Model fit suffix indicating the model fits in cluster memory")
+                                        : " · " + String(localized: "cluster.model.too_large",
+                                                         defaultValue: "Too large",
+                                                         comment: "Model fit suffix indicating the model is too large for cluster memory")
+                                } ?? ""
                                 return (model.resolvedPath, "\(model.resolvedName)\(suffix)")
                             }
                         )
@@ -316,9 +355,9 @@ struct ClusterScreen: View {
                         selection: $vm.strategy,
                         width: .controlCompact,
                         options: [
-                            ("auto", "Auto"),
-                            ("pipeline", "Pipeline"),
-                            ("tensor", "Tensor"),
+                            ("auto", String(localized: "cluster.strategy.auto", defaultValue: "Auto", comment: "Cluster placement strategy option: automatic")),
+                            ("pipeline", String(localized: "cluster.strategy.pipeline", defaultValue: "Pipeline", comment: "Cluster placement strategy option: pipeline parallelism")),
+                            ("tensor", String(localized: "cluster.strategy.tensor", defaultValue: "Tensor", comment: "Cluster placement strategy option: tensor parallelism")),
                         ]
                     )
 
@@ -326,9 +365,9 @@ struct ClusterScreen: View {
                         selection: $vm.executionProfile,
                         width: .controlCompact,
                         options: [
-                            ("balanced", "Balanced"),
-                            ("interactive", "Interactive"),
-                            ("throughput", "Throughput"),
+                            ("balanced", String(localized: "cluster.profile.balanced", defaultValue: "Balanced", comment: "Cluster execution profile option: balanced")),
+                            ("interactive", String(localized: "cluster.profile.interactive", defaultValue: "Interactive", comment: "Cluster execution profile option: interactive")),
+                            ("throughput", String(localized: "cluster.profile.throughput", defaultValue: "Throughput", comment: "Cluster execution profile option: throughput")),
                         ]
                     )
 
@@ -386,11 +425,15 @@ struct ClusterScreen: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(assignments) { assign in
                         HStack(spacing: 8) {
-                            Text("Rank \(assign.rank) · \(assign.nodeId)")
+                            Text(String(localized: "cluster.preview.rank",
+                                                defaultValue: "Rank \(assign.rank) · \(assign.nodeId)",
+                                                comment: "Placement preview row with rank and node ID"))
                                 .font(.omlxMono(11.5))
                                 .foregroundStyle(theme.text)
                             if let layers = assign.layerCount {
-                                Text("\(layers) layers")
+                                Text(String(localized: "cluster.preview.layers",
+                                                    defaultValue: "\(layers) layers",
+                                                    comment: "Placement preview row showing the number of layers on a node"))
                                     .font(.omlxText(11.5))
                                     .foregroundStyle(theme.textSecondary)
                             }
@@ -407,7 +450,9 @@ struct ClusterScreen: View {
 
             if let issues = result.preflightIssues, !issues.isEmpty {
                 ForEach(issues) { issue in
-                    Text(issue.message ?? issue.detail ?? "Preflight check failed")
+                    Text(issue.message ?? issue.detail ?? String(localized: "cluster.preview.preflight_failed",
+                                                                     defaultValue: "Preflight check failed",
+                                                                     comment: "Fallback message for a preflight issue without details"))
                         .font(.omlxText(11.5))
                         .foregroundStyle(theme.warningText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -417,7 +462,9 @@ struct ClusterScreen: View {
             if let job = vm.stageJob {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Staging weights: \(job.status)")
+                        Text(String(localized: "cluster.stage.status",
+                                      defaultValue: "Staging weights: \(job.status)",
+                                      comment: "Progress label showing the weight staging job status"))
                             .font(.omlxText(11.5, weight: .medium))
                             .foregroundStyle(theme.text)
                         Spacer()
@@ -481,7 +528,13 @@ struct ClusterScreen: View {
                 if loading {
                     StatusPill(status: .starting)
                 } else if loaded {
-                    StatusPill(status: .custom(color: theme.greenDot, label: "Active", fillBg: true))
+                    StatusPill(status: .custom(
+                        color: theme.greenDot,
+                        label: String(localized: "cluster.status.active",
+                                      defaultValue: "Active",
+                                      comment: "Status pill label when distributed inference is active"),
+                        fillBg: true
+                    ))
                 } else {
                     StatusPill(status: .stopped)
                 }
@@ -561,10 +614,18 @@ struct ClusterScreen: View {
     }
 
     private func deploymentSublabel(_ dep: ClusterDeploymentDTO, loaded: Bool, loading: Bool) -> String {
-        let mode = (dep.tensorParallelSize ?? 1) > 1 ? "Tensor split" : "Pipeline split"
+        let mode = (dep.tensorParallelSize ?? 1) > 1
+            ? String(localized: "cluster.deployment.mode_tensor_split",
+                     defaultValue: "Tensor split",
+                     comment: "Deployment sublabel indicating tensor parallelism")
+            : String(localized: "cluster.deployment.mode_pipeline_split",
+                     defaultValue: "Pipeline split",
+                     comment: "Deployment sublabel indicating pipeline parallelism")
         let splitParts = (dep.assignments ?? []).compactMap { assign -> String? in
             guard let layers = assign.layerCount else { return nil }
-            return "\(layers) layers on \(assign.nodeId)"
+            return String(localized: "cluster.deployment.layers_on",
+                          defaultValue: "\(layers) layers on \(assign.nodeId)",
+                          comment: "Deployment sublabel fragment showing layers placed on a node")
         }
         var parts = [mode]
         if !splitParts.isEmpty {
@@ -572,9 +633,13 @@ struct ClusterScreen: View {
         }
         parts.append(dep.backend.uppercased())
         if loading {
-            parts.append("Loading")
+            parts.append(String(localized: "cluster.deployment.loading",
+                                defaultValue: "Loading",
+                                comment: "Deployment sublabel shown while a deployment is loading"))
         } else if loaded {
-            parts.append("Active")
+            parts.append(String(localized: "cluster.status.active",
+                                defaultValue: "Active",
+                                comment: "Status pill label when distributed inference is active"))
         }
         return parts.joined(separator: " · ")
     }
