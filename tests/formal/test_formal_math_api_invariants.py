@@ -3454,3 +3454,95 @@ def test_inv_q38_vq_cd_assign_and_pack_invariants():
         violation=_bv25_violation(lo_shift=6),
         mutated_violation=_bv25_violation(lo_shift=5),
     )
+
+
+def test_inv_a21_quoted_tag_drain_offset_conservation():
+    """INV-A21: Buffer draining with _shift_json_scan conserves _head_off/_quoted_off and byte totals."""
+    buf_len, keep, head_off, quoted_off, pending_len = z3.Ints(
+        "buf_len_a21 keep_a21 head_off_a21 quoted_off_a21 pending_len_a21"
+    )
+    premises = [
+        buf_len >= 0,
+        keep >= 0,
+        keep <= buf_len,
+        head_off >= 0,
+        head_off <= buf_len,
+        quoted_off >= 0,
+        quoted_off <= buf_len,
+        pending_len >= 0,
+    ]
+    moved = buf_len - keep
+    new_buf_len = keep
+    new_pending_len = pending_len + moved
+    new_head_off = z3_max(0, head_off - moved)
+    new_quoted_off = z3_max(0, quoted_off - moved)
+
+    total_before = pending_len + buf_len
+    total_after = new_pending_len + new_buf_len
+    violation = z3.Or(
+        total_after != total_before,
+        new_head_off < 0,
+        new_head_off > new_buf_len,
+        new_quoted_off < 0,
+        new_quoted_off > new_buf_len,
+    )
+    # Mutation: forgetting to rebase _quoted_off after draining lets it exceed new_buf_len.
+    mut_quoted_off = quoted_off
+    mutated_violation = z3.Or(
+        total_after != total_before,
+        new_head_off < 0,
+        new_head_off > new_buf_len,
+        mut_quoted_off < 0,
+        mut_quoted_off > new_buf_len,
+    )
+    assert_proven_invariant(
+        name="INV-A21-quoted-tag-drain-conservation",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
+    """INV-A22: Qwen4 drift recovery accepts iff stop EOF, outside code examples, declared tool, and schema-valid."""
+    is_stop, in_code, is_declared, schema_valid, trailing_clean = z3.Bools(
+        "is_stop_a22 in_code_a22 is_declared_a22 schema_valid_a22 trailing_clean_a22"
+    )
+    premises = [z3.BoolVal(True)]
+
+    def _build_violation(*, check_code_and_schema: bool):
+        accepted = (
+            z3.And(
+                is_stop,
+                z3.Not(in_code),
+                is_declared,
+                schema_valid,
+                trailing_clean,
+            )
+            if check_code_and_schema
+            else z3.And(is_stop, is_declared, trailing_clean)
+        )
+        emits_error = z3.And(
+            is_stop,
+            z3.Not(in_code),
+            z3.Not(accepted),
+        )
+        bad_accept = z3.And(
+            accepted,
+            z3.Or(
+                z3.Not(is_stop),
+                in_code,
+                z3.Not(is_declared),
+                z3.Not(schema_valid),
+                z3.Not(trailing_clean),
+            ),
+        )
+        bad_overlap = z3.And(accepted, emits_error)
+        return z3.Or(bad_accept, bad_overlap)
+
+    assert_proven_invariant(
+        name="INV-A22-qwen4-drift-recovery-gating",
+        premises=premises,
+        violation=_build_violation(check_code_and_schema=True),
+        mutated_violation=_build_violation(check_code_and_schema=False),
+    )

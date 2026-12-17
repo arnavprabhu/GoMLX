@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 2,
     "total_runtime_invariants": 41,
-    "total_math_api_invariants": 59,
+    "total_math_api_invariants": 61,
     "total_quantization_invariants": 39,
-    "total_api_invariants": 20,
-    "total_invariants": 110,
+    "total_api_invariants": 22,
+    "total_invariants": 112,
     "total_speculative_invariants": 10
   },
   "invariants": {
@@ -971,6 +971,32 @@
         "ToolCallStreamFilter",
         "feed",
         "finish"
+      ]
+    },
+    "INV-A21": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a21_quoted_tag_drain_offset_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a21_quoted_tag_drain_offset_conservation",
+      "production_target": "omlx/api/tool_calling.py",
+      "production_symbols": [
+        "ToolCallStreamFilter",
+        "_quoted_tool_call_stretch",
+        "_shift_json_scan",
+        "feed"
+      ]
+    },
+    "INV-A22": {
+      "category": "api",
+      "subsystem": "api",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a22_qwen4_drift_recovery_schema_and_fence_gating",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating",
+      "production_target": "omlx/api/tool_calling.py",
+      "production_symbols": [
+        "parse_qwen_tool_calls",
+        "_recover_trailing_qwen_calls",
+        "_in_code_example",
+        "_strict_call"
       ]
     },
     "INV-A8": {
