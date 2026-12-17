@@ -832,8 +832,14 @@ def test_gdn_sidecar_all_dtypes_roundtrip_and_error_bounds(
             assert bool(mx.all(mx.isfinite(l_rec)).item())
             assert mx.array_equal(l_conv, conv_state).item()
 
-            max_err = float(mx.max(mx.abs(l_rec - rec_state)).item())
-            max_mag = max(float(mx.max(mx.abs(rec_state)).item()), 1e-6)
+            err_val = mx.max(mx.abs(l_rec - rec_state)).item()
+            if isinstance(err_val, complex):
+                err_val = err_val.real
+            max_err = float(err_val)
+            mag_val = mx.max(mx.abs(rec_state)).item()
+            if isinstance(mag_val, complex):
+                mag_val = mag_val.real
+            max_mag = max(float(mag_val), 1e-6)
             rel_err = max_err / max_mag
             if state_dtype == "fp32":
                 assert max_err == 0.0
