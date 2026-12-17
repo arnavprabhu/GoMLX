@@ -3820,6 +3820,7 @@ class Scheduler:
                     try:
                         _safe_sync_stream(self._stream)
                         self._remove_uid_from_active_batch(uid)
+                        self._release_vlm_mtp_uid(uid)
                         if hasattr(self.model, "unregister_rope_delta"):
                             self.model.unregister_rope_delta(uid)
                     except Exception as e:
@@ -12828,6 +12829,11 @@ class Scheduler:
                 proc_sampler.reset_processors()
             return None
 
+        if getattr(request, "_stop_output_state", None) is None:
+            build_state_machine = getattr(self, "_build_state_machine", None)
+            if callable(build_state_machine):
+                build_state_machine(request)
+
         uid = self._vlm_mtp_next_uid
         self._vlm_mtp_next_uid -= 1
         self._vlm_mtp_active[uid] = _VLMMTPDecodeState(
@@ -13224,6 +13230,16 @@ class Scheduler:
         with mx.stream(self._stream):
             self.batch_generator.remove([uid])
 
+    def _release_vlm_mtp_uid(self, uid: int) -> None:
+        if uid >= 0:
+            return
+        mtp_state = self._vlm_mtp_active.pop(uid, None)
+        if mtp_state is None:
+            return
+        close = getattr(mtp_state.generator, "close", None)
+        if callable(close):
+            close()
+
     def _check_pending_aborts_for_uids(self, uids: list[int]) -> list[int]:
         """Return UIDs that have pending aborts.
 
@@ -13482,12 +13498,7 @@ class Scheduler:
             self._remove_uid_from_active_batch(uid)
             if hasattr(self.model, "unregister_rope_delta"):
                 self.model.unregister_rope_delta(uid)
-            if uid < 0:
-                mtp_state = self._vlm_mtp_active.pop(uid, None)
-                if mtp_state is not None:
-                    close = getattr(mtp_state.generator, "close", None)
-                    if callable(close):
-                        close()
+            self._release_vlm_mtp_uid(uid)
             _unregister_uid_row(self.model, uid)
             del self.uid_to_request_id[uid]
             del self.request_id_to_uid[request.request_id]
@@ -16073,6 +16084,7 @@ class Scheduler:
             # fall back to immediate remove for back-compat behavior.
             if request_id in self.request_id_to_uid:
                 uid = self.request_id_to_uid[request_id]
+                self._release_vlm_mtp_uid(uid)
                 if store_future is not None:
                     self._pending_async_removes.append((uid, request_id, store_future))
                 else:

@@ -1086,9 +1086,11 @@ class PagedCacheManager(CacheManager):
         if not tails:
             return None
         remaining = len(token_ids) - start
-        for tail_hash, length in sorted(tails.items(), key=lambda kv: -kv[1]):
-            if length > remaining:
-                continue
+        candidate_lengths = sorted(
+            {length for length in tails.values() if length <= remaining},
+            reverse=True,
+        )
+        for length in candidate_lengths:
             end = start + length
             expected = compute_block_hash(
                 parent_hash,
@@ -1101,25 +1103,25 @@ class PagedCacheManager(CacheManager):
                 ),
                 model_name=self.model_name,
             )
-            if expected != tail_hash:
+            if tails.get(expected) != length:
                 continue
-            block = self.cached_block_hash_to_block.get_block(tail_hash)
+            block = self.cached_block_hash_to_block.get_block(expected)
             if block is None:
                 ssd = self._paged_ssd_cache_manager
-                if ssd is None or not ssd.has_block(tail_hash):
-                    tails.pop(tail_hash, None)
-                    self._shared_tails.discard(tail_hash)
+                if ssd is None or not ssd.has_block(expected):
+                    tails.pop(expected, None)
+                    self._shared_tails.discard(expected)
                     if not tails:
                         self._tail_index.pop(parent_hash, None)
                     continue
                 block = self.allocate_block()
                 if block is None:
                     return None
-                block.block_hash = tail_hash
+                block.block_hash = expected
                 block.token_count = length
                 block.ref_count = 0
-                self.cached_block_hash_to_block.insert(tail_hash, block)
-            tails.move_to_end(tail_hash)
+                self.cached_block_hash_to_block.insert(expected, block)
+            tails.move_to_end(expected)
             return block
         return None
 

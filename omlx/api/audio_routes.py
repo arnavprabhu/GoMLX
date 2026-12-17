@@ -418,13 +418,57 @@ def _split_tts_text(text: str, max_chars: int = 300) -> list[str]:
     return chunks or [text]
 
 
+def _tts_synthesis_kwargs(
+    request: AudioSpeechRequest,
+    ref_audio_path: str | None,
+) -> dict[str, object]:
+    return {
+        "voice": request.voice,
+        "language": request.language,
+        "speed": request.speed,
+        "instructions": request.instructions,
+        "ref_audio": ref_audio_path,
+        "ref_text": request.ref_text,
+        "temperature": request.temperature,
+        "top_k": request.top_k,
+        "top_p": request.top_p,
+        "repetition_penalty": request.repetition_penalty,
+        "max_tokens": request.max_tokens,
+        "cfg_scale": request.cfg_scale,
+    }
+
+
+async def _stream_pcm_as_wav(
+    pcm_chunks: AsyncIterator[tuple[int, int, int, bytes]],
+    format_error_prefix: str,
+) -> AsyncIterator[bytes]:
+    stream_format: tuple[int, int, int] | None = None
+    async for sample_rate, channels, sample_width, pcm_bytes in pcm_chunks:
+        fmt = (sample_rate, channels, sample_width)
+        if stream_format is None:
+            stream_format = fmt
+            yield wav_header(
+                sample_rate=sample_rate,
+                channels=channels,
+                sample_width=sample_width,
+            )
+        elif fmt != stream_format:
+            raise RuntimeError(
+                f"{format_error_prefix}: expected {stream_format}, got {fmt}"
+            )
+        if pcm_bytes:
+            yield pcm_bytes
+
+
 async def _stream_speech_response(
     engine,
     request: AudioSpeechRequest,
-    ref_audio_path: Optional[str],
+    ref_audio_path: str | None,
     streaming_interval: float,
+    resolved_model: str,
 ) -> AsyncIterator[bytes]:
     """Stream sentence-level TTS as a single WAV header plus PCM chunks."""
+    synthesis_kwargs = _tts_synthesis_kwargs(request, ref_audio_path)
     try:
         if (
             hasattr(engine, "supports_native_tts_streaming")
@@ -433,43 +477,25 @@ async def _stream_speech_response(
         ):
             logger.info(
                 "TTS native streaming start: model=%s, text_len=%d, voice=%s, language=%s",
-                request.model, len(request.input), request.voice, request.language or "auto",
+                request.model,
+                len(request.input),
+                request.voice,
+                request.language or "auto",
             )
-            stream_format: Optional[tuple[int, int, int]] = None
+            emitted_header = False
             try:
-                async for sample_rate, channels, sample_width, pcm_bytes in engine.stream_synthesize_pcm(
-                    request.input,
-                    voice=request.voice,
-                    language=request.language,
-                    speed=request.speed,
-                    instructions=request.instructions,
-                    ref_audio=ref_audio_path,
-                    ref_text=request.ref_text,
-                    temperature=request.temperature,
-                    top_k=request.top_k,
-                    top_p=request.top_p,
-                    repetition_penalty=request.repetition_penalty,
-                    max_tokens=request.max_tokens,
-                    cfg_scale=request.cfg_scale,
-                    streaming_interval=streaming_interval,
+                async for chunk in _stream_pcm_as_wav(
+                    engine.stream_synthesize_pcm(
+                        request.input,
+                        **synthesis_kwargs,
+                        streaming_interval=streaming_interval,
+                    ),
+                    "Inconsistent native streaming PCM format",
                 ):
-                    fmt = (sample_rate, channels, sample_width)
-                    if stream_format is None:
-                        stream_format = fmt
-                        yield wav_header(
-                            sample_rate=sample_rate,
-                            channels=channels,
-                            sample_width=sample_width,
-                        )
-                    elif fmt != stream_format:
-                        raise RuntimeError(
-                            "Inconsistent native streaming PCM format: "
-                            f"expected {stream_format}, got {fmt}"
-                        )
-                    if pcm_bytes:
-                        yield pcm_bytes
+                    emitted_header = True
+                    yield chunk
             except NotImplementedError:
-                if stream_format is not None:
+                if emitted_header:
                     raise
                 logger.info(
                     "TTS native streaming unavailable at runtime; falling back "
@@ -477,47 +503,44 @@ async def _stream_speech_response(
                     request.model,
                 )
             else:
+                if emitted_header:
+                    _record_audio_request(resolved_model)
                 return
 
         segments = _split_tts_text(request.input)
         logger.info(
             "TTS streaming start: model=%s, text_len=%d, segments=%d, voice=%s, language=%s",
-            request.model, len(request.input), len(segments), request.voice, request.language or "auto",
+            request.model,
+            len(request.input),
+            len(segments),
+            request.voice,
+            request.language or "auto",
         )
 
-        stream_format: Optional[tuple[int, int, int]] = None
-        for idx, segment in enumerate(segments, start=1):
-            wav_bytes = await engine.synthesize(
-                segment,
-                voice=request.voice,
-                language=request.language,
-                speed=request.speed,
-                instructions=request.instructions,
-                ref_audio=ref_audio_path,
-                ref_text=request.ref_text,
-                temperature=request.temperature,
-                top_k=request.top_k,
-                top_p=request.top_p,
-                repetition_penalty=request.repetition_penalty,
-                max_tokens=request.max_tokens,
-                cfg_scale=request.cfg_scale,
-            )
-            sample_rate, channels, sample_width, pcm_bytes = wav_bytes_to_pcm_frames(wav_bytes)
-            fmt = (sample_rate, channels, sample_width)
-            if stream_format is None:
-                stream_format = fmt
-                yield wav_header(sample_rate=sample_rate, channels=channels, sample_width=sample_width)
-            elif fmt != stream_format:
-                raise RuntimeError(
-                    "Inconsistent WAV format across TTS segments: "
-                    f"expected {stream_format}, got {fmt}"
+        async def _segmented_pcm_chunks() -> AsyncIterator[tuple[int, int, int, bytes]]:
+            for idx, segment in enumerate(segments, start=1):
+                wav_bytes = await engine.synthesize(segment, **synthesis_kwargs)
+                sample_rate, channels, sample_width, pcm_bytes = (
+                    wav_bytes_to_pcm_frames(wav_bytes)
                 )
-            logger.debug(
-                "TTS streaming segment %d/%d: text_len=%d, pcm_bytes=%d",
-                idx, len(segments), len(segment), len(pcm_bytes),
-            )
-            if pcm_bytes:
-                yield pcm_bytes
+                logger.debug(
+                    "TTS streaming segment %d/%d: text_len=%d, pcm_bytes=%d",
+                    idx,
+                    len(segments),
+                    len(segment),
+                    len(pcm_bytes),
+                )
+                yield sample_rate, channels, sample_width, pcm_bytes
+
+        emitted_header = False
+        async for chunk in _stream_pcm_as_wav(
+            _segmented_pcm_chunks(),
+            "Inconsistent WAV format across TTS segments",
+        ):
+            emitted_header = True
+            yield chunk
+        if emitted_header:
+            _record_audio_request(resolved_model)
     finally:
         _cleanup_tempfile(ref_audio_path)
 
@@ -812,6 +835,62 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     )
 
 
+async def _accept_ws_if_allowed(
+    websocket: WebSocket,
+    *,
+    subprotocol: str | None = None,
+) -> bool:
+    if _rejects_ws_origin(websocket):
+        await websocket.close(code=1008)
+        return False
+    await websocket.accept(subprotocol=subprotocol)
+    return True
+
+
+def _check_ws_api_key(websocket: WebSocket, api_key: str | None) -> str | None:
+    try:
+        key_ok = _verify_ws_api_key(websocket, api_key)
+    except HTTPException as exc:
+        return str(exc.detail)
+    if not key_ok:
+        return "Invalid API key"
+    return None
+
+
+class _WsEngineSetupError(Exception):
+    def __init__(self, code: str, message: str, close_code: int) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.close_code = close_code
+
+
+@contextlib.asynccontextmanager
+async def _leased_ws_engine(model_id: str):
+    resolved_model = _resolve_model(model_id)
+    try:
+        pool = _get_engine_pool()
+    except HTTPException as exc:
+        raise _WsEngineSetupError("server_error", str(exc.detail), 1011) from exc
+    try:
+        engine = await pool.get_engine(resolved_model, _lease=True)
+    except ModelNotFoundError as exc:
+        raise _WsEngineSetupError(
+            "model_not_found", f"Model '{model_id}' not found", 1008
+        ) from exc
+    except Exception as exc:
+        raise _WsEngineSetupError(
+            "model_load_failed",
+            f"Failed to load model '{model_id}': {exc}",
+            1011,
+        ) from exc
+    try:
+        yield pool, engine, resolved_model
+    finally:
+        with anyio.CancelScope(shield=True):
+            await pool.release_engine(resolved_model)
+
+
 @realtime_router.websocket("/v1/audio/transcriptions/realtime")
 async def realtime_transcription(websocket: WebSocket) -> None:
     """Push-based realtime transcription over WebSocket.
@@ -824,10 +903,8 @@ async def realtime_transcription(websocket: WebSocket) -> None:
       client → {"type": "stop"} (or closes the socket to abandon)
       server → remaining deltas, then {"type": "transcript.done", "text": ...}
     """
-    if _rejects_ws_origin(websocket):
-        await websocket.close(code=1008)
+    if not await _accept_ws_if_allowed(websocket):
         return
-    await websocket.accept()
 
     async def _reject(detail: str, close_code: int = 1008) -> None:
         with contextlib.suppress(Exception):
@@ -848,13 +925,8 @@ async def realtime_transcription(websocket: WebSocket) -> None:
     if not isinstance(start, dict) or start.get("type") != "start":
         await _reject("First message must be a {'type': 'start'} object")
         return
-    try:
-        key_ok = _verify_ws_api_key(websocket, start.get("api_key"))
-    except HTTPException as exc:
-        await _reject(str(exc.detail))
-        return
-    if not key_ok:
-        await _reject("Invalid API key")
+    if auth_error := _check_ws_api_key(websocket, start.get("api_key")):
+        await _reject(auth_error)
         return
     model_id = start.get("model")
     if not model_id or not isinstance(model_id, str):
@@ -862,116 +934,112 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         return
     language = start.get("language") or None
 
-    resolved_model = _resolve_model(model_id)
     try:
-        pool = _get_engine_pool()
-    except HTTPException as exc:
-        await _reject(str(exc.detail))
-        return
-    try:
-        engine = await pool.get_engine(resolved_model)
-    except Exception as exc:
-        await _reject(f"Failed to load model '{model_id}': {exc}")
-        return
+        async with _leased_ws_engine(model_id) as (_, engine, resolved_model):
+            from ..engine.stt import RealtimeBufferOverflowError, STTEngine
 
-    from ..engine.stt import RealtimeBufferOverflowError, STTEngine
-
-    if not isinstance(engine, STTEngine):
-        await _reject(
-            f"Model '{model_id}' is not a speech-to-text model. "
-            "Realtime transcription requires an audio_stt model."
-        )
-        return
-    if not engine.supports_realtime_stt():
-        await _reject(
-            f"Model '{model_id}' does not support realtime transcription. "
-            "Use POST /v1/audio/transcriptions with a complete audio file."
-        )
-        return
-    try:
-        session = await engine.create_realtime_session(language=language)
-    except RuntimeError as exc:
-        await _reject(str(exc))
-        return
-
-    stop_event = asyncio.Event()
-    client_gone = False
-
-    async def _receiver() -> None:
-        nonlocal client_gone
-        while not stop_event.is_set():
+            if not isinstance(engine, STTEngine):
+                await _reject(
+                    f"Model '{model_id}' is not a speech-to-text model. "
+                    "Realtime transcription requires an audio_stt model."
+                )
+                return
+            if not engine.supports_realtime_stt():
+                await _reject(
+                    f"Model '{model_id}' does not support realtime transcription. "
+                    "Use POST /v1/audio/transcriptions with a complete audio file."
+                )
+                return
             try:
-                message = await websocket.receive()
-            except (WebSocketDisconnect, RuntimeError):
-                client_gone = True
-                stop_event.set()
+                session = await engine.create_realtime_session(language=language)
+            except RuntimeError as exc:
+                await _reject(str(exc))
                 return
-            if message.get("type") == "websocket.disconnect":
-                client_gone = True
-                stop_event.set()
-                return
-            data = message.get("bytes")
-            if data:
-                try:
-                    session.feed_pcm16(data)
-                except RealtimeBufferOverflowError as exc:
-                    client_gone = True
-                    stop_event.set()
-                    await _reject(str(exc), close_code=1009)
-                    return
-                continue
-            text = message.get("text")
-            if text:
-                try:
-                    payload = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(payload, dict) and payload.get("type") == "stop":
-                    stop_event.set()
-                    return
 
-    full_text: list[str] = []
+            stop_event = asyncio.Event()
+            client_gone = False
 
-    async def _send_deltas(deltas: list[str]) -> None:
-        for delta in deltas:
-            full_text.append(delta)
-            await websocket.send_json({"type": "transcript.delta", "delta": delta})
+            async def _receiver() -> None:
+                nonlocal client_gone
+                while not stop_event.is_set():
+                    try:
+                        message = await websocket.receive()
+                    except (WebSocketDisconnect, RuntimeError):
+                        client_gone = True
+                        stop_event.set()
+                        return
+                    if message.get("type") == "websocket.disconnect":
+                        client_gone = True
+                        stop_event.set()
+                        return
+                    data = message.get("bytes")
+                    if data:
+                        try:
+                            session.feed_pcm16(data)
+                        except RealtimeBufferOverflowError as exc:
+                            client_gone = True
+                            stop_event.set()
+                            await _reject(str(exc), close_code=1009)
+                            return
+                        continue
+                    text = message.get("text")
+                    if text:
+                        try:
+                            payload = json.loads(text)
+                        except ValueError:
+                            continue
+                        if isinstance(payload, dict) and payload.get("type") == "stop":
+                            stop_event.set()
+                            return
 
-    receiver: asyncio.Task[None] | None = None
-    try:
-        await websocket.send_json({"type": "ready"})
-        receiver = asyncio.create_task(_receiver())
-        while not stop_event.is_set():
-            deltas = await session.poll()
-            if client_gone:
-                break
-            if deltas:
-                await _send_deltas(deltas)
-            else:
-                # No committed text this round — wait briefly for more audio
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop_event.wait(), timeout=0.1)
-        if not client_gone:
-            deltas = await session.close()
-            await _send_deltas(deltas)
-            await websocket.send_json(
-                {"type": "transcript.done", "text": "".join(full_text)}
-            )
-            await websocket.close(code=1000)
-        _record_audio_request(resolved_model)
-    except WebSocketDisconnect:
-        pass
-    except Exception as exc:
-        logger.exception("Realtime transcription failed for %s", resolved_model)
-        with contextlib.suppress(Exception):
-            await websocket.send_json({"type": "error", "detail": str(exc)})
-            await websocket.close(code=1011)
-    finally:
-        if receiver is not None:
-            receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await receiver
-        await session.release()
+            full_text: list[str] = []
+
+            async def _send_deltas(deltas: list[str]) -> None:
+                for delta in deltas:
+                    full_text.append(delta)
+                    await websocket.send_json(
+                        {"type": "transcript.delta", "delta": delta}
+                    )
+
+            receiver: asyncio.Task[None] | None = None
+            try:
+                await websocket.send_json({"type": "ready"})
+                receiver = asyncio.create_task(_receiver())
+                while not stop_event.is_set():
+                    deltas = await session.poll()
+                    if client_gone:
+                        break
+                    if deltas:
+                        await _send_deltas(deltas)
+                    else:
+                        # No committed text this round — wait briefly for more audio
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(stop_event.wait(), timeout=0.1)
+                if not client_gone:
+                    deltas = await session.close()
+                    await _send_deltas(deltas)
+                    await websocket.send_json(
+                        {"type": "transcript.done", "text": "".join(full_text)}
+                    )
+                    await websocket.close(code=1000)
+                _record_audio_request(resolved_model)
+            except WebSocketDisconnect:
+                pass
+            except Exception as exc:
+                logger.exception("Realtime transcription failed for %s", resolved_model)
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({"type": "error", "detail": str(exc)})
+                    await websocket.close(code=1011)
+            finally:
+                if receiver is not None:
+                    receiver.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await receiver
+                with anyio.CancelScope(shield=True):
+                    await session.release()
+    except _WsEngineSetupError as exc:
+        await _reject(exc.message, exc.close_code)
+        return
 
 
 REALTIME_IDLE_SECONDS = 600
@@ -1142,11 +1210,12 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
     with ``response.create``. There is no server turn detection; barge-in is
     ``response.cancel`` followed by ``conversation.item.truncate``.
     """
-    if _rejects_ws_origin(websocket):
-        await websocket.close(code=1008)
-        return
     offered = websocket.scope.get("subprotocols") or []
-    await websocket.accept(subprotocol="realtime" if "realtime" in offered else None)
+    if not await _accept_ws_if_allowed(
+        websocket,
+        subprotocol="realtime" if "realtime" in offered else None,
+    ):
+        return
     send_lock = asyncio.Lock()
 
     async def send(event: dict) -> None:
@@ -1173,13 +1242,8 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
             await send_error(code, message)
             await websocket.close(code=close_code)
 
-    try:
-        key_ok = _verify_ws_api_key(websocket, _realtime_api_key(websocket))
-    except HTTPException as exc:
-        await reject("invalid_api_key", str(exc.detail))
-        return
-    if not key_ok:
-        await reject("invalid_api_key", "Invalid API key")
+    if auth_error := _check_ws_api_key(websocket, _realtime_api_key(websocket)):
+        await reject("invalid_api_key", auth_error)
         return
     if not model:
         await reject("missing_model", "Pass the model as the 'model' query parameter")
@@ -1198,84 +1262,73 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
                 f"to {gpu_power.MAX_WATTS}",
             )
             return
-    resolved_model = _resolve_model(model)
-    try:
-        pool = _get_engine_pool()
-    except HTTPException as exc:
-        await reject("server_error", str(exc.detail), 1011)
-        return
-    try:
-        engine = await pool.get_engine(resolved_model, _lease=True)
-    except ModelNotFoundError:
-        await reject("model_not_found", f"Model '{model}' not found")
-        return
-    except Exception as exc:
-        await reject(
-            "model_load_failed", f"Failed to load model '{model}': {exc}", 1011
-        )
-        return
 
-    session: RealtimeVoiceSession | None = None
-    limiter = None
-    gpu_limit = None
     try:
-        if (
-            not isinstance(engine, _lazy_import("VLMBatchedEngine"))
-            or not engine.supports_realtime_voice
-        ):
-            await reject(
-                "unsupported_model", f"Model '{model}' does not support realtime voice"
-            )
-            return
-        try:
-            session = await engine.create_realtime_session()
-        except RealtimeVoiceError as exc:
-            await reject(
-                exc.code, str(exc), 1013 if exc.code == "session_limit" else 1008
-            )
-            return
-        # The cap holds for the whole conversation, like a capped chat request.
-        gpu_limit = _realtime_gpu_power_limit(requested_limit, resolved_model)
-        limiter = _get_gpu_power_limiter() if gpu_limit is not None else None
-        if limiter is not None:
-            limiter.acquire(gpu_limit)
-        session_id = _realtime_id("sess")
-        await send(
-            {
-                "type": "session.created",
-                "session": _realtime_session_object(session_id, model, session),
-            }
-        )
-        await _run_realtime_voice(
-            websocket,
-            send,
-            send_error,
-            session,
-            session_id,
-            model,
-            resolved_model,
-            pool,
-        )
-    except WebSocketDisconnect:
-        pass
-    except Exception as exc:
-        logger.exception("Realtime voice failed for %s", resolved_model)
-        with contextlib.suppress(Exception):
-            await send_error("server_error", str(exc))
-            await websocket.close(code=1011)
-    finally:
-        # A cancelled handler would drop the backend close queued on the
-        # engine thread.
-        with anyio.CancelScope(shield=True):
+        async with _leased_ws_engine(model) as (pool, engine, resolved_model):
+            session: RealtimeVoiceSession | None = None
+            limiter = None
+            gpu_limit = None
             try:
-                if session is not None:
-                    await session.close()
-            finally:
+                if (
+                    not isinstance(engine, _lazy_import("VLMBatchedEngine"))
+                    or not engine.supports_realtime_voice
+                ):
+                    await reject(
+                        "unsupported_model",
+                        f"Model '{model}' does not support realtime voice",
+                    )
+                    return
                 try:
-                    if limiter is not None:
-                        limiter.release(gpu_limit)
-                finally:
-                    await pool.release_engine(resolved_model)
+                    session = await engine.create_realtime_session()
+                except RealtimeVoiceError as exc:
+                    await reject(
+                        exc.code,
+                        str(exc),
+                        1013 if exc.code == "session_limit" else 1008,
+                    )
+                    return
+                # The cap holds for the whole conversation, like a capped chat request.
+                gpu_limit = _realtime_gpu_power_limit(requested_limit, resolved_model)
+                limiter = _get_gpu_power_limiter() if gpu_limit is not None else None
+                if limiter is not None:
+                    limiter.acquire(gpu_limit)
+                session_id = _realtime_id("sess")
+                await send(
+                    {
+                        "type": "session.created",
+                        "session": _realtime_session_object(session_id, model, session),
+                    }
+                )
+                await _run_realtime_voice(
+                    websocket,
+                    send,
+                    send_error,
+                    session,
+                    session_id,
+                    model,
+                    resolved_model,
+                    pool,
+                )
+            except WebSocketDisconnect:
+                pass
+            except Exception as exc:
+                logger.exception("Realtime voice failed for %s", resolved_model)
+                with contextlib.suppress(Exception):
+                    await send_error("server_error", str(exc))
+                    await websocket.close(code=1011)
+            finally:
+                # A cancelled handler would drop the backend close queued on the
+                # engine thread.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        if session is not None:
+                            await session.close()
+                    finally:
+                        if limiter is not None:
+                            limiter.release(gpu_limit)
+    except _WsEngineSetupError as exc:
+        await reject(exc.code, exc.message, exc.close_code)
+        return
 
 
 async def _run_realtime_voice(
@@ -1731,6 +1784,7 @@ async def create_speech(request: AudioSpeechRequest):
             request,
             ref_audio_path,
             streaming_interval,
+            resolved_model,
         )
         try:
             first_chunk = await stream.__anext__()
@@ -1751,18 +1805,7 @@ async def create_speech(request: AudioSpeechRequest):
     try:
         wav_bytes = await engine.synthesize(
             request.input,
-            voice=request.voice,
-            language=request.language,
-            speed=request.speed,
-            instructions=request.instructions,
-            ref_audio=ref_audio_path,
-            ref_text=request.ref_text,
-            temperature=request.temperature,
-            top_k=request.top_k,
-            top_p=request.top_p,
-            repetition_penalty=request.repetition_penalty,
-            max_tokens=request.max_tokens,
-            cfg_scale=request.cfg_scale,
+            **_tts_synthesis_kwargs(request, ref_audio_path),
         )
     except (HTTPException, InvalidRequestError):
         raise
