@@ -9,6 +9,16 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # ABI-coupled to native custom kernels and grammar stubs; bump manually.
+      - dependency-name: mlx
+      - dependency-name: nanobind
+      - dependency-name: xgrammar
+      - dependency-name: apache-tvm-ffi
+      # Exact pins coupled to [tool.uv].exclude-newer in packaging/venvstacks.toml.
+      - dependency-name: ddgs
+      - dependency-name: zeroconf
+      - dependency-name: wsproto
 
   - package-ecosystem: docker
     directory: /apps/omlx-cuda-helper
