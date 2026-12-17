@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import io
 import re
@@ -20,6 +21,7 @@ _HARDCODED_WHEEL_PIN_RE = re.compile(
 )
 _MLX_AUDIO_GIT_ASSIGN_RE = re.compile(r"^\s*_MLX_AUDIO_GIT\s*=", re.MULTILINE)
 _GIT_URL_RE = re.compile(r"@\s*(git\+https://\S+)")
+_GRAMMAR_PIN_NAMES = frozenset({"_XGRAMMAR_VERSION", "_TVM_FFI_VERSION"})
 
 
 def _extract_mlx_audio_urls(reqs: list[str]) -> list[str]:
@@ -171,11 +173,117 @@ def check_venvstacks_rendering(repo_root: Path) -> list[str]:
     return errors
 
 
+def _target_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in node.elts:
+            names.update(_target_names(elt))
+        return names
+    return set()
+
+
+def _is_hardcoded_string_expr(node: ast.AST | None) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            for elt in node.elts
+        )
+    return False
+
+
+def _read_torch_stub_targets(repo_root: Path) -> tuple[str, str]:
+    stub_path = repo_root / "omlx" / "_torch_stub.py"
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=str(stub_path))
+    found: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        if target.id in ("_TARGET_XGRAMMAR_VERSIONS", "_TARGET_TVM_FFI_VERSIONS"):
+            value = ast.literal_eval(node.value)
+            if (
+                not isinstance(value, tuple)
+                or not value
+                or not all(isinstance(v, str) for v in value)
+            ):
+                raise RuntimeError(
+                    f"omlx/_torch_stub.py:{node.lineno}: {target.id} must be a non-empty tuple of strings"
+                )
+            found[target.id] = value
+    missing = [
+        name
+        for name in ("_TARGET_XGRAMMAR_VERSIONS", "_TARGET_TVM_FFI_VERSIONS")
+        if name not in found
+    ]
+    if missing:
+        raise RuntimeError(
+            f"omlx/_torch_stub.py is missing target version constants: {missing}"
+        )
+    return found["_TARGET_XGRAMMAR_VERSIONS"][0], found["_TARGET_TVM_FFI_VERSIONS"][0]
+
+
+def check_grammar_pin_parity(repo_root: Path) -> list[str]:
+    """Verify packaging/build.py derives grammar pins from pyproject.toml and matches _torch_stub.py."""
+    errors: list[str] = []
+    build_py = repo_root / "packaging" / "build.py"
+    tree = ast.parse(build_py.read_text(encoding="utf-8"), filename=str(build_py))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            assigned = set()
+            for target in node.targets:
+                assigned.update(_target_names(target))
+            matched = sorted(assigned & _GRAMMAR_PIN_NAMES)
+            if matched and _is_hardcoded_string_expr(node.value):
+                errors.append(
+                    f"packaging/build.py:{node.lineno}: must not hardcode "
+                    f"{', '.join(matched)}; derive grammar pins from pyproject.toml"
+                )
+        elif isinstance(node, ast.AnnAssign):
+            matched = sorted(_target_names(node.target) & _GRAMMAR_PIN_NAMES)
+            if matched and _is_hardcoded_string_expr(node.value):
+                errors.append(
+                    f"packaging/build.py:{node.lineno}: must not hardcode "
+                    f"{', '.join(matched)}; derive grammar pins from pyproject.toml"
+                )
+
+    try:
+        stub_xgrammar, stub_tvm_ffi = _read_torch_stub_targets(repo_root)
+    except Exception as exc:
+        return [*errors, str(exc)]
+
+    try:
+        build_mod = _load_packaging_build(repo_root)
+    except Exception as exc:
+        return [*errors, f"failed to load packaging/build.py: {exc}"]
+
+    build_xgrammar = getattr(build_mod, "_XGRAMMAR_VERSION", None)
+    build_tvm_ffi = getattr(build_mod, "_TVM_FFI_VERSION", None)
+    if build_xgrammar != stub_xgrammar:
+        errors.append(
+            f"xgrammar pin mismatch: packaging/build.py resolved {build_xgrammar!r} "
+            f"from pyproject.toml, but omlx/_torch_stub.py targets {stub_xgrammar!r}"
+        )
+    if build_tvm_ffi != stub_tvm_ffi:
+        errors.append(
+            f"apache-tvm-ffi pin mismatch: packaging/build.py resolved {build_tvm_ffi!r} "
+            f"from pyproject.toml, but omlx/_torch_stub.py targets {stub_tvm_ffi!r}"
+        )
+
+    return errors
+
+
 def run_checks(repo_root: Path) -> list[str]:
     """Run all packaging parity checks and return a list of error messages."""
     errors: list[str] = []
     errors.extend(check_mlx_audio_parity(repo_root))
     errors.extend(check_build_wheels_no_hardcoded_pins(repo_root))
+    errors.extend(check_grammar_pin_parity(repo_root))
     errors.extend(check_venvstacks_rendering(repo_root))
     return errors
 
