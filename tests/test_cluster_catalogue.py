@@ -254,7 +254,10 @@ def test_the_endpoint_needs_somewhere_to_look():
     assert "model_paths or model_dir" in response.json()["detail"]
 
 
-def test_an_unreadable_directory_is_a_clear_error_not_a_crash(tmp_path):
+def test_an_unreadable_directory_is_a_clear_error_not_a_crash(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [tmp_path])
     response = _client().post(
         CATALOGUE,
         json={
@@ -266,7 +269,10 @@ def test_an_unreadable_directory_is_a_clear_error_not_a_crash(tmp_path):
     assert "could not read" in response.json()["detail"]
 
 
-def test_the_endpoint_reports_a_model_it_cannot_read(tmp_path):
+def test_the_endpoint_reports_a_model_it_cannot_read(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [tmp_path])
     (tmp_path / "broken").mkdir()
     response = _client().post(
         CATALOGUE,
@@ -284,6 +290,8 @@ def test_the_endpoint_reports_a_model_it_cannot_read(tmp_path):
 
 
 def test_the_endpoint_answers_for_every_model_it_was_given(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
     def _fake(path, nodes, **_):
         size = {"big": 90, "small": 10}[Path(path).name]
         return ModelFit(
@@ -295,6 +303,7 @@ def test_the_endpoint_answers_for_every_model_it_was_given(monkeypatch, tmp_path
             max_context_tokens=32768,
         )
 
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [tmp_path])
     monkeypatch.setattr("omlx.cluster.catalogue.assess_model_path", _fake)
     response = _client().post(
         CATALOGUE,
@@ -492,3 +501,249 @@ def test_requested_links_fast(tmp_path):
     finally:
         reset_configured_device_registry()
         reset_configured_identity()
+
+
+# --- Path confinement -------------------------------------------------------
+
+
+def test_resolve_confined_model_path_allow_root_and_tilde(monkeypatch, tmp_path):
+    import pytest
+
+    from omlx.admin._path_confinement import resolve_confined_model_path
+
+    fake_home = tmp_path / "home"
+    allowed_dir = fake_home / "models"
+    valid_model = allowed_dir / "llama"
+    outside_dir = tmp_path / "outside"
+    valid_model.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    assert (
+        resolve_confined_model_path("~/models", [allowed_dir], allow_root=True)
+        == allowed_dir.resolve()
+    )
+    assert (
+        resolve_confined_model_path(valid_model, ["~/models"]) == valid_model.resolve()
+    )
+
+    with pytest.raises(ValueError, match="not the root itself"):
+        resolve_confined_model_path(allowed_dir, [allowed_dir])
+
+    with pytest.raises(ValueError, match="not found within configured model"):
+        resolve_confined_model_path("~/../outside", [allowed_dir], allow_root=True)
+
+    with pytest.raises(ValueError, match="not found within configured model"):
+        resolve_confined_model_path(valid_model, [])
+
+
+def test_catalogue_rejects_out_of_bounds_paths_and_traversal(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    canary_dir = outside_dir / "example-canary-dir"
+    canary_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [allowed_dir])
+
+    traversal_outside = str(allowed_dir / ".." / "outside")
+    traversal_canary = str(allowed_dir / ".." / "outside" / "example-canary-dir")
+    nodes = [{"node_id": "node-1", "capacity_bytes": 68719476736}]
+
+    cases = [
+        {"model_dir": str(outside_dir), "nodes": nodes},
+        {"model_dir": traversal_outside, "nodes": nodes},
+        {"model_paths": [str(canary_dir)], "nodes": nodes},
+        {"model_paths": [traversal_canary], "nodes": nodes},
+        {"model_paths": [str(allowed_dir)], "nodes": nodes},
+        {
+            "models": [
+                {
+                    "id": "probe-canary",
+                    "model_path": str(canary_dir),
+                    "model_source": "127.0.0.1",
+                }
+            ],
+            "nodes": nodes,
+        },
+        {
+            "models": [
+                {
+                    "id": "probe-traversal",
+                    "model_path": traversal_canary,
+                    "model_source": "localhost",
+                }
+            ],
+            "nodes": nodes,
+        },
+    ]
+
+    for payload in cases:
+        response = _client().post(CATALOGUE, json=payload)
+        assert response.status_code == 400, payload
+        assert "models" not in response.json()
+
+
+def test_catalogue_rejects_tilde_outside_paths(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    fake_home = tmp_path / "home"
+    allowed_dir = fake_home / "models"
+    outside_home = fake_home / "secret"
+    allowed_dir.mkdir(parents=True)
+    outside_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [allowed_dir])
+
+    nodes = [_node_payload(64)]
+    for payload in (
+        {"model_dir": "~/secret", "nodes": nodes},
+        {"model_paths": ["~/secret"], "nodes": nodes},
+        {
+            "models": [
+                {
+                    "id": "tilde-probe",
+                    "model_path": "~/secret",
+                    "model_source": "127.0.0.1",
+                }
+            ],
+            "nodes": nodes,
+        },
+    ):
+        response = _client().post(CATALOGUE, json=payload)
+        assert response.status_code == 400, payload
+
+
+def test_catalogue_blocks_escaping_symlinks(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    allowed_dir = tmp_path / "allowed"
+    valid_model = allowed_dir / "valid-model"
+    outside_dir = tmp_path / "outside"
+    canary_dir = outside_dir / "example-canary-dir"
+    valid_model.mkdir(parents=True)
+    canary_dir.mkdir(parents=True)
+    escaping_symlink = allowed_dir / "escape-link"
+    escaping_symlink.symlink_to(canary_dir)
+
+    seen_paths: list[Path] = []
+
+    def _fake(path, nodes, **_):
+        seen_paths.append(Path(path))
+        return ModelFit(
+            model_id=Path(path).name,
+            weight_bytes=int(10 * GiB),
+            fits=True,
+            reason="",
+            nodes_required=1,
+            max_context_tokens=32768,
+        )
+
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [allowed_dir])
+    monkeypatch.setattr("omlx.cluster.catalogue.assess_model_path", _fake)
+
+    nodes = [_node_payload(64)]
+    response = _client().post(
+        CATALOGUE, json={"model_dir": str(allowed_dir), "nodes": nodes}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert [m["model_id"] for m in body["models"]] == ["valid-model"]
+    assert seen_paths == [valid_model.resolve()]
+
+    for payload in (
+        {"model_paths": [str(escaping_symlink)], "nodes": nodes},
+        {
+            "models": [
+                {
+                    "id": "symlink-probe",
+                    "model_path": str(escaping_symlink),
+                    "model_source": "127.0.0.1",
+                }
+            ],
+            "nodes": nodes,
+        },
+    ):
+        resp = _client().post(CATALOGUE, json=payload)
+        assert resp.status_code == 400, payload
+
+
+def test_catalogue_fails_closed_when_model_dirs_uninitialized(monkeypatch, tmp_path):
+    from omlx.cluster import routes as cluster_routes
+
+    model_dir = tmp_path / "models"
+    model_path = model_dir / "m1"
+    model_path.mkdir(parents=True)
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", None)
+    monkeypatch.setattr(cluster_routes, "_get_engine_pool", None)
+
+    nodes = [_node_payload(64)]
+    for payload in (
+        {"model_dir": str(model_dir), "nodes": nodes},
+        {"model_paths": [str(model_path)], "nodes": nodes},
+        {
+            "models": [
+                {
+                    "id": "m1",
+                    "model_path": str(model_path),
+                    "model_source": "127.0.0.1",
+                }
+            ],
+            "nodes": nodes,
+        },
+    ):
+        response = _client().post(CATALOGUE, json=payload)
+        assert response.status_code == 400, payload
+
+
+def test_catalogue_rejects_local_candidate_before_touching_filesystem_or_remote(
+    monkeypatch, tmp_path
+):
+    from omlx.cluster import routes as cluster_routes
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_model = tmp_path / "outside" / "secret-model"
+    outside_model.mkdir(parents=True)
+
+    monkeypatch.setattr(cluster_routes, "_get_model_dirs", lambda: [allowed_dir])
+    monkeypatch.setattr(
+        cluster_routes,
+        "complete_model_layout",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError(
+                "complete_model_layout must not be called for unconfined path"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        cluster_routes,
+        "remote_model_layouts_batch",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError(
+                "remote_model_layouts_batch must not be called when local path is unconfined"
+            )
+        ),
+    )
+
+    response = _client().post(
+        CATALOGUE,
+        json={
+            "nodes": [_node_payload(64)],
+            "models": [
+                {
+                    "id": "remote-m",
+                    "model_path": "/models/remote-m",
+                    "model_source": "studio",
+                },
+                {
+                    "id": "bad-local",
+                    "model_path": str(outside_model),
+                    "model_source": "127.0.0.1",
+                },
+            ],
+        },
+    )
+    assert response.status_code == 400
