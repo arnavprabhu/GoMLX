@@ -30,16 +30,20 @@ from omlx.api.audio_routes import _realtime_api_key, realtime_router
 from omlx.engine import lfm3_realtime
 from omlx.engine.qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from omlx.engine.realtime_voice import (
+    MAX_INPUT_SECONDS,
+    SAMPLE_RATE,
     FunctionCall,
     RealtimeVoiceError,
     RealtimeVoiceSession,
+    ToolOutput,
     VoiceBackend,
     VoiceStep,
-    ToolOutput,
     VoiceTurn,
     turn_messages,
 )
 from omlx.engine.stt import (
+    MAX_REALTIME_PENDING_SAMPLES,
+    RealtimeBufferOverflowError,
     RealtimeTranscriptionSession,
     STTEngine,
     _SegmentedRealtimeBackend,
@@ -186,6 +190,68 @@ class TestPcm16Conversion:
         )
         session.feed_pcm16(b"")
         assert received == []
+
+
+class TestRealtimeBufferCap:
+    def test_rejects_oversized_frame_before_float32_conversion(self):
+        received = []
+        backend = SimpleNamespace(feed=received.append)
+        session = RealtimeTranscriptionSession(
+            MagicMock(spec=STTEngine),
+            backend,
+            "act",
+            max_pending_samples=8,
+        )
+        session.feed_pcm16(b"\x01")
+        assert session._pcm_remainder == b"\x01"
+
+        with (
+            patch(
+                "omlx.engine.stt.np.frombuffer",
+                side_effect=AssertionError("must not allocate float32 on overflow"),
+            ),
+            pytest.raises(RealtimeBufferOverflowError, match="exceeded maximum"),
+        ):
+            session.feed_pcm16(b"\x00\x00" * 16)
+
+        assert received == []
+        assert session._pcm_remainder == b"\x01"
+
+    def test_enforces_cap_and_drains_across_all_backends(self):
+        cap = 16000  # 1 s
+        chunk = b"\x00\x00" * 9600  # 0.6 s
+
+        whisper = _WhisperRealtimeBackend(model=None)
+        whisper._decode = lambda samples, is_last: "ok"
+        whisper.FIRST_CHUNK_SECONDS = 0.5
+
+        segmented = _SegmentedRealtimeBackend(_FakeWholeBufferModel())
+
+        voxtral = _VoxtralRealtimeBackend(
+            SimpleNamespace(create_streaming_session=_FakeVoxtralSession)
+        )
+        voxtral.start_sync()
+
+        for backend in (whisper, segmented, voxtral):
+            session = RealtimeTranscriptionSession(
+                MagicMock(spec=STTEngine),
+                backend,
+                "act",
+                max_pending_samples=cap,
+            )
+            session.feed_pcm16(chunk)
+            assert backend.pending_samples == 9600
+
+            with pytest.raises(RealtimeBufferOverflowError):
+                session.feed_pcm16(chunk)
+            assert backend.pending_samples == 9600
+
+            backend.poll_sync()
+            assert backend.pending_samples < 9600
+
+            # Normal cadence continues after poll drains pending audio.
+            session.feed_pcm16(chunk)
+            assert backend.pending_samples <= cap
 
 
 class TestWhisperBackendBuffering:
@@ -463,6 +529,83 @@ class TestRealtimeWebSocket:
             assert ws.receive_json() == {"type": "ready"}
             # Context-manager exit closes the socket without a stop message
         assert stub.released
+
+    def test_pending_buffer_overflow_closes_with_1009_and_releases_session(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        decode_started = threading.Event()
+        release_decode = threading.Event()
+        created_sessions: list[RealtimeTranscriptionSession] = []
+
+        class _SlowSttModel:
+            def generate(self, audio, **kwargs):
+                decode_started.set()
+                release_decode.wait(timeout=5.0)
+                return SimpleNamespace(text="slow")
+
+        engine = STTEngine("stub-stt")
+        engine._model = _SlowSttModel()
+        orig_create = engine.create_realtime_session
+
+        async def _tracking_create(language=None):
+            session = await orig_create(language=language)
+            created_sessions.append(session)
+            return session
+
+        engine.create_realtime_session = _tracking_create
+        pcm_frame = b"\x00\x00" * (1024 * 1024 // 2)  # 1 MiB PCM16 (32.768 s)
+
+        p1, p2, p3, client = _ws_client(engine)
+        try:
+            with p1, p2, p3, client:
+                with client.websocket_connect(WS_PATH) as ws:
+                    ws.send_json(
+                        {
+                            "type": "start",
+                            "model": "stub-stt",
+                            "api_key": "test-inference-key",
+                        }
+                    )
+                    assert ws.receive_json() == {"type": "ready"}
+                    # Send a loud chunk first to enter slow generate() on poll().
+                    loud = (np.ones(16000, dtype=np.int16) * 8000).tobytes()
+                    quiet = b"\x00\x00" * 16000
+                    ws.send_bytes(loud + quiet)
+                    assert decode_started.wait(timeout=5.0)
+
+                    for _ in range(16):
+                        try:
+                            ws.send_bytes(pcm_frame)
+                        except WebSocketDisconnect:
+                            break
+
+                    msg = ws.receive_json()
+                    assert msg["type"] == "error"
+                    assert "exceeded maximum" in msg["detail"]
+                    with pytest.raises(WebSocketDisconnect) as exc_info:
+                        ws.receive_json()
+                    assert exc_info.value.code == 1009
+                    assert (
+                        created_sessions[0]._backend.pending_samples
+                        <= MAX_REALTIME_PENDING_SAMPLES
+                    )
+                    release_decode.set()
+
+                assert not engine._realtime_active
+                assert not engine.has_active_requests()
+
+                # Slot is released so a follow-up session succeeds immediately.
+                with client.websocket_connect(WS_PATH) as ws:
+                    ws.send_json(
+                        {
+                            "type": "start",
+                            "model": "stub-stt",
+                            "api_key": "test-inference-key",
+                        }
+                    )
+                    assert ws.receive_json() == {"type": "ready"}
+        finally:
+            release_decode.set()
 
     def test_origin_and_non_loopback_auth_enforced(self, monkeypatch, tmp_path):
         from starlette.websockets import WebSocketDisconnect
@@ -1428,6 +1571,111 @@ class TestRealtimeVoiceWebSocket:
                 headers={"Authorization": "Bearer inert-configured-key"},
             ) as ws:
                 assert ws.receive_json()["type"] == "session.created"
+
+    def test_cumulative_pending_audio_cap_unit(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        ten_seconds = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+        half_cap = MAX_INPUT_SECONDS // 2
+
+        for _ in range(2):
+            for _ in range(half_cap // 10):
+                session.append(ten_seconds)
+            session.commit()
+        assert session._pending is not None
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.append(ten_seconds)
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == 0
+
+        # If staged bytes somehow exceed the remaining budget, commit leaves _pending intact.
+        session._buffer.extend(ten_seconds)
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.commit()
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == len(ten_seconds)
+
+        # Clearing staged audio leaves already-committed audio intact.
+        session.clear()
+        assert len(session._buffer) == 0
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_clear_preserves_remaining_budget_for_later_commits(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        chunk = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+
+        for _ in range(10):
+            session.append(chunk)
+        session.commit()
+        assert session._pending is not None
+        assert session._pending.size == SAMPLE_RATE * 100
+
+        session.append(chunk)
+        session.clear()
+        session.append(chunk)
+        session.append(chunk)
+        session.commit()
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_cumulative_pending_audio_cap_websocket(self):
+        backend = _StubVoiceBackend()
+        engine = _voice_engine(backend, self.executor)
+        session = engine.create_realtime_session.return_value
+        (p1, p2, p3), _, client = _voice_client(engine)
+        chunk_b64 = _pcm(10)
+
+        with p1, p2, p3, client, client.websocket_connect(VOICE_PATH) as ws:
+            ws.receive_json()
+
+            # Two 60 s commits fill MAX_INPUT_SECONDS (120 s) cleanly.
+            committed_ids = []
+            for _ in range(2):
+                for _ in range(6):
+                    ws.send_json(
+                        {"type": "input_audio_buffer.append", "audio": chunk_b64}
+                    )
+                ws.send_json({"type": "input_audio_buffer.commit"})
+                msg = ws.receive_json()
+                assert msg["type"] == "input_audio_buffer.committed"
+                expected_prev = committed_ids[-1] if committed_ids else None
+                assert msg["previous_item_id"] == expected_prev
+                committed_ids.append(msg["item_id"])
+
+            assert session._pending is not None
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # A third 60 s batch overflows the cumulative turn cap.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": chunk_b64})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["error"]["code"] == "input_audio_buffer_too_large"
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # Client can still clear staged buffer and create a response on committed audio.
+            ws.send_json({"type": "input_audio_buffer.clear"})
+            assert ws.receive_json()["type"] == "input_audio_buffer.cleared"
+            ws.send_json({"type": "response.create"})
+            done = _until(ws, "response.done")[-1]
+            assert done["response"]["status"] == "completed"
+            assert session._pending is None
+
+            # After start_response consumes _pending, a fresh turn succeeds.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": _pcm(0.2)})
+            ws.send_json({"type": "input_audio_buffer.commit"})
+            next_commit = ws.receive_json()
+            assert next_commit["type"] == "input_audio_buffer.committed"
+            assert (
+                next_commit["previous_item_id"] == done["response"]["output"][0]["id"]
+            )
+
+        assert backend.turns == [
+            (MAX_INPUT_SECONDS * SAMPLE_RATE, "Speak briefly.", "chelsie")
+        ]
 
 
 # ---------------------------------------------------------------------------

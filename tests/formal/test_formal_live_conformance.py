@@ -4803,3 +4803,125 @@ def test_live_inv_spec_12_unbounded_tail_mixed_batch_row_end_agreement():
         assert _mixed_row_ends(aff) == _mixed_row_ends(plain)
     tails = deferred.tails(plain)
     assert tails is not None and max(tails) > deferred._MAX_TAIL
+
+
+def test_live_inv_a21_quoted_tag_drain_offset_conservation():
+    """INV-A21 live: ToolCallStreamFilter drains quoted stretches linearly and conserves bytes."""
+    from omlx.api.tool_calling import (
+        ToolCallStreamFilter,
+        _quoted_tool_call_stretch,
+        _QuotedStretchCursor,
+    )
+
+    s = z3.Solver()
+    pad_len, chunk_sz = z3.Ints("pad_len_a21 chunk_sz_a21")
+    s.add(pad_len >= 32, pad_len <= 256, chunk_sz >= 1, chunk_sz <= 16)
+    m = assert_sat_counterexample(s, "INV-A21-live-synth")
+    pad_val = eval_int(m, pad_len)
+    chunk_val = eval_int(m, chunk_sz)
+
+    tok = SimpleNamespace(
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        chat_template="",
+    )
+    prose = "Note `<tool_call>` " + ("a" * pad_val) + " `</tool_call>` done."
+    flt_single = ToolCallStreamFilter(tok, tools=["write"])
+    out_single = flt_single.feed(prose) + flt_single.finish()
+
+    flt_split = ToolCallStreamFilter(tok, tools=["write"])
+    out_split = (
+        "".join(
+            flt_split.feed(prose[i : i + chunk_val])
+            for i in range(0, len(prose), chunk_val)
+        )
+        + flt_split.finish()
+    )
+    assert out_single == prose
+    assert out_split == prose
+    assert flt_split.take_recovery_candidate() == ""
+
+    flt_shift = ToolCallStreamFilter(tok, tools=["write"])
+    flt_shift._head_off = pad_val
+    flt_shift._quoted_off = pad_val
+    flt_shift._shift_json_scan(pad_val)
+    assert flt_shift._head_off == 0 and flt_shift._quoted_off == 0
+
+    cursor = _QuotedStretchCursor()
+    status, end_idx = _quoted_tool_call_stretch(
+        prose, prose.index("<tool_call>"), cursor
+    )
+    assert status == "closed" and end_idx is not None
+
+
+def test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
+    """INV-A22 live: parse_qwen_tool_calls gates drift recovery on stop, code fences, and schema."""
+    import json
+
+    from omlx.api.tool_calling import (
+        _in_code_example,
+        _recover_trailing_qwen_calls,
+        _strict_call,
+        parse_qwen_tool_calls,
+    )
+
+    s = z3.Solver()
+    count_v = z3.Int("count_a22")
+    s.add(count_v >= 1, count_v <= 100)
+    m = assert_sat_counterexample(s, "INV-A22-live-synth")
+    count_val = eval_int(m, count_v)
+
+    tok = SimpleNamespace(
+        tool_call_start="<tool_call>",
+        tool_call_end="</tool_call>",
+        chat_template="",
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "count": {"type": "integer"},
+                    },
+                    "required": ["content", "count"],
+                },
+            },
+        }
+    ]
+    valid = (
+        f'Saving.\n<function_calls><invoke name="write">'
+        f'<parameter name="content">ok</parameter>'
+        f'<parameter name="count">{count_val}</parameter>'
+        f"</invoke></function_calls>"
+    )
+    cleaned, calls, errors = parse_qwen_tool_calls(valid, tok, tools, "stop")
+    assert errors == ()
+    assert cleaned == "Saving."
+    assert calls is not None and len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {
+        "content": "ok",
+        "count": count_val,
+    }
+
+    r_cleaned, r_calls, r_errors = _recover_trailing_qwen_calls(valid, tools)
+    assert r_errors == () and r_cleaned == "Saving." and r_calls is not None
+
+    fenced = f"Example:\n```xml\n{valid}\n```"
+    assert _in_code_example(fenced, fenced.index("<function_calls>")) is True
+    cleaned_f, calls_f, errors_f = parse_qwen_tool_calls(fenced, tok, tools, "stop")
+    assert calls_f is None and errors_f == () and cleaned_f == fenced
+
+    schemas = {"write": tools[0]["function"]["parameters"]}
+    assert _strict_call("write", {"content": "ok", "count": "oops"}, schemas) is None
+    bad_type = (
+        'Saving.\n<function_calls><invoke name="write">'
+        '<parameter name="content">ok</parameter>'
+        '<parameter name="count">oops</parameter>'
+        "</invoke></function_calls>"
+    )
+    _, calls_b, errors_b = parse_qwen_tool_calls(bad_type, tok, tools, "stop")
+    assert calls_b is None and errors_b == ("malformed",)
