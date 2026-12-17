@@ -575,7 +575,7 @@ def test_moe_expert_offload_toggle_blocks_speculative_decoding():
     )
     assert "modelSettings.moe_expert_offload_enabled" in section
     assert "modelSettings.moe_expert_offload_resident_percent" in section
-    assert ":disabled" in section
+    assert "disabled_expr=" in section
     for key in ("mtp_enabled", "vlm_mtp_enabled", "dflash_enabled"):
         assert f"modelSettings.{key}" in section
 
@@ -800,6 +800,7 @@ def test_dashboard_layout_template_contract():
         "status.layout.width_full",
         "status.layout.save",
         "status.layout.tiles",
+        "status.layout.announce_removed",
         "status.stat.generated_tokens",
         *[f"status.layout.block.{block_id}" for block_id in DASHBOARD_BLOCK_IDS],
     ]
@@ -1259,8 +1260,8 @@ def test_gpu_power_limit_row_follows_thinking_budget():
     assert 'min="2"' in row
     # Unsupported GPUs can still turn an existing limit off.
     assert (
-        ':disabled="!modelSettings.gpu_power_limit_supported'
-        ' && !modelSettings.enableGpuPowerLimit"'
+        "disabled_expr='!modelSettings.gpu_power_limit_supported"
+        " && !modelSettings.enableGpuPowerLimit'"
     ) in row
 
     js = _dashboard_script()

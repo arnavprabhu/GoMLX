@@ -2601,6 +2601,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
+                        causal_pipeline=getattr(
+                            self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                        )
+                        is not None,
                     )
                     monitor = getattr(scheduler, "memory_monitor", None)
                     if monitor is not None:

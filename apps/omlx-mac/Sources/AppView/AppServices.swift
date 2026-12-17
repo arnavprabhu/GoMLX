@@ -16,6 +16,7 @@ import SwiftUI
 final class AppServices: NSObject {
     var config: AppConfig
     var serverState: ServerProcess.State = .stopped
+    var serverActionError: String?
     /// PR 8 — when non-nil, the AppView swaps the Models screen for the
     /// per-model ModelSettingsScreen drilled to this id.
     var modelDetailID: String?
@@ -109,6 +110,12 @@ final class AppServices: NSObject {
         // in terminationHandler / @MainActor health-check Task), so we're
         // already on the main thread here.
         serverState = proc.state
+        switch proc.state {
+        case .running, .starting:
+            serverActionError = nil
+        default:
+            break
+        }
         var updated = config
         updated.bindAddress = proc.bindAddress
         updated.tlsEnabled = proc.tlsEnabled

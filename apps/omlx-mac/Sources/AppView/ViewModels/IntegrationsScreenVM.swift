@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class IntegrationsScreenVM {
+final class IntegrationsScreenVM: SettingsBindable {
     enum Field: Hashable, Sendable {
         case claudeMode, opusModel, sonnetModel, haikuModel, desktopEnabled
         case codexModel, opencodeModel, openclawModel, piModel, openclawToolsProfile
@@ -271,20 +271,6 @@ final class IntegrationsScreenVM {
         if panel.runModal() == .OK, let url = panel.url {
             splashPathDraft = url.path
         }
-    }
-
-    func bind<T: Equatable>(
-        _ binding: Binding<T>,
-        save: @escaping () -> Void
-    ) -> Binding<T> {
-        Binding(
-            get: { binding.wrappedValue },
-            set: { newValue in
-                let changed = binding.wrappedValue != newValue
-                binding.wrappedValue = newValue
-                if changed { save() }
-            }
-        )
     }
 
     func load(client: OMLXClient) async {

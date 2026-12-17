@@ -34,12 +34,22 @@ final class MenubarController: NSObject {
 
     // MARK: - Inputs / state
 
+    struct AskAIMenuState: Equatable, Sendable {
+        let enabled: Bool
+        let serverMode: AskAIServerMode
+        let hotKeyDisplay: String
+
+        static let disabled = AskAIMenuState(enabled: false, serverMode: .thisMac, hotKeyDisplay: "")
+    }
+
     private let server: ServerProcess?
     private let config: AppConfig
     private let updates: UpdateController?
     private let bootstrapError: Error?
     private let client: OMLXClient?
     private let openModelSettings: (String) -> Void
+    private let openAskAIAction: () -> Void
+    private let askAIState: () -> AskAIMenuState
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
     private let requestQuit: () -> Void
@@ -93,6 +103,7 @@ final class MenubarController: NSObject {
     private var gpuPanelHost: NSHostingView<AnyView>?
     private var memoryPanelHost: NSHostingView<AnyView>?
     private var adminPanelItem: NSMenuItem!
+    private var askAIItem: NSMenuItem!
     private var webAdminItem: NSMenuItem!
     private var chatItem: NSMenuItem!
     private var updateItem: NSMenuItem!
@@ -109,6 +120,8 @@ final class MenubarController: NSObject {
         lastError: Error? = nil,
         client: OMLXClient? = nil,
         openModelSettings: @escaping (String) -> Void = { _ in },
+        openAskAI: @escaping () -> Void = {},
+        askAIState: @escaping () -> AskAIMenuState = { .disabled },
         openAppView: @escaping () -> Void = {},
         openAppearanceSettings: @escaping () -> Void = {},
         requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
@@ -119,6 +132,8 @@ final class MenubarController: NSObject {
         self.bootstrapError = lastError
         self.client = client
         self.openModelSettings = openModelSettings
+        self.openAskAIAction = openAskAI
+        self.askAIState = askAIState
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
         self.requestQuit = requestQuit
@@ -312,6 +327,11 @@ final class MenubarController: NSObject {
 
         menu.addItem(.separator())
 
+        askAIItem = item(Self.askAIBaseTitle,
+                         action: #selector(openAskAI),
+                         symbol: "text.bubble")
+        menu.addItem(askAIItem)
+
         webAdminItem = item(String(localized: "menubar.item.web_dashboard",
                                    defaultValue: "Open Web Dashboard",
                                    comment: "Menubar item that opens the browser-based web admin dashboard with auto-login"),
@@ -418,8 +438,15 @@ final class MenubarController: NSObject {
         // Native Settings is the recovery surface for stopped/failed servers.
         // Web Dashboard / Chat open browser URLs against the live port, so
         // they stay gated on a healthy running server.
-        let availability = MenubarController.menuAvailability(for: state)
+        let askAI = askAIState()
+        let availability = MenubarController.menuAvailability(
+            for: state,
+            askAIEnabled: askAI.enabled,
+            askAIServerMode: askAI.serverMode
+        )
         adminPanelItem.isEnabled = availability.settings
+        askAIItem.isEnabled = availability.askAI
+        applyAskAIHotKeyHint(askAI.hotKeyDisplay)
         webAdminItem.isEnabled = availability.webDashboard
         chatItem.isEnabled = availability.chat
 
@@ -1060,6 +1087,38 @@ final class MenubarController: NSObject {
         }
     }
 
+    private static var askAIBaseTitle: String {
+        String(localized: "menubar.item.ask_ai",
+               defaultValue: "Ask AI…",
+               comment: "Menubar item that opens the native Ask AI floating panel")
+    }
+
+    private func applyAskAIHotKeyHint(_ displayString: String) {
+        let trimmed = displayString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let equiv = MenubarController.menuKeyEquivalent(for: trimmed) {
+            askAIItem.title = Self.askAIBaseTitle
+            askAIItem.keyEquivalent = equiv.keyEquivalent
+            askAIItem.keyEquivalentModifierMask = equiv.modifiers
+        } else {
+            askAIItem.keyEquivalent = ""
+            askAIItem.keyEquivalentModifierMask = []
+            askAIItem.title = trimmed.isEmpty
+                ? Self.askAIBaseTitle
+                : "\(Self.askAIBaseTitle) (\(trimmed))"
+        }
+    }
+
+    @objc private func openAskAI() {
+        let askAI = askAIState()
+        let availability = MenubarController.menuAvailability(
+            for: server?.state ?? .stopped,
+            askAIEnabled: askAI.enabled,
+            askAIServerMode: askAI.serverMode
+        )
+        guard availability.askAI else { return }
+        openAskAIAction()
+    }
+
     @objc private func openAdminPanel() {
         // AppDelegate owns the SwiftUI Window scene; we just ask it to
         // present. This avoids the Settings-scene + .accessory bug where
@@ -1539,20 +1598,83 @@ extension MenubarController {
         let settings: Bool
         let webDashboard: Bool
         let chat: Bool
+        let askAI: Bool
     }
 
-    static func menuAvailability(for state: ServerProcess.State) -> MenuAvailability {
+    static func menuAvailability(
+        for state: ServerProcess.State,
+        askAIEnabled: Bool = false,
+        askAIServerMode: AskAIServerMode = .thisMac
+    ) -> MenuAvailability {
         let browserItemsEnabled: Bool
         if case .running = state {
             browserItemsEnabled = true
         } else {
             browserItemsEnabled = false
         }
+        let askAIEnabledForState = askAIEnabled && (browserItemsEnabled || askAIServerMode == .remote)
         return MenuAvailability(
             settings: true,
             webDashboard: browserItemsEnabled,
-            chat: browserItemsEnabled
+            chat: browserItemsEnabled,
+            askAI: askAIEnabledForState
         )
+    }
+
+    nonisolated static func menuKeyEquivalent(
+        for displayString: String
+    ) -> (keyEquivalent: String, modifiers: NSEvent.ModifierFlags)? {
+        let trimmed = displayString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var modifiers: NSEvent.ModifierFlags = []
+        var rest = Substring(trimmed)
+        while let first = rest.first {
+            switch first {
+            case "⌃": modifiers.insert(.control)
+            case "⌥": modifiers.insert(.option)
+            case "⇧": modifiers.insert(.shift)
+            case "⌘": modifiers.insert(.command)
+            default:
+                break
+            }
+            if first == "⌃" || first == "⌥" || first == "⇧" || first == "⌘" {
+                rest = rest.dropFirst()
+            } else {
+                break
+            }
+        }
+
+        let key = String(rest)
+        guard !key.isEmpty else { return nil }
+
+        let namedMap: [String: String] = [
+            "Space": " ",
+            "↩": "\r",
+            "⇥": "\t",
+            "⌫": "\u{08}",
+            "⌦": String(UnicodeScalar(NSDeleteFunctionKey)!),
+            "⎋": "\u{1b}",
+            "←": String(UnicodeScalar(NSLeftArrowFunctionKey)!),
+            "→": String(UnicodeScalar(NSRightArrowFunctionKey)!),
+            "↑": String(UnicodeScalar(NSUpArrowFunctionKey)!),
+            "↓": String(UnicodeScalar(NSDownArrowFunctionKey)!),
+            "↖": String(UnicodeScalar(NSHomeFunctionKey)!),
+            "↘": String(UnicodeScalar(NSEndFunctionKey)!),
+            "⇞": String(UnicodeScalar(NSPageUpFunctionKey)!),
+            "⇟": String(UnicodeScalar(NSPageDownFunctionKey)!),
+        ]
+        if let mapped = namedMap[key] {
+            return (mapped, modifiers)
+        }
+        if key.hasPrefix("F"), let n = Int(key.dropFirst()), (1...20).contains(n),
+           let scalar = UnicodeScalar(NSF1FunctionKey + n - 1) {
+            return (String(scalar), modifiers)
+        }
+        if key.count == 1 {
+            return (key.lowercased(), modifiers)
+        }
+        return nil
     }
 
     /// Source-of-truth port for any menubar item that renders the

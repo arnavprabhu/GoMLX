@@ -218,6 +218,12 @@ struct StatusScreen: View {
                                    comment: "Button label in the setup banner to reopen the Welcome wizard"),
                 onRetry: { services.openWelcome() }
             )
+        } else if let actionError = services.serverActionError {
+            ErrorBanner(
+                message: actionError,
+                tone: .error,
+                onDismiss: { services.serverActionError = nil }
+            )
         } else if vm.stats == nil {
             if services.serverState == .starting || (vm.isConnecting && vm.lastError == nil) {
                 ErrorBanner(
@@ -880,36 +886,56 @@ private struct UpdatesSection: View {
 }
 
 /// Shown while this Mac runs another Mac's Prefill Accelerator helper.
-private struct PrefillLendingBanner: View {
+struct PrefillLendingBanner: View {
+    struct StopOutcome: Equatable, Sendable {
+        let lending: PrefillLendingDTO?
+        let stopError: String?
+    }
+
     @Environment(AppServices.self) private var services
     @Environment(\.omlxTheme) private var theme
     @State private var lending: PrefillLendingDTO?
     @State private var stopping = false
+    @State private var stopError: String?
 
     var body: some View {
         Group {
             if let lending, lending.active {
-                HStack(spacing: 12) {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .foregroundStyle(theme.warningText)
-                    Text(text(lending))
-                        .font(.omlxText(12.5))
-                        .foregroundStyle(theme.warningText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button(String(localized: "status.prefill_lending.open_cluster",
-                                  defaultValue: "Cluster",
-                                  comment: "Button that opens the native Cluster screen from the prefill lending banner")) {
-                        services.requestedSection = .cluster
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bolt.horizontal.circle")
+                            .foregroundStyle(theme.warningText)
+                        Text(text(lending))
+                            .font(.omlxText(12.5))
+                            .foregroundStyle(theme.warningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(String(localized: "status.prefill_lending.open_cluster",
+                                      defaultValue: "Cluster",
+                                      comment: "Button that opens the native Cluster screen from the prefill lending banner")) {
+                            services.requestedSection = .cluster
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        Button(String(localized: "status.prefill_lending.stop",
+                                      defaultValue: "Stop",
+                                      comment: "Button that stops lending this Mac to another Mac's prefill")) {
+                            Task { await stop() }
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        .disabled(stopping)
                     }
-                    .buttonStyle(.omlx(.normal, size: .small))
-                    Button(String(localized: "status.prefill_lending.stop",
-                                  defaultValue: "Stop",
-                                  comment: "Button that stops lending this Mac to another Mac's prefill")) {
-                        Task { await stop() }
+                    if let stopError {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.redDot)
+                                .padding(.top, 1)
+                            Text(stopError)
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.redDot)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .buttonStyle(.omlx(.normal, size: .small))
-                    .disabled(stopping)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -921,7 +947,10 @@ private struct PrefillLendingBanner: View {
         .task {
             while !Task.isCancelled {
                 // The endpoint exists only while the cluster setting is on.
-                lending = try? await services.client.prefillLending()
+                let next = try? await services.client.prefillLending()
+                let reconciled = Self.reconcilePoll(next, currentError: stopError)
+                lending = reconciled.lending
+                stopError = reconciled.stopError
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -938,8 +967,30 @@ private struct PrefillLendingBanner: View {
 
     private func stop() async {
         stopping = true
+        stopError = nil
         defer { stopping = false }
-        _ = try? await services.client.stopPrefillLending()
-        lending = nil
+        let outcome = await Self.performStop(client: services.client, currentLending: lending)
+        lending = outcome.lending
+        stopError = outcome.stopError
+    }
+
+    @MainActor
+    static func performStop(
+        client: OMLXClient,
+        currentLending: PrefillLendingDTO?
+    ) async -> StopOutcome {
+        do {
+            _ = try await client.stopPrefillLending()
+            return StopOutcome(lending: nil, stopError: nil)
+        } catch {
+            return StopOutcome(lending: currentLending, stopError: error.omlxDescription)
+        }
+    }
+
+    static func reconcilePoll(
+        _ next: PrefillLendingDTO?,
+        currentError: String?
+    ) -> (lending: PrefillLendingDTO?, stopError: String?) {
+        (lending: next, stopError: next?.active == true ? currentError : nil)
     }
 }

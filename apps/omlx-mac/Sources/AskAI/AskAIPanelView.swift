@@ -37,6 +37,46 @@ enum AskAIStrings {
         String(localized: "askai.error.copied", defaultValue: "Copied",
                comment: "Short confirmation label shown briefly after copying an error message")
     }
+    static var regenerate: String {
+        String(localized: "askai.regenerate", defaultValue: "Regenerate",
+               comment: "Tooltip and accessibility label on the button that regenerates an Ask AI answer")
+    }
+    static var attachFiles: String {
+        String(localized: "askai.attach.help", defaultValue: "Attach files",
+               comment: "Tooltip on the paperclip button that attaches images or documents")
+    }
+    static var history: String {
+        String(localized: "askai.history.title", defaultValue: "History",
+               comment: "Title and tooltip for the Ask AI conversation history popover")
+    }
+    static var deleteThread: String {
+        String(localized: "askai.history.delete", defaultValue: "Delete conversation",
+               comment: "Tooltip and menu item for deleting a saved Ask AI conversation")
+    }
+    static var modelsLoaded: String {
+        String(localized: "askai.models.section.loaded", defaultValue: "Loaded",
+               comment: "Section header in the Ask AI footer model menu for loaded models")
+    }
+    static var modelsAvailable: String {
+        String(localized: "askai.models.section.available", defaultValue: "Available",
+               comment: "Section header in the Ask AI footer model menu for unloaded available models")
+    }
+    static var resetToDefault: String {
+        String(localized: "askai.models.reset_default", defaultValue: "Reset to Default",
+               comment: "Menu item in the Ask AI footer model menu that clears the session model override")
+    }
+    static var noModelsAvailable: String {
+        String(localized: "askai.models.empty", defaultValue: "No models available",
+               comment: "Disabled placeholder in the Ask AI footer model menu when no chat models are available")
+    }
+    static var selectModel: String {
+        String(localized: "askai.models.select", defaultValue: "Select model…",
+               comment: "Label in the Ask AI footer model menu when no default or session model is selected")
+    }
+    static func switchToModel(_ name: String) -> String {
+        String(localized: "askai.notice.switch_to_model", defaultValue: "Switch to \(name)",
+               comment: "Button in the Ask AI image refusal notice that switches the session model to a vision model")
+    }
 }
 
 struct AskAIPanelView: View {
@@ -60,10 +100,15 @@ struct AskAIPanelView: View {
         let suggestions = controller.visibleSuggestions
         VStack(spacing: 0) {
             inputRow(suggestionsVisible: !suggestions.isEmpty)
-            if !controller.attachments.isEmpty {
-                AttachmentStrip(images: controller.attachments) { controller.removeAttachment($0) }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
+            if controller.hasAttachments {
+                AttachmentStrip(
+                    images: controller.attachments,
+                    files: controller.fileAttachments,
+                    onRemoveImage: { controller.removeAttachment($0) },
+                    onRemoveFile: { controller.removeFileAttachment($0) }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
             if !suggestions.isEmpty {
                 separator
@@ -134,34 +179,73 @@ struct AskAIPanelView: View {
                     sendOnEnter: controller.store.prefs.sendOnEnter,
                     focus: controller.inputFocus,
                     onCommand: controller.handle,
-                    onPasteImages: controller.attachImages
+                    onPasteAttachments: controller.attach
                 )
                 .frame(height: inputHeight)
             }
-            if !conversation.isStreaming, controller.store.prefs.talk.enabled {
+            HStack(spacing: 4) {
                 Button {
-                    controller.switchToVoice()
+                    controller.pickAttachments()
                 } label: {
-                    Image(systemName: "mic")
-                        .font(.system(size: 16))
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(String(localized: "askai.voice.help", defaultValue: "Talk Instead",
-                             comment: "Tooltip on the Ask AI bar button that switches to the voice card"))
-            }
-            if conversation.isStreaming {
+                .disabled(conversation.isStreaming)
+                .help(AskAIStrings.attachFiles)
+                .accessibilityLabel(Text(AskAIStrings.attachFiles))
+
                 Button {
-                    controller.handle(.stop)
+                    controller.toggleHistory()
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(theme.textSecondary)
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(controller.showsHistory ? theme.accent : theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(controller.showsHistory ? theme.accentSoft : .clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(String(localized: "askai.stop.help", defaultValue: "Stop (⌘.)",
-                             comment: "Tooltip on the stop button while an Ask AI answer streams"))
+                .help(AskAIStrings.history)
+                .accessibilityLabel(Text(AskAIStrings.history))
+                .popover(isPresented: $controller.showsHistory, arrowEdge: .trailing) {
+                    AskAIHistoryPopoverView(controller: controller)
+                }
+
+                if !conversation.isStreaming, controller.store.prefs.talk.enabled {
+                    Button {
+                        controller.switchToVoice()
+                    } label: {
+                        Image(systemName: "mic")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(String(localized: "askai.voice.help", defaultValue: "Talk Instead",
+                                 comment: "Tooltip on the Ask AI bar button that switches to the voice card"))
+                }
+                if conversation.isStreaming {
+                    Button {
+                        controller.handle(.stop)
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(String(localized: "askai.stop.help", defaultValue: "Stop (⌘.)",
+                                 comment: "Tooltip on the stop button while an Ask AI answer streams"))
+                }
             }
+            .padding(.top, -2)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
@@ -176,6 +260,16 @@ struct AskAIPanelView: View {
                 .foregroundStyle(theme.text)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
+            if let visionModel = notice.suggestedVisionModel {
+                Button {
+                    controller.switchToVisionModel(visionModel)
+                } label: {
+                    Text(AskAIStrings.switchToModel(controller.modelDisplayTitle(for: visionModel)))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+            }
             if notice.offersSettings {
                 Button(AskAIStrings.openSettings) { controller.openSettings() }
                     .buttonStyle(.omlx(.normal, size: .small))
@@ -199,7 +293,8 @@ struct AskAIPanelView: View {
                         turn: turn,
                         autoCopied: conversation.autoCopiedTurnID == turn.id,
                         canRetry: !conversation.isStreaming,
-                        onRetry: { controller.retryTurn(turn.id) }
+                        onRetry: { controller.retryTurn(turn.id) },
+                        onRegenerate: { controller.regenerateTurn(turn.id) }
                     )
                 }
             }
@@ -232,6 +327,20 @@ struct AskAIPanelView: View {
 
     // MARK: Footer
 
+    private var isPresetDraft: Bool {
+        if case .preset = AskAIInput.parse(controller.draft, presets: controller.store.prefs.presets) {
+            return true
+        }
+        return false
+    }
+
+    private var isUnknownCommandDraft: Bool {
+        if case .unknownCommand = AskAIInput.parse(controller.draft, presets: controller.store.prefs.presets) {
+            return true
+        }
+        return false
+    }
+
     private var footer: some View {
         HStack(spacing: 12) {
             if let target = controller.pendingTarget {
@@ -241,11 +350,10 @@ struct AskAIPanelView: View {
                             .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
                             .foregroundStyle(theme.accent)
                     }
-                    Text(target.model)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    modelSelectorMenu(activeModelID: target.model)
                 }
+            } else if !isUnknownCommandDraft, !controller.availableModels.isEmpty {
+                modelSelectorMenu(activeModelID: nil)
             }
             Spacer(minLength: 8)
             if controller.showsCopied {
@@ -254,6 +362,8 @@ struct AskAIPanelView: View {
             }
             Text(hintText)
                 .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                .layoutPriority(1)
             Button {
                 controller.openSettings()
             } label: {
@@ -266,6 +376,80 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+    }
+
+    @ViewBuilder
+    private func modelSelectorMenu(activeModelID: String?) -> some View {
+        let labelText = activeModelID.map { controller.modelDisplayTitle(for: $0) } ?? AskAIStrings.selectModel
+        Menu {
+            modelMenuContent(activeModelID: activeModelID)
+        } label: {
+            HStack(spacing: 4) {
+                Text(labelText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .foregroundStyle(theme.textSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                theme.controlBg.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(theme.separator.opacity(0.6), lineWidth: 0.5)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .disabled(conversation.isStreaming || isPresetDraft)
+    }
+
+    @ViewBuilder
+    private func modelMenuContent(activeModelID: String?) -> some View {
+        let (loaded, available) = AskAIController.partitionModels(controller.availableModels)
+        if loaded.isEmpty && available.isEmpty {
+            Text(AskAIStrings.noModelsAvailable)
+        } else {
+            if !loaded.isEmpty {
+                Section(AskAIStrings.modelsLoaded) {
+                    ForEach(loaded) { model in
+                        modelMenuItem(model, isSelected: activeModelID == model.id)
+                    }
+                }
+            }
+            if !available.isEmpty {
+                Section(AskAIStrings.modelsAvailable) {
+                    ForEach(available) { model in
+                        modelMenuItem(model, isSelected: activeModelID == model.id)
+                    }
+                }
+            }
+        }
+        if controller.sessionModelOverride != nil {
+            Divider()
+            Button(AskAIStrings.resetToDefault) {
+                controller.resetSessionModel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func modelMenuItem(_ model: ModelDTO, isSelected: Bool) -> some View {
+        Toggle(isOn: Binding(
+            get: { isSelected },
+            set: { _ in controller.selectSessionModel(model.id) }
+        )) {
+            if model.modelType == "vlm" {
+                Label(model.displayTitle, systemImage: "eye")
+            } else {
+                Text(model.displayTitle)
+            }
+        }
     }
 
     private var hintText: String {
@@ -297,30 +481,97 @@ struct AskAIPanelView: View {
 
 private struct AttachmentStrip: View {
     let images: [AskAIImage]
-    let onRemove: (UUID) -> Void
+    let files: [AskAIFile]
+    let onRemoveImage: (UUID) -> Void
+    let onRemoveFile: (UUID) -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(images) { image in
-                ImageThumbnail(image: image, size: 56)
-                    .overlay(alignment: .topTrailing) {
-                        Button {
-                            onRemove(image.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .symbolRenderingMode(.palette)
-                                .foregroundStyle(.white, Color.black.opacity(0.6))
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(images) { image in
+                    ImageThumbnail(image: image, size: 56)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                onRemoveImage(image.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, Color.black.opacity(0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(3)
+                            .help(String(localized: "askai.attachment.remove",
+                                         defaultValue: "Remove image",
+                                         comment: "Tooltip on the button that removes a pasted image"))
                         }
-                        .buttonStyle(.plain)
-                        .padding(3)
-                        .help(String(localized: "askai.attachment.remove",
-                                     defaultValue: "Remove image",
-                                     comment: "Tooltip on the button that removes a pasted image"))
-                    }
+                }
+                ForEach(files) { file in
+                    FileAttachmentChip(file: file, onRemove: { onRemoveFile(file.id) })
+                }
             }
-            Spacer(minLength: 0)
         }
+    }
+}
+
+private struct FileAttachmentChip: View {
+    let file: AskAIFile
+    var onRemove: (() -> Void)? = nil
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var iconName: String {
+        switch file.kind {
+        case .document: "doc.text"
+        case .code: "chevron.left.forwardslash.chevron.right"
+        case .text: "doc.plaintext"
+        }
+    }
+
+    private var iconColor: Color {
+        switch file.kind {
+        case .document: theme.amberDot
+        case .code: theme.accent
+        case .text: theme.textSecondary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: iconName)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(iconColor)
+            Text(file.filename)
+                .font(.omlxMono(11.5))
+                .foregroundStyle(theme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 200, alignment: .leading)
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(String(localized: "askai.file.remove",
+                             defaultValue: "Remove \(file.filename)",
+                             comment: "Tooltip on the button that removes an attached file"))
+                .accessibilityLabel(Text(String(localized: "askai.file.remove",
+                                                defaultValue: "Remove \(file.filename)",
+                                                comment: "Accessibility label on the button that removes an attached file")))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(theme.controlBg)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(theme.separator.opacity(0.8), lineWidth: 0.5)
+        )
     }
 }
 
@@ -390,15 +641,21 @@ private struct TurnView: View {
     let autoCopied: Bool
     let canRetry: Bool
     let onRetry: () -> Void
+    let onRegenerate: () -> Void
 
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !turn.images.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(turn.images) { image in
-                        ImageThumbnail(image: image, size: 40)
+            if !turn.images.isEmpty || !turn.files.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(turn.images) { image in
+                            ImageThumbnail(image: image, size: 40)
+                        }
+                        ForEach(turn.files) { file in
+                            FileAttachmentChip(file: file)
+                        }
                     }
                 }
             }
@@ -440,8 +697,8 @@ private struct TurnView: View {
                 )
             }
 
-            if !turn.isStreaming && !turn.reply.isEmpty {
-                HStack(spacing: 8) {
+            if !turn.isStreaming && turn.error == nil && (!turn.reply.isEmpty || turn.wasStopped) {
+                HStack(spacing: 6) {
                     if turn.wasStopped {
                         Text(String(localized: "askai.turn.stopped", defaultValue: "Stopped",
                                     comment: "Marker under an Ask AI answer that was stopped early"))
@@ -452,10 +709,23 @@ private struct TurnView: View {
                             .foregroundStyle(theme.successText)
                     }
                     Spacer(minLength: 0)
-                    CopyIconButton(
-                        value: turn.reply.trimmingCharacters(in: .whitespacesAndNewlines),
-                        helpText: AskAIStrings.copyAnswer
-                    )
+                    if !turn.reply.isEmpty {
+                        CopyIconButton(
+                            value: turn.reply.trimmingCharacters(in: .whitespacesAndNewlines),
+                            helpText: AskAIStrings.copyAnswer
+                        )
+                    }
+                    Button(action: onRegenerate) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canRetry)
+                    .help(AskAIStrings.regenerate)
+                    .accessibilityLabel(Text(AskAIStrings.regenerate))
                 }
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
             }
@@ -574,6 +844,178 @@ private struct ToolActivityRow: View {
         }
     }
 
+}
+
+// MARK: - History Popover
+
+private struct AskAIHistoryPopoverView: View {
+    @Bindable var controller: AskAIController
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var searchText = ""
+
+    private var filteredThreads: [AskAIHistoryThread] {
+        controller.historyStore.threads.filter { $0.matches(query: searchText) }
+    }
+
+    private var threadCountLabel: String {
+        let count = controller.historyStore.threads.count
+        if count == 1 {
+            return String(localized: "askai.history.count.one", defaultValue: "1 thread",
+                          comment: "Singular count label in the Ask AI History popover header")
+        }
+        return String(localized: "askai.history.count.many", defaultValue: "\(count) threads",
+                      comment: "Plural count label in the Ask AI History popover header")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(AskAIStrings.history)
+                    .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 8)
+                Text(threadCountLabel)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 11)
+            .padding(.bottom, 8)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textSecondary)
+                TextField(
+                    String(localized: "askai.history.search", defaultValue: "Search history…",
+                           comment: "Placeholder in the Ask AI History popover search field"),
+                    text: $searchText
+                )
+                .textFieldStyle(.plain)
+                .font(.omlxText(DesignTokens.FontSize.callout))
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(theme.inputBg)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(theme.inputBorder, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+
+            Rectangle().fill(theme.separator).frame(height: 0.5)
+
+            if filteredThreads.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.textTertiary)
+                    Text(controller.historyStore.threads.isEmpty
+                         ? String(localized: "askai.history.empty",
+                                  defaultValue: "No saved conversations yet",
+                                  comment: "Empty state in the Ask AI History popover")
+                         : String(localized: "askai.history.no_matches",
+                                  defaultValue: "No matching conversations",
+                                  comment: "Empty search state in the Ask AI History popover"))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+                .padding(.horizontal, 12)
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(filteredThreads) { thread in
+                            HistoryThreadRow(
+                                thread: thread,
+                                isActive: !controller.conversation.isEmpty && controller.conversation.id == thread.id,
+                                onSelect: { controller.selectHistoryThread(thread.id) },
+                                onDelete: { controller.deleteHistoryThread(thread.id) }
+                            )
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .frame(width: 272)
+        .omlxThemed()
+    }
+}
+
+private struct HistoryThreadRow: View {
+    let thread: AskAIHistoryThread
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(thread.title)
+                        .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                        .foregroundStyle(isActive ? theme.accent : theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    HStack(spacing: 4) {
+                        Text(AskAIHistoryThread.relativeTimestamp(for: thread.updatedAt))
+                        if !thread.modelName.isEmpty {
+                            Text("•")
+                            Text(thread.modelName)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(isActive ? theme.accent.opacity(0.85) : theme.textSecondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textTertiary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovering ? 1 : 0.45)
+            .help(AskAIStrings.deleteThread)
+            .accessibilityLabel(Text(AskAIStrings.deleteThread))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(isActive ? theme.accentSoft : (isHovering ? theme.hoverBg : .clear))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onHover { isHovering = $0 }
+        .contextMenu {
+            Button(role: .destructive, action: onDelete) {
+                Label(AskAIStrings.deleteThread, systemImage: "trash")
+            }
+        }
+    }
 }
 
 private struct ThinkingView: View {

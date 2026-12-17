@@ -117,3 +117,123 @@ test('number scale survives a page reload', () => {
     assert.equal(store.get('omlx-number-scale'), 'exact');
     assert.equal(make().scale(), 'exact');
 });
+
+test('intensityTier and tierLegend map token volumes to discrete tiers 0..4 with range boundaries', async () => {
+    const heatmapData = {
+        available: true,
+        dropped_requests: 0,
+        models: [{model_id: 'm1'}],
+        totals: {requests: 5},
+        heatmap: [
+            {date: '2026-09-07', tokens: [0, 20, 50, 75, 100, ...new Array(19).fill(0)]},
+            {date: '2026-09-08', tokens: [0, 10, 40, 60, 80, ...new Array(19).fill(0)]},
+        ],
+    };
+    const view = component(async () => ({ok: true, json: async () => heatmapData}));
+    await view.load();
+
+    assert.equal(view.peak, 100);
+    assert.equal(view.intensityTier(0), 0);
+    assert.equal(view.intensityTier(25), 1);
+    assert.equal(view.intensityTier(50), 2);
+    assert.equal(view.intensityTier(75), 3);
+    assert.equal(view.intensityTier(100), 4);
+
+    const legend = view.tierLegend();
+    assert.equal(legend.length, 5);
+    assert.deepEqual(Array.from(legend, t => t.level), [0, 1, 2, 3, 4]);
+    assert.equal(legend[0].rangeText, '0');
+    assert.equal(legend[1].rangeText, '1–25');
+    assert.equal(legend[2].rangeText, '26–50');
+    assert.equal(legend[3].rangeText, '51–75');
+    assert.equal(legend[4].rangeText, '76–100');
+});
+
+test('roving tabindex grid navigation moves with Arrow/Home/End/Page keys, dismisses on Escape without moving focus, and resets on filter change', async () => {
+    const days = Array.from({length: 10}, (_, i) => ({
+        date: `2026-09-${String(i + 1).padStart(2, '0')}`,
+        tokens: Array.from({length: 24}, (_, h) => (i + 1) * (h + 1) * 10),
+    }));
+    const payload = {available: true, dropped_requests: 0, models: [{model_id: 'm1'}], totals: {requests: 10}, heatmap: days};
+    const view = component(async () => ({ok: true, json: async () => payload}));
+    await view.load();
+
+    const focused = [];
+    const makeGridEvent = (key, extras = {}) => {
+        let prevented = false;
+        return {
+            key,
+            ctrlKey: Boolean(extras.ctrlKey),
+            metaKey: Boolean(extras.metaKey),
+            preventDefault() { prevented = true; },
+            get prevented() { return prevented; },
+            currentTarget: {
+                closest(sel) {
+                    assert.equal(sel, '[role="grid"]');
+                    return {
+                        querySelector(q) {
+                            return { focus() { focused.push(q); } };
+                        },
+                    };
+                },
+            },
+        };
+    };
+
+    view.inspectCell(0, 0, '2026-09-10', 100);
+    assert.equal(view.inspected.kind, 'cell');
+    assert.equal(view.inspected.tokens, 100);
+
+    const rightEv = makeGridEvent('ArrowRight');
+    view.handleGridKeydown(rightEv, 0, 0);
+    assert.equal(rightEv.prevented, true);
+    assert.equal(view.activeRow, 0);
+    assert.equal(view.activeCol, 1);
+    assert.equal(focused.at(-1), '[data-heat-row="0"][data-heat-col="1"]');
+
+    view.handleGridKeydown(makeGridEvent('ArrowDown'), 0, 1);
+    assert.equal(view.activeRow, 1);
+    assert.equal(view.activeCol, 1);
+
+    view.handleGridKeydown(makeGridEvent('PageDown'), 1, 1);
+    assert.equal(view.activeRow, 8);
+
+    view.handleGridKeydown(makeGridEvent('End', {ctrlKey: true}), 8, 1);
+    assert.equal(view.activeRow, 9);
+    assert.equal(view.activeCol, 23);
+
+    // Escape dismisses readout without moving focus
+    const prevFocusCount = focused.length;
+    const escEv = makeGridEvent('Escape');
+    view.handleGridKeydown(escEv, 9, 23);
+    assert.equal(escEv.prevented, true);
+    assert.equal(view.inspected, null);
+    assert.equal(view.tooltipDismissed, true);
+    assert.equal(focused.length, prevFocusCount);
+
+    // Trend strip keyboard navigation and Escape
+    const trendFocused = [];
+    const trendEv = {
+        key: 'ArrowRight',
+        preventDefault() {},
+        currentTarget: {
+            closest(sel) {
+                assert.equal(sel, '.heat-strip');
+                return { querySelector(q) { return { focus() { trendFocused.push(q); } }; } };
+            },
+        },
+    };
+    view.inspectTrend(0, 500);
+    assert.equal(view.inspected.kind, 'trend');
+    view.handleTrendKeydown(trendEv, 0);
+    assert.equal(view.activeTrendHour, 1);
+    assert.equal(trendFocused[0], '[data-trend-hour="1"]');
+
+    // Changing range resets navigation state safely
+    view.range = '30d';
+    await view.load();
+    assert.equal(view.activeRow, 0);
+    assert.equal(view.activeCol, 0);
+    assert.equal(view.activeTrendHour, 0);
+    assert.equal(view.inspected, null);
+});

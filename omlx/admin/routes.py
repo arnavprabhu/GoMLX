@@ -378,8 +378,20 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
     fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+    dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
+    gdn = settings.get("qwen35_ane_prefill_gdn", True)
+    if causal_pipeline:
+        if fused_down:
+            return "Causal 2-chunk ANE pipeline cannot be combined with fused MLP/down offload."
+        if cpu_enabled:
+            return "Causal 2-chunk ANE pipeline cannot be combined with CPU prefill sharing."
+        if not dual_ane:
+            return "Causal 2-chunk ANE pipeline requires dual ANE."
+        if not gdn:
+            return "Causal 2-chunk ANE pipeline requires ANE GDN offload."
     if fused_down and fraction > 0.50:
         # The fused loader reuses the MLP fraction for the down projection and
         # rejects anything above 0.50.
@@ -390,7 +402,6 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
             if fused_down
             else "MLP ANE and CPU fractions must total less than 1.0."
         )
-    gdn = settings.get("qwen35_ane_prefill_gdn", True)
     gdn_fraction = settings.get("qwen35_ane_prefill_gdn_fraction", 0.5) or 0.0
     cpu_gdn_fraction = settings.get("qwen35_ane_prefill_cpu_gdn_fraction", 0.0) or 0.0
     if cpu_enabled and gdn and gdn_fraction + cpu_gdn_fraction >= 1.0:
@@ -579,6 +590,9 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_cpu_gdn_fraction: float | None = None
     qwen35_ane_prefill_cpu_threads: int | None = None
     qwen35_ane_prefill_cpu_shared_resource: bool | None = None
+    qwen35_ane_prefill_causal_pipeline: bool | None = None
+    qwen35_ane_prefill_attn_mlp_fraction: float | None = None
+    qwen35_ane_prefill_attn_q_gate: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -3716,6 +3730,8 @@ _MODEL_BOOL_FIELDS = (
     "qwen35_ane_prefill_cpu_enabled",
     "qwen35_ane_prefill_fused_down",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_q_gate",
     "moe_expert_offload_enabled",
     "specprefill_enabled",
     "loopcd_skip_thinking",
@@ -3820,6 +3836,14 @@ _MODEL_BOUNDED_FIELDS: tuple[tuple[str, float, float | None, Any, str, bool], ..
         int,
         "CPU worker count must be between 0 and 64.",
         False,
+    ),
+    (
+        "qwen35_ane_prefill_attn_mlp_fraction",
+        0.05,
+        1.0,
+        float,
+        "Full-Attention MLP ANE fraction must be between 0.05 and 1.0.",
+        True,
     ),
     (
         "a8_prefill_min_tokens",
