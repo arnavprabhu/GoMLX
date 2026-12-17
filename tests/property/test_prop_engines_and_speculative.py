@@ -1105,7 +1105,7 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
         assert sel.vocab == len(scripts)
         assert sel.rows < len(scripts)
         assert (sel.rows + sel.pad) % vocabulary._LOGIT_WIDTH_STEP == 0
-        all_ids = sel.ids.tolist()
+        all_ids = np.asarray(sel.ids).tolist()
         assert len(all_ids) == sel.rows + sel.pad
         valid_ids = all_ids[: sel.rows]
         pad_ids = all_ids[sel.rows :]
@@ -1120,7 +1120,7 @@ def test_dflash_draft_vocabulary_segment_selection_invariants(
         hangul_id = latin_len + cjk_len
         sel = vocab.select([[0], [hangul_id]])
         assert sel is not None
-        all_ids = sel.ids.tolist()
+        all_ids = np.asarray(sel.ids).tolist()
         assert len(all_ids) == sel.rows + sel.pad
         valid_ids = all_ids[: sel.rows]
         pad_ids = all_ids[sel.rows :]
