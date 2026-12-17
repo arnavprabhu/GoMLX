@@ -4372,6 +4372,7 @@ class Scheduler:
     def _make_penalties_and_suppress_processors(
         self, sampling_params: SamplingParams
     ) -> list[Callable]:
+        _ensure_mlx_lm_loaded()
         logits_processors = make_logits_processors(
             repetition_penalty=(
                 sampling_params.repetition_penalty
