@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels clean-kernels lint format-check typecheck web test-web app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck web test-web test-web-browser app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -51,6 +51,25 @@ kernels: clean-kernels
 	failed = {k: v['import_error'] for k, v in native_kernel_status().items() if not v['available']}; \
 	print(failed or 'All native custom kernels are available.'); raise SystemExit(1 if failed else 0)"
 
+# Verify compiled native custom kernels and run the CI native kernel test suite.
+test-kernels:
+	$(PYTHON) scripts/verify_custom_kernels.py
+	$(PYTHON) -m pytest -m "not slow and not integration" -n 3 --dist loadgroup --no-loadscope-reorder \
+		--junitxml=custom-kernels-test-results.xml \
+		tests/test_custom_kernel_abi_probe.py \
+		tests/test_custom_kernel_import_warning.py \
+		tests/test_oqh.py \
+		tests/formal/test_formal_live_conformance.py \
+		tests/test_sym_block_int.py \
+		tests/test_decode_fast_sdpa.py \
+		tests/test_qwen4_qsa_native_indexer.py \
+		tests/test_qwen4_qsa_native_topk.py \
+		tests/test_qwen4_qsa_sparse_gqa.py \
+		tests/test_dsa_indexer_scores_mma.py \
+		tests/test_deepseek_v41_native_attention.py \
+		tests/property/test_prop_quantization_and_kernels.py
+	$(PYTHON) scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml
+
 # Delete compiled custom kernels and their CMake build trees.
 clean-kernels:
 	rm -f omlx/custom_kernels/*/*.so omlx/custom_kernels/*/*.dylib omlx/custom_kernels/*/*.metallib
@@ -76,6 +95,14 @@ web:
 # Run web UI JavaScript tests with Node.
 test-web:
 	cd apps/omlx-web/tests && node --test
+
+# Run web UI Playwright browser tests (install once via:
+# python3 -m pip install --group web-ui && python3 -m playwright install chromium).
+test-web-browser:
+	$(PYTHON) -m pytest -o addopts="" --noconftest -v -m integration \
+		apps/omlx-web/tests/test_admin_a11y_changes.py \
+		apps/omlx-web/tests/test_feedback_and_chat_errors.py \
+		apps/omlx-web/tests/ui/test_target_size_and_reflow.py
 
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:

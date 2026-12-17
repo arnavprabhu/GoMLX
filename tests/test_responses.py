@@ -891,7 +891,9 @@ class TestConvertResponsesTools:
     def test_namespace_without_usable_members_contributes_nothing(self):
         tools = [
             ResponsesTool(type="namespace", name="empty__"),
-            ResponsesTool(type="namespace", name="junk__", tools=["not-a-tool"]),
+            ResponsesTool.model_construct(
+                type="namespace", name="junk__", tools=["not-a-tool"]
+            ),
             ResponsesTool(type="function", name="fn_a"),
         ]
         result = convert_responses_tools(tools)
@@ -2032,7 +2034,7 @@ class TestResponsesMessageNormalization:
             store=True,
             stream=False,
         )
-        resp1 = await server.create_response(req1, SimpleNamespace(headers={}))
+        resp1 = await server.create_response(req1, SimpleNamespace(headers={}), True)
         assert len(captured_messages) == 1
         prompt_msgs_1 = captured_messages[0]
         assert [m["tool_call_id"] for m in prompt_msgs_1 if m["role"] == "tool"] == [
@@ -2059,7 +2061,7 @@ class TestResponsesMessageNormalization:
             store=True,
             stream=False,
         )
-        await server.create_response(req2, SimpleNamespace(headers={}))
+        await server.create_response(req2, SimpleNamespace(headers={}), True)
         assert len(captured_messages) == 2
         prompt_msgs_2 = captured_messages[1]
         assert any(
@@ -2533,3 +2535,193 @@ class TestResponsesDeepCopyIsolationAndRegressions:
 
         # Verify the caller's own request objects were not mutated either.
         assert [item.model_dump() for item in req.input] == expected_input
+
+
+class TestResponsesStrictBoundaries:
+    """Regression tests for strict Pydantic ingress and converter guards."""
+
+    def test_namespace_tool_members_validated_at_ingress(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            ResponsesRequest.model_validate(
+                {
+                    "model": "test",
+                    "input": "hi",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "fs",
+                            "tools": [{"type": "function", "name": 123}],
+                        }
+                    ],
+                }
+            )
+
+        valid = ResponsesRequest.model_validate(
+            {
+                "model": "test",
+                "input": "hi",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "extra_ns_field": True,
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "read",
+                                "parameters": {"type": "object"},
+                                "future_field": "ok",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert valid.tools is not None
+        assert valid.tools[0].tools is not None
+        assert valid.tools[0].tools[0].name == "read"
+
+    def test_convert_responses_tools_wraps_member_validation_error(self):
+        from omlx.exceptions import InvalidRequestError
+
+        tool = ResponsesTool.model_construct(
+            type="namespace",
+            name="fs",
+            tools=[{"type": "function", "name": 123}],
+        )
+        with pytest.raises(InvalidRequestError) as exc_info:
+            convert_responses_tools([tool])
+        assert exc_info.value.field == "tools"
+
+    @pytest.mark.parametrize(
+        "item_payload",
+        [
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{"type": "input_text", "text": 123}],
+            },
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": 123}],
+            },
+        ],
+    )
+    def test_input_item_rejects_non_string_text_at_ingress(self, item_payload):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            ResponsesRequest.model_validate({"model": "test", "input": [item_payload]})
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            InputItem.model_construct(
+                type="function_call_output",
+                call_id="call_1",
+                output=[{"type": "input_text", "text": 123}],
+            ),
+            InputItem.model_construct(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": 123}],
+            ),
+        ],
+    )
+    def test_convert_responses_input_rejects_non_string_text_directly(self, item):
+        from omlx.exceptions import InvalidRequestError
+
+        with pytest.raises(InvalidRequestError) as exc_info:
+            convert_responses_input_to_messages([item])
+        assert exc_info.value.field == "input"
+
+    def test_system_message_with_input_image_consolidates_cleanly(self):
+        items = [
+            InputItem(
+                type="message",
+                role="system",
+                content=[
+                    {"type": "input_text", "text": "Be concise."},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"},
+                ],
+            ),
+            InputItem(type="message", role="user", content="Hi"),
+        ]
+        messages = convert_responses_input_to_messages(
+            items,
+            preserve_images=True,
+            consolidate_system_messages=True,
+        )
+        assert messages == [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hi"},
+        ]
+
+    def test_http_endpoints_reject_malformed_payloads_before_engine_load(
+        self, monkeypatch
+    ):
+        from fastapi.testclient import TestClient
+
+        from omlx import server
+
+        engine_called = False
+
+        async def fail_if_called(*args, **kwargs):
+            nonlocal engine_called
+            engine_called = True
+            raise AssertionError("get_engine_for_model must not be called")
+
+        monkeypatch.setattr(server, "get_engine_for_model", fail_if_called)
+        client = TestClient(server.app, raise_server_exceptions=False)
+
+        chat_resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": "not-a-dict",
+                },
+            },
+        )
+        assert chat_resp.status_code == 422
+
+        responses_payloads = [
+            {
+                "model": "test-model",
+                "input": "hi",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "tools": [{"type": "function", "name": 123}],
+                    }
+                ],
+            },
+            {
+                "model": "test-model",
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [{"type": "input_text", "text": 123}],
+                    }
+                ],
+            },
+            {
+                "model": "test-model",
+                "input": [
+                    {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": 123}],
+                    }
+                ],
+            },
+        ]
+        for payload in responses_payloads:
+            resp = client.post("/v1/responses", json=payload)
+            assert resp.status_code == 422
+
+        assert engine_called is False

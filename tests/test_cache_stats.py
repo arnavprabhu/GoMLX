@@ -119,6 +119,9 @@ class TestPrefixCacheStats:
         assert stats.hits == 0
         assert stats.misses == 0
         assert stats.tokens_saved == 0
+        assert stats.gdn_checkpoint_loads == 0
+        assert stats.gdn_checkpoint_walkbacks == 0
+        assert stats.gdn_last_restore is None
 
     def test_tokens_saved(self):
         """Test tokens_saved field."""
@@ -141,7 +144,15 @@ class TestPrefixCacheStats:
 
     def test_reset(self):
         """Test resetting prefix cache stats."""
-        stats = PrefixCacheStats(hits=100, misses=50, tokens_saved=5000)
+        stats = PrefixCacheStats(
+            hits=100,
+            misses=50,
+            tokens_saved=5000,
+            block_size=256,
+            gdn_checkpoint_loads=4,
+            gdn_checkpoint_walkbacks=2,
+            gdn_last_restore={"walkback_blocks": 1},
+        )
         stats.total_queries = 200
 
         stats.reset()
@@ -149,6 +160,10 @@ class TestPrefixCacheStats:
         assert stats.hits == 0
         assert stats.misses == 0
         assert stats.tokens_saved == 0
+        assert stats.block_size == 256
+        assert stats.gdn_checkpoint_loads == 0
+        assert stats.gdn_checkpoint_walkbacks == 0
+        assert stats.gdn_last_restore is None
         assert stats._total_queries == 0
 
 
