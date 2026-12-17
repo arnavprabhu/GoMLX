@@ -233,7 +233,7 @@ def test_version_mismatch_banner_is_actionable_and_keeps_the_device():
     assert "data-cluster-version-mismatch" in template
     assert "cluster.version_mismatch.title" in template
     assert "homebrew_upgrade_command" in template
-    assert "brew upgrade arnavprabhu/GoMLX/omlx" in template
+    assert "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx" in template
     assert "brew upgrade omlx" not in template
     assert "versionMismatches()" in javascript
     # The banner compares peer vs self versions and names both.
@@ -1551,6 +1551,8 @@ process.stdout.write(JSON.stringify({ local, lan }));
     )
     # A bridge or Thunderbolt address usually ends in .1.
     assert "--pair 192.168.1.30:8000" in result["local"]
+    assert "ghcr.io/arnavprabhu/omlx-cuda-helper" in result["local"]
+    assert "jundot/omlx-cuda-helper" not in result["local"]
     # The address the page was opened at reaches this Mac.
     assert "--pair 192.168.2.1:8000" in result["lan"]
 

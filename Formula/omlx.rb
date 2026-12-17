@@ -99,14 +99,14 @@ class Omlx < Formula
 
             rm -f "${TMPDIR:-/tmp}/xcrun_db"
 
-          Otherwise install omlx without the custom kernels: brew install omlx
+          Otherwise install GoMLX without the custom kernels: brew install --HEAD arnavprabhu/GoMLX/omlx
         EOS
       end
 
       # Each kernel package keeps its sources in <package>/csrc; the package
       # list comes from the tarball itself so any release layout builds.
       unless (buildpath/"omlx/custom_kernels").glob("*/csrc").any?(&:directory?)
-        odie "--with-custom-kernel requires oMLX custom kernel sources; use --HEAD or a release that includes them"
+        odie "--with-custom-kernel requires GoMLX custom kernel sources; use --HEAD or a release that includes them"
       end
 
       ENV["OMLX_WITH_CUSTOM_KERNEL"] = "1"
