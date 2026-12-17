@@ -241,6 +241,7 @@ class BatchedEngine(_BatchedEngineBase):
         # Install after TurboQuant so only non-quantized, long SDPA256 prefills
         # take the bounded route used by the prefill memory estimator.
         self._apply_common_attention_and_moe_patches()
+        self._apply_gdn_prefill_patch()
 
         # Qwen3.5/3.6 q4 prefill linears -> native qmm tile tuned for long
         # batches. Strictly gated in the patch; decode and unsupported linears
