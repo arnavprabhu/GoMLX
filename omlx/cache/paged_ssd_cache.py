@@ -51,6 +51,18 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import (
+    AFFINE4_CACHE_TYPES as _AFFINE4_CACHE_TYPES,
+)
+from .type_registry import (
+    AFFINE8_CACHE_TYPES as _AFFINE8_CACHE_TYPES,
+)
+from .type_registry import (
+    AFFINE_CACHE_TYPES as _AFFINE_CACHE_TYPES,
+)
+from .type_registry import (
+    PACKED_KV_CACHE_TYPES as _PACKED_CACHE_TYPES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,15 +243,7 @@ def _storage_layer_cache_types(
     ]
 
 
-_AFFINE4_CACHE_TYPES = ("Affine4KVCache", "BatchAffine4KVCache")
-_AFFINE8_CACHE_TYPES = ("Affine8KVCache", "BatchAffine8KVCache")
-_AFFINE_CACHE_TYPES = (*_AFFINE4_CACHE_TYPES, *_AFFINE8_CACHE_TYPES)
 _AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0}
-_PACKED_CACHE_TYPES = (
-    "TurboQuantKVCache",
-    "BatchTurboQuantKVCache",
-    *_AFFINE_CACHE_TYPES,
-)
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
