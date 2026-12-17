@@ -12,8 +12,9 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import zipfile
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +27,14 @@ DEFAULT_LOG_LINES = 2000
 MAX_LOG_LINES = 10000
 DEFAULT_MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_LOG_FILES = 5
+_TAIL_CHUNK_SIZE = 64 * 1024
+_LINE_COUNT_CACHE_MAX_ENTRIES = 64
+
+_line_count_cache_lock = threading.Lock()
+# Maps (resolved_path, st_dev, st_ino) -> (byte_offset, newline_count, ended_with_newline)
+_line_count_cache: OrderedDict[tuple[str, int, int], tuple[int, int, bool]] = (
+    OrderedDict()
+)
 
 _SENSITIVE_KEY_NAMES = frozenset(
     {
@@ -108,18 +117,140 @@ def validate_log_filename(filename: str, log_dir: Path | None = None) -> str:
     return filename
 
 
-def tail_log_file(file_path: Path, num_lines: int) -> tuple[str, int]:
-    """Read the last N lines of a file and return (content, total_line_count)."""
-    if not file_path.exists():
-        return "", 0
+def _update_line_count_cache(
+    cache_key: tuple[str, int, int],
+    offset: int,
+    newline_count: int,
+    ended_with_newline: bool,
+) -> None:
+    """Insert or update an entry in the bounded LRU line-count cache."""
+    with _line_count_cache_lock:
+        _line_count_cache[cache_key] = (offset, newline_count, ended_with_newline)
+        _line_count_cache.move_to_end(cache_key)
+        while len(_line_count_cache) > _LINE_COUNT_CACHE_MAX_ENTRIES:
+            _line_count_cache.popitem(last=False)
+
+
+def _count_total_lines_cached(
+    f: BinaryIO,
+    cache_key: tuple[str, int, int],
+    file_size: int,
+    ended_with_newline: bool,
+) -> int:
+    """Count total lines up to file_size using an incremental offset cache."""
+    if file_size == 0:
+        _update_line_count_cache(cache_key, 0, 0, False)
+        return 0
+
+    with _line_count_cache_lock:
+        entry = _line_count_cache.get(cache_key)
+        if entry is not None:
+            _line_count_cache.move_to_end(cache_key)
+
+    if entry is not None and entry[0] == file_size:
+        _, newline_count, cached_ended = entry
+        return newline_count + (0 if cached_ended else 1)
+
+    if entry is not None and entry[0] < file_size:
+        start_pos, newline_count, _ = entry
+    else:
+        start_pos = 0
+        newline_count = 0
+
+    f.seek(start_pos)
+    remaining = file_size - start_pos
+    actual_offset = start_pos
+    while remaining > 0:
+        chunk = f.read(min(_TAIL_CHUNK_SIZE, remaining))
+        if not chunk:
+            break
+        newline_count += chunk.count(b"\n")
+        actual_offset += len(chunk)
+        remaining -= len(chunk)
+
+    if actual_offset == file_size:
+        _update_line_count_cache(
+            cache_key, file_size, newline_count, ended_with_newline
+        )
+    return newline_count + (0 if ended_with_newline else 1)
+
+
+def tail_log_file(
+    file_path: Path,
+    num_lines: int,
+    *,
+    count_total: bool = True,
+) -> tuple[str, int]:
+    """Read the last N lines of a file and return (content, total_line_count).
+
+    Uses reverse-seek binary chunk reads from EOF so tail latency is O(tail_bytes)
+    and maintains an incremental thread-safe line-count cache for total_lines.
+    When ``count_total`` is False, skips total-line counting and returns 0.
+    """
     capped = clamp_log_lines(num_lines)
-    lines: deque[str] = deque(maxlen=capped)
-    total_lines = 0
-    with open(file_path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            lines.append(line)
-            total_lines += 1
-    return "".join(lines), total_lines
+    try:
+        resolved_path = str(file_path.resolve())
+        with open(file_path, "rb") as f:
+            st = os.fstat(f.fileno())
+            file_size = st.st_size
+            cache_key = (resolved_path, st.st_dev, st.st_ino)
+
+            if file_size == 0:
+                if count_total:
+                    _update_line_count_cache(cache_key, 0, 0, False)
+                return "", 0
+
+            pos = file_size
+            chunks: list[bytes] = []
+            needed_newlines: int | None = None
+            ended_with_newline = False
+            newlines_found = 0
+            reached_bof = True
+
+            while pos > 0:
+                read_start = max(0, pos - _TAIL_CHUNK_SIZE)
+                read_len = pos - read_start
+                f.seek(read_start)
+                chunk = f.read(read_len)
+                if not chunk:
+                    break
+                if needed_newlines is None:
+                    ended_with_newline = chunk.endswith(b"\n")
+                    needed_newlines = capped + 1 if ended_with_newline else capped
+
+                chunk_newlines = chunk.count(b"\n")
+                if newlines_found + chunk_newlines >= needed_newlines:
+                    remaining = needed_newlines - newlines_found
+                    idx = len(chunk)
+                    for _ in range(remaining):
+                        idx = chunk.rfind(b"\n", 0, idx)
+                    chunks.append(chunk[idx + 1 :])
+                    reached_bof = False
+                    break
+
+                chunks.append(chunk)
+                newlines_found += chunk_newlines
+                pos = read_start
+
+            tail_bytes = b"".join(reversed(chunks))
+            content = tail_bytes.decode("utf-8", errors="replace")
+
+            if not count_total:
+                return content, 0
+
+            if reached_bof:
+                _update_line_count_cache(
+                    cache_key, file_size, newlines_found, ended_with_newline
+                )
+                total_lines = newlines_found + (0 if ended_with_newline else 1)
+                return content, total_lines
+
+            total_lines = _count_total_lines_cached(
+                f, cache_key, file_size, ended_with_newline
+            )
+            return content, total_lines
+    except FileNotFoundError:
+        return "", 0
 
 
 def list_log_files(log_dir: Path) -> list[str]:
@@ -468,7 +599,7 @@ def build_diagnostic_bundle(
                 truncated = True
                 break
             file_path = resolved_log_dir / fname
-            raw_content, _ = tail_log_file(file_path, capped_lines)
+            raw_content, _ = tail_log_file(file_path, capped_lines, count_total=False)
             redacted_log = redact_text(raw_content, extra_secrets)
             log_bytes = redacted_log.encode("utf-8")
             if len(log_bytes) > remaining:

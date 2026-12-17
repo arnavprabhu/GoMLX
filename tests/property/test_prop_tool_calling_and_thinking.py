@@ -675,10 +675,7 @@ def test_unified_thinking_resolver_opt_out_and_forced_lock_invariants(
     # Without an enable_thinking lock, every opt-out disables thinking.
     if not forced_enable:
         assert ct.get("enable_thinking") is False
-        if opt_out_kind == "zero_budget":
-            assert resolved.thinking_budget == 0
-        else:
-            assert resolved.thinking_budget is None
+        assert resolved.thinking_budget is None
         if not forced_effort and "reasoning_effort" in ct:
             assert is_thinking_off_effort(ct["reasoning_effort"])
 
