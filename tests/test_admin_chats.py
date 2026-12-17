@@ -164,6 +164,48 @@ def test_attachment_upload_headers_xss_protection_and_size_limits(chat_client):
     )
 
 
+def test_attachment_upload_rejects_invalid_and_mismatched_mime_types(chat_client):
+    client, store, _ = chat_client
+    invalid = client.post(
+        "/admin/api/chats/attachments",
+        json={
+            "data": "data:not a mime type;base64,AQID",
+            "kind": "document",
+        },
+    )
+    assert invalid.status_code == 400
+
+    wrong_kind = client.post(
+        "/admin/api/chats/attachments",
+        json={
+            "data": format_data_url("text/html", b"<script>alert(1)</script>"),
+            "kind": "image",
+        },
+    )
+    assert wrong_kind.status_code == 400
+
+    mismatch = client.post(
+        "/admin/api/chats/attachments",
+        json={
+            "data": format_data_url("text/html", b"<script>alert(1)</script>"),
+            "mime_type": "image/png",
+            "kind": "image",
+        },
+    )
+    assert mismatch.status_code == 400
+
+    executable = client.post(
+        "/admin/api/chats/attachments",
+        json={
+            "data": format_data_url("application/x-msdownload", b"MZ"),
+            "filename": "evil.exe",
+            "kind": "document",
+        },
+    )
+    assert executable.status_code == 400
+    assert list(store.attachments_dir.iterdir()) == []
+
+
 def test_chat_crud_branch_gc_export_and_migration_idempotency(chat_client):
     client, store, _ = chat_client
 

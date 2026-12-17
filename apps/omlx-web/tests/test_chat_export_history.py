@@ -33,6 +33,8 @@ METHODS = [
     "cloneData",
     "downloadBlob",
     "downloadChats",
+    "getApiKey",
+    "authHeaders",
     "loadChatHistory",
 ]
 
@@ -41,7 +43,11 @@ def _sources(methods):
     source = CHAT_TEMPLATE.read_text()
     consts = [
         re.search(r"^ *const " + name + r" = [^\n]*;$", source, re.M).group()
-        for name in ("CHAT_HISTORY_STORAGE_KEY", "CHAT_ATTACHMENT_URL_PREFIX")
+        for name in (
+            "CHAT_HISTORY_STORAGE_KEY",
+            "CHAT_ATTACHMENT_URL_PREFIX",
+            "API_KEY_STORAGE_KEY",
+        )
     ]
     method_sources = []
     for name in methods:
@@ -76,7 +82,7 @@ const fetchLog = [];
 let attCounter = 0;
 const fetch = async (url, opts = {}) => {
     const method = (opts.method || 'GET').toUpperCase();
-    fetchLog.push({method, url});
+    fetchLog.push({method, url, headers: opts.headers || {}});
     const okJson = (data) => ({ok: true, status: 200, json: async () => data});
     if (url === '/admin/api/chats' && method === 'GET') {
         const chats = [...serverChats.values()].map(({messages, ...meta}) => meta);
@@ -115,6 +121,11 @@ const fetch = async (url, opts = {}) => {
             headers: {get: (k) => k.toLowerCase() === 'content-type' ? m[1] : null},
             blob: async () => ({type: m[1], arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)}),
         };
+    }
+    if (url.startsWith('/admin/api/chats/') && method === 'GET') {
+        const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
+        const found = serverChats.get(id);
+        return found ? okJson(found) : {ok: false, status: 404};
     }
     if (url.startsWith('/admin/api/chats/') && method === 'PUT') {
         const id = decodeURIComponent(url.slice('/admin/api/chats/'.length));
@@ -351,6 +362,45 @@ console.log(JSON.stringify({
         "legacyAfterMigrate": None,
         "afterSecondLoadCount": 3,
     }
+
+
+def test_all_chat_admin_fetches_send_api_key_authorization_header():
+    result = _run(
+        """
+localStorage.setItem(API_KEY_STORAGE_KEY, 'secret-key');
+localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify([
+    {id: 'legacy_chat', title: 'Legacy', messages: [], updatedAt: '2026-01-01T00:00:00Z'},
+]));
+app.chatSessions.chat_1 = {messages: [], model: 'model', systemPrompt: '',
+                           modelSettingsByModel: {}};
+app.saveCurrentChat('chat_1', [{
+    id: 'u1',
+    role: 'user',
+    content: [{type: 'image_url', image_url: {url: 'data:image/png;base64,AQID'}}],
+}]);
+await flushSaves();
+await app.patchChatMetadataOnServer('chat_1', {pinned: true});
+await app.downloadChats();
+const saved = serverChats.get('chat_1');
+app._attachmentDataUrlCache = {};
+await app.fetchAttachmentDataUrl(saved.messages[0].content[0].image_url.attachment_id);
+await app.loadChatHistory();
+delete app.chatSessions.chat_1;
+await app.exportChatAsMarkdown({id: 'chat_1'});
+await app.deleteChatFromServer('chat_1');
+console.log(JSON.stringify(fetchLog));
+""",
+        [*METHODS, *MARKDOWN_AND_SHORTCUT_METHODS],
+    )
+    chat_requests = [
+        entry for entry in result if entry["url"].startswith("/admin/api/chats")
+    ]
+    assert chat_requests
+    for entry in chat_requests:
+        assert entry["headers"].get("Authorization") == "Bearer secret-key", entry
+        assert entry["headers"].get("Content-Type") == (
+            "application/json" if entry["method"] in ("POST", "PUT", "PATCH") else None
+        ), entry
 
 
 MARKDOWN_AND_SHORTCUT_METHODS = [

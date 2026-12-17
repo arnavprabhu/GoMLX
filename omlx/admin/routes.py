@@ -10877,7 +10877,7 @@ def upload_chat_attachment(
     is_admin: bool = Depends(require_admin),
 ):
     """Upload a chat image, document, or tool image into content-addressed disk storage."""
-    from ..chat_store import parse_data_url
+    from ..chat_store import normalize_mime_type, parse_data_url
 
     parsed = parse_data_url(payload.data)
     if parsed is None:
@@ -10885,9 +10885,22 @@ def upload_chat_attachment(
             status_code=400, detail="Attachment data must be a valid base64 data URL"
         )
     parsed_mime, raw = parsed
-    mime_type = (
-        (payload.mime_type or parsed_mime or "application/octet-stream").strip().lower()
-    )
+    try:
+        if payload.mime_type:
+            declared_mime = normalize_mime_type(payload.mime_type)
+            if (
+                parsed_mime != "application/octet-stream"
+                and declared_mime != parsed_mime
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Attachment MIME type does not match data URL",
+                )
+            mime_type = declared_mime
+        else:
+            mime_type = parsed_mime
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     max_image_bytes, max_doc_bytes, _ = _chat_attachment_limits()
     limit = max_doc_bytes if payload.kind == "document" else max_image_bytes
     if len(raw) > limit:

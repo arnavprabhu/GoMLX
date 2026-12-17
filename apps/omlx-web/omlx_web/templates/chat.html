@@ -4490,6 +4490,7 @@
                 if (typeof fetch !== 'function') return null;
                 const resp = await fetch(`${CHAT_ATTACHMENT_URL_PREFIX}${attId}`, {
                     credentials: 'same-origin',
+                    headers: this.authHeaders(),
                 });
                 if (!resp.ok) return null;
                 const blob = await resp.blob();
@@ -5944,6 +5945,7 @@
             } else if (typeof fetch === 'function') {
                 return fetch(`/admin/api/chats/${encodeURIComponent(chat.id)}`, {
                     credentials: 'same-origin',
+                    headers: this.authHeaders(),
                 })
                     .then(r => (r.ok ? r.json() : null))
                     .then(full => {
@@ -5980,6 +5982,7 @@
             if (typeof fetch === 'function') {
                 const resp = await fetch('/admin/api/chats/export', {
                     credentials: 'same-origin',
+                    headers: this.authHeaders(),
                 });
                 if (!resp.ok) {
                     throw new Error(`Export failed (${resp.status})`);
@@ -6032,7 +6035,7 @@
                 const resp = await fetch('/admin/api/chats/import', {
                     method: 'POST',
                     credentials: 'same-origin',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         chats: valid,
                         only_missing: false,
@@ -6755,7 +6758,7 @@
         const resp = await fetch('/admin/api/chats/attachments', {
             method: 'POST',
             credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
+            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
                 data: dataUrl,
                 filename,
@@ -6852,7 +6855,7 @@
                 const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
                     method: 'PUT',
                     credentials: 'same-origin',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(snapshot),
                 });
                 if (!resp.ok) {
@@ -6887,7 +6890,7 @@
                 const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
                     method: 'PATCH',
                     credentials: 'same-origin',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(patch),
                 });
                 if (!resp.ok) {
@@ -6913,6 +6916,7 @@
                 const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
                     method: 'DELETE',
                     credentials: 'same-origin',
+                    headers: this.authHeaders(),
                 });
                 return resp.ok || resp.status === 404;
             })
@@ -6943,7 +6947,7 @@
                     const migrateResp = await fetch('/admin/api/chats/import', {
                         method: 'POST',
                         credentials: 'same-origin',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ chats: legacyValid, only_missing: true }),
                     });
                     if (migrateResp.ok) {
@@ -6959,7 +6963,10 @@
 
         if (typeof fetch === 'function') {
             try {
-                const resp = await fetch('/admin/api/chats', { credentials: 'same-origin' });
+                const resp = await fetch('/admin/api/chats', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
                 if (resp.ok) {
                     const payload = await resp.json();
                     this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
@@ -7160,6 +7167,7 @@
                 try {
                     const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
                         credentials: 'same-origin',
+                        headers: this.authHeaders(),
                     });
                     if (resp.ok) {
                         const fullChat = await resp.json();
@@ -9098,6 +9106,7 @@
                 await fetch('/admin/api/chats', {
                     method: 'DELETE',
                     credentials: 'same-origin',
+                    headers: this.authHeaders(),
                 });
             } catch (e) {
                 console.error('Failed to clear chat history on server:', e);

@@ -24,7 +24,10 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ATTACHMENT_URL_RE = re.compile(
     r"^/admin/api/chats/attachments/([0-9a-f]{64})(?:[/?#].*)?$"
 )
-_DATA_URL_RE = re.compile(r"^data:([^;,]+)?;base64,(.+)$", re.DOTALL)
+_DATA_URL_RE = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$", re.DOTALL)
+_MIME_TYPE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$"
+)
 
 INLINE_SAFE_IMAGE_MIME_TYPES = frozenset(
     {
@@ -34,6 +37,45 @@ INLINE_SAFE_IMAGE_MIME_TYPES = frozenset(
         "image/gif",
         "image/bmp",
         "image/avif",
+    }
+)
+ALLOWED_IMAGE_MIME_TYPES = INLINE_SAFE_IMAGE_MIME_TYPES | frozenset(
+    {
+        "image/jpg",
+        "image/svg+xml",
+        "image/tiff",
+        "image/x-icon",
+    }
+)
+ALLOWED_DOCUMENT_MIME_TYPES = frozenset(
+    {
+        "application/epub+zip",
+        "application/gzip",
+        "application/javascript",
+        "application/json",
+        "application/msword",
+        "application/octet-stream",
+        "application/pdf",
+        "application/rtf",
+        "application/sql",
+        "application/toml",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/x-javascript",
+        "application/x-tar",
+        "application/x-yaml",
+        "application/xhtml+xml",
+        "application/xml",
+        "application/yaml",
+        "application/zip",
+        "image/svg+xml",
+        "text/rtf",
     }
 )
 UNSAFE_ACTIVE_MIME_TYPES = frozenset(
@@ -48,6 +90,7 @@ UNSAFE_ACTIVE_MIME_TYPES = frozenset(
         "application/xml",
     }
 )
+ALLOWED_ATTACHMENT_KINDS = frozenset({"image", "document", "tool_image"})
 
 _METADATA_COLUMNS = (
     "id",
@@ -85,6 +128,36 @@ def _sanitize_filename(name: str) -> str:
     return cleaned or "attachment"
 
 
+def normalize_mime_type(
+    mime_type: object, *, default: str = "application/octet-stream"
+) -> str:
+    """Normalize and validate a MIME type, stripping parameters and lowercasing."""
+    candidate = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if not candidate:
+        candidate = default
+    if not _MIME_TYPE_RE.match(candidate):
+        raise ValueError("Invalid MIME type")
+    if candidate == "image/jpg":
+        return "image/jpeg"
+    return candidate
+
+
+def validate_attachment_mime_type(mime_type: str, kind: str) -> str:
+    """Validate an attachment MIME type against its declared kind."""
+    if kind not in ALLOWED_ATTACHMENT_KINDS:
+        raise ValueError("Invalid attachment kind")
+    normalized = normalize_mime_type(mime_type)
+    if kind in ("image", "tool_image"):
+        if normalized not in ALLOWED_IMAGE_MIME_TYPES:
+            raise ValueError(f"Unsupported image MIME type: {normalized}")
+        return normalized
+    if normalized.startswith("text/"):
+        return normalized
+    if normalized not in ALLOWED_DOCUMENT_MIME_TYPES:
+        raise ValueError(f"Unsupported document MIME type: {normalized}")
+    return normalized
+
+
 def parse_data_url(data_url: str) -> tuple[str, bytes] | None:
     """Decode a base64 data URL into ``(mime_type, raw_bytes)``."""
     if not isinstance(data_url, str) or not data_url.startswith("data:"):
@@ -92,7 +165,10 @@ def parse_data_url(data_url: str) -> tuple[str, bytes] | None:
     match = _DATA_URL_RE.match(data_url.strip())
     if not match:
         return None
-    mime_type = (match.group(1) or "application/octet-stream").strip().lower()
+    try:
+        mime_type = normalize_mime_type(match.group(1))
+    except ValueError:
+        return None
     b64_payload = match.group(2).strip()
     try:
         raw = base64.b64decode(b64_payload, validate=True)
@@ -103,7 +179,10 @@ def parse_data_url(data_url: str) -> tuple[str, bytes] | None:
 
 def format_data_url(mime_type: str, raw: bytes) -> str:
     """Encode raw bytes and MIME type as a base64 data URL."""
-    safe_mime = (mime_type or "application/octet-stream").strip().lower()
+    try:
+        safe_mime = normalize_mime_type(mime_type)
+    except ValueError:
+        safe_mime = "application/octet-stream"
     encoded = base64.b64encode(raw).decode("ascii")
     return f"data:{safe_mime};base64,{encoded}"
 
@@ -328,6 +407,65 @@ class ChatStore:
                 logger.warning("Failed to remove attachment blob %s: %s", att_id, exc)
         return deleted
 
+    def _delete_unreferenced_attachments(self, candidate_ids: list[str]) -> int:
+        unique_ids = sorted(
+            {att_id for att_id in candidate_ids if is_valid_attachment_id(att_id)}
+        )
+        if not unique_ids:
+            return 0
+        removed_ids: list[str] = []
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    for att_id in unique_ids:
+                        remaining = connection.execute(
+                            "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
+                            (att_id,),
+                        ).fetchone()
+                        if remaining is not None:
+                            continue
+                        cursor = connection.execute(
+                            "DELETE FROM attachments WHERE id = ?", (att_id,)
+                        )
+                        if cursor.rowcount > 0:
+                            removed_ids.append(att_id)
+            finally:
+                connection.close()
+        return self._unlink_blobs(removed_ids)
+
+    def _sweep_orphan_blob_files(self) -> int:
+        connection = self._connect()
+        try:
+            known_ids = {
+                row["id"]
+                for row in connection.execute("SELECT id FROM attachments").fetchall()
+            }
+        finally:
+            connection.close()
+        removed = 0
+        try:
+            entries = list(os.scandir(self.attachments_dir))
+        except OSError as exc:
+            logger.warning("Failed to scan attachment directory: %s", exc)
+            return 0
+        for entry in entries:
+            if not entry.is_file() or not _SHA256_RE.match(entry.name):
+                continue
+            if entry.name in known_ids:
+                continue
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove orphan attachment blob %s: %s",
+                    entry.name,
+                    exc,
+                )
+        return removed
+
     def save_attachment(
         self,
         data: bytes,
@@ -341,9 +479,9 @@ class ChatStore:
             raise ValueError("Attachment data must be bytes")
         raw = bytes(data)
         att_id = hashlib.sha256(raw).hexdigest()
-        safe_mime = (mime_type or "application/octet-stream").strip().lower()
+        safe_kind = kind if isinstance(kind, str) else ""
+        safe_mime = validate_attachment_mime_type(mime_type, safe_kind)
         safe_name = _sanitize_filename(filename) if filename else ""
-        safe_kind = kind if kind in ("image", "document", "tool_image") else "image"
         self._write_blob_file(att_id, raw)
         now = _now_iso()
         with self._lock:
@@ -421,6 +559,7 @@ class ChatStore:
         max_image_bytes: int | None = None,
         max_document_bytes: int | None = None,
         max_documents_per_message: int | None = None,
+        created_ids: list[str] | None = None,
     ) -> list[dict]:
         """Extract inline data URLs from messages into content-addressed blobs."""
         normalized: list[dict] = []
@@ -455,6 +594,8 @@ class ChatStore:
                                     saved = self.save_attachment(
                                         raw, mime_type=mime_type, kind="image"
                                     )
+                                    if created_ids is not None:
+                                        created_ids.append(str(saved["id"]))
                                     new_parts.append(
                                         {
                                             "type": "image_url",
@@ -501,6 +642,8 @@ class ChatStore:
                                         filename=filename,
                                         kind="document",
                                     )
+                                    if created_ids is not None:
+                                        created_ids.append(str(saved["id"]))
                                     new_parts.append(
                                         {
                                             "type": "file",
@@ -536,6 +679,8 @@ class ChatStore:
                             saved = self.save_attachment(
                                 raw, mime_type=mime_type, kind="tool_image"
                             )
+                            if created_ids is not None:
+                                created_ids.append(str(saved["id"]))
                             new_tool_images.append(str(saved["url"]))
                             continue
                     if isinstance(entry, str) and entry:
@@ -713,107 +858,114 @@ class ChatStore:
             raise ValueError("Chat id must not be empty")
         raw_messages = chat_data.get("messages")
         messages_list = raw_messages if isinstance(raw_messages, list) else []
-        normalized_messages = self._externalize_messages(
-            messages_list,
-            max_image_bytes=max_image_bytes,
-            max_document_bytes=max_document_bytes,
-            max_documents_per_message=max_documents_per_message,
-        )
-        referenced_ids = _collect_referenced_attachment_ids(normalized_messages)
-        updated_at = str(chat_data.get("updatedAt") or _now_iso())
-
+        created_ids: list[str] = []
         orphan_ids: list[str] = []
-        with self._lock:
-            connection = self._connect()
-            try:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    prev_rows = connection.execute(
-                        "SELECT attachment_id FROM chat_attachments WHERE chat_id = ?",
-                        (chat_id,),
-                    ).fetchall()
-                    prev_ids = {row["attachment_id"] for row in prev_rows}
+        try:
+            normalized_messages = self._externalize_messages(
+                messages_list,
+                max_image_bytes=max_image_bytes,
+                max_document_bytes=max_document_bytes,
+                max_documents_per_message=max_documents_per_message,
+                created_ids=created_ids,
+            )
+            referenced_ids = _collect_referenced_attachment_ids(normalized_messages)
+            updated_at = str(chat_data.get("updatedAt") or _now_iso())
 
-                    connection.execute(
-                        """
-                        INSERT INTO chats (
-                            id, title, manual_title, pinned, model, system_prompt,
-                            active_profile, model_settings_json, speculative_engine,
-                            speculative_draft_model, model_settings_by_model_json,
-                            context_tokens, messages_json, updated_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            title = excluded.title,
-                            manual_title = excluded.manual_title,
-                            pinned = excluded.pinned,
-                            model = excluded.model,
-                            system_prompt = excluded.system_prompt,
-                            active_profile = excluded.active_profile,
-                            model_settings_json = excluded.model_settings_json,
-                            speculative_engine = excluded.speculative_engine,
-                            speculative_draft_model = excluded.speculative_draft_model,
-                            model_settings_by_model_json = excluded.model_settings_by_model_json,
-                            context_tokens = excluded.context_tokens,
-                            messages_json = excluded.messages_json,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            chat_id,
-                            str(chat_data.get("title") or ""),
-                            1 if chat_data.get("manualTitle") else 0,
-                            1 if chat_data.get("pinned") else 0,
-                            chat_data.get("model"),
-                            str(chat_data.get("systemPrompt") or ""),
-                            chat_data.get("activeProfile"),
-                            (
-                                json.dumps(chat_data["modelSettings"])
-                                if chat_data.get("modelSettings") is not None
-                                else None
-                            ),
-                            chat_data.get("speculativeEngine"),
-                            chat_data.get("speculativeDraftModel"),
-                            json.dumps(chat_data.get("modelSettingsByModel") or {}),
-                            int(chat_data.get("contextTokens") or 0),
-                            json.dumps(normalized_messages),
-                            updated_at,
-                        ),
-                    )
-
-                    connection.execute(
-                        "DELETE FROM chat_attachments WHERE chat_id = ?", (chat_id,)
-                    )
-                    if referenced_ids:
-                        placeholders = ",".join("?" for _ in referenced_ids)
-                        existing_att_rows = connection.execute(
-                            f"SELECT id FROM attachments WHERE id IN ({placeholders})",
-                            tuple(referenced_ids),
+            with self._lock:
+                connection = self._connect()
+                try:
+                    with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        prev_rows = connection.execute(
+                            "SELECT attachment_id FROM chat_attachments WHERE chat_id = ?",
+                            (chat_id,),
                         ).fetchall()
-                        for att_row in existing_att_rows:
-                            connection.execute(
-                                """
-                                INSERT OR IGNORE INTO chat_attachments (chat_id, attachment_id)
-                                VALUES (?, ?)
-                                """,
-                                (chat_id, att_row["id"]),
-                            )
+                        prev_ids = {row["attachment_id"] for row in prev_rows}
 
-                    removed_from_chat = prev_ids - referenced_ids
-                    for att_id in removed_from_chat:
-                        remaining = connection.execute(
-                            "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
-                            (att_id,),
-                        ).fetchone()
-                        if remaining is None:
-                            connection.execute(
-                                "DELETE FROM attachments WHERE id = ?", (att_id,)
+                        connection.execute(
+                            """
+                            INSERT INTO chats (
+                                id, title, manual_title, pinned, model, system_prompt,
+                                active_profile, model_settings_json, speculative_engine,
+                                speculative_draft_model, model_settings_by_model_json,
+                                context_tokens, messages_json, updated_at
                             )
-                            orphan_ids.append(att_id)
-            finally:
-                connection.close()
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(id) DO UPDATE SET
+                                title = excluded.title,
+                                manual_title = excluded.manual_title,
+                                pinned = excluded.pinned,
+                                model = excluded.model,
+                                system_prompt = excluded.system_prompt,
+                                active_profile = excluded.active_profile,
+                                model_settings_json = excluded.model_settings_json,
+                                speculative_engine = excluded.speculative_engine,
+                                speculative_draft_model = excluded.speculative_draft_model,
+                                model_settings_by_model_json = excluded.model_settings_by_model_json,
+                                context_tokens = excluded.context_tokens,
+                                messages_json = excluded.messages_json,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                chat_id,
+                                str(chat_data.get("title") or ""),
+                                1 if chat_data.get("manualTitle") else 0,
+                                1 if chat_data.get("pinned") else 0,
+                                chat_data.get("model"),
+                                str(chat_data.get("systemPrompt") or ""),
+                                chat_data.get("activeProfile"),
+                                (
+                                    json.dumps(chat_data["modelSettings"])
+                                    if chat_data.get("modelSettings") is not None
+                                    else None
+                                ),
+                                chat_data.get("speculativeEngine"),
+                                chat_data.get("speculativeDraftModel"),
+                                json.dumps(chat_data.get("modelSettingsByModel") or {}),
+                                int(chat_data.get("contextTokens") or 0),
+                                json.dumps(normalized_messages),
+                                updated_at,
+                            ),
+                        )
+
+                        connection.execute(
+                            "DELETE FROM chat_attachments WHERE chat_id = ?", (chat_id,)
+                        )
+                        if referenced_ids:
+                            placeholders = ",".join("?" for _ in referenced_ids)
+                            existing_att_rows = connection.execute(
+                                f"SELECT id FROM attachments WHERE id IN ({placeholders})",
+                                tuple(referenced_ids),
+                            ).fetchall()
+                            for att_row in existing_att_rows:
+                                connection.execute(
+                                    """
+                                    INSERT OR IGNORE INTO chat_attachments (chat_id, attachment_id)
+                                    VALUES (?, ?)
+                                    """,
+                                    (chat_id, att_row["id"]),
+                                )
+
+                        removed_from_chat = prev_ids - referenced_ids
+                        for att_id in removed_from_chat:
+                            remaining = connection.execute(
+                                "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
+                                (att_id,),
+                            ).fetchone()
+                            if remaining is None:
+                                connection.execute(
+                                    "DELETE FROM attachments WHERE id = ?", (att_id,)
+                                )
+                                orphan_ids.append(att_id)
+                finally:
+                    connection.close()
+        except Exception:
+            self._delete_unreferenced_attachments(created_ids)
+            raise
 
         if orphan_ids:
             self._unlink_blobs(orphan_ids)
+            self._sweep_orphan_blob_files()
 
         return {
             "id": chat_id,
@@ -920,6 +1072,8 @@ class ChatStore:
                 connection.close()
 
         deleted_blobs = self._unlink_blobs(orphan_ids) if orphan_ids else 0
+        if deleted_chat:
+            deleted_blobs += self._sweep_orphan_blob_files()
         return deleted_chat, deleted_blobs
 
     def clear_all_chats(self) -> int:
@@ -937,7 +1091,8 @@ class ChatStore:
                     connection.execute("DELETE FROM attachments")
             finally:
                 connection.close()
-        return self._unlink_blobs(att_ids)
+        removed = self._unlink_blobs(att_ids)
+        return removed + self._sweep_orphan_blob_files()
 
     def export_chats(
         self, *, include_attachments: bool = True
