@@ -6597,14 +6597,18 @@ def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_pat
             if dtype_name.startswith("rht_"):
                 info["state_1_rht_seed"] = "0"
                 info["state_1_rht_dim"] = "8"
-            restored = store._decode_gdn_state(
+            decode_checks: list[tuple[str, str, str, object]] = []
+            restored, was_dequantized = store._decode_gdn_state(
                 {"layer_0_state_1__scale": s_zero},
                 info,
                 0,
                 1,
                 q_zero,
                 from_raw=False,
+                checks=decode_checks,
             )
+            store._verify_gdn_decode_checks(decode_checks)
+            assert was_dequantized is True
             mx.eval(restored)
             assert restored.shape == zeros.shape
             assert bool(mx.all(mx.isfinite(restored)).item())
@@ -6630,3 +6634,192 @@ def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_pat
                 )
         finally:
             store.shutdown()
+
+
+def test_live_inv_a23_multimodal_cache_keys_prefix_and_junction_bound():
+    """INV-A23 live: Z3-synthesized multimodal divergence clamps _common_key_prefix_len and junction_end."""
+    from collections import deque
+    from types import SimpleNamespace
+
+    from omlx.scheduler import Scheduler, _cache_keys, _CacheKeys
+
+    s = z3.Solver()
+    tok_prefix, key_div = z3.Ints("tok_prefix_live key_div_live")
+    s.add(tok_prefix >= 2600, tok_prefix <= 3000, key_div >= 2200, key_div < tok_prefix)
+    m = assert_sat_counterexample(s, "INV-A23-live-synth")
+    tp_val = eval_int(m, tok_prefix)
+    kd_val = eval_int(m, key_div)
+
+    sched = object.__new__(Scheduler)
+    sched._cache_probe_seqs = deque(maxlen=4)
+    sched._boundary_snapshot_required = True
+    sched.tokenizer = SimpleNamespace(decode=lambda ids: "")
+    sched.config = SimpleNamespace(paged_cache_block_size=1024)
+
+    stored_tokens = list(range(tp_val))
+    stored_keys = _CacheKeys(((kd_val, "img-a"),))
+    sched._cache_probe_seqs.append(("req-old", stored_tokens, stored_keys))
+
+    req = SimpleNamespace(
+        request_id="req-new",
+        prompt_token_ids=list(range(tp_val)),
+        cached_tokens=1024,
+        vlm_cache_key_ranges=[(kd_val, "img-b")],
+        generation_prompt_start=tp_val + 100,
+    )
+    req_keys = _cache_keys(req)
+    eff = Scheduler._common_key_prefix_len(req_keys, stored_keys, tp_val)
+    assert eff == kd_val
+
+    sched._log_prefix_divergence(req)
+    sched._resolve_junction_end(req)
+    assert getattr(req, "junction_end", 0) <= kd_val
+
+
+def test_live_inv_a24_detokenizer_out_of_range_token_bounds_guard():
+    """INV-A24 live: Z3-synthesized OOB token ID returns empty text and keeps batch alive."""
+    from types import SimpleNamespace
+
+    from omlx.request import Request, RequestStatus, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    s = z3.Solver()
+    vocab_size, oob_tok, good_tok = z3.Ints("vs_a24 oob_a24 good_a24")
+    s.add(
+        vocab_size >= 16,
+        vocab_size <= 64,
+        oob_tok >= vocab_size,
+        oob_tok <= vocab_size + 50,
+        good_tok >= 0,
+        good_tok < vocab_size,
+    )
+    m = assert_sat_counterexample(s, "INV-A24-live-synth")
+    vs_val = eval_int(m, vocab_size)
+    oob_val = eval_int(m, oob_tok)
+    good_val = eval_int(m, good_tok)
+
+    class _BoundedDetok:
+        def __init__(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, token: int) -> None:
+            if token < 0 or token >= vs_val:
+                raise IndexError("oob")
+            self.last_segment = f"t{token}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    tok = SimpleNamespace(
+        eos_token_id=vs_val - 1,
+        eos_token_ids={vs_val - 1},
+        encode=lambda s: [1],
+        decode=lambda ids: "".join(f"t{i}" for i in ids),
+    )
+    model = SimpleNamespace(
+        layers=[],
+        config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=8),
+    )
+    sched = Scheduler(model=model, tokenizer=tok)
+    req = Request(
+        request_id="req-live-a24",
+        prompt="hi",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=8),
+    )
+    req.status = RequestStatus.RUNNING
+    sched.running[req.request_id] = req
+    sched.uid_to_request_id[1] = req.request_id
+    sched.request_id_to_uid[req.request_id] = 1
+    sched._request_detokenizers[req.request_id] = _BoundedDetok()
+
+    out_bad, _ = sched._process_batch_responses(
+        [SimpleNamespace(uid=1, token=oob_val, finish_reason=None, logprobs=None)]
+    )
+    assert out_bad[0].new_text == ""
+    out_good, _ = sched._process_batch_responses(
+        [SimpleNamespace(uid=1, token=good_val, finish_reason=None, logprobs=None)]
+    )
+    assert out_good[0].new_text == f"t{good_val}"
+
+
+def test_live_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate(tmp_path):
+    """INV-A25 live: _load_block_impl touches mtime for reopen LRU and close() skips RAM-only flush."""
+    import logging
+    import os
+
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    cache_dir = tmp_path / "live_a25_ssd"
+    hash_a = b"1" * 32
+    hash_b = b"2" * 32
+    k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+    v = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+    mx.eval(k, v)
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        assert mgr.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
+        assert mgr.save_block(hash_b, [(k, v)], 8, model_name="live-a25")
+    finally:
+        mgr.close()
+
+    reader = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=64 << 20,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        path_a = reader._index.get(hash_a).file_path
+        path_b = reader._index.get(hash_b).file_path
+        os.utime(path_a, (1_000_000_000, 1_000_000_000))
+        os.utime(path_b, (1_000_000_100, 1_000_000_100))
+        assert reader.load_block(hash_a) is not None
+        assert os.stat(path_a).st_mtime > os.stat(path_b).st_mtime
+        tight_limit = os.stat(path_a).st_size + 64
+    finally:
+        reader.close()
+
+    reopened = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=tight_limit,
+        hot_cache_max_bytes=0,
+        expected_model_name="live-a25",
+    )
+    try:
+        assert reopened.has_block(hash_a)
+        assert not reopened.has_block(hash_b)
+    finally:
+        reopened.close()
+
+    ram_only = PagedSSDCacheManager(
+        cache_dir=tmp_path / "live_a25_ram",
+        max_size_bytes=1024 * 1024,
+        hot_cache_max_bytes=4 * 1024 * 1024,
+        hot_cache_only=True,
+        expected_model_name="live-a25",
+    )
+    assert ram_only.save_block(hash_a, [(k, v)], 8, model_name="live-a25")
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    ssd_logger = logging.getLogger("omlx.cache.paged_ssd_cache")
+    handler = _Capture()
+    ssd_logger.addHandler(handler)
+    try:
+        ram_only.close()
+    finally:
+        ssd_logger.removeHandler(handler)
+
+    assert len(ram_only._hot_cache) == 0
+    assert ram_only._hot_cache_total_bytes == 0
+    assert not any("Failed to flush" in msg for msg in records)

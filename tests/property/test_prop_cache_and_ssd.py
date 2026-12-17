@@ -1018,8 +1018,13 @@ def test_gdn_decode_state_rejects_metadata_and_scale_tampering(
                     "state_1_original_dtype": "float32",
                 }
 
+            checks: list[tuple[str, str, str, object]] = []
             with pytest.raises(ValueError):
-                store._decode_gdn_state(source, info, 0, 1, tensor_q, from_raw=False)
+                store._decode_gdn_state(
+                    source, info, 0, 1, tensor_q, from_raw=False, checks=checks
+                )
+                if tamper_kind in {"zero_scale", "nan_scale"}:
+                    store._verify_gdn_decode_checks(checks)
             assert store.gdn_decode_failures == 1
         finally:
             store.shutdown()
@@ -1880,3 +1885,110 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
 
 
 TestPagedCacheManagerStateMachine = PagedCacheManagerStateMachine.TestCase
+
+
+@profile_settings(ci_max_examples=10)
+@given(
+    use_metadata=st.booleans(),
+    warm_idx=st.integers(min_value=0, max_value=2),
+    ram_only_blocks=st.integers(min_value=1, max_value=4),
+)
+def test_ssd_read_mtime_lru_reopen_and_hot_cache_only_close(
+    use_metadata: bool,
+    warm_idx: int,
+    ram_only_blocks: int,
+) -> None:
+    import logging
+    import os
+    import shutil
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_ssd_utime_"))
+    try:
+        cache_dir = tmp_dir / "ssd"
+        hashes = [bytes([i + 1]) * 32 for i in range(3)]
+        k = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        v = mx.ones((1, 2, 8, 8), dtype=mx.float16)
+        mx.eval(k, v)
+
+        writer = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for h in hashes:
+                assert writer.save_block(h, [(k, v)], 8, model_name="prop-utime")
+        finally:
+            writer.close()
+
+        reader = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=64 << 20,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            for idx, h in enumerate(hashes):
+                ts = 1_000_000_000 + idx * 100
+                meta = reader._index.get(h)
+                assert meta is not None
+                os.utime(meta.file_path, (ts, ts))
+            warm_hash = hashes[warm_idx]
+            if use_metadata:
+                loaded, _ = reader.load_block_with_metadata(warm_hash)
+                assert loaded is not None
+            else:
+                assert reader.load_block(warm_hash) is not None
+            warm_meta = reader._index.get(warm_hash)
+            assert warm_meta is not None
+            warm_path = Path(warm_meta.file_path)
+            one_block_limit = warm_path.stat().st_size + 64
+        finally:
+            reader.close()
+
+        reopened = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=one_block_limit,
+            hot_cache_max_bytes=0,
+            expected_model_name="prop-utime",
+        )
+        try:
+            assert reopened.has_block(warm_hash)
+            for idx, h in enumerate(hashes):
+                if idx != warm_idx:
+                    assert not reopened.has_block(h)
+        finally:
+            reopened.close()
+
+        ram_only = PagedSSDCacheManager(
+            cache_dir=tmp_dir / "ram_only",
+            max_size_bytes=1024 * 1024,
+            hot_cache_max_bytes=8 * 1024 * 1024,
+            hot_cache_only=True,
+            expected_model_name="prop-utime",
+        )
+        for i in range(ram_only_blocks):
+            assert ram_only.save_block(
+                bytes([100 + i]) * 32, [(k, v)], 8, model_name="prop-utime"
+            )
+        warnings_seen: list[str] = []
+
+        class _WarnCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.WARNING:
+                    warnings_seen.append(record.getMessage())
+
+        ssd_logger = logging.getLogger("omlx.cache.paged_ssd_cache")
+        handler = _WarnCapture()
+        ssd_logger.addHandler(handler)
+        try:
+            ram_only.close()
+        finally:
+            ssd_logger.removeHandler(handler)
+
+        assert len(ram_only._hot_cache) == 0
+        assert ram_only._hot_cache_total_bytes == 0
+        assert not any("Failed to flush" in msg for msg in warnings_seen)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
