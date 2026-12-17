@@ -161,7 +161,11 @@
                                                             </template>
                                                             <template x-if="model.model_format === 'gguf'">
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
-                                                                      :title="window.t('settings.models.table.gguf_tooltip')">GGUF</span>
+                                                                      tabindex="0"
+                                                                      @mouseenter="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
+                                                                      @mouseleave="hideTip()"
+                                                                      @focus="showTip($event.currentTarget, window.t('settings.models.table.gguf_tooltip'))"
+                                                                      @blur="hideTip()">GGUF</span>
                                                             </template>
                                                             <template x-if="managerModelInfo(model.name)?.settings?.lora_adapter">
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
@@ -313,9 +317,9 @@
                                                             :class="model.is_default
                                                                 ? 'bg-black border-black'
                                                                 : 'bg-white border-neutral-300 hover:border-neutral-400'"
-                                                            class="w-4 h-4 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                            class="w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                         >
-                                                            <span x-show="model.is_default" class="w-1.5 h-1.5 bg-white rounded-full"></span>
+                                                            <span x-show="model.is_default" class="w-2 h-2 bg-white rounded-full"></span>
                                                         </button>
                                                     </template>
                                                     <template x-if="model.virtual || model.model_format === 'lora' || !managerModelInfo(model.name) || (model.model_type && model.model_type !== 'llm' && model.model_type !== 'vlm')">
