@@ -120,6 +120,54 @@ class TestExtractThinking:
         assert thinking == "thought process"
         assert content == "visible answer"
 
+    @pytest.mark.parametrize(
+        "text, expected_thinking, expected_content",
+        [
+            (
+                "<think>first</think>answer<think>trailing",
+                "first\ntrailing",
+                "answer",
+            ),
+            (
+                "<think>first</think>answer<think>part1<think>part2",
+                "first\npart1part2",
+                "answer",
+            ),
+            (
+                "<think>first</think>answer<think>",
+                "first",
+                "answer",
+            ),
+        ],
+    )
+    def test_trailing_unclosed_think_routed_to_thinking_matching_parser(
+        self, text, expected_thinking, expected_content
+    ):
+        """After a closed think block, trailing unclosed <think> routes to thinking
+        and strips nested <think> markers, matching streaming ThinkingParser."""
+        thinking, content = extract_thinking(text, truncated=False)
+        assert thinking == expected_thinking
+        assert content == expected_content
+        assert "<think>" not in content
+        assert "<think>" not in thinking
+
+        parser = ThinkingParser()
+        t_parts = []
+        c_parts = []
+        for idx in range(0, len(text), 4):
+            t, c = parser.feed(text[idx : idx + 4])
+            t_parts.append(t)
+            c_parts.append(c)
+        t_end, c_end = parser.finish(truncated=False)
+        t_parts.append(t_end)
+        c_parts.append(c_end)
+        stream_thinking = "".join(t_parts).strip()
+        stream_content = "".join(c_parts).strip()
+        assert stream_content == content
+        assert "<think>" not in stream_content
+        assert "<think>" not in stream_thinking
+        assert stream_thinking == thinking.replace("\n", "")
+
 
 class TestThinkingParser:
     """Tests for streaming ThinkingParser."""

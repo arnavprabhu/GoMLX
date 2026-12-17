@@ -8,11 +8,16 @@ import argparse
 import ast
 import importlib.util
 import io
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -21,7 +26,12 @@ _HARDCODED_WHEEL_PIN_RE = re.compile(
 )
 _MLX_AUDIO_GIT_ASSIGN_RE = re.compile(r"^\s*_MLX_AUDIO_GIT\s*=", re.MULTILINE)
 _GIT_URL_RE = re.compile(r"@\s*(git\+https://\S+)")
+_PYTHON_VERSION_RE = re.compile(r"(\d+\.\d+)")
+_MACOS_ARM64_UV_PLATFORM = "aarch64-apple-darwin"
+_MACOS_DEPLOYMENT_TARGET = "15.0"
 _GRAMMAR_PIN_NAMES = frozenset({"_XGRAMMAR_VERSION", "_TVM_FFI_VERSION"})
+
+UvRunner = Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[str]]
 
 
 def _extract_mlx_audio_urls(reqs: list[str]) -> list[str]:
@@ -113,24 +123,13 @@ def _load_packaging_build(repo_root: Path) -> ModuleType:
     return module
 
 
-def check_venvstacks_rendering(repo_root: Path) -> list[str]:
-    """Verify packaging/build.py renders _venvstacks_resolved.toml cleanly."""
-    errors: list[str] = []
+def _render_venvstacks_toml(
+    repo_root: Path,
+) -> tuple[dict[str, object] | None, list[str], ModuleType | None]:
     try:
         build_mod = _load_packaging_build(repo_root)
     except Exception as exc:
-        return [f"failed to load packaging/build.py: {exc}"]
-
-    try:
-        resolved_url = build_mod._mlx_audio_git_url()
-        if not isinstance(resolved_url, str) or not resolved_url.startswith(
-            "git+https://"
-        ):
-            errors.append(
-                f"packaging/build.py:_mlx_audio_git_url() returned invalid URL: {resolved_url!r}"
-            )
-    except Exception as exc:
-        errors.append(f"packaging/build.py:_mlx_audio_git_url() failed: {exc}")
+        return None, [f"failed to load packaging/build.py: {exc}"], None
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         out_path = Path(tmp_dir) / "_venvstacks_resolved.toml"
@@ -138,39 +137,204 @@ def check_venvstacks_rendering(repo_root: Path) -> list[str]:
             with redirect_stdout(io.StringIO()):
                 rendered_path = build_mod._generate_venvstacks_toml(out_path=out_path)
         except SystemExit as exc:
-            return [
-                *errors,
-                f"packaging/build.py:_generate_venvstacks_toml() exited with code {exc.code}",
-            ]
+            return (
+                None,
+                [
+                    f"packaging/build.py:_generate_venvstacks_toml() exited with code {exc.code}"
+                ],
+                build_mod,
+            )
         except Exception as exc:
-            return [
-                *errors,
-                f"packaging/build.py:_generate_venvstacks_toml() failed: {exc}",
-            ]
+            return (
+                None,
+                [f"packaging/build.py:_generate_venvstacks_toml() failed: {exc}"],
+                build_mod,
+            )
 
         try:
             rendered = tomllib.loads(rendered_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            return [
-                *errors,
-                f"rendered _venvstacks_resolved.toml is not valid TOML: {exc}",
-            ]
+            return (
+                None,
+                [f"rendered _venvstacks_resolved.toml is not valid TOML: {exc}"],
+                build_mod,
+            )
 
-        frameworks = rendered.get("frameworks", [])
-        mlx_base = next(
-            (fw for fw in frameworks if fw.get("name") == "mlx-base"),
-            None,
+    return rendered, [], build_mod
+
+
+def _find_mlx_base_framework(rendered: dict[str, object]) -> dict[str, object] | None:
+    frameworks = rendered.get("frameworks")
+    if not isinstance(frameworks, list):
+        return None
+    for fw in frameworks:
+        if isinstance(fw, dict) and fw.get("name") == "mlx-base":
+            return fw
+    return None
+
+
+def _extract_python_version(rendered: dict[str, object], runtime_name: str) -> str:
+    runtimes = rendered.get("runtimes")
+    if isinstance(runtimes, list):
+        for rt in runtimes:
+            if not isinstance(rt, dict) or rt.get("name") != runtime_name:
+                continue
+            impl = rt.get("python_implementation")
+            if isinstance(impl, str):
+                match = _PYTHON_VERSION_RE.search(impl)
+                if match:
+                    return match.group(1)
+    match = _PYTHON_VERSION_RE.search(runtime_name)
+    if match:
+        return match.group(1)
+    return "3.11"
+
+
+def _is_valid_iso_timestamp(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _run_uv_compile(
+    cmd: list[str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
+def check_venvstacks_rendering(repo_root: Path) -> list[str]:
+    """Verify packaging/build.py renders _venvstacks_resolved.toml cleanly."""
+    rendered, render_errors, build_mod = _render_venvstacks_toml(repo_root)
+    errors: list[str] = []
+
+    if build_mod is not None:
+        try:
+            resolved_url = build_mod._mlx_audio_git_url()
+            if not isinstance(resolved_url, str) or not resolved_url.startswith(
+                "git+https://"
+            ):
+                errors.append(
+                    f"packaging/build.py:_mlx_audio_git_url() returned invalid URL: {resolved_url!r}"
+                )
+        except Exception as exc:
+            errors.append(f"packaging/build.py:_mlx_audio_git_url() failed: {exc}")
+
+    if render_errors or rendered is None:
+        return [*errors, *render_errors]
+
+    mlx_base = _find_mlx_base_framework(rendered)
+    if mlx_base is None:
+        errors.append(
+            "rendered _venvstacks_resolved.toml is missing framework 'mlx-base'"
         )
-        if mlx_base is None:
-            errors.append(
-                "rendered _venvstacks_resolved.toml is missing framework 'mlx-base'"
-            )
-        elif not mlx_base.get("requirements"):
-            errors.append(
-                "rendered _venvstacks_resolved.toml has empty mlx-base requirements"
-            )
+    elif not mlx_base.get("requirements"):
+        errors.append(
+            "rendered _venvstacks_resolved.toml has empty mlx-base requirements"
+        )
 
     return errors
+
+
+def check_exclude_newer_resolution(
+    repo_root: Path,
+    *,
+    offline: bool = False,
+    runner: UvRunner | None = None,
+) -> list[str]:
+    """Verify mlx-base PyPI requirements resolve under [tool.uv].exclude-newer."""
+    rendered, render_errors, _ = _render_venvstacks_toml(repo_root)
+    if render_errors or rendered is None:
+        return render_errors
+
+    tool_section = rendered.get("tool")
+    uv_section = tool_section.get("uv") if isinstance(tool_section, dict) else None
+    exclude_newer = (
+        uv_section.get("exclude-newer") if isinstance(uv_section, dict) else None
+    )
+    if (
+        not isinstance(exclude_newer, str)
+        or not exclude_newer.strip()
+        or not _is_valid_iso_timestamp(exclude_newer.strip())
+    ):
+        return [
+            "packaging/venvstacks.toml must set a valid ISO-8601 [tool.uv].exclude-newer "
+            f"timestamp, found {exclude_newer!r}"
+        ]
+    cutoff = exclude_newer.strip()
+
+    mlx_base = _find_mlx_base_framework(rendered)
+    if mlx_base is None:
+        return ["rendered _venvstacks_resolved.toml is missing framework 'mlx-base'"]
+
+    raw_reqs = mlx_base.get("requirements")
+    if not isinstance(raw_reqs, list) or not all(isinstance(r, str) for r in raw_reqs):
+        return ["rendered _venvstacks_resolved.toml has invalid mlx-base requirements"]
+
+    pypi_reqs = [req for req in raw_reqs if not _GIT_URL_RE.search(req)]
+    if not pypi_reqs:
+        return [
+            "rendered _venvstacks_resolved.toml has no PyPI requirements in mlx-base"
+        ]
+
+    if offline:
+        return []
+
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        if runner is None:
+            return [
+                "uv executable not found on PATH; install uv to run exclude-newer "
+                "resolution checks (or pass --offline to skip live resolution)"
+            ]
+        uv_bin = "uv"
+
+    runtime_val = mlx_base.get("runtime")
+    runtime_name = runtime_val if isinstance(runtime_val, str) else "cpython-3.11"
+    python_version = _extract_python_version(rendered, runtime_name)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        req_file = Path(tmp_dir) / "mlx-base-requirements.in"
+        req_file.write_text("\n".join(pypi_reqs) + "\n", encoding="utf-8")
+        cmd = [
+            uv_bin,
+            "pip",
+            "compile",
+            "--no-config",
+            "--quiet",
+            "--python-platform",
+            _MACOS_ARM64_UV_PLATFORM,
+            "--python-version",
+            python_version,
+            "--exclude-newer",
+            cutoff,
+            str(req_file),
+        ]
+        env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": _MACOS_DEPLOYMENT_TARGET}
+        exec_runner = runner if runner is not None else _run_uv_compile
+        result = exec_runner(cmd, env)
+
+    if result.returncode != 0:
+        detail = (
+            result.stderr.strip()
+            or result.stdout.strip()
+            or f"uv pip compile exited with code {result.returncode}"
+        )
+        return [
+            f"mlx-base PyPI requirements failed to resolve for macosx_arm64 Python "
+            f"{python_version} under [tool.uv].exclude-newer = {cutoff!r}. "
+            "Advance [tool.uv].exclude-newer in packaging/venvstacks.toml or adjust "
+            f"the conflicting pin in pyproject.toml.\n{detail}"
+        ]
+
+    return []
 
 
 def _target_names(node: ast.AST) -> set[str]:
@@ -278,13 +442,16 @@ def check_grammar_pin_parity(repo_root: Path) -> list[str]:
     return errors
 
 
-def run_checks(repo_root: Path) -> list[str]:
+def run_checks(repo_root: Path, *, offline: bool = False) -> list[str]:
     """Run all packaging parity checks and return a list of error messages."""
     errors: list[str] = []
     errors.extend(check_mlx_audio_parity(repo_root))
     errors.extend(check_build_wheels_no_hardcoded_pins(repo_root))
     errors.extend(check_grammar_pin_parity(repo_root))
-    errors.extend(check_venvstacks_rendering(repo_root))
+    render_errors = check_venvstacks_rendering(repo_root)
+    errors.extend(render_errors)
+    if not render_errors:
+        errors.extend(check_exclude_newer_resolution(repo_root, offline=offline))
     return errors
 
 
@@ -299,8 +466,13 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent.parent,
         help="Repository root directory.",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip live uv pip compile resolution checks; validate parity, rendering, and cutoff syntax only.",
+    )
     args = parser.parse_args(argv)
-    errors = run_checks(args.repo_root.resolve())
+    errors = run_checks(args.repo_root.resolve(), offline=args.offline)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
