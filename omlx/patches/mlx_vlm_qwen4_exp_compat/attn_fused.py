@@ -36,7 +36,7 @@ import logging
 
 import mlx.core as mx
 
-from omlx.patches._shared_metal import build_sdpa_pass2_source
+from omlx.patches._shared_metal import RMS_INV_HEADER, build_sdpa_pass2_source
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 
 logger = logging.getLogger(__name__)
@@ -91,25 +91,11 @@ _PREP_SOURCE = r"""
         thread_x[i] = static_cast<float>(x[i]);
         acc += thread_x[i] * thread_x[i];
     }
-    acc = simd_sum(acc);
-    if (simd_group_id == 0) {
-        local_sums[simd_lane_id] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_lane_id == 0) {
-        local_sums[simd_group_id] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group_id == 0) {
-        acc = simd_sum(local_sums[simd_lane_id]);
-        if (simd_lane_id == 0) {
-            local_inv_mean[0] = metal::precise::rsqrt(acc / axis_size + eps[0]);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = omlx_rms_inv(
+        acc, local_sums, local_inv_mean, simd_lane_id, simd_group_id, float(axis_size), eps[0]);
     for (int i = 0; i < N_READS; i++) {
         // The FP32 norm output, then its cast back to the activation dtype.
-        const float y = w[i] * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+        const float y = w[i] * static_cast<float>(thread_x[i] * inv);
         normed[lid * N_READS + i] = static_cast<T>(y);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -378,6 +364,7 @@ def _kernel(name: str):
                 "rope_scale",
             ],
             output_names=["queries", "keys"],
+            header=RMS_INV_HEADER,
             source=_PREP_SOURCE,
         )
     elif name == "one_chains":

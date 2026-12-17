@@ -37,6 +37,8 @@ from omlx.api.openai_models import (
     ToolCall,
     ToolDefinition,
     Usage,
+    _coerce_tool_call_arguments,
+    _reject_nonfinite_json_constant,
 )
 from omlx.api.responses_models import ResponsesRequest
 
@@ -270,6 +272,44 @@ class TestFunctionCallArgumentsValidation:
         with pytest.raises(ValidationError):
             FunctionCall(name="f", arguments=123)
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"nested": [1, NaN]}',
+            '{"nested": {"k": -Infinity}}',
+        ],
+    )
+    def test_rejects_nonfinite_json_string_constants(self, raw):
+        with pytest.raises(ValueError, match="non-finite JSON constant"):
+            _coerce_tool_call_arguments(raw)
+        with pytest.raises(ValidationError):
+            FunctionCall(name="f", arguments=raw)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"x": float("nan")},
+            {"x": float("inf")},
+            {"x": float("-inf")},
+            {"nested": [1, float("nan")]},
+        ],
+    )
+    def test_rejects_nonfinite_dict_floats(self, payload):
+        with pytest.raises(ValueError):
+            _coerce_tool_call_arguments(payload)
+        with pytest.raises(ValidationError):
+            FunctionCall(name="f", arguments=payload)
+
+    def test_accepts_finite_floats_strict_rfc8259(self):
+        fc = FunctionCall(name="f", arguments={"x": 1.5, "y": -0.0, "z": 42})
+        parsed = json.loads(
+            fc.arguments, parse_constant=_reject_nonfinite_json_constant
+        )
+        assert parsed == {"x": 1.5, "y": -0.0, "z": 42}
+
 
 class TestMessageToolCallsArgumentsValidation:
     """Tests that Message.tool_calls validates nested arguments.
@@ -336,6 +376,23 @@ class TestMessageToolCallsArgumentsValidation:
             tool_calls=[{"function": {"name": "f"}}],
         )
         assert msg.tool_calls[0]["function"] == {"name": "f"}
+
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            {"x": float("nan")},
+            {"x": float("inf")},
+        ],
+    )
+    def test_nonfinite_tool_call_arguments_rejected(self, bad_args):
+        with pytest.raises(ValidationError):
+            Message(
+                role="assistant",
+                tool_calls=[{"function": {"name": "f", "arguments": bad_args}}],
+            )
 
 
 class TestToolDefinition:
@@ -429,6 +486,46 @@ class TestResponseFormat:
             check=True,
         )
         assert "PydanticDeprecatedSince20" not in result.stderr
+
+    def test_json_schema_defaults_optional_fields(self):
+        """ResponseFormatJsonSchema defaults name and schema when omitted."""
+        schema_spec = ResponseFormatJsonSchema()
+
+        assert schema_spec.name == "response"
+        assert schema_spec.schema_ == {}
+
+    def test_chat_request_rejects_malformed_response_format(self):
+        """ChatCompletionRequest validates response_format against ResponseFormat."""
+        with pytest.raises(ValidationError) as exc_info:
+            ChatCompletionRequest.model_validate(
+                {
+                    "model": "gpt-4",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": "not-a-dict",
+                    },
+                }
+            )
+
+        assert any(
+            err["loc"] == ("response_format", "json_schema")
+            for err in exc_info.value.errors()
+        )
+
+    def test_chat_request_accepts_null_json_schema(self):
+        """ChatCompletionRequest still permits response_format with json_schema=None."""
+        req = ChatCompletionRequest.model_validate(
+            {
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "response_format": {"type": "json_schema", "json_schema": None},
+            }
+        )
+
+        assert isinstance(req.response_format, ResponseFormat)
+        assert req.response_format.type == "json_schema"
+        assert req.response_format.json_schema is None
 
 
 class TestChatCompletionRequest:
