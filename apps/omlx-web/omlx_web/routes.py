@@ -33,8 +33,9 @@ class WebUIHost:
     can_setup_keyless_local: Callable[[Request], bool] = lambda request: False
     product_name: str = "GoMLX"
     repo_url: str = "https://github.com/arnavprabhu/GoMLX"
-    homebrew_install_command: str = "brew install arnavprabhu/GoMLX/omlx"
-    homebrew_upgrade_command: str = "brew upgrade arnavprabhu/GoMLX/omlx"
+    homebrew_install_command: str = "brew install --HEAD arnavprabhu/GoMLX/omlx"
+    homebrew_upgrade_command: str = "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx"
+    cuda_helper_image: str = "ghcr.io/arnavprabhu/omlx-cuda-helper"
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -85,16 +86,20 @@ try:
 except Exception:
     pass
 _loaded_product_name: str = "GoMLX"
+_loaded_homebrew_upgrade_command: str = (
+    "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx"
+)
 templates.env.globals["custom_theme"] = lambda: None
 templates.env.globals["current_lang"] = "en"
 templates.env.globals["product_name"] = "GoMLX"
 templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"
 templates.env.globals["homebrew_install_command"] = (
-    "brew install arnavprabhu/GoMLX/omlx"
+    "brew install --HEAD arnavprabhu/GoMLX/omlx"
 )
 templates.env.globals["homebrew_upgrade_command"] = (
-    "brew upgrade arnavprabhu/GoMLX/omlx"
+    "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx"
 )
+templates.env.globals["cuda_helper_image"] = "ghcr.io/arnavprabhu/omlx-cuda-helper"
 
 
 def _compute_locale_coverage() -> dict[str, dict]:
@@ -165,7 +170,8 @@ def _active_homebrew_upgrade_command() -> str:
         return _host.homebrew_upgrade_command
     return str(
         templates.env.globals.get(
-            "homebrew_upgrade_command", "brew upgrade arnavprabhu/GoMLX/omlx"
+            "homebrew_upgrade_command",
+            "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx",
         )
     )
 
@@ -221,12 +227,13 @@ def _make_t(locale: dict):
 
 def _apply_locale_globals(lang: str, product_name: str) -> None:
     """Load and bind locale helpers and metadata into Jinja template globals."""
-    global _loaded_product_name
+    global _loaded_product_name, _loaded_homebrew_upgrade_command
     locale = _load_locale(lang, product_name=product_name)
     templates.env.globals["t"] = _make_t(locale)
     templates.env.globals["locale_data"] = locale
     templates.env.globals["current_lang"] = lang
     _loaded_product_name = product_name
+    _loaded_homebrew_upgrade_command = _active_homebrew_upgrade_command()
     _refresh_coverage_globals(lang)
 
 
@@ -239,9 +246,11 @@ def _sync_locale() -> None:
     if lang not in SUPPORTED_LOCALES:
         lang = "en"
     product_name = _active_product_name()
+    upgrade_cmd = _active_homebrew_upgrade_command()
     if (
         lang == templates.env.globals["current_lang"]
         and product_name == _loaded_product_name
+        and upgrade_cmd == _loaded_homebrew_upgrade_command
     ):
         return
     _apply_locale_globals(lang, product_name)
@@ -257,7 +266,11 @@ def set_host(host: WebUIHost) -> None:
     templates.env.globals["repo_url"] = host.repo_url
     templates.env.globals["homebrew_install_command"] = host.homebrew_install_command
     templates.env.globals["homebrew_upgrade_command"] = host.homebrew_upgrade_command
-    if host.product_name != _loaded_product_name:
+    templates.env.globals["cuda_helper_image"] = host.cuda_helper_image
+    if (
+        host.product_name != _loaded_product_name
+        or host.homebrew_upgrade_command != _loaded_homebrew_upgrade_command
+    ):
         current_lang = str(templates.env.globals.get("current_lang", "en"))
         _apply_locale_globals(current_lang, host.product_name)
 
