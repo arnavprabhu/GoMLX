@@ -324,6 +324,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.services.requestedSection = .models
                 self.presentAppView()
             },
+            openAskAI: { [weak self] in
+                self?.services.askAI.showPanel(animated: true)
+            },
+            askAIState: { [weak self] in
+                guard let prefs = self?.services.askAI.store.prefs else { return .disabled }
+                return MenubarController.AskAIMenuState(
+                    enabled: prefs.enabled,
+                    serverMode: prefs.serverMode,
+                    hotKeyDisplay: prefs.hotKey.displayString
+                )
+            },
             openAppView: { [weak self] in self?.presentAppView() },
             openAppearanceSettings: { [weak self] in
                 guard let self else { return }
