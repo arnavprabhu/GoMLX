@@ -690,3 +690,124 @@ class RequestLifecycleStateMachine(RuleBasedStateMachine):
 
 
 TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase
+
+
+@given(
+    ranges_a=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=120),
+            st.sampled_from(["h1", "h2", "h3"]),
+        ),
+        max_size=5,
+    ),
+    ranges_b=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=120),
+            st.sampled_from(["h1", "h2", "h3"]),
+        ),
+        max_size=5,
+    ),
+    limit=st.integers(min_value=0, max_value=140),
+)
+def test_multimodal_cache_keys_common_prefix_and_junction_bound(
+    ranges_a: list[tuple[int, str]],
+    ranges_b: list[tuple[int, str]],
+    limit: int,
+) -> None:
+    from collections import deque
+
+    from omlx.scheduler import Scheduler, SchedulerConfig, _cache_keys
+
+    req_a = SimpleNamespace(vlm_cache_key_ranges=ranges_a)
+    req_b = SimpleNamespace(vlm_cache_key_ranges=ranges_b)
+    ka = _cache_keys(req_a)
+    kb = _cache_keys(req_b)
+
+    def _active_key(ranges: tuple[tuple[int, str], ...], pos: int) -> str | None:
+        active: str | None = None
+        for start, key in ranges:
+            if start <= pos:
+                active = key
+            else:
+                break
+        return active
+
+    expected = limit
+    for i in range(limit):
+        if _active_key(ka.ranges, i) != _active_key(kb.ranges, i):
+            expected = i
+            break
+
+    got = Scheduler._common_key_prefix_len(ka, kb, limit)
+    assert got == expected
+
+    # Verify _log_prefix_divergence + _resolve_junction_end never exceeds expected.
+    sched = object.__new__(Scheduler)
+    sched._cache_probe_seqs = deque(maxlen=4)
+    sched._boundary_snapshot_required = True
+    sched.tokenizer = SimpleNamespace(decode=lambda ids: "")
+    sched.config = SchedulerConfig(paged_cache_block_size=32)
+    prompt = list(range(limit))
+    sched._cache_probe_seqs.append(("ref", prompt, ka))
+    probe_req = Request(
+        request_id="req-prop",
+        prompt="",
+        sampling_params=SamplingParams(),
+        prompt_token_ids=prompt,
+        cached_tokens=0,
+        vlm_cache_key_ranges=ranges_b,
+        generation_prompt_start=limit + 10,
+    )
+    sched._log_prefix_divergence(probe_req)
+    sched._resolve_junction_end(probe_req)
+    assert getattr(probe_req, "junction_end", 0) <= expected
+
+
+@given(
+    vocab_size=st.integers(min_value=8, max_value=48),
+    tokens=st.lists(st.integers(min_value=-5, max_value=80), min_size=1, max_size=12),
+)
+def test_detokenizer_out_of_range_token_index_error_resilience(
+    vocab_size: int,
+    tokens: list[int],
+) -> None:
+    from omlx.request import Request, RequestStatus, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    class _BoundedDetok:
+        def __init__(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, token: int) -> None:
+            if token < 0 or token >= vocab_size:
+                raise IndexError("out of vocab range")
+            self.last_segment = f"t{token}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    tok = _StubTokenizer()
+    tok.eos_token_id = vocab_size + 100
+    tok.eos_token_ids = {vocab_size + 100}
+    sched = Scheduler(model=_StubModel(), tokenizer=tok)
+    req = Request(
+        request_id="req-prop-oob",
+        prompt="hi",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=len(tokens) + 4),
+    )
+    req.status = RequestStatus.RUNNING
+    sched.running[req.request_id] = req
+    sched.uid_to_request_id[1] = req.request_id
+    sched.request_id_to_uid[req.request_id] = 1
+    sched._request_detokenizers[req.request_id] = _BoundedDetok()
+
+    for tok_id in tokens:
+        outputs, _ = sched._process_batch_responses(
+            [SimpleNamespace(uid=1, token=tok_id, finish_reason=None, logprobs=None)]
+        )
+        assert len(outputs) == 1
+        if 0 <= tok_id < vocab_size:
+            assert outputs[0].new_text == f"t{tok_id}"
+        else:
+            assert outputs[0].new_text == ""

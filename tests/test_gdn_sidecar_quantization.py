@@ -1549,3 +1549,303 @@ def test_constructors_reject_unknown_dtype(tmp_path, bad):
             gdn_ssd_split_enabled=True,
             gdn_sidecar_state_dtype=bad,
         )
+
+
+def _multi_layer_rht_extracted(num_layers: int) -> list[dict]:
+    base = mx.arange(1, 1 + 1 * 2 * 4 * 16, dtype=mx.float32).reshape(1, 2, 4, 16)
+    layers: list[dict] = []
+    for i in range(num_layers):
+        conv = mx.arange(8, dtype=mx.float32).reshape(1, 1, 8).astype(mx.bfloat16)
+        recurrent = (base - 64.5) * (0.125 + 0.01 * i)
+        layers.append(
+            {
+                "state": (conv, recurrent),
+                "meta_state": (),
+                "class_name": "ArraysCache",
+                "cache_type": "ArraysCache",
+            }
+        )
+    return layers
+
+
+def _raw_tensors_to_arrays(
+    tensors: dict[str, tuple[bytes, str, list[int]]],
+) -> dict[str, mx.array]:
+    from omlx.cache.boundary_snapshot_store import _restore_tensor_from_bytes
+
+    return {
+        name: _restore_tensor_from_bytes(raw, dtype_str, shape)
+        for name, (raw, dtype_str, shape) in tensors.items()
+    }
+
+
+def _poison_raw_scale(
+    tensors: dict[str, tuple[bytes, str, list[int]]],
+    scale_key: str,
+    bad_value: float,
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    raw, dtype_str, shape = tensors[scale_key]
+    arr = np.frombuffer(raw, dtype=np.float32).copy().reshape(shape)
+    arr.flat[0] = bad_value
+    tampered = dict(tensors)
+    tampered[scale_key] = (arr.tobytes(), dtype_str, shape)
+    return tampered
+
+
+@pytest.mark.parametrize("mode", ["int8", "rht_int8", "rht_int16"])
+def test_decode_scale_checks_batch_into_single_sync(tmp_path, monkeypatch, mode):
+    num_layers = 6
+    store = BoundarySnapshotSSDStore(tmp_path, gdn_sidecar_state_dtype=mode)
+    try:
+        tensors, metadata = store._serialize_extracted(
+            _multi_layer_rht_extracted(num_layers), "batch-sync", 2048
+        )
+        arrays = _raw_tensors_to_arrays(tensors)
+
+        orig_stack = mx.stack
+        orig_eval = mx.eval
+        stack_lengths: list[int] = []
+        eval_calls = 0
+        eval_shapes: list[tuple[int, ...]] = []
+
+        def counted_stack(seq, *args, **kwargs):
+            stack_lengths.append(len(seq))
+            return orig_stack(seq, *args, **kwargs)
+
+        def counted_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            eval_shapes.extend(arg.shape for arg in args)
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(mx, "stack", counted_stack)
+        monkeypatch.setattr(mx, "eval", counted_eval)
+
+        restored_raw = store._deserialize(tensors, metadata)
+        assert restored_raw is not None
+        assert len(restored_raw) == num_layers
+        assert stack_lengths == [num_layers]
+        assert eval_calls == 1
+        assert eval_shapes == [()]
+        assert store.gdn_state_dequantizations == num_layers
+        assert store.gdn_decode_failures == 0
+
+        stack_lengths.clear()
+        eval_calls = 0
+        eval_shapes.clear()
+        restored_arrays = store._reconstruct_from_safetensors(arrays, metadata)
+        assert restored_arrays is not None
+        assert len(restored_arrays) == num_layers
+        assert stack_lengths == [num_layers]
+        assert eval_calls == 1
+        assert eval_shapes == [()]
+        assert store.gdn_state_dequantizations == 2 * num_layers
+        assert store.gdn_decode_failures == 0
+    finally:
+        store.shutdown()
+
+
+def test_48_layer_decode_scale_checks_single_sync(tmp_path, monkeypatch):
+    num_layers = 48
+    store = BoundarySnapshotSSDStore(tmp_path, gdn_sidecar_state_dtype="rht_int8")
+    try:
+        tensors, metadata = store._serialize_extracted(
+            _multi_layer_rht_extracted(num_layers), "batch-48", 2048
+        )
+        orig_stack = mx.stack
+        orig_eval = mx.eval
+        stack_lengths: list[int] = []
+        eval_calls = 0
+        eval_shapes: list[tuple[int, ...]] = []
+
+        def counted_stack(seq, *args, **kwargs):
+            stack_lengths.append(len(seq))
+            return orig_stack(seq, *args, **kwargs)
+
+        def counted_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            eval_shapes.extend(arg.shape for arg in args)
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(mx, "stack", counted_stack)
+        monkeypatch.setattr(mx, "eval", counted_eval)
+
+        restored = store._deserialize(tensors, metadata)
+        assert restored is not None
+        assert len(restored) == num_layers
+        assert stack_lengths == [num_layers]
+        assert eval_calls == 1
+        assert eval_shapes == [()]
+        assert store.gdn_state_dequantizations == num_layers
+        assert store.gdn_decode_failures == 0
+    finally:
+        store.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["fp32", "bf16"])
+def test_non_integer_codecs_skip_batched_scale_checks(tmp_path, monkeypatch, mode):
+    num_layers = 4
+    store = BoundarySnapshotSSDStore(tmp_path, gdn_sidecar_state_dtype=mode)
+    try:
+        tensors, metadata = store._serialize_extracted(
+            _multi_layer_rht_extracted(num_layers), f"no-scale-{mode}", 2048
+        )
+        orig_stack = mx.stack
+        orig_eval = mx.eval
+        stack_calls = 0
+        eval_calls = 0
+
+        def counted_stack(*args, **kwargs):
+            nonlocal stack_calls
+            stack_calls += 1
+            return orig_stack(*args, **kwargs)
+
+        def counted_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(mx, "stack", counted_stack)
+        monkeypatch.setattr(mx, "eval", counted_eval)
+
+        restored = store._deserialize(tensors, metadata)
+        assert restored is not None
+        assert len(restored) == num_layers
+        assert stack_calls == 0
+        assert eval_calls == 0
+        assert store.gdn_state_dequantizations == (0 if mode == "fp32" else num_layers)
+    finally:
+        store.shutdown()
+
+
+def test_validate_gdn_scale_direct_call_evaluates_immediately():
+    payload = mx.zeros((1, 2, 4, 16), dtype=mx.int8)
+    bad_scale = mx.zeros((1, 2, 4, 1), dtype=mx.float32)
+    with pytest.raises(
+        ValueError,
+        match="invalid GDN int8 scale values for layer_0_state_1__scale",
+    ):
+        BoundarySnapshotSSDStore._validate_gdn_scale(
+            payload, bad_scale, "layer_0_state_1__scale"
+        )
+
+
+@pytest.mark.parametrize("mode", ["int8", "rht_int8", "rht_int16"])
+@pytest.mark.parametrize(
+    "bad_value", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0]
+)
+def test_corrupt_scale_values_rejected_across_decode_paths(
+    tmp_path, caplog, mode, bad_value
+):
+    kind = "int16" if mode == "rht_int16" else "int8"
+    scale_key = "layer_1_state_1__scale"
+    store = BoundarySnapshotSSDStore(
+        tmp_path,
+        pending_max_bytes=64 * 1024**2,
+        gdn_sidecar_state_dtype=mode,
+    )
+    extracted = _multi_layer_rht_extracted(3)
+    try:
+        tensors, metadata = store._serialize_extracted(extracted, "corrupt", 2048)
+        tampered_raw = _poison_raw_scale(tensors, scale_key, bad_value)
+        tampered_arrays = _raw_tensors_to_arrays(tampered_raw)
+
+        expected_msg = f"invalid GDN {kind} scale values for {scale_key}"
+
+        with caplog.at_level("WARNING"), pytest.raises(ValueError, match=expected_msg):
+            store._deserialize(tampered_raw, metadata)
+        assert store.gdn_decode_failures == 1
+        assert store.gdn_state_dequantizations == 0
+        assert any(
+            "Rejected GDN sidecar" in r.message and expected_msg in r.message
+            for r in caplog.records
+        )
+
+        with pytest.raises(ValueError, match=expected_msg):
+            store._reconstruct_from_safetensors(tampered_arrays, metadata)
+        assert store.gdn_decode_failures == 2
+        assert store.gdn_state_dequantizations == 0
+
+        with store._writer_busy:
+            assert store.save(
+                "pending-corrupt",
+                2048,
+                [object()],
+                lambda _s: (extracted, None),
+            )
+            with store._pending_lock:
+                entry = store._pending_writes[("pending-corrupt", 2048)]
+                entry["tensors_raw"] = _poison_raw_scale(
+                    entry["tensors_raw"], scale_key, bad_value
+                )
+            assert store.load("pending-corrupt", 2048) is None
+        assert store.gdn_decode_failures == 3
+        assert store.gdn_state_dequantizations == 0
+
+        staged = store.take_staged_file("pending-corrupt", 2048, timeout_s=5.0)
+        assert staged is not None
+        assert store.load_file(staged) is None
+        assert store.gdn_decode_failures == 4
+        assert store.gdn_state_dequantizations == 0
+    finally:
+        store.shutdown()
+
+
+def test_multiple_corrupt_scale_layers_report_lowest_layer_first(tmp_path):
+    store = BoundarySnapshotSSDStore(tmp_path, gdn_sidecar_state_dtype="rht_int8")
+    try:
+        tensors, metadata = store._serialize_extracted(
+            _multi_layer_rht_extracted(4), "multi-corrupt", 2048
+        )
+        tampered = _poison_raw_scale(tensors, "layer_1_state_1__scale", 0.0)
+        tampered = _poison_raw_scale(tampered, "layer_3_state_1__scale", float("nan"))
+        with pytest.raises(
+            ValueError,
+            match="invalid GDN int8 scale values for layer_1_state_1__scale",
+        ):
+            store._deserialize(tampered, metadata)
+        assert store.gdn_decode_failures == 1
+        assert store.gdn_state_dequantizations == 0
+    finally:
+        store.shutdown()
+
+
+def test_early_abort_on_bad_pooling_delta_ranges_skips_gpu_scale_checks(
+    tmp_path, monkeypatch
+):
+    store = BoundarySnapshotSSDStore(tmp_path, gdn_sidecar_state_dtype="int8")
+    try:
+        tensors, metadata = store._serialize_extracted(
+            _multi_layer_rht_extracted(3), "bad-pooling", 2048
+        )
+        info = json.loads(metadata["layer_info"])
+        info[1]["pooling_delta_ranges"] = "{not-valid-json"
+        tampered_metadata = dict(metadata)
+        tampered_metadata["layer_info"] = json.dumps(info)
+
+        orig_stack = mx.stack
+        orig_eval = mx.eval
+        stack_calls = 0
+        eval_calls = 0
+
+        def counted_stack(*args, **kwargs):
+            nonlocal stack_calls
+            stack_calls += 1
+            return orig_stack(*args, **kwargs)
+
+        def counted_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(mx, "stack", counted_stack)
+        monkeypatch.setattr(mx, "eval", counted_eval)
+
+        assert store._deserialize(tensors, tampered_metadata) is None
+        assert stack_calls == 0
+        assert eval_calls == 0
+        assert store.gdn_state_dequantizations == 0
+        assert store.gdn_decode_failures == 0
+    finally:
+        store.shutdown()

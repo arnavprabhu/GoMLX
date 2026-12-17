@@ -1402,3 +1402,99 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     assert set(tiny_state._fns.keys()) == {
         (branch, steps, mx.bfloat16) for branch in expected_branches
     }
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    prefix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=12,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=12,
+    ),
+    n_literal=st.integers(min_value=0, max_value=4),
+    model_type=st.sampled_from(["qwen3_vl", "gemma3", "paddleocr_vl", "inkling2"]),
+)
+def test_unified_vlm_literal_media_guard_escapes_and_preserves_model_dispatch(
+    prefix: str,
+    suffix: str,
+    n_literal: int,
+    model_type: str,
+) -> None:
+    from omlx.engine.vlm import (
+        OCR_MODEL_GENERATION_DEFAULTS,
+        OCR_MODEL_PROMPTS,
+        OCR_MODEL_TYPES,
+        VLMBatchedEngine,
+    )
+    from omlx.model_discovery import VLM_MODEL_TYPES
+
+    assert "paddleocr_vl" in VLM_MODEL_TYPES
+    assert "paddleocr_vl" in OCR_MODEL_TYPES
+    assert OCR_MODEL_PROMPTS["paddleocr_vl"] == "OCR:"
+    assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["temperature"] == 0.0
+
+    token = (
+        "<|unused_200054|>"
+        if model_type == "inkling2"
+        else ("<start_of_image>" if model_type == "gemma3" else "<|image_pad|>")
+    )
+    body = prefix + (token * n_literal) + suffix
+    messages = [{"role": "user", "content": body}]
+    tools = [{"type": "function", "function": {"name": "f", "description": body}}]
+    ct_kwargs = {"hint": body}
+
+    engine = object.__new__(VLMBatchedEngine)
+    if model_type == "inkling2":
+        vocab = {token: 10, "<|unused_200055|>": 11}
+        tok_stub = SimpleNamespace(
+            get_vocab=lambda: vocab,
+            convert_tokens_to_ids=lambda t: vocab.get(t, -1),
+            chat_template=None,
+        )
+        engine.__dict__.update(
+            {
+                "_model_name": f"{model_type}-prop",
+                "_vlm_model": SimpleNamespace(
+                    config=SimpleNamespace(model_type=model_type)
+                ),
+                "_processor": SimpleNamespace(
+                    image_token=token,
+                    image_token_id=10,
+                    chat_template="plain",
+                    tokenizer=tok_stub,
+                ),
+                "_tokenizer": tok_stub,
+            }
+        )
+    else:
+        engine.__dict__.update(
+            {
+                "_model_name": f"{model_type}-prop",
+                "_vlm_model": SimpleNamespace(
+                    config=SimpleNamespace(model_type=model_type)
+                ),
+                "_processor": SimpleNamespace(image_token=token),
+                "_tokenizer": None,
+            }
+        )
+
+    g_msgs, g_tools, g_ct, guard = VLMBatchedEngine._guard_literal_media_inputs(
+        engine, messages, tools, ct_kwargs, model_type=model_type
+    )
+    assert token not in g_msgs[0]["content"]
+    assert g_tools is not None and token not in g_tools[0]["function"]["description"]
+    assert g_ct is not None and token not in g_ct["hint"]
+
+    if model_type == "inkling2":
+        if n_literal == 0:
+            assert guard is None
+        else:
+            assert guard is not None
+            assert guard.restore_text(g_msgs[0]["content"]) == body
+    else:
+        assert guard is None
+        escaped = f"{token[0]}\u200b{token[1:]}"
+        assert g_msgs[0]["content"].count(escaped) == n_literal
