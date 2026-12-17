@@ -6,10 +6,14 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -162,14 +166,18 @@ def _resolve_explicit_base(base: str, head: str, cwd: Path) -> str | None:
 
 
 def _filter_python_path(
-    repo_root: Path, rel_path: str, exclude_patterns: list[str]
+    repo_root: Path,
+    rel_path: str,
+    exclude_patterns: list[str],
+    *,
+    require_on_disk: bool = True,
 ) -> str | None:
     normalized = PurePosixPath(rel_path).as_posix()
     if not normalized.endswith(".py"):
         return None
     if is_excluded(normalized, exclude_patterns):
         return None
-    if not (repo_root / normalized).is_file():
+    if require_on_disk and not (repo_root / normalized).is_file():
         return None
     return normalized
 
@@ -233,7 +241,9 @@ def collect_diff_scope(
             continue
         parts = line.split("\t")
         status = parts[0]
-        rel_path = _filter_python_path(repo_root, parts[-1], exclude_patterns)
+        rel_path = _filter_python_path(
+            repo_root, parts[-1], exclude_patterns, require_on_disk=not staged
+        )
         if rel_path is None:
             continue
         if status.startswith("A"):
@@ -322,23 +332,75 @@ def _line_in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
     return any(r_start <= line <= r_end for r_start, r_end in ranges)
 
 
-def run_ruff(repo_root: Path, scope: DiffScope) -> int:
+def _normalize_staged_text(text: str, staged_root: Path | None) -> str:
+    if staged_root is None or not text:
+        return text
+    prefixes = {
+        f"{staged_root}{os.sep}",
+        f"{staged_root.as_posix()}/",
+        f"{staged_root.resolve()}{os.sep}",
+        f"{staged_root.resolve().as_posix()}/",
+    }
+    normalized = text
+    for prefix in prefixes:
+        normalized = normalized.replace(prefix, "")
+    return normalized
+
+
+@contextmanager
+def _materialize_staged_files(repo_root: Path, files: list[str]) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix="gomlx-staged-") as tmp_dir:
+        staged_root = Path(tmp_dir).resolve()
+        for rel_path in files:
+            proc = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "show", f":{rel_path}"],
+                cwd=repo_root,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(stderr or f"git show :{rel_path} failed")
+            dest = staged_root / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(proc.stdout)
+        yield staged_root
+
+
+def _mypy_env_with_repo_root(repo_root: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    existing = env.get("MYPYPATH")
+    env["MYPYPATH"] = (
+        f"{repo_root}{os.pathsep}{existing}" if existing else str(repo_root)
+    )
+    return env
+
+
+def run_ruff(
+    repo_root: Path, scope: DiffScope, *, staged_root: Path | None = None
+) -> int:
     """Run Ruff on changed files and fail on violations in full or modified lines."""
     files = scope.all_files
     if not files:
         return 0
+    check_root = staged_root if staged_root is not None else repo_root
+    config_args: list[str] = []
+    if staged_root is not None:
+        pyproject = repo_root / "pyproject.toml"
+        if pyproject.is_file():
+            config_args = ["--config", str(pyproject)]
     proc = subprocess.run(
-        ["ruff", "check", "--output-format=json", "--", *files],
-        cwd=repo_root,
+        ["ruff", "check", *config_args, "--output-format=json", "--", *files],
+        cwd=check_root,
         text=True,
         capture_output=True,
         check=False,
     )
     if proc.stderr:
-        sys.stderr.write(proc.stderr)
+        sys.stderr.write(_normalize_staged_text(proc.stderr, staged_root))
     if proc.returncode not in (0, 1):
         if proc.stdout:
-            sys.stderr.write(proc.stdout)
+            sys.stderr.write(_normalize_staged_text(proc.stdout, staged_root))
         return proc.returncode or 1
 
     raw_items = json.loads(proc.stdout or "[]")
@@ -356,7 +418,7 @@ def run_ruff(repo_root: Path, scope: DiffScope) -> int:
         end_location = item.get("end_location")
         if not isinstance(filename, str) or not isinstance(location, dict):
             continue
-        rel_path = _normalize_repo_path(repo_root, filename)
+        rel_path = _normalize_repo_path(check_root, filename)
         start_row = location.get("row")
         col = location.get("column", 1)
         if not isinstance(start_row, int):
@@ -378,13 +440,21 @@ def run_ruff(repo_root: Path, scope: DiffScope) -> int:
     return 1 if violations else 0
 
 
-def run_black(repo_root: Path, scope: DiffScope) -> int:
+def run_black(
+    repo_root: Path, scope: DiffScope, *, staged_root: Path | None = None
+) -> int:
     """Run Black in check mode on full files and modified line ranges."""
+    check_root = staged_root if staged_root is not None else repo_root
+    config_args: list[str] = []
+    if staged_root is not None:
+        pyproject = repo_root / "pyproject.toml"
+        if pyproject.is_file():
+            config_args = ["--config", str(pyproject)]
     failed = False
     if scope.full_files:
         proc = subprocess.run(
-            ["black", "--check", "--diff", "--", *scope.full_files],
-            cwd=repo_root,
+            ["black", *config_args, "--check", "--diff", "--", *scope.full_files],
+            cwd=check_root,
             text=True,
             capture_output=True,
             check=False,
@@ -392,17 +462,17 @@ def run_black(repo_root: Path, scope: DiffScope) -> int:
         if proc.returncode != 0:
             failed = True
             if proc.stdout:
-                sys.stdout.write(proc.stdout)
+                sys.stdout.write(_normalize_staged_text(proc.stdout, staged_root))
             if proc.stderr:
-                sys.stderr.write(proc.stderr)
+                sys.stderr.write(_normalize_staged_text(proc.stderr, staged_root))
 
     for rel_path, ranges in sorted(scope.modified_ranges.items()):
         if not ranges:
             continue
         range_args = [f"--line-ranges={start}-{end}" for start, end in ranges]
         proc = subprocess.run(
-            ["black", "--check", "--diff", *range_args, "--", rel_path],
-            cwd=repo_root,
+            ["black", *config_args, "--check", "--diff", *range_args, "--", rel_path],
+            cwd=check_root,
             text=True,
             capture_output=True,
             check=False,
@@ -410,80 +480,119 @@ def run_black(repo_root: Path, scope: DiffScope) -> int:
         if proc.returncode != 0:
             failed = True
             if proc.stdout:
-                sys.stdout.write(proc.stdout)
+                sys.stdout.write(_normalize_staged_text(proc.stdout, staged_root))
             if proc.stderr:
-                sys.stderr.write(proc.stderr)
+                sys.stderr.write(_normalize_staged_text(proc.stderr, staged_root))
 
     return 1 if failed else 0
 
 
-def run_mypy(repo_root: Path, scope: DiffScope) -> int:
+def run_mypy(
+    repo_root: Path, scope: DiffScope, *, staged_root: Path | None = None
+) -> int:
     """Run Mypy on changed files and fail on errors in full or modified lines."""
     files = scope.all_files
     if not files:
         return 0
-    proc = subprocess.run(
-        [
-            "mypy",
-            "--explicit-package-bases",
-            "--follow-imports=silent",
-            "--show-column-numbers",
-            "--show-error-codes",
-            "--no-error-summary",
-            "--",
-            *files,
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.stderr:
-        sys.stderr.write(proc.stderr)
-    if proc.returncode not in (0, 1):
-        if proc.stdout:
-            sys.stderr.write(proc.stdout)
-        return proc.returncode or 1
+
+    base_args = [
+        "mypy",
+        "--explicit-package-bases",
+        "--follow-imports=silent",
+        "--show-column-numbers",
+        "--show-error-codes",
+        "--no-error-summary",
+    ]
+    invocations: list[tuple[list[str], Path, dict[str, str] | None, Path]] = []
+    if staged_root is None:
+        invocations.append(([*base_args, "--", *files], repo_root, None, repo_root))
+    else:
+        existing_files = [f for f in files if (repo_root / f).is_file()]
+        deleted_files = [f for f in files if not (repo_root / f).is_file()]
+        if existing_files:
+            shadow_args: list[str] = []
+            for rel_path in existing_files:
+                shadow_args.extend(
+                    ["--shadow-file", rel_path, str(staged_root / rel_path)]
+                )
+            invocations.append(
+                (
+                    [*base_args, *shadow_args, "--", *existing_files],
+                    repo_root,
+                    None,
+                    repo_root,
+                )
+            )
+        if deleted_files:
+            config_args: list[str] = []
+            pyproject = repo_root / "pyproject.toml"
+            if pyproject.is_file():
+                config_args = ["--config-file", str(pyproject)]
+            invocations.append(
+                (
+                    [*base_args, *config_args, "--", *deleted_files],
+                    staged_root,
+                    _mypy_env_with_repo_root(repo_root),
+                    staged_root,
+                )
+            )
 
     full_set = set(scope.full_files)
     output_lines: list[str] = []
     error_count = 0
-    last_included: tuple[str, int | None] | None = None
 
-    for raw_line in proc.stdout.splitlines():
-        line_match = MYPY_LINE_RE.match(raw_line)
-        file_match = None if line_match else MYPY_FILE_RE.match(raw_line)
-        if line_match:
-            rel_path = _normalize_repo_path(repo_root, line_match.group("path"))
-            line_num: int | None = int(line_match.group("line"))
-            severity = line_match.group("severity")
-        elif file_match:
-            rel_path = _normalize_repo_path(repo_root, file_match.group("path"))
-            line_num = None
-            severity = file_match.group("severity")
-        else:
-            last_included = None
-            continue
+    for cmd, cwd, env, path_root in invocations:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.stderr:
+            sys.stderr.write(_normalize_staged_text(proc.stderr, staged_root))
+        if proc.returncode not in (0, 1):
+            if proc.stdout:
+                sys.stderr.write(_normalize_staged_text(proc.stdout, staged_root))
+            return proc.returncode or 1
 
-        if severity == "error":
-            in_scope = (
-                rel_path in full_set
-                or (line_num is None and rel_path in scope.modified_ranges)
-                or (
-                    line_num is not None
-                    and _line_in_ranges(
-                        line_num, scope.modified_ranges.get(rel_path, [])
-                    )
-                )
-            )
-            if in_scope:
-                output_lines.append(raw_line)
-                error_count += 1
-                last_included = (rel_path, line_num)
+        last_included: tuple[str, int | None] | None = None
+        for raw_line in proc.stdout.splitlines():
+            clean_line = _normalize_staged_text(raw_line, staged_root)
+            line_match = MYPY_LINE_RE.match(clean_line)
+            file_match = None if line_match else MYPY_FILE_RE.match(clean_line)
+            if line_match:
+                rel_path = _normalize_repo_path(path_root, line_match.group("path"))
+                line_num: int | None = int(line_match.group("line"))
+                severity = line_match.group("severity")
+            elif file_match:
+                rel_path = _normalize_repo_path(path_root, file_match.group("path"))
+                line_num = None
+                severity = file_match.group("severity")
             else:
                 last_included = None
-        elif severity == "note" and last_included == (rel_path, line_num):
-            output_lines.append(raw_line)
+                continue
+
+            if severity == "error":
+                in_scope = (
+                    rel_path in full_set
+                    or (line_num is None and rel_path in scope.modified_ranges)
+                    or (
+                        line_num is not None
+                        and _line_in_ranges(
+                            line_num, scope.modified_ranges.get(rel_path, [])
+                        )
+                    )
+                )
+                if in_scope:
+                    output_lines.append(clean_line)
+                    error_count += 1
+                    last_included = (rel_path, line_num)
+                else:
+                    last_included = None
+            elif severity == "note" and last_included == (rel_path, line_num):
+                output_lines.append(clean_line)
 
     for line in output_lines:
         print(line)
@@ -551,15 +660,21 @@ def main(argv: list[str] | None = None) -> int:
 
     checks = ("ruff", "black", "mypy") if args.check == "all" else (args.check,)
     exit_code = 0
-    for check in checks:
-        if check == "ruff":
-            rc = run_ruff(repo_root, scope)
-        elif check == "black":
-            rc = run_black(repo_root, scope)
-        else:
-            rc = run_mypy(repo_root, scope)
-        if rc != 0:
-            exit_code = rc
+    staging_ctx = (
+        _materialize_staged_files(repo_root, scope.all_files)
+        if args.staged
+        else nullcontext(None)
+    )
+    with staging_ctx as staged_root:
+        for check in checks:
+            if check == "ruff":
+                rc = run_ruff(repo_root, scope, staged_root=staged_root)
+            elif check == "black":
+                rc = run_black(repo_root, scope, staged_root=staged_root)
+            else:
+                rc = run_mypy(repo_root, scope, staged_root=staged_root)
+            if rc != 0:
+                exit_code = rc
     return exit_code
 
 
