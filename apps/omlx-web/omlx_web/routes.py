@@ -10,6 +10,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -307,7 +308,9 @@ async def login_page(request: Request):
 
 
 @router.get("/dashboard", response_class=HTMLResponse)
-async def dashboard_page(request: Request, is_admin: bool = Depends(require_admin)):
+async def dashboard_page(
+    request: Request, is_admin: Annotated[bool, Depends(require_admin)]
+):
     """
     Render the admin dashboard page.
 
@@ -321,7 +324,9 @@ async def dashboard_page(request: Request, is_admin: bool = Depends(require_admi
 
 
 @router.get("/chat", response_class=HTMLResponse)
-async def chat_page(request: Request, is_admin: bool = Depends(require_admin)):
+async def chat_page(
+    request: Request, is_admin: Annotated[bool, Depends(require_admin)]
+):
     """
     Render the chat page for interacting with models.
 

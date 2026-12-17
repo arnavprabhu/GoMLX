@@ -534,6 +534,11 @@ async def verify_inference_api_key(
     return await verify_api_key(request, credentials)
 
 
+ApiKeyDep = Annotated[bool, Depends(verify_api_key)]
+AdminApiKeyDep = Annotated[bool, Depends(verify_admin_api_key)]
+InferenceApiKeyDep = Annotated[bool, Depends(verify_inference_api_key)]
+
+
 def distributed_inference_enabled() -> bool:
     """Whether the experimental distributed surface is exposed this run."""
 
@@ -3643,7 +3648,7 @@ async def health(response: Response):
 
 
 @app.get("/api/status")
-async def server_status(_: bool = Depends(verify_api_key)):
+async def server_status(_: ApiKeyDep):
     """Lightweight status endpoint for external tool polling (statuslines, scripts)."""
     from .custom_kernels import native_kernel_status
     from .model_discovery import format_size
@@ -4174,7 +4179,7 @@ async def _list_visible_models() -> list[ModelInfo]:
 
 
 @app.get("/v1/models", response_model=None)
-async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONResponse:
+async def list_models(_: InferenceApiKeyDep) -> JSONResponse:
     """List all available models with load status."""
     models = await _list_visible_models()
 
@@ -4193,7 +4198,7 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
 
 
 @app.get("/v1/models/status")
-async def list_models_status(_: bool = Depends(verify_api_key)):
+async def list_models_status(_: ApiKeyDep):
     """
     List all available models with detailed status.
 
@@ -4244,9 +4249,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
 
 
 @app.get("/v1/models/{model_id:path}", response_model=None)
-async def retrieve_model(
-    model_id: str, _: bool = Depends(verify_inference_api_key)
-) -> JSONResponse:
+async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
     """Return one visible model, matching an OpenAI retrieve call."""
     for model in await _list_visible_models():
         if model.id == model_id:
@@ -4255,7 +4258,7 @@ async def retrieve_model(
 
 
 @app.post("/v1/models/{model_id}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_admin_api_key)):
+async def unload_model(model_id: str, _: AdminApiKeyDep):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4296,7 +4299,7 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 
 @app.post("/v1/models/{model_id}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_key)):
+async def load_model_public(model_id: str, _: AdminApiKeyDep):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -4332,7 +4335,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_ke
 async def create_embeddings(
     request: EmbeddingRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create embeddings for input text(s).
@@ -4474,7 +4477,7 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> RerankResponse:
     """
     Rerank documents by relevance to a query.
@@ -4576,7 +4579,7 @@ async def create_rerank(
 async def create_systemone(
     request: SystemOneRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about a state with a decision or chat model.
@@ -4704,7 +4707,7 @@ def _is_decision_model(model: str) -> bool:
 async def create_decisions(
     request: DecisionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about an input with option probabilities.
@@ -5645,7 +5648,7 @@ def _build_usage_model(
 async def create_completion(
     request: CompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
@@ -5998,7 +6001,7 @@ def _apply_preserve_thinking_default(
 async def create_chat_completion(
     request: ChatCompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a chat completion.
@@ -8455,7 +8458,7 @@ def _count_anthropic_prompt(
 async def create_anthropic_message(
     request: AnthropicMessagesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a message using Anthropic Messages API format.
@@ -8624,7 +8627,7 @@ async def create_anthropic_message(
 @app.post("/v1/messages/count_tokens")
 async def count_anthropic_tokens(
     request: TokenCountRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Count tokens in a message request.
@@ -8812,7 +8815,7 @@ async def _tokenize_chat_messages(
 @app.post("/v1/tokenize", response_model=TokenizeResponse)
 async def tokenize(
     request: TokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> TokenizeResponse:
     """Tokenize a prompt or chat messages (vLLM-compatible).
 
@@ -8884,7 +8887,7 @@ async def tokenize(
 @app.post("/v1/detokenize", response_model=DetokenizeResponse)
 async def detokenize(
     request: DetokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> DetokenizeResponse:
     """Decode token IDs to text, keeping special tokens (vLLM-compatible)."""
     _require_not_quantizing()
@@ -8964,7 +8967,7 @@ def _store_response_state(
 async def create_response(
     request: ResponsesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
@@ -9860,7 +9863,7 @@ async def stream_responses_api(
 @app.get("/v1/responses/{response_id}")
 async def get_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Retrieve a stored response."""
     data = _server_state.responses_store.get(response_id)
@@ -9872,7 +9875,7 @@ async def get_response(
 @app.delete("/v1/responses/{response_id}")
 async def delete_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Delete a stored response."""
     if not _server_state.responses_store.delete(response_id):
