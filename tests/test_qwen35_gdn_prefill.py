@@ -52,6 +52,12 @@ def _install_fake_qwen35(monkeypatch):
 def _fresh_gdn_patch(monkeypatch):
     import omlx.patches.qwen35_gdn_chunked as patch
 
+    try:
+        from mlx_lm.models import qwen3_5 as lm_lang
+    except ImportError:
+        lm_lang = None
+    if lm_lang is not None:
+        monkeypatch.setattr(lm_lang, "gated_delta_update", lm_lang.gated_delta_update)
     monkeypatch.setattr(patch, "_PATCHED", False, raising=False)
     yield
     monkeypatch.setattr(patch, "_PATCHED", False, raising=False)
@@ -89,6 +95,48 @@ def test_prefill_patch_routes_default_pipelined(monkeypatch):
         "pipelined_state",
     )
     assert calls == [("pipelined", "g", "beta", None)]
+
+
+def test_prefill_patch_routes_mlx_lm_qwen3_5(monkeypatch):
+    import mlx_lm.models.gated_delta as lm_gd
+    import mlx_lm.models.qwen3_5 as lm_lang
+
+    import omlx.custom_kernels.attention.gated_delta as kernels
+    import omlx.patches.qwen35_gdn_chunked as patch
+
+    _install_fake_qwen35(monkeypatch)
+    monkeypatch.setattr(patch.mx.metal, "is_available", lambda: True)
+
+    def original(*args, **kwargs):
+        return ("lm_original", args[7] if len(args) > 7 else None)
+
+    monkeypatch.setattr(lm_lang, "gated_delta_update", original)
+    monkeypatch.setattr(lm_gd, "compute_g", lambda A_log, a, dt_bias: "lm_g")
+    calls = []
+
+    def pipelined(q, k, v, g, beta, state):
+        calls.append((g, beta.shape, state))
+        return "pipelined_y", "pipelined_state"
+
+    monkeypatch.setattr(kernels, "gated_delta_pipelined", pipelined)
+    assert patch.apply_qwen35_gdn_prefill_patch() is True
+    assert lm_lang.gated_delta_update is not original
+
+    q = _Tensor((1, 128, 16, 128))
+    v = _Tensor((1, 128, 48, 128))
+    a = _Tensor((1, 128, 48))
+    b = mx.zeros((1, 128, 48))
+    assert lm_lang.gated_delta_update(
+        q, q, v, a, b, object(), object(), use_kernel=True
+    ) == ("pipelined_y", "pipelined_state")
+    assert calls[0][0] == "lm_g"
+    assert calls[0][1] == (1, 128, 48)
+    assert calls[0][2] is None
+
+    state = _Tensor((1, 48, 128, 128))
+    assert lm_lang.gated_delta_update(
+        q, q, v, a, b, object(), object(), state, use_kernel=False
+    ) == ("lm_original", state)
 
 
 def test_prefill_patch_blocked_seq_impl_opt_in(monkeypatch):
@@ -302,6 +350,109 @@ def test_blocked_seq_float32_default_fits_threadgroup_memory():
     ).item()
     assert y_err < 1e-6
     assert s_rel < 1e-6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_batched_engine_start_installs_gdn_prefill_patch(monkeypatch, enabled):
+    import omlx.engine.batched as batched
+    from omlx.model_settings import ModelSettings
+
+    class _AbortError(Exception):
+        pass
+
+    called = []
+
+    def record():
+        called.append(True)
+        return False
+
+    async def no_offload(self, model, loop):
+        return (0, None, None, None, None)
+
+    async def no_post(self, *args, **kwargs):
+        return None
+
+    def abort(*args, **kwargs):
+        raise _AbortError
+
+    engine = batched.BatchedEngine(
+        model_name="test-model", model_settings=ModelSettings()
+    )
+    engine._model_settings.gdn_prefill_enabled = enabled
+    monkeypatch.setattr(batched, "get_tokenizer_config", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "omlx.utils.model_loading.maybe_apply_pre_load_patches",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "omlx.utils.model_loading.maybe_load_custom_quantization",
+        lambda *a, **k: (object(), object()),
+    )
+    monkeypatch.setattr(
+        "omlx.utils.model_loading.apply_post_load_transforms",
+        lambda model, settings: model,
+    )
+    monkeypatch.setattr("omlx.engine_core.get_mlx_executor", lambda: None)
+    monkeypatch.setattr(
+        batched.BatchedEngine,
+        "_apply_common_attention_and_moe_patches",
+        lambda self: None,
+    )
+    monkeypatch.setattr(batched.BatchedEngine, "_apply_moe_expert_offload", no_offload)
+    monkeypatch.setattr(
+        batched.BatchedEngine,
+        "_apply_post_offload_weight_transforms",
+        no_post,
+    )
+    monkeypatch.setattr(
+        "omlx.patches.qwen35_gdn_chunked.apply_qwen35_gdn_prefill_patch", record
+    )
+    monkeypatch.setattr(
+        "omlx.patches.qwen35_q4_mlp.apply_qwen35_q4_mlp_patch", lambda: False
+    )
+    monkeypatch.setattr(
+        "omlx.patches.qwen35_q4_mlp.apply_qwen35_q4_lm_prefill_linear_patch",
+        lambda: False,
+    )
+    monkeypatch.setattr(batched, "is_oqh_checkpoint", abort)
+
+    with pytest.raises(_AbortError):
+        await engine.start()
+    assert called == ([True] if enabled else [])
+
+
+def test_padded_mask_check_memoized_per_mask_and_padding(monkeypatch):
+    from mlx_lm.models.base import create_causal_mask
+
+    from omlx.patches import qwen35_padded_row_attention as padded
+
+    pads = mx.array([600, 3000], dtype=mx.int32)
+    offset, length = 9000, 4
+    mask = create_causal_mask(length, offset=offset, left_padding=pads)
+    mx.eval(mask, pads)
+    calls = []
+    real_create = padded.create_causal_mask
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr(padded, "create_causal_mask", counted)
+    for _ in range(16):
+        assert padded._mask_is_left_padded_causal(mask, offset, pads, length) == (
+            True,
+            (600, 3000),
+        )
+    assert calls == [1]
+
+    other_pads = mx.array([600, 3000], dtype=mx.int32)
+    mx.eval(other_pads)
+    assert padded._mask_is_left_padded_causal(mask, offset, other_pads, length) == (
+        True,
+        (600, 3000),
+    )
+    assert calls == [1, 1]
 
 
 def test_prefill_patch_preserves_cache_owned_kernel_dispatch(monkeypatch):
