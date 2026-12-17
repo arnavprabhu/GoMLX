@@ -6,7 +6,6 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 """
 
 import asyncio
-import enum
 import hashlib
 import json
 import logging
@@ -15,6 +14,7 @@ import struct
 import time
 import uuid
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -41,7 +41,7 @@ class _QuantCancelled(Exception):
     pass
 
 
-class QuantStatus(str, enum.Enum):
+class QuantStatus(StrEnum):
     """Status of a quantization task."""
 
     PENDING = "pending"
