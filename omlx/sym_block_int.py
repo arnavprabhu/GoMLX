@@ -51,6 +51,14 @@ SYM_CODEBOOKS: dict[int, tuple[int, ...]] = {
 _DEFAULT_A8_MIN_TOKENS = 9
 _DEFAULT_MOE_NAX_MIN_ROUTES = 64
 _SYM_MEMO_SIZE = 8
+_FP16_MAX = 65504.0
+
+
+def _cast_sym_scale(scale: mx.array, scale_dtype: mx.Dtype) -> mx.array:
+    s = mx.maximum(scale, 0.0)
+    if scale_dtype == mx.float16:
+        s = mx.minimum(s, _FP16_MAX)
+    return s.astype(scale_dtype).astype(mx.float32)
 
 
 def _sym_eff_bits(bits: int) -> float:
@@ -497,6 +505,53 @@ def _hessian_refine_codes(
     return mx.round(q_gn).astype(mx.int32).transpose(1, 0, 2)
 
 
+def _hessian_refine_nonuniform_codes(
+    wf: mx.array,
+    scales_f: mx.array,
+    idx_blk: mx.array,
+    hessian: mx.array,
+    bits: int,
+    *,
+    sweeps: int = 2,
+) -> mx.array:
+    """Vectorized coordinate-descent rounding for non-uniform LUT codes over ``(G, 128, 128)`` Hessians."""
+    _, g, b = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    if hessian.shape != (g, b, b):
+        raise ValueError(f"Expected hessian shape ({g}, {b}, {b}), got {hessian.shape}")
+    lut = _sym_lut_array(bits)
+    h_mat = hessian.astype(mx.float32)
+    w_gn = wf.transpose(1, 0, 2)
+    s_gn = scales_f.transpose(1, 0)[..., None]
+    idx_gn = idx_blk.astype(mx.int32).transpose(1, 0, 2)
+    err = w_gn - lut[idx_gn] * s_gn
+    h_diag = mx.maximum(mx.diagonal(h_mat, axis1=-2, axis2=-1), 1e-12)
+
+    for _ in range(sweeps):
+        grad = mx.matmul(err, h_mat)
+        for j in range(b):
+            g_j = grad[:, :, j]
+            hd_j = h_diag[:, j : j + 1]
+            s_j = s_gn[:, :, 0]
+            denom = mx.maximum(s_j * hd_j, 1e-12)
+            old_idx = idx_gn[:, :, j]
+            old_c = lut[old_idx]
+            target = old_c + g_j / denom
+            new_idx = _nearest_lut_idx(target, lut)
+            new_c = lut[new_idx]
+            dw = (new_c - old_c) * s_j
+            d_obj = dw * (hd_j * dw - 2.0 * g_j)
+            accept = (
+                (s_j > 0.0) & (new_idx != old_idx) & mx.isfinite(d_obj) & (d_obj < 0.0)
+            )
+            eff_idx = mx.where(accept, new_idx, old_idx)
+            eff_dw = mx.where(accept, dw, 0.0)
+            idx_gn = idx_gn.at[:, :, j].add(eff_idx - old_idx)
+            err = err.at[:, :, j].add(-eff_dw)
+            grad = grad - eff_dw[:, :, None] * h_mat[:, j : j + 1, :]
+
+    return idx_gn.transpose(1, 0, 2)
+
+
 def _shrink_sym_gram(
     gram: mx.array, shrink: float = 1.0, ridge: float = 1e-4
 ) -> mx.array:
@@ -616,7 +671,7 @@ def _refit_block_scales_full_h(
         num = mx.sum(grad[..., c0:c1] * qg, axis=-1)
         ds = mx.where(den > 1e-12, num / mx.maximum(den, 1e-12), 0.0)
         sg = cur_s[..., g]
-        s_cand = mx.maximum(sg + ds, 0.0).astype(scale_dtype).astype(mx.float32)
+        s_cand = _cast_sym_scale(sg + ds, scale_dtype)
         eff_ds = s_cand - sg
         d_obj = eff_ds * (eff_ds * den - 2.0 * num)
         accept = mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
@@ -628,6 +683,75 @@ def _refit_block_scales_full_h(
     out = mx.stack(new_s_cols, axis=-1)
     mx.eval(out)
     return out
+
+
+def _validate_cd_sweep_step(
+    cand: mx.array,
+    s_full: mx.array,
+    w: mx.array,
+    r: mx.array,
+    last: float,
+    base_scale: float,
+    *,
+    rhs: mx.array | None = None,
+    lut: mx.array | None = None,
+    qmin: float = 0.0,
+    max_code: int | None = None,
+    vq_idx_cand: mx.array | None = None,
+    vq_sgn_cand: mx.array | None = None,
+    max_vq_idx: int | None = None,
+    max_vq_sgn: int | None = None,
+) -> tuple[bool, bool, float]:
+    """Validate a coordinate-descent sweep candidate and enforce monotonic rollback.
+
+    Clips non-uniform LUT indices to ``[0, n_lev - 1]`` before indexing, checks
+    candidate code and VQ index/sign finiteness and range, injects ``NaN`` into
+    the objective on any invalid candidate, and rejects sweeps whose objective
+    is non-finite or exceeds ``last``.
+
+    Returns ``(accepted, should_stop, updated_last)``.
+    """
+    if lut is not None:
+        n_lev = int(lut.shape[0])
+        u_idx = mx.clip(cand.astype(mx.int32), 0, n_lev - 1)
+        valid_cand = mx.isfinite(cand) & (cand >= 0.0) & (cand <= float(n_lev - 1))
+        q_cand = lut[u_idx]
+    elif vq_idx_cand is not None or vq_sgn_cand is not None:
+        valid_cand = mx.isfinite(cand)
+        q_cand = cand
+    else:
+        valid_cand = mx.isfinite(cand)
+        if max_code is not None:
+            valid_cand = valid_cand & (cand >= 0.0) & (cand <= float(max_code))
+        q_cand = cand + qmin
+
+    err_now = mx.where(valid_cand, s_full * q_cand - w, float("nan"))
+    grad = r - rhs if rhs is not None else r
+    obj_arr = mx.sum(err_now * grad)
+
+    if vq_idx_cand is not None:
+        idx_ok = mx.isfinite(vq_idx_cand) & (vq_idx_cand >= 0.0)
+        if max_vq_idx is not None:
+            idx_ok = idx_ok & (vq_idx_cand <= float(max_vq_idx))
+        obj_arr = mx.where(
+            mx.all(idx_ok), obj_arr, mx.array(float("nan"), dtype=mx.float32)
+        )
+    if vq_sgn_cand is not None:
+        sgn_ok = mx.isfinite(vq_sgn_cand) & (vq_sgn_cand >= 0.0)
+        if max_vq_sgn is not None:
+            sgn_ok = sgn_ok & (vq_sgn_cand <= float(max_vq_sgn))
+        obj_arr = mx.where(
+            mx.all(sgn_ok), obj_arr, mx.array(float("nan"), dtype=mx.float32)
+        )
+
+    obj_value = obj_arr.item()
+    if isinstance(obj_value, complex):
+        obj_value = obj_value.real
+    obj = float(obj_value)
+    if not math.isfinite(obj) or obj > last:
+        return False, True, last
+    converged = (last - obj) <= 1e-4 * base_scale
+    return True, converged, obj
 
 
 def _hessian_refine_nonuniform_gpu(
@@ -702,19 +826,14 @@ def _hessian_refine_nonuniform_gpu(
                 if g % 16 == 15:
                     mx.eval(r, blocks)
             u3_cand = mx.concatenate(blocks, axis=-1)
-            u3_idx = mx.clip(u3_cand.astype(mx.int32), 0, n_lev - 1)
-            err_now = (
-                s_full * lut[u3_idx]
-                - w3
-                + mx.where(mx.isfinite(u3_cand), 0.0, float("nan"))
+            accepted, should_stop, last = _validate_cd_sweep_step(
+                u3_cand, s_full, w3, r, last, base_scale, lut=lut, rhs=rhs3
             )
-            obj = float(mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)))
-            if not math.isfinite(obj) or obj > last:
+            if not accepted:
                 break
             u3 = u3_cand
-            if last - obj <= 1e-4 * base_scale:
+            if should_stop:
                 break
-            last = obj
         mx.eval(u3)
         if refit_scales:
             cur_s = _refit_block_scales_full_h(
@@ -747,6 +866,7 @@ def _hessian_refine_full_gpu(
     N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
     K = G * B
     qmin = float(-(1 << (bits - 1)))
+    qmax = float((1 << (bits - 1)) - 1)
     H = gram_full.astype(mx.float32)
     if H.ndim == 2:
         H = H[None]
@@ -772,7 +892,7 @@ def _hessian_refine_full_gpu(
                 w3, u3, s64, b64, H, bits, gs_cd
             )
             if math.isfinite(after) and after <= before:
-                u3 = u3_cand
+                u3 = mx.clip(u3_cand, 0.0, float(qmax_u))
                 mx.eval(u3)
         else:
             if kernel is None:
@@ -812,24 +932,32 @@ def _hessian_refine_full_gpu(
                     blocks.append(new_codes.reshape(1, N, gs_cd))
                     if g % 16 == 15:
                         mx.eval(r, blocks)
-                u3_cand = mx.concatenate(blocks, axis=-1)
-                err_now = s_full * u3_cand + b_full - w3
-                obj = float(
-                    mx.sum(err_now * (r - rhs3 if rhs3 is not None else r)).item()
+                u3_cand = mx.clip(mx.concatenate(blocks, axis=-1), 0.0, float(qmax_u))
+                accepted, should_stop, last = _validate_cd_sweep_step(
+                    u3_cand,
+                    s_full,
+                    w3,
+                    r,
+                    last,
+                    base_scale,
+                    rhs=rhs3,
+                    qmin=qmin,
+                    max_code=qmax_u,
                 )
-                if not math.isfinite(obj) or obj > last:
+                if not accepted:
                     break
                 u3 = u3_cand
-                if last - obj <= 1e-4 * base_scale:
+                if should_stop:
                     break
-                last = obj
             mx.eval(u3)
         if refit_scales:
             cur_s = _refit_block_scales_full_h(
                 w2, u3[0] + qmin, cur_s, H0, scale_dtype, rhs=rhs
             )
 
-    q_out = mx.round(u3[0] + qmin).astype(mx.int32).reshape(N, G, B)
+    q_out = (
+        mx.clip(mx.round(u3[0] + qmin), qmin, qmax).astype(mx.int32).reshape(N, G, B)
+    )
     return q_out, cur_s
 
 
@@ -838,7 +966,7 @@ def _pack_sym_uint_indices(u_flat: mx.array, bits: int) -> mx.array:
     N, K = int(u_flat.shape[0]), int(u_flat.shape[1])
     u = u_flat.astype(mx.uint32)
     if bits == 2:
-        b = u.reshape(N, K // 16, 4, 4)
+        b = (u & 0x3).reshape(N, K // 16, 4, 4)
         byte_val = (
             b[:, :, 0, :]
             | (b[:, :, 1, :] << 2)
@@ -883,7 +1011,7 @@ def _pack_sym_uint_indices(u_flat: mx.array, bits: int) -> mx.array:
         w2 = b2[:, :, 0] | (b2[:, :, 1] << 8) | (b2[:, :, 2] << 16) | (b2[:, :, 3] << 24)
         return mx.contiguous(mx.stack([w0, w1, w2], axis=-1).reshape(N, (K // 32) * 3))
     if bits in (4, 14):
-        b = u.reshape(N, K // 16, 4, 4)
+        b = (u & 0xF).reshape(N, K // 16, 4, 4)
         b0 = b[:, :, 0, :] | (b[:, :, 1, :] << 4)
         b1 = b[:, :, 2, :] | (b[:, :, 3, :] << 4)
         w0 = b0[:, :, 0] | (b0[:, :, 1] << 8) | (b0[:, :, 2] << 16) | (b0[:, :, 3] << 24)
@@ -1020,7 +1148,7 @@ def pack_sym_weights(
         lut_rms = float(mx.sqrt(mx.mean(lut * lut)).item())
         lut_max = float(mx.max(mx.abs(lut)).item())
         base_s = rms / lut_rms
-        scales_f = mx.maximum(base_s, 0.0).astype(dt).astype(mx.float32)
+        scales_f = _cast_sym_scale(base_s, dt)
         if mse_clip:
             mults = (
                 (0.65, 0.72, 0.78, 0.84, 0.90, 0.96, 1.00, 1.05, 1.12, 1.20, 1.30, 1.42)
@@ -1036,7 +1164,7 @@ def pack_sym_weights(
             best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
             best_s = scales_f
             for s_raw in cands:
-                s_c = mx.maximum(s_raw, 0.0).astype(dt).astype(mx.float32)
+                s_c = _cast_sym_scale(s_raw, dt)
                 inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                 idx_c = _nearest_lut_idx(wf * inv_c[..., None], lut)
                 sq_err = (wf - lut[idx_c] * s_c[..., None]) ** 2
@@ -1060,7 +1188,7 @@ def pack_sym_weights(
                 s_fit = mx.where(
                     den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
                 )
-                s_c = s_fit.astype(dt).astype(mx.float32)
+                s_c = _cast_sym_scale(s_fit, dt)
                 inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                 c_n = lut[_nearest_lut_idx(wf * inv_n[..., None], lut)]
                 sq_err = (wf - c_n * s_c[..., None]) ** 2
@@ -1075,23 +1203,31 @@ def pack_sym_weights(
             scales_f = best_s
         inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
         idx_blk = _nearest_lut_idx(wf * inv[..., None], lut)
-        if hessian is not None and is_full_gram:
-            idx_blk, scales_f = _hessian_refine_nonuniform_gpu(
-                wf,
-                scales_f,
-                idx_blk,
-                hessian,
-                bits,
-                dt,
-                asym_rhs=asym_rhs,
-                refit_scales=mse_clip,
-            )
-        scales = scales_f.astype(dt)
+        if hessian is not None:
+            if is_full_gram and (
+                mx.default_device() == mx.gpu
+                or hessian.shape != (G, SYM_GROUP_SIZE, SYM_GROUP_SIZE)
+            ):
+                idx_blk, scales_f = _hessian_refine_nonuniform_gpu(
+                    wf,
+                    scales_f,
+                    idx_blk,
+                    hessian,
+                    bits,
+                    dt,
+                    asym_rhs=asym_rhs,
+                    refit_scales=mse_clip,
+                )
+            else:
+                idx_blk = _hessian_refine_nonuniform_codes(
+                    wf, scales_f, idx_blk, hessian, bits
+                )
+        scales = _cast_sym_scale(scales_f, dt).astype(dt)
         return _pack_sym_uint_indices(idx_blk.reshape(N, K), bits), mx.contiguous(scales)
 
     qmin = float(-(1 << (bits - 1)))
     qmax = float((1 << (bits - 1)) - 1)
-    scales_f = mx.where(amax > 0, amax / qmax, 0.0).astype(dt).astype(mx.float32)
+    scales_f = _cast_sym_scale(mx.where(amax > 0, amax / qmax, 0.0), dt)
     if mse_clip and bits < 8:
         if bits == 4:
             rms_mults = (
@@ -1109,7 +1245,7 @@ def pack_sym_weights(
         best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
         best_s = scales_f
         for s_raw in cands:
-            s_c = s_raw.astype(dt).astype(mx.float32)
+            s_c = _cast_sym_scale(s_raw, dt)
             inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
             q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
             sq_err = (wf - q_c * s_c[..., None]) ** 2
@@ -1133,7 +1269,7 @@ def pack_sym_weights(
             s_fit = mx.where(
                 den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
             )
-            s_c = s_fit.astype(dt).astype(mx.float32)
+            s_c = _cast_sym_scale(s_fit, dt)
             inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
             q_n = mx.clip(mx.round(wf * inv_n[..., None]), qmin, qmax)
             sq_err = (wf - q_n * s_c[..., None]) ** 2
@@ -1150,7 +1286,7 @@ def pack_sym_weights(
         best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
         best_s = scales_f
         for alpha in (0.95, 0.97, 0.985, 0.995, 1.00, 1.005):
-            s_c = (amax * (alpha / qmax)).astype(dt).astype(mx.float32)
+            s_c = _cast_sym_scale(amax * (alpha / qmax), dt)
             inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
             q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
             err = mx.sum(((wf - q_c * s_c[..., None]) ** 2) * chan_weights, axis=-1)
@@ -1177,7 +1313,7 @@ def pack_sym_weights(
             q_blk = _hessian_refine_codes(
                 wf, scales_f, q_blk, hessian, qmax, qmin=qmin
             )
-    scales = scales_f.astype(dt)
+    scales = _cast_sym_scale(scales_f, dt).astype(dt)
     if bits == 8:
         packed = q_blk.astype(mx.int8).reshape(N, K).view(mx.uint32).reshape(N, K // 4)
         return mx.contiguous(packed), mx.contiguous(scales)
@@ -3173,10 +3309,22 @@ def _solve_bit_knapsack(
     """Greedy marginal sensitivity-per-byte knapsack over sorted bit tiers."""
     ordered = tuple(sorted(tiers, key=_sym_eff_bits))
     eff_hb = {b: int(round(_sym_eff_bits(b) * 2)) for b in ordered}
+    tiers_by_hb: dict[int, list[int]] = {}
+    for b in ordered:
+        tiers_by_hb.setdefault(eff_hb[b], []).append(b)
     base_b = ordered[0]
+    base_hb = eff_hb[base_b]
     base_eff = _sym_eff_bits(base_b)
     total_elems = sum(elems for _, elems in sens.values())
-    plan = {p: base_b for p in sens}
+    plan: dict[str, int] = {}
+    for p, (errs, _elems) in sens.items():
+        best_b = base_b
+        best_err = errs.get(base_b, float("inf"))
+        for cand_b in tiers_by_hb[base_hb]:
+            if cand_b in errs and errs[cand_b] < best_err:
+                best_err = errs[cand_b]
+                best_b = cand_b
+        plan[p] = best_b
     # Base tier uses eff_bits + 0.125 bpw (weight bits + 16-bit scale per 128 elements).
     extra_bpw = max(0.0, float(target_bpw) - (base_eff + 0.125))
     extra_half_bits_budget = int(extra_bpw * total_elems * 2.0)
@@ -3189,19 +3337,29 @@ def _solve_bit_knapsack(
         for p, (errs, elems) in sens.items():
             cur_b = plan[p]
             cur_hb = eff_hb[cur_b]
-            for nxt_b in ordered:
-                nxt_hb = eff_hb[nxt_b]
-                if nxt_hb <= cur_hb or nxt_b not in errs or cur_b not in errs:
+            if cur_b not in errs:
+                continue
+            cur_err = errs[cur_b]
+            for nxt_hb, hb_tiers in tiers_by_hb.items():
+                if nxt_hb <= cur_hb:
                     continue
                 cost_hb = (nxt_hb - cur_hb) * elems
                 if used_hb + cost_hb > extra_half_bits_budget:
                     continue
-                gain = max(0.0, errs[cur_b] - errs[nxt_b])
+                best_hb_b: int | None = None
+                cand_err = float("inf")
+                for nxt_b in hb_tiers:
+                    if nxt_b in errs and errs[nxt_b] < cand_err:
+                        cand_err = errs[nxt_b]
+                        best_hb_b = nxt_b
+                if best_hb_b is None:
+                    continue
+                gain = max(0.0, cur_err - cand_err)
                 ratio = gain / max(1, cost_hb)
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_p = p
-                    best_next_b = nxt_b
+                    best_next_b = best_hb_b
                     best_cost_hb = cost_hb
         if best_p is None:
             break

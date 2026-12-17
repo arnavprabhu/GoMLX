@@ -6,6 +6,7 @@ All offline: process groups, killpg, SSH sweeps, pools, and probes are mocked.
 """
 
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,11 @@ def _client() -> TestClient:
     app = FastAPI()
     app.include_router(routes.router)
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _configure_test_model_dirs(monkeypatch):
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [Path("/models")])
 
 
 # ---------------------------------------------------------------------------
