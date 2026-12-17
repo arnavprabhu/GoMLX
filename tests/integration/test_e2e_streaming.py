@@ -5220,14 +5220,21 @@ async def test_qwen_recovery_delivers_calls_once(api, chunk_size, shape):
 async def test_qwen_unrecoverable_sibling_is_not_success(api, valid_prefix, bad, code):
     events = await _recovery_stream((_RECOVERY_CALL if valid_prefix else "") + bad, api)
     calls = _recovery_calls(events, api)
+    if api == "anthropic":
+        assert len(calls) == 0
+        error_events = [e for e in events if "error" in e]
+        assert len(error_events) == 1
+        assert error_events[0]["error"]["type"] == "api_error"
+        assert set(error_events[0]["error"].keys()) == {"type", "message"}
+        assert not any(e.get("type") == "message_delta" for e in events)
+        assert not any(e.get("type") == "message_stop" for e in events)
+        return
     assert len(calls) == int(valid_prefix)
     if api == "responses":
         assert events[-1]["type"] == "response.failed"
         assert events[-1]["response"]["error"]["code"] == code
     else:
         assert [e["error"]["code"] for e in events if "error" in e] == [code]
-        if api == "anthropic":
-            assert not any(e.get("type") == "message_delta" for e in events)
     if api == "chat":
         assert not any(
             c.get("finish_reason") for e in events for c in e.get("choices", [])
@@ -5282,12 +5289,14 @@ async def test_qwen_closed_envelope_with_unclosed_parameter_never_emits_call():
 async def test_tool_calls_finish_without_calls_is_invalid(api, raw):
     events = await _recovery_stream(raw, api, finish_reason="tool_calls")
 
-    assert _recovery_error_codes(events, api) == ["invalid_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "invalid_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert _recovery_calls(events, api) == []
     if api == "chat":
         assert _chat_finish_reasons(events) == []
     elif api == "anthropic":
         assert not any(e.get("type") == "message_delta" for e in events)
+        assert not any(e.get("type") == "message_stop" for e in events)
     else:
         assert events[-1]["type"] == "response.failed"
 
@@ -5371,6 +5380,8 @@ def _recovery_text(events, api):
 
 
 def _recovery_error_codes(events, api):
+    if api == "anthropic":
+        return [e["error"]["type"] for e in events if "error" in e]
     codes = [e["error"]["code"] for e in events if "error" in e]
     if api == "responses":
         codes += [
@@ -5472,7 +5483,8 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
 async def test_withheld_tool_payload_is_not_recovered(api, raw, visible):
     events = await _recovery_stream(raw, api)
 
-    assert _recovery_error_codes(events, api) == ["incomplete_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "incomplete_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert not _recovery_calls(events, api)
     assert _recovery_text(events, api) == visible
 
@@ -5516,7 +5528,8 @@ async def test_unclosed_tool_envelope_3153_is_not_stop_content(api, qwen_parser)
         )
     assert _ISSUE_3153_FRAGMENT not in content
     assert "<function=websearch>" not in content
-    assert _recovery_error_codes(events, api) == ["incomplete_tool_call"]
+    expected_error = "api_error" if api == "anthropic" else "incomplete_tool_call"
+    assert _recovery_error_codes(events, api) == [expected_error]
     assert not _recovery_calls(events, api)
 
 
