@@ -15,7 +15,7 @@ import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, overload
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -286,11 +286,7 @@ def _fused_swiglu_symbol(bits: int, *, dual: bool) -> str:
     if bits == 4:
         return "ane_dual_q4_swiglu_t" if dual else "ane_q4_swiglu_t"
     if bits in (5, 6, 8):
-        return (
-            "ane_dual_affine_swiglu_t"
-            if dual
-            else "ane_affine_swiglu_t"
-        )
+        return "ane_dual_affine_swiglu_t" if dual else "ane_affine_swiglu_t"
     raise ValueError(f"Unsupported ANE SwiGLU bit width: {bits}")
 
 
@@ -486,26 +482,14 @@ def _eligible_pair(mlp: Any) -> bool:
 
 def _cpu_gate_kernel_symbol(bits: int, *, dual: bool = True) -> str | None:
     if bits == 4:
-        return (
-            "ane_dual_cpu_fp16_q4_swiglu_t"
-            if dual
-            else "ane_cpu_fp16_q4_swiglu_t"
-        )
+        return "ane_dual_cpu_fp16_q4_swiglu_t" if dual else "ane_cpu_fp16_q4_swiglu_t"
     if bits in (5, 6, 8):
-        return (
-            "ane_dual_cpu_fp16_swiglu_t"
-            if dual
-            else "ane_cpu_fp16_swiglu_t"
-        )
+        return "ane_dual_cpu_fp16_swiglu_t" if dual else "ane_cpu_fp16_swiglu_t"
     return None
 
 
 def _cpu_gdn_kernel_symbol(*, dual: bool) -> str:
-    return (
-        "ane_dual_cpu_fp16_affine_qmm_t"
-        if dual
-        else "ane_cpu_fp16_affine_qmm_t"
-    )
+    return "ane_dual_cpu_fp16_affine_qmm_t" if dual else "ane_cpu_fp16_affine_qmm_t"
 
 
 def _dequantize_rows(
@@ -547,9 +531,7 @@ def _dequantize_pair_rows(
     )
 
 
-def _prepare_cpu_linear(
-    linear: Any, fraction: float
-) -> _CpuLinearState | None:
+def _prepare_cpu_linear(linear: Any, fraction: float) -> _CpuLinearState | None:
     """Eagerly split one affine projection into FP16 CPU and quantized GPU rows."""
     from omlx.custom_kernels.quant_matmul import ane as fast
 
@@ -640,9 +622,15 @@ def _prepare_down_for_bank(
         True,
         ane_outputs,
         lambda s, e: _dequantize_rows(linear, s, e, group_size, bits, mx.float32),
-        (lambda: _dequantize_rows(linear, ane_outputs, gpu_start, group_size, bits, mx.float16))
-        if cpu_outputs
-        else None,
+        (
+            (
+                lambda: _dequantize_rows(
+                    linear, ane_outputs, gpu_start, group_size, bits, mx.float16
+                )
+            )
+            if cpu_outputs
+            else None
+        ),
         eval_arrays=[weight, scales, biases],
     )
     return _AneDownState(
@@ -756,6 +744,10 @@ def _build_pair_state(
 ) -> tuple[_CombinedMLPState, mx.array | None, mx.array | None]:
     gate, up, bits, group_size, ane_outputs, cpu_outputs, gpu_outputs, dual_ane = layout
     gpu_start = ane_outputs + cpu_outputs
+    weight: mx.array | None
+    scales: mx.array | None
+    biases: mx.array | None
+    up_suffix: tuple[mx.array, mx.array, mx.array] | None
     if gpu_outputs > 0:
         weight, scales, biases, up_suffix = _gate_up_gpu_suffix(
             gate, up, gpu_start, config
@@ -950,20 +942,42 @@ def _post_ane_linear(
     return _linear_qmm(linear, x, variant)
 
 
-def _ane_qmm_dispatch(fast, x: mx.array, state: Any, config: Any, *extra_args) -> mx.array:
+def _ane_qmm_dispatch(
+    fast, x: mx.array, state: Any, config: Any, *extra_args
+) -> mx.array:
     is_dual = state.model1 is not None
     models = (state.model, state.model1) if is_dual else (state.model,)
     if state.cpu_weight is not None:
-        fn = fast.ane_dual_cpu_fp16_affine_qmm_t if is_dual else fast.ane_cpu_fp16_affine_qmm_t
+        fn = (
+            fast.ane_dual_cpu_fp16_affine_qmm_t
+            if is_dual
+            else fast.ane_cpu_fp16_affine_qmm_t
+        )
         return fn(
-            x, state.cpu_weight, state.weight, state.scales, state.biases,
-            *models, state.bits, config.variant, state.group_size,
-            *extra_args, config.cpu_threads, config.cpu_shared_resource,
+            x,
+            state.cpu_weight,
+            state.weight,
+            state.scales,
+            state.biases,
+            *models,
+            state.bits,
+            config.variant,
+            state.group_size,
+            *extra_args,
+            config.cpu_threads,
+            config.cpu_shared_resource,
         )
     fn = fast.ane_dual_affine_qmm_t if is_dual else fast.ane_affine_qmm_t
     return fn(
-        x, state.weight, state.scales, state.biases,
-        *models, state.bits, config.variant, state.group_size, *extra_args,
+        x,
+        state.weight,
+        state.scales,
+        state.biases,
+        *models,
+        state.bits,
+        config.variant,
+        state.group_size,
+        *extra_args,
     )
 
 
@@ -983,11 +997,7 @@ def _post_ane_down(
             cpu_threads=config.cpu_threads,
             cpu_shared_resource=config.cpu_shared_resource,
         )
-    if (
-        state.model is None
-        or state.model1 is None
-        or state.scales.dtype != x.dtype
-    ):
+    if state.model is None or state.model1 is None or state.scales.dtype != x.dtype:
         raise RuntimeError("ANE down-projection state is incomplete")
 
     from omlx.custom_kernels.quant_matmul import ane as fast
@@ -1071,9 +1081,7 @@ def _pack_affine_gdn_suffix(
     )
 
 
-def _gdn_layout(
-    gdn: Any, config: _AneGDNConfig, *, check_dual_symbols: bool = False
-):
+def _gdn_layout(gdn: Any, config: _AneGDNConfig, *, check_dual_symbols: bool = False):
     from omlx.custom_kernels.quant_matmul import ane as fast
 
     if not _eligible_gdn(gdn):
@@ -1136,9 +1144,7 @@ def _dense_logical_slice(
             if spec is None:
                 raise RuntimeError("Unsupported mixed GDN quantization")
             bits, group_size = spec
-            parts.append(
-                _dequantize_rows(linear, lo, hi, group_size, bits, mx.float32)
-            )
+            parts.append(_dequantize_rows(linear, lo, hi, group_size, bits, mx.float32))
         offset += outputs
     return mx.contiguous(mx.concatenate(parts, axis=0))
 
@@ -1190,17 +1196,19 @@ def _build_gdn_state(
         ane_outputs,
         lambda s, e: _dense_logical_slice(logical, ref_dtype, s, e),
         (
-            lambda: _dequantize_rows(
-                qkv,
-                qkv_offset,
-                qkv_offset + cpu_outputs,
-                qkv_group_size,
-                qkv_bits,
-                mx.float16,
+            (
+                lambda: _dequantize_rows(
+                    qkv,
+                    qkv_offset,
+                    qkv_offset + cpu_outputs,
+                    qkv_group_size,
+                    qkv_bits,
+                    mx.float16,
+                )
             )
-        )
-        if cpu_outputs
-        else None,
+            if cpu_outputs
+            else None
+        ),
         include_dense=include_dense,
         eval_arrays=[weight, scales, biases],
     )
@@ -1246,7 +1254,9 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
     ) = layout
     qkv_offset = ane_outputs - z_outputs
     packed_preview = (
-        None if cpu_outputs else _pack_affine_gdn_suffix(qkv, b, a, qkv_offset, qkv_spec)
+        None
+        if cpu_outputs
+        else _pack_affine_gdn_suffix(qkv, b, a, qkv_offset, qkv_spec)
     )
     if packed_preview is None and (gpu_outputs <= 0 or gpu_outputs % 64):
         return None
@@ -1495,7 +1505,9 @@ def _tiled_ane_backend(
     parts = []
     for block in range(full_blocks):
         start = block * seq_len
-        out = exact_fn(module, mx.contiguous(x[:, start : start + seq_len, :]), target_verify)
+        out = exact_fn(
+            module, mx.contiguous(x[:, start : start + seq_len, :]), target_verify
+        )
         if out is None:
             return None
         parts.append(out)
@@ -1503,8 +1515,14 @@ def _tiled_ane_backend(
         tail_x = x[:, full_blocks * seq_len :, :]
         padded = None
         if _tail_padding_profitable(tail_rows, config):
-            padded = exact_fn(module, _pad_fixed_shape_tail(tail_x, seq_len), target_verify)
-        parts.append(slice_fn(padded, tail_rows) if padded is not None else tail_fn(module, tail_x, config))
+            padded = exact_fn(
+                module, _pad_fixed_shape_tail(tail_x, seq_len), target_verify
+            )
+        parts.append(
+            slice_fn(padded, tail_rows)
+            if padded is not None
+            else tail_fn(module, tail_x, config)
+        )
     return join_fn(parts)
 
 
@@ -1512,6 +1530,7 @@ def _gdn_backend(
     gdn: Any, x: mx.array, target_verify: bool = False
 ) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
     """Route exact or internally tiled tokenwise GDN input projections."""
+
     def _join(parts):
         result = tuple(mx.concatenate([p[i] for p in parts], axis=-2) for i in range(4))
         mx.async_eval(*result)
@@ -1524,7 +1543,9 @@ def _gdn_backend(
         target_verify,
         _gdn_backend_exact,
         lambda val, n: tuple(v[..., :n, :] for v in val),
-        lambda m, tx, cfg: tuple(_tail_qmm_or_linear(lin, tx, cfg.variant) for lin in _gdn_linears(m)),
+        lambda m, tx, cfg: tuple(
+            _tail_qmm_or_linear(lin, tx, cfg.variant) for lin in _gdn_linears(m)
+        ),
         _join,
     )
 
@@ -1540,19 +1561,45 @@ def _dispatch_ane_swiglu(
     bits_arg = () if is_q4 else (state.bits,)
     if state.cpu_weight is not None:
         if is_q4:
-            fn = fast.ane_dual_cpu_fp16_q4_swiglu_t if is_dual else fast.ane_cpu_fp16_q4_swiglu_t
+            fn = (
+                fast.ane_dual_cpu_fp16_q4_swiglu_t
+                if is_dual
+                else fast.ane_cpu_fp16_q4_swiglu_t
+            )
         else:
-            fn = fast.ane_dual_cpu_fp16_swiglu_t if is_dual else fast.ane_cpu_fp16_swiglu_t
-        return fn(x, state.cpu_weight, *common, *bits_arg, config.variant, state.group_size, config.cpu_threads, config.cpu_shared_resource, **suffix)
+            fn = (
+                fast.ane_dual_cpu_fp16_swiglu_t
+                if is_dual
+                else fast.ane_cpu_fp16_swiglu_t
+            )
+        result: mx.array = fn(
+            x,
+            state.cpu_weight,
+            *common,
+            *bits_arg,
+            config.variant,
+            state.group_size,
+            config.cpu_threads,
+            config.cpu_shared_resource,
+            **suffix,
+        )
+        return result
     if not is_q4:
         if not fast.has_symbol(_fused_swiglu_symbol(state.bits, dual=is_dual)):
             return None
         fn = fast.ane_dual_affine_swiglu_t if is_dual else fast.ane_affine_swiglu_t
-        return fn(x, *common, state.bits, config.variant, state.group_size, **suffix)
+        result = fn(x, *common, state.bits, config.variant, state.group_size, **suffix)
+        return result
     if is_dual:
-        return fast.ane_dual_q4_swiglu_t(x, *common, config.variant, state.group_size, **suffix)
+        result = fast.ane_dual_q4_swiglu_t(
+            x, *common, config.variant, state.group_size, **suffix
+        )
+        return result
     if fast.has_symbol("ane_q4_swiglu_t"):
-        return fast.ane_q4_swiglu_t(x, *common, config.variant, state.group_size, **suffix)
+        result = fast.ane_q4_swiglu_t(
+            x, *common, config.variant, state.group_size, **suffix
+        )
+        return result
     return None
 
 
@@ -1720,12 +1767,13 @@ def _backend(
     target_verify: bool = False,
 ) -> mx.array | None:
     """Route exact or internally tiled MLP rows without shrinking attention."""
+
     def _mlp_tail(m, tx, cfg):
         gate = _tail_qmm_or_linear(m.gate_proj, tx, cfg.variant)
         up = _tail_qmm_or_linear(m.up_proj, tx, cfg.variant)
         return _tail_qmm_or_linear(m.down_proj, swiglu(gate, up), cfg.variant)
 
-    return _tiled_ane_backend(
+    result: mx.array | None = _tiled_ane_backend(
         mlp,
         "_omlx_ane_prefill_config",
         x,
@@ -1735,9 +1783,10 @@ def _backend(
         _mlp_tail,
         lambda parts: mx.concatenate(parts, axis=-2),
     )
+    return result
 
 
-def _wrap_class(cls: type) -> None:
+def _wrap_class(cls: type[Any]) -> None:
     if cls in _PATCHED_CLASSES:
         return
     original: Callable[..., mx.array] = cls.__call__
@@ -1909,12 +1958,17 @@ def _mlp_gpu_suffix_for_consume(
 ) -> mx.array | None:
     if state.gpu_outputs <= 0:
         return None
+    weight = state.weight
+    scales = state.scales
+    biases = state.biases
+    if weight is None or scales is None or biases is None:
+        return None
     if state.up_suffix is None:
         return _raw_affine_qmm(
             h_norm,
-            state.weight,
-            state.scales,
-            state.biases,
+            weight,
+            scales,
+            biases,
             state.bits,
             state.group_size,
             variant,
@@ -1922,9 +1976,9 @@ def _mlp_gpu_suffix_for_consume(
     up_w, up_s, up_b = state.up_suffix
     g = _raw_affine_qmm(
         h_norm,
-        state.weight,
-        state.scales,
-        state.biases,
+        weight,
+        scales,
+        biases,
         state.bits,
         state.group_size,
         variant,
@@ -1987,6 +2041,7 @@ def _causal_gdn_gpu_part1(
     else:
         q, k = normalize_qk(q, k, inv_scale=k.shape[-1] ** -0.5, eps=1e-6)
 
+    out: mx.array
     out, state = update(
         q,
         k,
@@ -2044,7 +2099,10 @@ def _resolve_host_cache_offset(layers: list[Any], caches: list[Any]) -> int:
         if isinstance(raw, int):
             return raw
         if isinstance(raw, mx.array):
-            return int(raw.item())
+            value = raw.item()
+            if isinstance(value, (int, float)):
+                return int(value)
+            return 0
         return int(raw or 0)
     return 0
 
@@ -2110,7 +2168,7 @@ def _causal_attn_gpu_part1_no_gate(
         fa_mask = vlm_mod._create_qwen3_5_attention_mask(x_norm, cache)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
-        output = vlm_mod.scaled_dot_product_attention(
+        output: mx.array = vlm_mod.scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=attn.scale, mask=fa_mask
         )
     else:
@@ -2176,11 +2234,31 @@ def _causal_attn_full_gpu(
     return h, mx.contiguous(post_norm(h))
 
 
+@overload
 def _causal_mlp_down_and_norm(
     layer: Any,
     act: mx.array,
     h: mx.array,
-    next_in_norm: Any | None,
+    next_in_norm: Callable[[mx.array], mx.array],
+    variant: int,
+) -> tuple[mx.array, mx.array]: ...
+
+
+@overload
+def _causal_mlp_down_and_norm(
+    layer: Any,
+    act: mx.array,
+    h: mx.array,
+    next_in_norm: None,
+    variant: int,
+) -> tuple[mx.array, None]: ...
+
+
+def _causal_mlp_down_and_norm(
+    layer: Any,
+    act: mx.array,
+    h: mx.array,
+    next_in_norm: Callable[[mx.array], mx.array] | None,
     variant: int,
 ) -> tuple[mx.array, mx.array | None]:
     out = h + _post_ane_linear(layer.mlp.down_proj, act, variant)
@@ -2912,9 +2990,7 @@ def install_qwen35_ane_prefill_dispatch() -> bool:
     return False
 
 
-def _bank_chunk_spans(
-    weights: list[mx.array], max_bytes: int
-) -> list[tuple[int, int]]:
+def _bank_chunk_spans(weights: list[mx.array], max_bytes: int) -> list[tuple[int, int]]:
     """Split procedure weights into contiguous spans of at most ``max_bytes``.
 
     A span always holds at least one procedure, so an oversized single
@@ -2924,7 +3000,7 @@ def _bank_chunk_spans(
     start = 0
     span_bytes = 0
     for index, weight in enumerate(weights):
-        nbytes = getattr(weight, "nbytes", weight)
+        nbytes = int(getattr(weight, "nbytes", weight))
         if index > start and span_bytes + nbytes > max_bytes:
             spans.append((start, index))
             start = index
@@ -3062,12 +3138,8 @@ def _compile_dual_banks(
     return _bank_split_ladder(
         [int(weight.nbytes) for weight in weights0],
         lambda start, stop: (
-            fast.ane_compile_linear_bank(
-                weights0[start:stop], sequence_length, 1
-            ),
-            fast.ane_compile_linear_bank(
-                weights1[start:stop], sequence_length, 2
-            ),
+            fast.ane_compile_linear_bank(weights0[start:stop], sequence_length, 1),
+            fast.ane_compile_linear_bank(weights1[start:stop], sequence_length, 2),
         ),
     )
 
@@ -3244,8 +3316,7 @@ def _enable_dual_procedure_banks(
     if 4 in candidate_bits and not fast.has_symbol("ane_dual_q4_swiglu_t"):
         return None
     if any(
-        bits != 4
-        and not fast.has_symbol(_fused_swiglu_symbol(bits, dual=True))
+        bits != 4 and not fast.has_symbol(_fused_swiglu_symbol(bits, dual=True))
         for bits in candidate_bits
     ):
         return None
@@ -3277,7 +3348,7 @@ def _enable_dual_procedure_banks(
 
         def _stage(dense0: mx.array, dense1: mx.array) -> None:
             source_bytes.append(int(dense0.nbytes))
-            if builder0 is not None:
+            if builder0 is not None and builder1 is not None:
                 # The builder reads the raw fp32 buffers from C++, outside
                 # MLX's own accessors, so make the GPU writes fully visible
                 # before handing the pointers over.
@@ -3314,6 +3385,8 @@ def _enable_dual_procedure_banks(
                 return
             if prepared is not None:
                 state, dense0, dense1 = prepared
+                if dense0 is None or dense1 is None:
+                    return
                 _stage(dense0, dense1)
                 idx = len(prepared_mlps)
                 prepared_mlps.append((module, state, layer_config))
@@ -3338,6 +3411,8 @@ def _enable_dual_procedure_banks(
                 return
             if prepared is not None:
                 state, dense0, dense1 = prepared
+                if dense0 is None or dense1 is None:
+                    return
                 _stage(dense0, dense1)
                 idx = len(prepared_gdns)
                 prepared_gdns.append((module, state))
@@ -3392,13 +3467,20 @@ def _enable_dual_procedure_banks(
             for attn_mod in full_attn_modules:
                 _stage_qgate(attn_mod)
 
-        down_entries = [
-            (index, state.down_ane)
-            for index, (_, state, _) in enumerate(prepared_mlps)
-            if state.down_ane is not None
-        ]
-        down_weights0 = [state.compile_weight0 for _, state in down_entries]
-        down_weights1 = [state.compile_weight1 for _, state in down_entries]
+        down_entries: list[tuple[int, _AneDownState]] = []
+        down_weights0: list[mx.array] = []
+        down_weights1: list[mx.array] = []
+        for index, (_, state, _) in enumerate(prepared_mlps):
+            down_ane = state.down_ane
+            if down_ane is None:
+                continue
+            w0 = down_ane.compile_weight0
+            w1 = down_ane.compile_weight1
+            if w0 is None or w1 is None:
+                continue
+            down_entries.append((index, down_ane))
+            down_weights0.append(w0)
+            down_weights1.append(w1)
         procedure_count = len(procedure_entries) + len(down_entries)
         if not procedure_count:
             return (0, 0, 0, 0)
@@ -3504,11 +3586,11 @@ def _enable_dual_procedure_banks(
         ):
             module._omlx_ane_prefill_config = layer_config
             module._omlx_ane_prefill_state = state
-        for (module, _), state in zip(
+        for (module, _), gdn_state in zip(
             prepared_gdns, assigned_gdn_states, strict=True
         ):
             module._omlx_ane_gdn_config = gdn_config
-            module._omlx_ane_gdn_state = state
+            module._omlx_ane_gdn_state = gdn_state
             _register_gdn_module(module)
         for (module, _), qgate_state in zip(
             prepared_qgates, assigned_qgate_states, strict=True
@@ -3532,7 +3614,13 @@ def _enable_dual_procedure_banks(
         warmed = 0
         disabled = 0
 
-        def _warm_pair(module: Any, failed_attr: str, label: str, proc_idx: int, pair: tuple[Any, Any]) -> None:
+        def _warm_pair(
+            module: Any,
+            failed_attr: str,
+            label: str,
+            proc_idx: int,
+            pair: tuple[Any, Any],
+        ) -> None:
             nonlocal warmed, disabled
             try:
                 for warm_model in pair:
@@ -3604,7 +3692,9 @@ def _enable_dual_procedure_banks(
             or getattr(state, "down_cpu", None) is not None
             or getattr(getattr(state, "down_ane", None), "cpu_outputs", 0)
         ]
-        _warm_cpu_sharing_path(config.sequence_length, cpu_mlps, _cpu_gdn_modules(model))
+        _warm_cpu_sharing_path(
+            config.sequence_length, cpu_mlps, _cpu_gdn_modules(model)
+        )
 
     model._omlx_ane_down_prefill_count = sum(
         state.down_ane is not None for state in assigned_mlp_states
@@ -3962,9 +4052,7 @@ def enable_qwen35_ane_prefill(
             "ANE CPU down-projection fraction must be between 0.0 and 0.50"
         )
     if not 0.0 <= ane_down_fraction <= 0.50:
-        raise ValueError(
-            "ANE down-projection fraction must be between 0.0 and 0.50"
-        )
+        raise ValueError("ANE down-projection fraction must be between 0.0 and 0.50")
     if not 0.0 <= cpu_gdn_fraction <= 0.50:
         raise ValueError("ANE CPU GDN fraction must be between 0.0 and 0.50")
     if not 0 <= cpu_threads <= 64:
@@ -4104,9 +4192,7 @@ def enable_qwen35_ane_prefill(
                 "Qwen ANE CPU sharing requires an FP16 checkpoint clone; "
                 "continuing with ANE/GPU only"
             )
-            config = replace(
-                config, cpu_fraction=0.0, cpu_down_fraction=0.0
-            )
+            config = replace(config, cpu_fraction=0.0, cpu_down_fraction=0.0)
             cpu_gdn_fraction = 0.0
         elif cpu_shared_resource:
             if fast.cpu_shared_resource_available():
@@ -4171,11 +4257,7 @@ def enable_qwen35_ane_prefill(
                 gdn_count,
                 resident_programs,
                 sequence_length,
-                (
-                    "NAX"
-                    if fast.ane_hybrid_nax_enabled()
-                    else "classic Metal"
-                ),
+                ("NAX" if fast.ane_hybrid_nax_enabled() else "classic Metal"),
             )
             cpu_mlps = [
                 module
@@ -4291,7 +4373,11 @@ def enable_qwen35_ane_prefill(
     compiled_models: list[Any] = []
     count = dual_count = gdn_count = 0
     mlp_items, mlp_budget_exhausted = _compile_layer_list(
-        candidates, lambda m: _compile_pair(m, config), "_omlx_ane_prefill_failed", "Qwen MLP", len(candidates)
+        candidates,
+        lambda m: _compile_pair(m, config),
+        "_omlx_ane_prefill_failed",
+        "Qwen MLP",
+        len(candidates),
     )
     for module, state, actual in mlp_items:
         module._omlx_ane_prefill_config = config
@@ -4453,9 +4539,7 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
     Returns ``(modules_released, resident_programs_before)``.
     """
     modules_released = 0
-    programs_before = int(
-        getattr(model, "_omlx_ane_resident_program_count", 0) or 0
-    )
+    programs_before = int(getattr(model, "_omlx_ane_resident_program_count", 0) or 0)
     _clear_causal_pipeline(model, _find_qwen35_text_models(model))
     for module in model.modules() if hasattr(model, "modules") else ():
         for state_attr, failed_attr in (

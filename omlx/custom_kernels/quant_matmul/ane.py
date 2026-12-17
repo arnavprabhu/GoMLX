@@ -54,9 +54,8 @@ def cpu_fp16_affine_qmm_t(
         cpu_threads,
     )
     if hasattr(_ext, "cpu_shared_resource_available"):
-        return _ext.cpu_fp16_affine_qmm_t(
-            *args, cpu_shared_resource
-        )
+        result: mx.array = _ext.cpu_fp16_affine_qmm_t(*args, cpu_shared_resource)
+        return result
     return _ext.cpu_fp16_affine_qmm_t(*args)
 
 
@@ -74,9 +73,7 @@ def ane_dual_cpu_fp16_q4_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    if _ext is None or not hasattr(
-        _ext, "ane_dual_cpu_fp16_q4_swiglu_t"
-    ):
+    if _ext is None or not hasattr(_ext, "ane_dual_cpu_fp16_q4_swiglu_t"):
         raise RuntimeError("ANE/CPU/GPU fp16 hybrid SwiGLU is unavailable")
     args = (
         x,
@@ -206,9 +203,7 @@ def ane_dual_cpu_fp16_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    if _ext is None or not hasattr(
-        _ext, "ane_dual_cpu_fp16_swiglu_t"
-    ):
+    if _ext is None or not hasattr(_ext, "ane_dual_cpu_fp16_swiglu_t"):
         raise RuntimeError("ANE/CPU/GPU fp16 hybrid SwiGLU is unavailable")
     return _ext.ane_dual_cpu_fp16_swiglu_t(
         x,
@@ -242,9 +237,7 @@ def ane_dual_cpu_fp16_affine_qmm_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    if _ext is None or not hasattr(
-        _ext, "ane_dual_cpu_fp16_affine_qmm_t"
-    ):
+    if _ext is None or not hasattr(_ext, "ane_dual_cpu_fp16_affine_qmm_t"):
         raise RuntimeError("ANE/CPU/GPU fp16 hybrid affine qmm is unavailable")
     return _ext.ane_dual_cpu_fp16_affine_qmm_t(
         x,
@@ -275,9 +268,7 @@ def cpu_shared_resource_available() -> bool:
 def ane_available() -> bool:
     """Whether the opt-in private ANE runtime is usable on this host."""
     return bool(
-        _ext is not None
-        and hasattr(_ext, "ane_available")
-        and _ext.ane_available()
+        _ext is not None and hasattr(_ext, "ane_available") and _ext.ane_available()
     )
 
 
@@ -351,9 +342,7 @@ def ane_profile_snapshot() -> dict[str, dict[str, float]]:
     }
 
 
-def ane_compile_linear(
-    weight: mx.array, sequence_length: int, ane_instance: int = 0
-):
+def ane_compile_linear(weight: mx.array, sequence_length: int, ane_instance: int = 0):
     if not ane_available():
         raise RuntimeError("Private ANE runtime is unavailable")
     try:
@@ -382,19 +371,15 @@ def ane_bank_compiler_available() -> bool:
 def ane_compile_linear_bank(
     weights: list[mx.array], sequence_length: int, ane_instance: int
 ):
-    if not ane_bank_compiler_available():
+    if _ext is None or not ane_bank_compiler_available():
         raise RuntimeError("Private ANE procedure-bank compiler is unavailable")
-    return _ext.ane_compile_linear_bank(
-        weights, sequence_length, ane_instance
-    )
+    return _ext.ane_compile_linear_bank(weights, sequence_length, ane_instance)
 
 
 def ane_linear_bank_builder(sequence_length: int):
     """Incremental bank builder: add() converts one fp32 slice at a time so
     the caller can release each staging array immediately (issue #2781)."""
-    if not ane_available() or _ext is None or not hasattr(
-        _ext, "AneLinearBankBuilder"
-    ):
+    if not ane_available() or _ext is None or not hasattr(_ext, "AneLinearBankBuilder"):
         raise RuntimeError("Private ANE procedure-bank builder is unavailable")
     return _ext.AneLinearBankBuilder(sequence_length)
 
@@ -403,9 +388,7 @@ def ane_fused_bank_builder(sequence_length: int):
     """Incremental fused SwiGLU/down bank builder: add() converts one fp32
     gate/up/down triple at a time so the caller can release each staging
     array immediately (the issue #2781 recipe applied to fused banks)."""
-    if not ane_available() or _ext is None or not hasattr(
-        _ext, "AneFusedBankBuilder"
-    ):
+    if not ane_available() or _ext is None or not hasattr(_ext, "AneFusedBankBuilder"):
         raise RuntimeError("Private ANE procedure-bank builder is unavailable")
     return _ext.AneFusedBankBuilder(sequence_length)
 
@@ -437,9 +420,7 @@ def ane_affine_qmm_t(
 
 
 def ane_compile_fp16_linear(weight: mx.array, sequence_length: int):
-    if not ane_available() or not hasattr(
-        _ext, "ane_compile_fp16_linear"
-    ):
+    if not ane_available() or not hasattr(_ext, "ane_compile_fp16_linear"):
         raise RuntimeError("Private ANE fp16 runtime is unavailable")
     return _ext.ane_compile_fp16_linear(weight, sequence_length)
 
@@ -623,9 +604,7 @@ def ane_dual_affine_swiglu_t(
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "ane_dual_affine_swiglu_t"):
-        raise RuntimeError(
-            "Dual ANE hybrid affine SwiGLU native kernel is unavailable"
-        )
+        raise RuntimeError("Dual ANE hybrid affine SwiGLU native kernel is unavailable")
     return _ext.ane_dual_affine_swiglu_t(
         x,
         gpu_weight,
@@ -715,9 +694,7 @@ def ane_dual_cpu_fp16_q4_swiglu_down_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    if _ext is None or not hasattr(
-        _ext, "ane_dual_cpu_fp16_q4_swiglu_down_t"
-    ):
+    if _ext is None or not hasattr(_ext, "ane_dual_cpu_fp16_q4_swiglu_down_t"):
         raise RuntimeError(
             "Dual-ANE/CPU fused SwiGLU/down native kernel is unavailable"
         )
@@ -750,13 +727,14 @@ def ane_dual_only_t(
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "ane_dual_only_t"):
         raise RuntimeError("Dual ANE-only native kernel is unavailable")
-    return _ext.ane_dual_only_t(
+    result: mx.array = _ext.ane_dual_only_t(
         x,
         ane_model0,
         ane_model1,
         fuse_swiglu,
         profile_category,
     )
+    return result
 
 
 def ane_dual_launch(
@@ -769,13 +747,14 @@ def ane_dual_launch(
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "ane_dual_launch"):
         raise RuntimeError("Dual ANE async launch native kernel is unavailable")
-    return _ext.ane_dual_launch(
+    result: mx.array = _ext.ane_dual_launch(
         x,
         ane_model0,
         ane_model1,
         slot,
         profile_category,
     )
+    return result
 
 
 def ane_dual_consume(
@@ -791,7 +770,7 @@ def ane_dual_consume(
 ) -> mx.array:
     if _ext is None or not hasattr(_ext, "ane_dual_consume"):
         raise RuntimeError("Dual ANE async consume native kernel is unavailable")
-    return _ext.ane_dual_consume(
+    result: mx.array = _ext.ane_dual_consume(
         token,
         ane_model0,
         ane_model1,
@@ -801,3 +780,4 @@ def ane_dual_consume(
         gpu_suffix,
         output_dtype,
     )
+    return result
