@@ -669,12 +669,241 @@ def _tokenizer_supports_xml_function(tokenizer: object) -> bool:
     )
 
 
+def _scan_function_head(
+    text: str,
+    start: int,
+    *,
+    cursor: int | None = None,
+    saw_gt: bool = False,
+) -> tuple[str, int, bool]:
+    """Classify a ``<function=`` opener at ``start`` as ``yes``, ``no``, or ``pending``.
+
+    Returns ``(status, next_cursor, saw_gt)`` so streaming callers can resume
+    from ``next_cursor`` on subsequent chunks without rescanning from ``start``.
+    """
+    n = len(text)
+    name_start = start + len(_XML_FUNCTION_OPEN)
+    i = name_start if cursor is None else max(cursor, name_start)
+    if not saw_gt:
+        while i < n:
+            ch = text[i]
+            if ch == ">":
+                if i == name_start:
+                    return "no", i + 1, True
+                saw_gt = True
+                i += 1
+                break
+            if ch.isspace() or ch == "<":
+                return "no", i, False
+            i += 1
+        if not saw_gt:
+            return "pending", i, False
+
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i >= n:
+        return "pending", i, True
+    if text.startswith(_XML_PARAMETER_OPEN, i) or text.startswith(
+        _XML_FUNCTION_CLOSE, i
+    ):
+        return "yes", i, True
+    tail = text[i:]
+    if _XML_PARAMETER_OPEN.startswith(tail) or _XML_FUNCTION_CLOSE.startswith(tail):
+        return "pending", i, True
+    return "no", i, True
+
+
+def _naked_function_opens_call(text: str, start: int) -> bool | None:
+    """Whether ``<function=`` at ``start`` opens a call (``None`` if incomplete)."""
+    status, _cursor, _saw_gt = _scan_function_head(text, start)
+    if status == "yes":
+        return True
+    if status == "no":
+        return False
+    return None
+
+
+def _scan_tool_call_head(
+    text: str,
+    start: int,
+    *,
+    cursor: int | None = None,
+) -> tuple[str, int]:
+    """Classify bytes after ``<tool_call>`` at ``start`` as ``yes``, ``no``, or ``pending``."""
+    n = len(text)
+    pos = _skip_ws(text, start if cursor is None else max(cursor, start))
+    if pos >= n:
+        return "pending", pos
+    ch = text[pos]
+    if ch in "{[":
+        return "yes", pos
+    if ch == "<":
+        if text.startswith(_XML_FUNCTION_OPEN, pos):
+            status, fn_cursor, _saw_gt = _scan_function_head(text, pos)
+            return status, fn_cursor
+        if _XML_FUNCTION_OPEN.startswith(text[pos:]):
+            return "pending", pos
+        return "yes", pos
+    if text.startswith("call:", pos):
+        return "yes", pos
+    if "call:".startswith(text[pos:]):
+        return "pending", pos
+    if ch.isalpha() or ch == "_":
+        i = pos + 1
+        while i < n and (text[i].isalnum() or text[i] in "_.-"):
+            i += 1
+        if i >= n:
+            return "pending", pos
+        after_ident = _skip_ws(text, i)
+        if after_ident >= n:
+            return "pending", pos
+        if text[after_ident] in "([{<:":
+            if text.startswith("</tool_call>", after_ident) and after_ident > i:
+                return "no", after_ident
+            return "yes", after_ident
+        return "no", after_ident
+    return "no", pos
+
+
+@dataclass
+class _QuotedStretchCursor:
+    """Persistent incremental state for ``_quoted_tool_call_stretch``."""
+
+    scan_pos: int = 0
+    fn_start: int | None = None
+    fn_cursor: int = 0
+    fn_saw_gt: bool = False
+
+
+def _quoted_tool_call_stretch(
+    text: str,
+    start: int,
+    state: _QuotedStretchCursor | None = None,
+) -> tuple[str, int | None]:
+    """Scan a quoted ``<tool_call>`` stretch from ``start`` without quadratic rescanning.
+
+    Returns ``("closed", end_idx)`` when the quoted stretch ends at ``</tool_call>``
+    or right before a real ``<tool_call>`` / ``<function=`` opener, ``("pending", None)``
+    when an in-progress opener at EOF is still undecided, or ``("unclosed", None)``
+    when the stretch reaches EOF without closing.
+    """
+    body_start = start + len("<tool_call>")
+    if state is None:
+        head_status, head_pos = _scan_tool_call_head(text, body_start)
+        if head_status != "no":
+            return "call" if head_status == "yes" else "pending", None
+        state = _QuotedStretchCursor(scan_pos=head_pos)
+
+    n = len(text)
+    if state.fn_start is not None:
+        status, fn_cursor, saw_gt = _scan_function_head(
+            text,
+            state.fn_start,
+            cursor=state.fn_cursor,
+            saw_gt=state.fn_saw_gt,
+        )
+        state.fn_cursor = fn_cursor
+        state.fn_saw_gt = saw_gt
+        if status == "yes":
+            opener_start = state.fn_start
+            state.fn_start = None
+            return "closed", opener_start
+        if status == "pending":
+            state.scan_pos = fn_cursor
+            return "pending", None
+        state.scan_pos = fn_cursor
+        state.fn_start = None
+
+    pos = max(state.scan_pos, body_start)
+    while pos < n:
+        close_idx = text.find("</tool_call>", pos)
+        tc_idx = text.find("<tool_call>", pos)
+        fn_idx = text.find(_XML_FUNCTION_OPEN, pos)
+
+        candidates = [
+            (idx, kind)
+            for idx, kind in (
+                (close_idx, "close"),
+                (tc_idx, "tc"),
+                (fn_idx, "fn"),
+            )
+            if idx >= 0
+        ]
+        if not candidates:
+            state.scan_pos = n
+            return "unclosed", None
+
+        idx, kind = min(candidates, key=lambda item: item[0])
+        if kind == "close":
+            if body_start < n and text[body_start] in "`\"'":
+                end_idx = idx + len("</tool_call>")
+                state.scan_pos = end_idx
+                return "closed", end_idx
+            return "call", None
+        if kind == "tc":
+            tc_status, tc_pos = _scan_tool_call_head(text, idx + len("<tool_call>"))
+            if tc_status == "yes":
+                state.scan_pos = idx
+                return "closed", idx
+            if tc_status == "pending":
+                state.scan_pos = idx
+                return "pending", None
+            pos = max(tc_pos, idx + len("<tool_call>"))
+            state.scan_pos = pos
+            continue
+
+        fn_status, fn_cursor, fn_saw_gt = _scan_function_head(text, idx)
+        if fn_status == "yes":
+            state.scan_pos = idx
+            return "closed", idx
+        if fn_status == "pending":
+            state.fn_start = idx
+            state.fn_cursor = fn_cursor
+            state.fn_saw_gt = fn_saw_gt
+            state.scan_pos = fn_cursor
+            return "pending", None
+        pos = max(fn_cursor, idx + len(_XML_FUNCTION_OPEN))
+        state.scan_pos = pos
+
+    state.scan_pos = n
+    return "unclosed", None
+
+
+def _quoted_tool_call_end(text: str, start: int) -> int | None:
+    """End index of a confirmed quoted ``<tool_call>`` stretch at ``start``, or ``None``."""
+    status, end_idx = _quoted_tool_call_stretch(text, start)
+    return end_idx if status == "closed" else None
+
+
+def _next_call_opener(
+    text: str,
+    pos: int = 0,
+    *,
+    allow_unclosed_quoted: bool = False,
+) -> re.Match[str] | None:
+    """Next ``_QWEN_OPEN_RE`` match at or after ``pos`` that is not quoted prose."""
+    while match := _QWEN_OPEN_RE.search(text, pos):
+        if match.group() == "<tool_call>":
+            status, end_idx = _quoted_tool_call_stretch(text, match.start())
+            if status == "closed" and end_idx is not None:
+                pos = end_idx
+                continue
+            if allow_unclosed_quoted and status == "unclosed":
+                return None
+            return match
+        if _naked_function_opens_call(text, match.start()) is False:
+            pos = match.end()
+            continue
+        return match
+    return None
+
+
 def _wrap_naked_function_calls(text: str) -> str | None:
     """Restore missing wrappers, leaving existing envelopes and prose intact."""
     parts = []
     pos = 0
     recovered = False
-    while match := _QWEN_OPEN_RE.search(text, pos):
+    while match := _next_call_opener(text, pos, allow_unclosed_quoted=True):
         if match.group() == "<tool_call>":
             found = _find_marker_span_end(text, match.end(), "</tool_call>")
             if found is None:
@@ -1013,6 +1242,11 @@ def _iter_marker_spans(
         start = text.find(start_marker, pos)
         if start < 0:
             return
+        if start_marker == "<tool_call>":
+            quoted_end = _quoted_tool_call_end(text, start)
+            if quoted_end is not None:
+                pos = quoted_end
+                continue
         payload_start = start + len(start_marker)
         found = _find_marker_span_end(text, payload_start, end_marker)
         if found is None:
@@ -2538,6 +2772,294 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
     )
 
 
+_LOST_HEADER_CLOSE_RE = re.compile(
+    r"(<function=[^\s<>]+)(?=\s*(?:<parameter=|</function>))"
+)
+_DRIFT_HEAD_RE = re.compile(
+    r"(?:(?<!<)tool_call>\s*<?function=(?P<tc_fn>[^\s<>]+)>?"
+    r"|(?<!<)function=(?P<fn>[^\s<>]+)>?"
+    r"|<?function_calls>\s*(?=<))",
+    re.DOTALL,
+)
+_DRIFT_PARAMETER_RE = re.compile(
+    r"<(?:parameter|param)(?:=(?P<eq_name>[^\s<>]+)|\s+name=[\"'](?P<attr_name>[^\"']+)[\"'])\s*>"
+    r"(?P<val>.*?)</(?:parameter|param)>"
+    r"|<(?P<tag_name>[A-Za-z_][\w.-]*)>(?P<tag_val>.*?)</(?P=tag_name)>",
+    re.DOTALL,
+)
+_DRIFT_INVOKE_RE = re.compile(
+    r"<invoke\s+name=[\"'](?P<name>[^\"']+)[\"']\s*>(?P<body>.*?)</invoke>",
+    re.DOTALL,
+)
+_DRIFT_TOOL_TAG_RE = re.compile(
+    r"<(?P<name>[A-Za-z_][\w.-]*)>(?P<body>.*?)</(?P=name)>",
+    re.DOTALL,
+)
+
+
+def _in_code_example(text: str, index: int) -> bool:
+    """Whether ``index`` sits inside an indented or fenced Markdown code block."""
+    line_start = text.rfind("\n", 0, index) + 1
+    if text.startswith("    ", line_start) or text.startswith("\t", line_start):
+        return True
+    open_fence: str | None = None
+    pos = 0
+    while pos < index:
+        bt = text.find("```", pos, index)
+        tl = text.find("~~~", pos, index)
+        if bt < 0 and tl < 0:
+            break
+        if bt >= 0 and (tl < 0 or bt < tl):
+            fence_pos, marker = bt, "```"
+        else:
+            fence_pos, marker = tl, "~~~"
+        fence_line_start = text.rfind("\n", 0, fence_pos) + 1
+        if all(text[k] == " " for k in range(fence_line_start, fence_pos)):
+            if open_fence is None:
+                open_fence = marker
+            elif open_fence == marker:
+                open_fence = None
+        nl = text.find("\n", fence_pos + 3, index)
+        if nl < 0:
+            break
+        pos = nl + 1
+    return open_fence is not None
+
+
+def _strict_argument(raw_value: str, prop_schema: dict[str, object]) -> object:
+    """Coerce a drifted XML argument string strictly to its declared JSON Schema type."""
+    prop_type = prop_schema.get("type")
+    if prop_type is None and not any(
+        k in prop_schema for k in ("anyOf", "oneOf", "allOf")
+    ):
+        return raw_value
+    if prop_type == "string":
+        return raw_value
+    stripped = raw_value.strip()
+    if prop_type == "integer":
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+        if isinstance(parsed, bool) or not isinstance(parsed, int):
+            raise ValueError("expected integer")
+        return parsed
+    if prop_type == "number":
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+        if isinstance(parsed, bool) or not isinstance(parsed, (int, float)):
+            raise ValueError("expected number")
+        return parsed
+    if prop_type == "boolean":
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+        if not isinstance(parsed, bool):
+            raise ValueError("expected boolean")
+        return parsed
+    if prop_type == "object":
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError("expected object")
+        return parsed
+    if prop_type == "array":
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+        if not isinstance(parsed, list):
+            raise ValueError("expected array")
+        return parsed
+    if prop_type == "null":
+        if stripped != "null":
+            raise ValueError("expected null")
+        return None
+    try:
+        return json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
+    except ValueError:
+        if isinstance(prop_type, list) and "string" in prop_type:
+            return raw_value
+        if any(k in prop_schema for k in ("anyOf", "oneOf", "allOf")):
+            return raw_value
+        raise
+
+
+def _strict_call(
+    name: str,
+    raw_args: dict[str, str],
+    schemas: dict[str, dict[str, object]],
+) -> ToolCall | None:
+    """Build a ToolCall only when ``name`` is declared and arguments satisfy its schema."""
+    if name not in schemas:
+        return None
+    schema = schemas[name]
+    raw_props = schema.get("properties") if isinstance(schema, dict) else None
+    properties: dict[str, dict[str, object]] = (
+        raw_props if isinstance(raw_props, dict) else {}
+    )
+    arguments: dict[str, object] = {}
+    try:
+        for key, raw_val in raw_args.items():
+            prop_schema = properties.get(key, {})
+            arguments[key] = _strict_argument(
+                raw_val, prop_schema if isinstance(prop_schema, dict) else {}
+            )
+        validate(arguments, schema)
+    except (SchemaError, ValidationError, ValueError, TypeError, RecursionError):
+        return None
+    return _build_tool_call(name, arguments)
+
+
+def _extract_drifted_params(
+    body: str, *, allow_tag_keys: bool
+) -> dict[str, str] | None:
+    """Parse XML parameters from a drifted call body, rejecting trailing garbage."""
+    params: dict[str, str] = {}
+    pos = 0
+    n = len(body)
+    while pos < n:
+        pos = _skip_ws(body, pos)
+        if pos >= n:
+            break
+        match = _DRIFT_PARAMETER_RE.match(body, pos)
+        if match is None:
+            return None
+        tag_name = match.group("tag_name")
+        if tag_name is not None:
+            if not allow_tag_keys:
+                return None
+            key = tag_name
+            val = _strip_xml_param_newlines(match.group("tag_val"))
+        else:
+            key = match.group("eq_name") or match.group("attr_name")
+            val = _strip_xml_param_newlines(match.group("val"))
+        params[key] = val
+        pos = match.end()
+    return params
+
+
+def _read_drifted_calls(
+    text: str,
+    start: int,
+    schemas: dict[str, dict[str, object]],
+) -> tuple[list[ToolCall] | None, int]:
+    """Read one or more trailing drifted Qwen4 calls from ``start``."""
+    calls: list[ToolCall] = []
+    pos = start
+    n = len(text)
+    while pos < n:
+        pos = _skip_ws(text, pos)
+        if pos >= n:
+            break
+        match = _DRIFT_HEAD_RE.match(text, pos)
+        if match is None:
+            return None, pos
+        fn_name = match.group("tc_fn") or match.group("fn")
+        if fn_name is not None:
+            close_idx = text.find(_XML_FUNCTION_CLOSE, match.end())
+            if close_idx < 0:
+                return None, n
+            raw_body = repair_parameter_open_tags(text[match.end() : close_idx])
+            raw_args = _extract_drifted_params(raw_body, allow_tag_keys=False)
+            if raw_args is None:
+                return None, n
+            built = _strict_call(fn_name, raw_args, schemas)
+            if built is None:
+                return None, n
+            calls.append(built)
+            pos = close_idx + len(_XML_FUNCTION_CLOSE)
+            after = _skip_ws(text, pos)
+            if text.startswith("</tool_call>", after):
+                pos = after + len("</tool_call>")
+            continue
+
+        close_fc = text.find("</function_calls>", match.end())
+        if close_fc < 0:
+            return None, n
+        inner = text[match.end() : close_fc]
+        inner_pos = 0
+        inner_calls: list[ToolCall] = []
+        while inner_pos < len(inner):
+            inner_pos = _skip_ws(inner, inner_pos)
+            if inner_pos >= len(inner):
+                break
+            inv = _DRIFT_INVOKE_RE.match(inner, inner_pos)
+            if inv is not None:
+                raw_args = _extract_drifted_params(
+                    repair_parameter_open_tags(inv.group("body")),
+                    allow_tag_keys=False,
+                )
+                if raw_args is None:
+                    return None, n
+                built = _strict_call(inv.group("name"), raw_args, schemas)
+                if built is None:
+                    return None, n
+                inner_calls.append(built)
+                inner_pos = inv.end()
+                continue
+            tag = _DRIFT_TOOL_TAG_RE.match(inner, inner_pos)
+            if tag is not None:
+                raw_args = _extract_drifted_params(
+                    repair_parameter_open_tags(tag.group("body")),
+                    allow_tag_keys=True,
+                )
+                if raw_args is None:
+                    return None, n
+                built = _strict_call(tag.group("name"), raw_args, schemas)
+                if built is None:
+                    return None, n
+                inner_calls.append(built)
+                inner_pos = tag.end()
+                continue
+            return None, n
+        if not inner_calls:
+            return None, n
+        calls.extend(inner_calls)
+        pos = close_fc + len("</function_calls>")
+
+    return (calls if calls else None), pos
+
+
+def _tool_schemas(tools: list[object]) -> dict[str, dict[str, object]]:
+    """Build ``{tool_name: parameters_schema}`` from OpenAI-style tool defs."""
+    schemas: dict[str, dict[str, object]] = {}
+    for item in tools:
+        if isinstance(item, dict) and isinstance(item.get("function"), dict):
+            func = item["function"]
+            name = func.get("name")
+            if isinstance(name, str) and name:
+                params = func.get("parameters")
+                schemas[name] = params if isinstance(params, dict) else {}
+    return schemas
+
+
+def _recover_trailing_qwen_calls(
+    text: str,
+    tools: list[object],
+) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
+    """Recover schema-valid drifted Qwen4 calls at the tail of ``text``."""
+    schemas = _tool_schemas(tools)
+    if not schemas:
+        return text, None, ()
+
+    for match in _DRIFT_HEAD_RE.finditer(text):
+        start = match.start()
+        if _in_code_example(text, start):
+            continue
+        calls, end = _read_drifted_calls(text, start, schemas)
+        if calls is not None and not text[end:].strip():
+            return text[:start].strip(), calls, ()
+        return text[:start].strip(), None, ("malformed",)
+
+    return text, None, ()
+
+
+def _repair_lost_header_close(text: str) -> tuple[str, bool]:
+    """Repair ``<function=name\\n<parameter=...`` outside code examples."""
+    repaired = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal repaired
+        if _in_code_example(text, match.start()):
+            return match.group(0)
+        repaired = True
+        return match.group(1) + ">"
+
+    updated = _LOST_HEADER_CLOSE_RE.sub(_replace, text)
+    return updated, repaired
+
+
 def parse_qwen_tool_calls(
     text: str, tokenizer: Any, tools: list, finish_reason: str
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
@@ -2546,12 +3068,32 @@ def parse_qwen_tool_calls(
     Report failed envelopes while preserving successfully parsed siblings.
     Never close a parameter value or infer missing argument bytes.
     """
-    calls, prose, errors = [], [], []
+    repaired_header = False
+    if finish_reason == "stop" and tools and _XML_FUNCTION_OPEN in text:
+        text, repaired_header = _repair_lost_header_close(text)
+
+    calls: list[ToolCall] = []
+    prose: list[str] = []
+    errors: list[str] = []
     pos = 0
-    while match := _QWEN_OPEN_RE.search(text, pos):
+    while match := _next_call_opener(text, pos, allow_unclosed_quoted=False):
+        if (
+            match.group() == "<tool_call>"
+            and _find_marker_span_end(text, match.end(), "</tool_call>") is None
+        ):
+            earlier = _QWEN_OPEN_RE.search(text, pos)
+            if earlier is not None and earlier.start() < match.start():
+                match = earlier
         start = match.start()
-        prose.append(text[pos:start])
         paired = match.group() == "<tool_call>"
+        before = text[pos:start]
+        if not paired and finish_reason == "stop":
+            stripped_before = before.rstrip(" \t\r\n")
+            if stripped_before.endswith("tool_call>") and not stripped_before.endswith(
+                "<tool_call>"
+            ):
+                before = stripped_before[: -len("tool_call>")]
+        prose.append(before)
         found = (
             _find_marker_span_end(text, match.end(), "</tool_call>") if paired else None
         )
@@ -2624,6 +3166,7 @@ def parse_qwen_tool_calls(
                 break
             envelope = "<tool_call>" + text[function_start:end] + "</tool_call>"
             recovered = paired
+        strict_needed = recovered or repaired_header
         if (
             paired
             and found
@@ -2631,26 +3174,27 @@ def parse_qwen_tool_calls(
             and (function_end is None or function_end > found[0])
         ):
             parsed = None
-        elif recovered:
+        elif strict_needed:
             _, parsed = _parse_xml_tool_calls(envelope, tools)
         else:
             _, parsed = parse_tool_calls(envelope, tokenizer, tools)
-        if recovered and parsed:
+        if strict_needed and parsed:
             # Recovery requires a declared tool and complete, schema-valid arguments.
-            schemas = {
-                t["function"]["name"]: t["function"].get("parameters", {})
-                for t in tools
-                if isinstance(t, dict) and "function" in t
-            }
+            schemas = _tool_schemas(tools)
             for call in parsed:
                 if call.function.name not in schemas:
                     parsed = None
                     break
                 try:
                     schema = schemas[call.function.name]
-                    properties = schema.get("properties", {})
+                    raw_props = schema.get("properties")
+                    properties = raw_props if isinstance(raw_props, dict) else {}
                     for key, value in _iter_xml_parameters(text[function_start:end]):
-                        if properties.get(key, {}).get("type") in ("object", "array"):
+                        prop = properties.get(key, {})
+                        if isinstance(prop, dict) and prop.get("type") in (
+                            "object",
+                            "array",
+                        ):
                             json.loads(value)
                     validate(json.loads(call.function.arguments), schema)
                 except (SchemaError, ValidationError, ValueError, RecursionError):
@@ -2664,7 +3208,17 @@ def parse_qwen_tool_calls(
             after = _skip_ws(text, pos)
             if text.startswith("</tool_call>", after):
                 pos = after + len("</tool_call>")
-    prose.append(text[pos:])
+    tail = text[pos:]
+    if finish_reason == "stop" and tools and tail:
+        tail, drifted_calls, drifted_errors = _recover_trailing_qwen_calls(tail, tools)
+        if drifted_calls:
+            calls.extend(drifted_calls)
+        if drifted_errors:
+            errors.extend(drifted_errors)
+        if drifted_calls or drifted_errors:
+            prose.append(tail)
+            return "".join(prose).strip(), calls or None, tuple(errors)
+    prose.append(tail)
     if pos == 0:
         cleaned, parsed = parse_tool_calls(text, tokenizer, tools)
         return cleaned, parsed, ()
@@ -2694,7 +3248,7 @@ def extract_tool_calls_with_thinking(
       Calls whose name matches a provided tool are promoted regardless
       of whether regular text was also produced.
     """
-    parse_errors = ()
+    parse_errors: tuple[str, ...] = ()
     rejected: list[str] = []
     parser = getattr(tokenizer, "tool_parser", None)
     if (
@@ -2713,6 +3267,23 @@ def extract_tool_calls_with_thinking(
         cleaned_text, tool_calls = parse_tool_calls(
             regular_content, tokenizer, tools, rejected
         )
+        if (
+            finish_reason == "stop"
+            and tools
+            and not tool_calls
+            and _tokenizer_supports_xml_function(tokenizer)
+        ):
+            repaired_content, repaired_header = _repair_lost_header_close(
+                regular_content
+            )
+            if repaired_header:
+                cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
+                    repaired_content, tokenizer, tools, finish_reason
+                )
+            else:
+                cleaned_text, tool_calls, parse_errors = _recover_trailing_qwen_calls(
+                    cleaned_text, tools
+                )
 
     dsml_start = getattr(tokenizer, "tool_call_start", None)
     if (
@@ -3124,7 +3695,11 @@ class ToolCallStreamFilter:
             return True
         if self._suppressing_until is None:
             return False
-        tail = "".join(self._pending_envelope_parts) + self._buffer
+        tail = (
+            "".join(self._pending_envelope_parts)
+            + "".join(self._quoted_cand_parts)
+            + self._buffer
+        )
         return self._tail_is_payload(tail)
 
     def _record_content(self, out: List[str], text: str) -> None:
@@ -3200,12 +3775,31 @@ class ToolCallStreamFilter:
         # First payload characters, accumulated across buffer drains purely to
         # decide which dialect the payload is.
         self._payload_head = ""
+        # Incremental quoted-tag head and stretch cursors (rebased on drain).
+        self._head_off = 0
+        self._quoted_off = 0
+        self._head_status = "undecided"
+        self._head_saw_gt = False
+        self._head_has_name = False
+        self._head_tail = ""
+        self._head_tc_phase = "ws"
+        self._head_tc_ws_after_ident = False
+        self._head_tc_quoted_delim = False
+        self._quoted_cand_parts: list[str] = []
+        self._quoted_cand_kind: str | None = None
+        self._quoted_cand_saw_gt = False
+        self._quoted_cand_has_name = False
+        self._quoted_cand_tail = ""
+        self._quoted_cand_tc_phase = "ws"
+        self._quoted_cand_tc_ws_after_ident = False
 
     def _shift_json_scan(self, dropped: int) -> None:
         """Rebase scan offsets after ``dropped`` chars leave the buffer front."""
         self._naked_scan_off = max(0, self._naked_scan_off - dropped)
         self._json_scan_off = max(0, self._json_scan_off - dropped)
         self._json_complete_off = max(0, self._json_complete_off - dropped)
+        self._head_off = max(0, self._head_off - dropped)
+        self._quoted_off = max(0, self._quoted_off - dropped)
         if self._xml_close_off >= 0:
             # Only whitespace or a partial close marker follows the accepted
             # close, so clamping to 0 keeps pointing at what comes after it.
@@ -3457,8 +4051,19 @@ class ToolCallStreamFilter:
             def compute_pair(
                 marker: str = marker, close: str = close
             ) -> Optional[Tuple[int, int, Optional[str]]]:
-                idx = text.find(marker, start)
-                return None if idx < 0 else (idx, len(marker), close)
+                pos = start
+                while (idx := text.find(marker, pos)) >= 0:
+                    if marker == _XML_FUNCTION_OPEN:
+                        if _naked_function_opens_call(text, idx) is False:
+                            pos = idx + len(marker)
+                            continue
+                    elif marker == "<tool_call>":
+                        quoted_end = _quoted_tool_call_end(text, idx)
+                        if quoted_end is not None:
+                            pos = quoted_end
+                            continue
+                    return (idx, len(marker), close)
+                return None
 
             hit = lookup(("pair", marker), compute_pair)
             if hit is not None:
@@ -3776,6 +4381,8 @@ class ToolCallStreamFilter:
         opener = self._opener_at(text, index)
         pos = index + len(opener)
         if opener == _XML_FUNCTION_OPEN:
+            if _naked_function_opens_call(text, index) is False:
+                return False
             gt_idx = text.find(">", pos)
             if gt_idx < 0:
                 partial = text[pos:]
@@ -3910,6 +4517,452 @@ class ToolCallStreamFilter:
                 result = result.replace(close, "")
         return result
 
+    def _drain_to(self, target: list[str], keep: int) -> None:
+        """Move scanned prefix of ``self._buffer`` into ``target`` and rebase offsets."""
+        if keep <= 0:
+            if self._buffer:
+                moved = self._buffer
+                target.append(moved)
+                self._shift_json_scan(len(moved))
+                self._buffer = ""
+            return
+        if len(self._buffer) > keep:
+            moved = self._buffer[:-keep]
+            target.append(moved)
+            self._shift_json_scan(len(moved))
+            self._buffer = self._buffer[-keep:]
+
+    def _release_quoted(self, out: list[str], release_end: int) -> None:
+        """Emit buffered quoted prose up to ``release_end`` and clear suppression."""
+        prefix = "".join(self._pending_envelope_parts)
+        if release_end > 0:
+            prefix += self._buffer[:release_end]
+            self._buffer = self._buffer[release_end:]
+        self._record_content(out, prefix)
+        self._suppressing_until = None
+        self._clear_pending_envelope()
+
+    def _step_fn_head(
+        self,
+        buf: str,
+        off: int,
+        saw_gt: bool,
+        has_name: bool,
+        tail: str,
+    ) -> tuple[str, int, bool, bool, str, int]:
+        """Incrementally advance a ``<function=`` head scan over ``buf`` from ``off``.
+
+        Returns ``(status, new_off, saw_gt, has_name, tail, tail_start)``.
+        """
+        n = len(buf)
+        i = off
+        if not saw_gt:
+            while i < n:
+                ch = buf[i]
+                if ch == ">":
+                    if not has_name:
+                        return "no", i + 1, True, False, "", i + 1
+                    saw_gt = True
+                    tail = ""
+                    i += 1
+                    break
+                if ch.isspace() or ch == "<":
+                    return "no", i, False, has_name, "", i
+                has_name = True
+                i += 1
+            if not saw_gt:
+                return "pending", i, False, has_name, "", i
+
+        while i < n:
+            ch = buf[i]
+            if not tail and ch in " \t\r\n":
+                i += 1
+                continue
+            tail += ch
+            i += 1
+            if tail in (_XML_PARAMETER_OPEN, _XML_FUNCTION_CLOSE):
+                return "yes", i, True, has_name, tail, i - len(tail)
+            if _XML_PARAMETER_OPEN.startswith(tail) or _XML_FUNCTION_CLOSE.startswith(
+                tail
+            ):
+                continue
+            return "no", i, True, has_name, "", i - len(tail)
+
+        return "pending", i, True, has_name, tail, i - len(tail)
+
+    def _step_tc_head(
+        self,
+        buf: str,
+        off: int,
+        phase: str,
+        saw_gt: bool,
+        has_name: bool,
+        tail: str,
+        ws_after_ident: bool,
+    ) -> tuple[str, int, str, bool, bool, str, bool, int]:
+        """Incrementally advance a ``<tool_call>`` head scan over ``buf`` from ``off``."""
+        n = len(buf)
+        i = off
+        while i < n:
+            if phase == "ws":
+                while i < n and buf[i] in " \t\r\n":
+                    i += 1
+                if i >= n:
+                    return "pending", i, phase, saw_gt, has_name, "", ws_after_ident, i
+                ch = buf[i]
+                if ch in "{[":
+                    return "yes", i, phase, saw_gt, has_name, "", ws_after_ident, i
+                if ch == "<":
+                    phase = "lt"
+                    tail = "<"
+                    i += 1
+                    continue
+                if ch.isalpha() or ch == "_":
+                    phase = "ident"
+                    tail = ch
+                    ws_after_ident = False
+                    i += 1
+                    continue
+                return "no", i, phase, saw_gt, has_name, "", ws_after_ident, i
+
+            if phase == "lt":
+                tail += buf[i]
+                i += 1
+                if tail == _XML_FUNCTION_OPEN:
+                    phase = "fn"
+                    saw_gt = False
+                    has_name = False
+                    tail = ""
+                    continue
+                if _XML_FUNCTION_OPEN.startswith(tail):
+                    continue
+                return (
+                    "yes",
+                    i,
+                    phase,
+                    saw_gt,
+                    has_name,
+                    tail,
+                    ws_after_ident,
+                    i - len(tail),
+                )
+
+            if phase == "fn":
+                st, i, saw_gt, has_name, tail, t_start = self._step_fn_head(
+                    buf, i, saw_gt, has_name, tail
+                )
+                return st, i, phase, saw_gt, has_name, tail, ws_after_ident, t_start
+
+            if phase == "ident":
+                ch = buf[i]
+                if ch.isalnum() or ch in "_.-":
+                    if len(tail) < 6:
+                        tail += ch
+                    i += 1
+                    continue
+                if ch == ":" and tail == "call":
+                    return "yes", i + 1, phase, saw_gt, has_name, "", ws_after_ident, i
+                if ch in "([{<:":
+                    return "yes", i, phase, saw_gt, has_name, "", ws_after_ident, i
+                if ch in " \t\r\n":
+                    phase = "ident_ws"
+                    ws_after_ident = True
+                    tail = ""
+                    i += 1
+                    continue
+                return "no", i, phase, saw_gt, has_name, "", ws_after_ident, i
+
+            if phase == "ident_ws":
+                while i < n and buf[i] in " \t\r\n":
+                    i += 1
+                if i >= n:
+                    return "pending", i, phase, saw_gt, has_name, "", ws_after_ident, i
+                ch = buf[i]
+                if ch == "<":
+                    phase = "ident_lt"
+                    tail = "<"
+                    i += 1
+                    continue
+                if ch in "([{:":
+                    return "yes", i, phase, saw_gt, has_name, "", ws_after_ident, i
+                return "no", i, phase, saw_gt, has_name, "", ws_after_ident, i
+
+            if phase == "ident_lt":
+                tail += buf[i]
+                i += 1
+                if tail == "</tool_call>":
+                    return (
+                        "no",
+                        i - len(tail),
+                        phase,
+                        saw_gt,
+                        has_name,
+                        "",
+                        ws_after_ident,
+                        i - len(tail),
+                    )
+                if "</tool_call>".startswith(tail):
+                    continue
+                return (
+                    "yes",
+                    i,
+                    phase,
+                    saw_gt,
+                    has_name,
+                    tail,
+                    ws_after_ident,
+                    i - len(tail),
+                )
+
+        return (
+            "pending",
+            i,
+            phase,
+            saw_gt,
+            has_name,
+            tail,
+            ws_after_ident,
+            i - len(tail),
+        )
+
+    def _advance_quoted_stream_check(self, out: list[str]) -> str:
+        """Incrementally check whether a suppressed ``<function=`` or ``<tool_call>`` is quoted prose."""
+        if self._pending_start_marker not in (_XML_FUNCTION_OPEN, "<tool_call>"):
+            return "proceed"
+
+        if self._pending_start_marker == _XML_FUNCTION_OPEN:
+            if self._head_status == "yes":
+                return "proceed"
+            st, new_off, saw_gt, has_name, tail, t_start = self._step_fn_head(
+                self._buffer,
+                self._head_off,
+                self._head_saw_gt,
+                self._head_has_name,
+                self._head_tail,
+            )
+            self._head_off = new_off
+            self._head_saw_gt = saw_gt
+            self._head_has_name = has_name
+            self._head_tail = tail
+            if st == "yes":
+                self._head_status = "yes"
+                self._naked_boundary._header = False
+                self._naked_boundary._empty = True
+                self._naked_scan_off = max(0, t_start)
+                return "proceed"
+            if st == "no":
+                self._release_quoted(out, max(0, t_start))
+                return "continue"
+            self._drain_to(self._pending_envelope_parts, len(self._head_tail))
+            return "break"
+
+        # _pending_start_marker == "<tool_call>"
+        if self._head_status == "yes":
+            return "proceed"
+
+        if self._head_status == "undecided":
+            (
+                st,
+                new_off,
+                phase,
+                saw_gt,
+                has_name,
+                tail,
+                ws_after_ident,
+                t_start,
+            ) = self._step_tc_head(
+                self._buffer,
+                self._head_off,
+                self._head_tc_phase,
+                self._head_saw_gt,
+                self._head_has_name,
+                self._head_tail,
+                self._head_tc_ws_after_ident,
+            )
+            self._head_off = new_off
+            self._head_tc_phase = phase
+            self._head_saw_gt = saw_gt
+            self._head_has_name = has_name
+            self._head_tail = tail
+            self._head_tc_ws_after_ident = ws_after_ident
+            if st == "yes":
+                self._head_status = "yes"
+                if phase == "fn":
+                    self._json_state = "xml"
+                    self._naked_boundary._header = False
+                    self._naked_boundary._empty = True
+                    self._naked_scan_off = max(0, t_start)
+                elif phase in ("ident", "ident_ws", "ident_lt"):
+                    self._json_state = "not_json"
+                return "proceed"
+            if st == "pending":
+                keep = len(self._head_tail) if phase in ("lt", "fn", "ident_lt") else 0
+                self._drain_to(self._pending_envelope_parts, keep)
+                return "break"
+            if (
+                phase == "ws"
+                and t_start < len(self._buffer)
+                and self._buffer[t_start] in "`\"'"
+                and len(self._pending_envelope_parts) == 1
+                and t_start == 0
+            ):
+                self._head_tc_quoted_delim = True
+            self._head_status = "no"
+            self._quoted_off = max(0, t_start)
+
+        # Quoted <tool_call> stretch scan:
+        while True:
+            if self._quoted_cand_kind == "fn":
+                st, new_off, saw_gt, has_name, tail, t_start = self._step_fn_head(
+                    self._buffer,
+                    self._quoted_off,
+                    self._quoted_cand_saw_gt,
+                    self._quoted_cand_has_name,
+                    self._quoted_cand_tail,
+                )
+                self._quoted_off = new_off
+                self._quoted_cand_saw_gt = saw_gt
+                self._quoted_cand_has_name = has_name
+                self._quoted_cand_tail = tail
+                if st == "yes":
+                    cand_prefix = "".join(self._quoted_cand_parts)
+                    self._quoted_cand_parts = []
+                    self._release_quoted(out, 0)
+                    self._buffer = cand_prefix + self._buffer
+                    return "continue"
+                if st == "pending":
+                    self._drain_to(self._quoted_cand_parts, len(self._quoted_cand_tail))
+                    return "break"
+                self._pending_envelope_parts.extend(self._quoted_cand_parts)
+                self._quoted_cand_parts = []
+                self._quoted_cand_kind = None
+                self._quoted_off = max(0, t_start)
+                continue
+
+            if self._quoted_cand_kind == "tc":
+                (
+                    st,
+                    new_off,
+                    phase,
+                    saw_gt,
+                    has_name,
+                    tail,
+                    ws_after_ident,
+                    t_start,
+                ) = self._step_tc_head(
+                    self._buffer,
+                    self._quoted_off,
+                    self._quoted_cand_tc_phase,
+                    self._quoted_cand_saw_gt,
+                    self._quoted_cand_has_name,
+                    self._quoted_cand_tail,
+                    self._quoted_cand_tc_ws_after_ident,
+                )
+                self._quoted_off = new_off
+                self._quoted_cand_tc_phase = phase
+                self._quoted_cand_saw_gt = saw_gt
+                self._quoted_cand_has_name = has_name
+                self._quoted_cand_tail = tail
+                self._quoted_cand_tc_ws_after_ident = ws_after_ident
+                if st == "yes":
+                    cand_prefix = "".join(self._quoted_cand_parts)
+                    self._quoted_cand_parts = []
+                    self._release_quoted(out, 0)
+                    self._buffer = cand_prefix + self._buffer
+                    return "continue"
+                if st == "pending":
+                    keep = (
+                        len(self._quoted_cand_tail)
+                        if phase in ("lt", "fn", "ident_lt")
+                        else 0
+                    )
+                    self._drain_to(self._quoted_cand_parts, keep)
+                    return "break"
+                self._pending_envelope_parts.extend(self._quoted_cand_parts)
+                self._quoted_cand_parts = []
+                self._quoted_cand_kind = None
+                self._quoted_off = max(0, t_start)
+                continue
+
+            pos = self._quoted_off
+            close_idx = self._buffer.find("</tool_call>", pos)
+            tc_idx = self._buffer.find("<tool_call>", pos)
+            fn_idx = self._buffer.find(_XML_FUNCTION_OPEN, pos)
+            candidates = [
+                (idx, kind)
+                for idx, kind in (
+                    (close_idx, "close"),
+                    (tc_idx, "tc"),
+                    (fn_idx, "fn"),
+                )
+                if idx >= 0
+            ]
+            if not candidates:
+                keep = max(
+                    self._partial_prefix_len(self._buffer, "</tool_call>"),
+                    self._partial_prefix_len(self._buffer, "<tool_call>"),
+                    self._partial_prefix_len(self._buffer, _XML_FUNCTION_OPEN),
+                )
+                self._drain_to(self._pending_envelope_parts, keep)
+                self._quoted_off = 0
+                return "break"
+
+            idx, kind = min(candidates, key=lambda item: item[0])
+            if kind == "close":
+                if self._head_tc_quoted_delim:
+                    self._release_quoted(out, idx + len("</tool_call>"))
+                    return "continue"
+                self._head_status = "yes"
+                self._json_state = "not_json"
+                return "proceed"
+            if kind == "tc":
+                tc_status, tc_pos = _scan_tool_call_head(
+                    self._buffer, idx + len("<tool_call>")
+                )
+                if tc_status == "yes":
+                    if (
+                        _find_marker_span_end(
+                            self._buffer, idx + len("<tool_call>"), "</tool_call>"
+                        )
+                        is None
+                    ):
+                        return "break"
+                    self._release_quoted(out, idx)
+                    return "continue"
+                if tc_status == "no":
+                    self._quoted_off = max(tc_pos, idx + len("<tool_call>"))
+                    continue
+                if idx > 0:
+                    self._pending_envelope_parts.append(self._buffer[:idx])
+                self._quoted_cand_parts = ["<tool_call>"]
+                self._quoted_cand_kind = "tc"
+                self._quoted_cand_tc_phase = "ws"
+                self._quoted_cand_saw_gt = False
+                self._quoted_cand_has_name = False
+                self._quoted_cand_tail = ""
+                self._quoted_cand_tc_ws_after_ident = False
+                self._buffer = self._buffer[idx + len("<tool_call>") :]
+                self._quoted_off = 0
+                continue
+
+            fn_status, fn_cursor, _saw_gt = _scan_function_head(self._buffer, idx)
+            if fn_status == "yes":
+                self._release_quoted(out, idx)
+                return "continue"
+            if fn_status == "no":
+                self._quoted_off = max(fn_cursor, idx + len(_XML_FUNCTION_OPEN))
+                continue
+            if idx > 0:
+                self._pending_envelope_parts.append(self._buffer[:idx])
+            self._quoted_cand_parts = [_XML_FUNCTION_OPEN]
+            self._quoted_cand_kind = "fn"
+            self._quoted_cand_saw_gt = False
+            self._quoted_cand_has_name = False
+            self._quoted_cand_tail = ""
+            self._buffer = self._buffer[idx + len(_XML_FUNCTION_OPEN) :]
+            self._quoted_off = 0
+            continue
+
     def feed(self, text: str) -> str:
         """Feed a content delta, return the portion safe to emit."""
         if self._opaque_reasoning:
@@ -3959,6 +5012,11 @@ class ToolCallStreamFilter:
                 break
 
             if self._suppressing_until is not None:
+                quoted_action = self._advance_quoted_stream_check(out)
+                if quoted_action == "continue":
+                    continue
+                if quoted_action == "break":
+                    break
                 end_idx = self._find_suppression_end(self._buffer)
                 if end_idx < 0:
                     if (
@@ -4078,6 +5136,9 @@ class ToolCallStreamFilter:
         recovered = ""
         if self._suppressing_until is not None:
             marker = self._suppressing_until
+            if self._quoted_cand_parts:
+                self._pending_envelope_parts.extend(self._quoted_cand_parts)
+                self._quoted_cand_parts = []
             self._pending_envelope_parts.append(self._buffer)
             candidate = "".join(self._pending_envelope_parts)
             start_marker = self._pending_start_marker or ""
