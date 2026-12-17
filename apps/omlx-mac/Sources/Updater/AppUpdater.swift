@@ -479,7 +479,7 @@ final class AppUpdater {
 
     nonisolated static func verifyAppSignature(
         at appPath: String,
-        requirement: String? = Self.releaseRequirement
+        requirement: String? = AppUpdater.releaseRequirement
     ) throws {
         guard let requirement else {
             let detail = "In-app updates require a configured Developer ID signing Team ID"
