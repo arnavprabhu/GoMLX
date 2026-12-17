@@ -776,99 +776,156 @@ def _mlx_audio_git_url() -> str:
     return next(iter(urls))
 
 
+_EXACT_PIN_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)\s*==\s*([^;,\s*]+)\s*(?:;.*)?$")
+_POST_EXPORT_PACKAGES = (
+    "mlx_audio",
+    "paroquant",
+    "xgrammar",
+    "tvm_ffi",
+    "en_core_web_sm",
+)
+
+
+def _framework_site_packages(export_dir: Path) -> Path:
+    fw_site = (
+        export_dir
+        / "framework-mlx-base"
+        / "lib"
+        / "python3.11"
+        / "site-packages"
+    )
+    if not fw_site.is_dir():
+        raise RuntimeError(f"site-packages not found: {fw_site}")
+    return fw_site
+
+
+def _require_nonempty_package(fw_site: Path, pkg_name: str) -> None:
+    init_path = fw_site / pkg_name / "__init__.py"
+    if not init_path.is_file() or init_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"{pkg_name} install incomplete: missing or empty {init_path}"
+        )
+
+
+def _find_torch_artifacts(fw_site: Path) -> list[str]:
+    return sorted(
+        p.name
+        for p in fw_site.iterdir()
+        if p.name == "torch"
+        or p.name.startswith("torch-")
+        or p.name.startswith("torch_")
+    )
+
+
+def _read_grammar_pins() -> tuple[str, str]:
+    grammar_reqs = _read_pyproject_requirements().get("grammar", [])
+    pins: dict[str, list[str]] = {"xgrammar": [], "apache-tvm-ffi": []}
+    for req in grammar_reqs:
+        pkg_part = req.split("@", 1)[0].split(";", 1)[0]
+        pkg_name = re.split(r"[<>=!~]", pkg_part, maxsplit=1)[0].strip()
+        pkg_name = pkg_name.split("[", 1)[0].lower().replace("_", "-")
+        if pkg_name not in pins:
+            continue
+        match = _EXACT_PIN_RE.match(req)
+        if not match:
+            raise RuntimeError(
+                "pyproject.toml [project.optional-dependencies].grammar pin for "
+                f"{pkg_name!r} must use exact '==' syntax, got {req!r}"
+            )
+        pins[pkg_name].append(match.group(2))
+
+    resolved: dict[str, str] = {}
+    for pkg_name, versions in pins.items():
+        if len(versions) != 1:
+            raise RuntimeError(
+                f"Expected exactly one '==' pin for {pkg_name!r} in pyproject.toml "
+                f"[project.optional-dependencies].grammar, found {versions!r}"
+            )
+        resolved[pkg_name] = versions[0]
+    return resolved["xgrammar"], resolved["apache-tvm-ffi"]
+
+
 def _install_mlx_audio(export_dir: Path):
     """Build mlx-audio wheel from git and install into exported framework."""
+    import zipfile
+
+    fw_site = _framework_site_packages(export_dir)
     print("\n  Building mlx-audio from git...")
     audio_wheels = SCRIPT_DIR / "_audio_wheels"
     if audio_wheels.exists():
         shutil.rmtree(audio_wheels)
     audio_wheels.mkdir()
 
-    # Build wheel
-    run_cmd(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-deps",
-            "--wheel-dir",
-            str(audio_wheels),
-            _mlx_audio_git_url(),
-        ]
-    )
+    try:
+        run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "--wheel-dir",
+                str(audio_wheels),
+                _mlx_audio_git_url(),
+            ]
+        )
 
-    # Install into framework site-packages
-    fw_site = (
-        export_dir
-        / "framework-mlx-base"
-        / "lib"
-        / "python3.11"
-        / "site-packages"
-    )
-    if not fw_site.exists():
-        print(f"  ✗ site-packages not found: {fw_site}")
-        return
+        wheels = sorted(audio_wheels.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError(f"pip wheel produced zero wheels in {audio_wheels}")
 
-    import zipfile
-    for whl in audio_wheels.glob("*.whl"):
-        print(f"    Installing {whl.name} (--no-deps)")
-        with zipfile.ZipFile(whl) as zf:
-            zf.extractall(fw_site)
+        for whl in wheels:
+            print(f"    Installing {whl.name} (--no-deps)")
+            with zipfile.ZipFile(whl) as zf:
+                zf.extractall(fw_site)
+    finally:
+        shutil.rmtree(audio_wheels, ignore_errors=True)
 
-    shutil.rmtree(audio_wheels)
+    _require_nonempty_package(fw_site, "mlx_audio")
     print("  ✓ mlx-audio installed")
 
 
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
+    import zipfile
+
+    fw_site = _framework_site_packages(export_dir)
     print("\n  Building paroquant wheel...")
     paro_wheels = SCRIPT_DIR / "_paroquant_wheels"
     if paro_wheels.exists():
         shutil.rmtree(paro_wheels)
     paro_wheels.mkdir()
 
-    run_cmd([
-        sys.executable, "-m", "pip", "wheel",
-        "--no-deps", "--wheel-dir", str(paro_wheels),
-        *_read_pyproject_requirements()["paroquant"],
-    ])
+    try:
+        run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "--wheel-dir",
+                str(paro_wheels),
+                *_read_pyproject_requirements()["paroquant"],
+            ]
+        )
 
-    fw_site = (
-        export_dir
-        / "framework-mlx-base"
-        / "lib"
-        / "python3.11"
-        / "site-packages"
-    )
-    if not fw_site.exists():
-        print(f"  ✗ site-packages not found: {fw_site}")
-        return
+        wheels = sorted(paro_wheels.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError(f"pip wheel produced zero wheels in {paro_wheels}")
 
-    import zipfile
-    for whl in paro_wheels.glob("*.whl"):
-        print(f"    Installing {whl.name} (--no-deps)")
-        with zipfile.ZipFile(whl) as zf:
-            zf.extractall(fw_site)
+        for whl in wheels:
+            print(f"    Installing {whl.name} (--no-deps)")
+            with zipfile.ZipFile(whl) as zf:
+                zf.extractall(fw_site)
+    finally:
+        shutil.rmtree(paro_wheels, ignore_errors=True)
 
-    shutil.rmtree(paro_wheels)
+    _require_nonempty_package(fw_site, "paroquant")
     print("  ✓ paroquant installed")
 
 
-# xgrammar / tvm-ffi versions — single source of truth lives in
-# omlx/_torch_stub.py (the stub MUST track the actually-installed versions
-# or imports fail). Importing keeps the two files from drifting apart.
-try:
-    from omlx._torch_stub import (
-        _TARGET_TVM_FFI_VERSIONS,
-        _TARGET_XGRAMMAR_VERSIONS,
-    )
-
-    _XGRAMMAR_VERSION = _TARGET_XGRAMMAR_VERSIONS[0]
-    _TVM_FFI_VERSION = _TARGET_TVM_FFI_VERSIONS[0]
-except Exception:  # pragma: no cover — build runs may not have omlx on path yet
-    _XGRAMMAR_VERSION = "0.2.9"
-    _TVM_FFI_VERSION = "0.1.11"
+_XGRAMMAR_VERSION, _TVM_FFI_VERSION = _read_grammar_pins()
 
 
 def _install_xgrammar(export_dir: Path):
@@ -881,16 +938,12 @@ def _install_xgrammar(export_dir: Path):
 
     Idempotent: a sentinel file is written after the last extract; if it's
     present we skip. Trusting both ``xgrammar/`` and ``tvm_ffi/`` to exist
-    isn't enough — an interruption between the two extracts would otherwise
+    isn't enough -- an interruption between the two extracts would otherwise
     leave a half-installed state the next run accepts.
     """
-    fw_site = (
-        export_dir
-        / "framework-mlx-base"
-        / "lib"
-        / "python3.11"
-        / "site-packages"
-    )
+    import zipfile
+
+    fw_site = _framework_site_packages(export_dir)
     sentinel = fw_site / (
         f"_omlx_xgrammar_{_XGRAMMAR_VERSION}_tvmffi_{_TVM_FFI_VERSION}.installed"
     )
@@ -904,53 +957,44 @@ def _install_xgrammar(export_dir: Path):
         shutil.rmtree(xgr_wheels)
     xgr_wheels.mkdir()
 
-    # Explicit platform tags so the build host's Python version doesn't matter.
-    run_cmd([
-        sys.executable, "-m", "pip", "download",
-        "--no-deps", "--dest", str(xgr_wheels),
-        "--python-version", "3.11",
-        "--platform", "macosx_11_0_arm64",
-        "--only-binary=:all:",
-        f"xgrammar=={_XGRAMMAR_VERSION}",
-        f"apache-tvm-ffi=={_TVM_FFI_VERSION}",
-    ])
+    try:
+        # Explicit platform tags so the build host's Python version doesn't matter.
+        run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "download",
+                "--no-deps",
+                "--dest",
+                str(xgr_wheels),
+                "--python-version",
+                "3.11",
+                "--platform",
+                "macosx_11_0_arm64",
+                "--only-binary=:all:",
+                f"xgrammar=={_XGRAMMAR_VERSION}",
+                f"apache-tvm-ffi=={_TVM_FFI_VERSION}",
+            ]
+        )
 
-    if not fw_site.exists():
-        print(f"  ✗ site-packages not found: {fw_site}")
-        return
+        wheels = sorted(xgr_wheels.glob("*.whl"))
+        if not wheels:
+            raise RuntimeError(f"pip download produced zero wheels in {xgr_wheels}")
 
-    import zipfile
-    for whl in xgr_wheels.glob("*.whl"):
-        print(f"    Installing {whl.name} (--no-deps)")
-        with zipfile.ZipFile(whl) as zf:
-            zf.extractall(fw_site)
+        for whl in wheels:
+            print(f"    Installing {whl.name} (--no-deps)")
+            with zipfile.ZipFile(whl) as zf:
+                zf.extractall(fw_site)
+    finally:
+        shutil.rmtree(xgr_wheels, ignore_errors=True)
 
-    shutil.rmtree(xgr_wheels)
+    # Integrity check before sentinel write: zipfile.extractall is not atomic
+    # per file, so verify both package roots have non-empty __init__.py first.
+    _require_nonempty_package(fw_site, "xgrammar")
+    _require_nonempty_package(fw_site, "tvm_ffi")
 
-    # Integrity check before sentinel-write: zipfile.extractall is not
-    # atomic per file, so a build-host interrupt (SIGKILL, ENOSPC,
-    # inode exhaustion) mid-extract can leave truncated __init__.py
-    # files on disk. ``sentinel.exists()`` would still accept the next
-    # run, masking the partial install. Verify the package roots
-    # exist with non-empty __init__.py before writing the sentinel.
-    integrity_checks = (
-        ("xgrammar", fw_site / "xgrammar" / "__init__.py"),
-        ("tvm_ffi", fw_site / "tvm_ffi" / "__init__.py"),
-    )
-    for pkg_name, init_path in integrity_checks:
-        if not init_path.exists() or init_path.stat().st_size == 0:
-            print(
-                f"  ✗ {pkg_name} install incomplete ({init_path}); refusing "
-                "to write sentinel — next run will retry"
-            )
-            return
-
-    # Atomic sentinel write: write to a tmp file in the same directory
-    # then ``os.replace`` (POSIX-atomic on the same filesystem). A bare
-    # ``Path.write_text`` is open+write+close and can itself be interrupted
-    # mid-write, leaving a zero-length sentinel that ``sentinel.exists()``
-    # would still accept — exactly the failure mode this sentinel is
-    # supposed to guard against.
+    # Atomic sentinel write via temp file + os.replace on the same filesystem.
     sentinel_tmp = sentinel.with_suffix(sentinel.suffix + ".tmp")
     sentinel_tmp.write_text(
         f"xgrammar=={_XGRAMMAR_VERSION}\napache-tvm-ffi=={_TVM_FFI_VERSION}\n"
@@ -976,19 +1020,9 @@ def _install_spacy_model(export_dir: Path):
     import urllib.request
     import zipfile
 
-    fw_site = (
-        export_dir
-        / "framework-mlx-base"
-        / "lib"
-        / "python3.11"
-        / "site-packages"
-    )
-    if not fw_site.exists():
-        print(f"  ✗ site-packages not found: {fw_site}")
-        return
-
-    # Skip if already installed
-    if (fw_site / _SPACY_MODEL).exists():
+    fw_site = _framework_site_packages(export_dir)
+    init_path = fw_site / _SPACY_MODEL / "__init__.py"
+    if init_path.is_file() and init_path.stat().st_size > 0:
         print(f"  ✓ {_SPACY_MODEL} already installed, skipping")
         return
 
@@ -1004,9 +1038,11 @@ def _install_spacy_model(export_dir: Path):
             )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
-        print(f"  ✓ {_SPACY_MODEL} installed")
     finally:
         whl_path.unlink(missing_ok=True)
+
+    _require_nonempty_package(fw_site, _SPACY_MODEL)
+    print(f"  ✓ {_SPACY_MODEL} installed")
 
 
 # Packages to strip from the app bundle. These are transitive dependencies
@@ -1094,12 +1130,7 @@ def _strip_unused_packages(export_dir: Path):
     # outcome — _torch_stub.find_spec("torch") would return a real spec,
     # install() would short-circuit, and xgrammar would import the broken
     # half-torch and fail at runtime with confusing errors. Fail fast.
-    surviving_torch = [
-        p.name for p in fw_site.iterdir()
-        if p.name == "torch"
-        or p.name.startswith("torch-")
-        or p.name.startswith("torch_")
-    ]
+    surviving_torch = _find_torch_artifacts(fw_site)
     if surviving_torch:
         raise RuntimeError(
             "Post-strip integrity check failed: torch artifacts survived "
@@ -1110,6 +1141,68 @@ def _strip_unused_packages(export_dir: Path):
         )
 
 
+def _resolve_bundle_site_packages(target: Path) -> Path:
+    if not target.is_dir():
+        raise RuntimeError(f"Bundle verification target not found: {target}")
+    app_site = (
+        target
+        / "Contents"
+        / "Resources"
+        / "Python"
+        / "framework-mlx-base"
+        / "lib"
+        / "python3.11"
+        / "site-packages"
+    )
+    if app_site.is_dir():
+        return app_site
+    export_site = target / "framework-mlx-base" / "lib" / "python3.11" / "site-packages"
+    if export_site.is_dir():
+        return export_site
+    if target.name.endswith(".app") or (target / "Contents").is_dir():
+        raise RuntimeError(f"Staged app bundle missing site-packages: {app_site}")
+    return target
+
+
+def verify_bundle(target: Path) -> list[str]:
+    """Verify post-export packages, grammar sentinel, and torch absence in a bundle."""
+    try:
+        fw_site = _resolve_bundle_site_packages(target)
+    except RuntimeError as exc:
+        return [str(exc)]
+
+    errors: list[str] = []
+    for pkg_name in _POST_EXPORT_PACKAGES:
+        try:
+            _require_nonempty_package(fw_site, pkg_name)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    try:
+        xgr_ver, tvm_ver = _read_grammar_pins()
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    else:
+        sentinel_name = f"_omlx_xgrammar_{xgr_ver}_tvmffi_{tvm_ver}.installed"
+        sentinel = fw_site / sentinel_name
+        expected_lines = [f"xgrammar=={xgr_ver}", f"apache-tvm-ffi=={tvm_ver}"]
+        if not sentinel.is_file():
+            errors.append(f"Missing xgrammar sentinel: {sentinel}")
+        else:
+            actual_lines = sentinel.read_text(encoding="utf-8").splitlines()
+            if actual_lines != expected_lines:
+                errors.append(
+                    f"xgrammar sentinel {sentinel} content {actual_lines!r} "
+                    f"does not match pyproject.toml pins {expected_lines!r}"
+                )
+
+    surviving_torch = _find_torch_artifacts(fw_site)
+    if surviving_torch:
+        errors.append(
+            f"Unexpected torch artifacts present in {fw_site}: {surviving_torch}"
+        )
+
+    return errors
 
 
 def _compute_donor_fingerprint() -> str:
@@ -1169,11 +1262,26 @@ def main():
                         help="Sync LSMinimumSystemVersion in INFO_PLIST with "
                              "embedded mlx/mlx-metal wheels in SITE_PACKAGES "
                              "and print the resolved version.")
+    parser.add_argument(
+        "--verify-bundle",
+        metavar="BUNDLE_OR_SITE_PACKAGES",
+        help="Verify post-export packages, grammar sentinel, and zero torch "
+        "artifacts in a staged oMLX.app bundle or site-packages directory.",
+    )
     parser.add_argument("--macos-target",
                         help="Target macOS version for mlx/mlx-metal wheels "
                              "(e.g. 26.0). Downloads platform-specific wheels "
                              "with M5 Neural Accelerator support.")
     args = parser.parse_args()
+
+    if args.verify_bundle:
+        errors = verify_bundle(Path(args.verify_bundle))
+        if errors:
+            for err in errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Bundle verification passed: {args.verify_bundle}")
+        return
 
     if args.print_fingerprint:
         print(_compute_donor_fingerprint())

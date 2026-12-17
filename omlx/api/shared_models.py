@@ -3,12 +3,12 @@
 
 import time
 import uuid
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import BaseModel
 
 
-class IDPrefix(str, Enum):
+class IDPrefix(StrEnum):
     """Prefixes for generated IDs."""
 
     CHAT_COMPLETION = "chatcmpl"

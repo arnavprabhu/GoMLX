@@ -6,21 +6,23 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 import anyio
 from fastapi import HTTPException
 
 from ..exceptions import (
+    InvalidRequestError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
+    SchedulerQueueFullError,
 )
-from .anthropic_utils import create_error_event, create_message_stop_event
+from .anthropic_utils import create_content_block_stop_event, create_error_event
 from .responses_utils import format_sse_event
 
 
-class StreamProtocol(str, Enum):
+class StreamProtocol(StrEnum):
     """Canonical streaming API protocols supported by oMLX."""
 
     OPENAI_CHAT = "openai_chat"
@@ -118,6 +120,34 @@ class ResponsesStreamState:
         )
 
 
+@dataclass
+class AnthropicStreamState:
+    """Track active content block state across Anthropic streaming and keepalive errors."""
+
+    block_index: int = 0
+    open_block_type: str | None = None
+
+    def open_block(self, block_type: str) -> None:
+        self.open_block_type = block_type
+
+    def close_block(self, *, advance: bool = False) -> int | None:
+        """Close the currently open block and return its index, or None if none is open."""
+        if self.open_block_type is None:
+            return None
+        closed_index = self.block_index
+        self.open_block_type = None
+        if advance:
+            self.block_index += 1
+        return closed_index
+
+    def close_open_block_event(self, *, advance: bool = False) -> str | None:
+        """Close any currently open block and return its content_block_stop SSE frame."""
+        closed_index = self.close_block(advance=advance)
+        if closed_index is None:
+            return None
+        return create_content_block_stop_event(index=closed_index)
+
+
 def status_to_openai_error_type(status_code: int) -> str:
     """Map HTTP status code to OpenAI error type string."""
     if status_code == 401:
@@ -135,9 +165,21 @@ def status_to_openai_error_type(status_code: int) -> str:
 
 def status_to_anthropic_error_type(status_code: int) -> str:
     """Map HTTP status code to Anthropic error type string."""
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code == 413:
+        return "request_too_large"
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code in (503, 529):
+        return "overloaded_error"
     if status_code >= 500:
         return "api_error"
-    return status_to_openai_error_type(status_code)
+    return "invalid_request_error"
 
 
 def prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
@@ -173,6 +215,27 @@ def openai_error_body(
     }
 
 
+def anthropic_error_body(
+    message,
+    status_code: int = 500,
+    *,
+    error_type: str | None = None,
+) -> dict:
+    """Build an Anthropic-native JSON error envelope."""
+    resolved_type = (
+        error_type
+        if error_type is not None
+        else status_to_anthropic_error_type(status_code)
+    )
+    return {
+        "type": "error",
+        "error": {
+            "type": resolved_type,
+            "message": message,
+        },
+    }
+
+
 def error_body_for_protocol(
     protocol: str | StreamProtocol,
     message,
@@ -183,12 +246,9 @@ def error_body_for_protocol(
 ) -> dict:
     """Build a protocol-native JSON error envelope aligned with _error_body_for."""
     resolved = resolve_stream_protocol(protocol)
-    content = openai_error_body(message, status_code, param=param, code=code)
     if resolved is StreamProtocol.ANTHROPIC:
-        content["type"] = "error"
-        if status_code >= 500:
-            content["error"]["type"] = "api_error"
-    return content
+        return anthropic_error_body(message, status_code)
+    return openai_error_body(message, status_code, param=param, code=code)
 
 
 def prefill_memory_error_body(
@@ -212,6 +272,23 @@ def prefill_memory_error_body(
     return content
 
 
+def format_openai_sse_error_body(exc: Exception) -> dict:
+    """Format an exception as an OpenAI SSE error payload."""
+    if isinstance(exc, PrefillMemoryExceededError):
+        return prefill_memory_error_body(exc)
+    if isinstance(exc, InvalidRequestError):
+        return openai_error_body(str(exc), 400, param=exc.field)
+    if isinstance(exc, RequestAbortedError):
+        return openai_error_body(str(exc), 409)
+    if isinstance(exc, SchedulerQueueFullError):
+        return openai_error_body(str(exc), 503, code="scheduler_queue_full")
+    if isinstance(exc, HTTPException):
+        return openai_error_body(
+            exc.detail, exc.status_code, code=getattr(exc, "code", None)
+        )
+    return {"error": {"message": str(exc), "type": "server_error"}}
+
+
 def format_json_error_body(
     protocol: str | StreamProtocol,
     exc: Exception,
@@ -220,8 +297,22 @@ def format_json_error_body(
     resolved = resolve_stream_protocol(protocol)
     if isinstance(exc, PrefillMemoryExceededError):
         return prefill_memory_error_body(exc)
+    if isinstance(exc, InvalidRequestError):
+        return error_body_for_protocol(resolved, str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
+        if resolved is StreamProtocol.ANTHROPIC:
+            body = anthropic_error_body(str(exc), error_type="api_error")
+            body["error"]["code"] = "scheduler_queue_full"
+            return body
         return error_body_for_protocol(resolved, str(exc), 409)
+    if isinstance(exc, SchedulerQueueFullError):
+        if resolved is StreamProtocol.ANTHROPIC:
+            body = anthropic_error_body(str(exc), error_type="api_error")
+            body["error"]["code"] = "scheduler_queue_full"
+            return body
+        return error_body_for_protocol(
+            resolved, str(exc), 503, code="scheduler_queue_full"
+        )
     if isinstance(exc, HTTPException):
         return error_body_for_protocol(
             resolved,
@@ -237,6 +328,7 @@ def format_sse_error_frames(
     exc: Exception,
     *,
     responses_state: ResponsesStreamState | None = None,
+    anthropic_state: AnthropicStreamState | None = None,
 ) -> tuple[str, ...]:
     """Format an exception as native terminal SSE frame(s) for the protocol."""
     resolved = resolve_stream_protocol(protocol)
@@ -245,8 +337,14 @@ def format_sse_error_frames(
         if isinstance(exc, PrefillMemoryExceededError):
             error_type = "invalid_request_error"
             message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, InvalidRequestError):
+            error_type = status_to_anthropic_error_type(400)
+            message = str(exc)
         elif isinstance(exc, RequestAbortedError):
-            error_type = status_to_anthropic_error_type(409)
+            error_type = "api_error"
+            message = str(exc)
+        elif isinstance(exc, SchedulerQueueFullError):
+            error_type = status_to_anthropic_error_type(500)
             message = str(exc)
         elif isinstance(exc, HTTPException):
             error_type = status_to_anthropic_error_type(exc.status_code)
@@ -254,10 +352,15 @@ def format_sse_error_frames(
         else:
             error_type = "api_error"
             message = str(exc)
-        return (
-            create_error_event(error_type, message),
-            create_message_stop_event(),
+        closed_event = (
+            anthropic_state.close_open_block_event()
+            if anthropic_state is not None
+            else None
         )
+        error_event = create_error_event(error_type, message)
+        if closed_event is not None:
+            return (closed_event, error_event)
+        return (error_event,)
 
     if resolved is StreamProtocol.OPENAI_RESPONSES:
         if isinstance(exc, PrefillMemoryExceededError):
@@ -265,9 +368,19 @@ def format_sse_error_frames(
                 "code": prefill_memory_error_code(exc),
                 "message": prefill_memory_error_detail(exc),
             }
+        elif isinstance(exc, InvalidRequestError):
+            failure_error = {
+                "code": "invalid_request_error",
+                "message": str(exc),
+            }
         elif isinstance(exc, RequestAbortedError):
             failure_error = {
                 "code": getattr(exc, "error_code", None) or "request_aborted",
+                "message": str(exc),
+            }
+        elif isinstance(exc, SchedulerQueueFullError):
+            failure_error = {
+                "code": "scheduler_queue_full",
                 "message": str(exc),
             }
         elif isinstance(exc, HTTPException):
@@ -282,16 +395,7 @@ def format_sse_error_frames(
         return (state.failed_event(failure_error),)
 
     # OpenAI chat and text completions SSE format.
-    if isinstance(exc, PrefillMemoryExceededError):
-        error_data = prefill_memory_error_body(exc)
-    elif isinstance(exc, RequestAbortedError):
-        error_data = openai_error_body(str(exc), 409)
-    elif isinstance(exc, HTTPException):
-        error_data = openai_error_body(
-            exc.detail, exc.status_code, code=getattr(exc, "code", None)
-        )
-    else:
-        error_data = {"error": {"message": str(exc), "type": "server_error"}}
+    error_data = format_openai_sse_error_body(exc)
     return (f"data: {json.dumps(error_data)}\n\n", "data: [DONE]\n\n")
 
 

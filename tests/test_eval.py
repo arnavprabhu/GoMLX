@@ -9,17 +9,18 @@ import pytest
 
 from omlx.engine.base import GenerationOutput
 from omlx.eval.base import BaseBenchmark
-from omlx.eval.cmmlu import CMMLUBenchmark
 from omlx.eval.datasets import deterministic_sample, stratified_sample
 from omlx.eval.gsm8k import GSM8KBenchmark, _extract_numeric_answer, _normalize_number
-from omlx.eval.hellaswag import HellaSwagBenchmark
-from omlx.eval.jmmlu import JMMLUBenchmark
-from omlx.eval.kmmlu import KMMLUBenchmark
 from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
-from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
+from omlx.eval.mc import (
+    CMMLUBenchmark,
+    HellaSwagBenchmark,
+    JMMLUBenchmark,
+    KMMLUBenchmark,
+    MMLUBenchmark,
+    TruthfulQABenchmark,
+)
 from omlx.eval.sandbox import limited_python_command
-from omlx.eval.truthfulqa import TruthfulQABenchmark
-
 
 # --- MMLU Tests ---
 
@@ -785,8 +786,6 @@ class TestExternalEvalDiagnostics:
     async def _run(self, output):
         from unittest.mock import AsyncMock
 
-        from omlx.eval.cmmlu import CMMLUBenchmark
-
         engine = MagicMock(is_external_api=True, model_type=None)
         engine.chat = AsyncMock(return_value=output)
         result = await CMMLUBenchmark().run(engine, [self._item()], batch_size=1)
@@ -843,8 +842,6 @@ class TestExternalEvalDiagnostics:
         assert engine.chat.await_count == 1
 
     def test_missing_extracted_answer_is_parse_error(self):
-        from omlx.eval.cmmlu import CMMLUBenchmark
-
         benchmark = CMMLUBenchmark()
         benchmark.extract_answer = MagicMock(return_value=None)
 

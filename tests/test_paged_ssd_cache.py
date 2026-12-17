@@ -164,6 +164,22 @@ class TestParseSize:
         with pytest.raises(ValueError):
             parse_size("MB100")
 
+    def test_reexports_canonical_config_parse_size(self):
+        """Cache module exports resolve to omlx.config.parse_size."""
+        from omlx.cache import parse_size as cache_parse_size
+        from omlx.config import parse_size as config_parse_size
+
+        assert parse_size is config_parse_size
+        assert cache_parse_size is config_parse_size
+
+    @pytest.mark.parametrize(
+        "value", ["infMB", "-infMB", "nanMB", "1e999MB", "1e308TB"]
+    )
+    def test_non_finite_raises_value_error(self, value):
+        """Non-finite unit values raise ValueError rather than OverflowError."""
+        with pytest.raises(ValueError, match="Invalid size string"):
+            parse_size(value)
+
 
 class TestPagedSSDBlockMetadata:
     """Tests for PagedSSDBlockMetadata dataclass."""

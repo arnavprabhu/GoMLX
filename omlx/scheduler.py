@@ -9573,7 +9573,9 @@ class Scheduler:
                         think_start_str = "<think>"
                     think_start_ids = self._encode_thinking_marker(think_start_str)
 
-                if start_in_thinking or think_start_ids:
+                if (sampling_params.thinking_budget != 0 or start_in_thinking) and (
+                    start_in_thinking or think_start_ids
+                ):
                     from .api.thinking import ThinkingBudgetProcessor
 
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
