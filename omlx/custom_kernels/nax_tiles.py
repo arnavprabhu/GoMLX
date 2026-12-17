@@ -488,23 +488,11 @@ struct BaseNAXFrag {
       const thread dtype_frag_t<BType>& B,
       metal::bool_constant<transpose_b>) {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16,
-        32,
-        16,
-        transpose_a,
-        transpose_b,
-        true,
+        32, 16, 16, transpose_a, transpose_b, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
-
-    auto ct_a =
-        gemm_op
-            .template get_left_input_cooperative_tensor<AType, BType, CType>();
-    auto ct_b =
-        gemm_op
-            .template get_right_input_cooperative_tensor<AType, BType, CType>();
-
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<AType, BType, CType>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<AType, BType, CType>();
     auto ct_c = gemm_op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(ct_a)>,
         metal::remove_addrspace_t<decltype(ct_b)>,
