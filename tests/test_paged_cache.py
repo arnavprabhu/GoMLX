@@ -535,6 +535,63 @@ class TestPagedCacheManager:
         assert manager.free_block_queue.num_free_blocks == queue_before + 1
         assert block.next_free_block is not None
 
+    def test_evict_block_permanently_rejects_negative_id_and_updates_token_stats(self):
+        """Negative block IDs must fail and valid evictions must decrement cached tokens."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+        block = manager.allocate_block()
+        assert block is not None
+        block.token_count = 12
+        manager.stats.total_tokens_cached = 12
+
+        assert manager.evict_block_permanently(-1) is False
+        assert manager.evict_block_permanently(-8) is False
+        assert manager.blocks[-1].next_free_block is not None
+        assert manager.stats.total_tokens_cached == 12
+
+        assert manager.release_for_eviction([block.block_id]) == 1
+        assert manager.evict_block_permanently(block.block_id) is True
+        assert block.token_count == 0
+        assert manager.stats.total_tokens_cached == 0
+
+    def test_free_block_clamps_refcount_after_release_for_eviction(self):
+        """Freeing a block already released to ref_count 0 must not underflow to -1."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+        block = manager.allocate_block()
+        assert block is not None
+        assert manager.release_for_eviction([block.block_id]) == 1
+        assert block.ref_count == 0
+
+        assert manager.free_block(block.block_id) is True
+        assert block.ref_count == 0
+        assert block.next_free_block is not None
+
+    def test_touch_unlinks_free_block_and_handles_released_allocated_block(self):
+        """touch unlinks queued blocks and increments ref_count on released allocated blocks."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+        block = manager.allocate_block()
+        assert block is not None
+        init_stats = manager.get_stats()
+
+        # Release without moving to free queue; touch must not alter free_block_queue.
+        assert manager.release_for_eviction([block.block_id]) == 1
+        assert block.ref_count == 0
+        assert block.next_free_block is None
+        manager.touch([block])
+        assert block.ref_count == 1
+        assert block.next_free_block is None
+        assert manager.get_stats().allocated_blocks == init_stats.allocated_blocks
+        assert manager.get_stats().free_blocks == init_stats.free_blocks
+
+        # Move to free queue; touch must unlink and restore to allocated_blocks.
+        assert manager.free_block(block.block_id) is True
+        assert block.next_free_block is not None
+        manager.touch([block])
+        assert block.ref_count == 1
+        assert block.next_free_block is None
+        assert block.block_id in manager.allocated_blocks
+        assert manager.get_stats().allocated_blocks == init_stats.allocated_blocks
+        assert manager.get_stats().free_blocks == init_stats.free_blocks
+
     def test_increment_ref(self):
         """Test incrementing reference count."""
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
@@ -964,7 +1021,7 @@ class TestPagedCacheManager:
             manager.register_tail_block(None, bytes([i]) * 4, i + 4)
         tails = manager._tail_index[None]
         half = _TAIL_INDEX_PER_PARENT // 2
-        assert len(tails) == _TAIL_INDEX_PER_PARENT + half
+        assert len(tails) == _TAIL_INDEX_PER_PARENT
         assert [h for h in tails if manager.is_shared_tail(h)] == shared[-half:]
 
     def test_get_computed_blocks_tail_cold_registration_and_stale_pruning(self):
@@ -993,6 +1050,137 @@ class TestPagedCacheManager:
         _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
         assert num_tokens == 4
         assert stale_hash not in manager._tail_index[full_hash]
+
+    def test_match_tail_block_hashes_once_per_distinct_length(self, monkeypatch):
+        """Multiple same-length tails under one parent hash at most once per length."""
+        import omlx.cache.paged_cache as paged_cache_mod
+
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        full_hash = self._register_full(manager, None, [1, 2, 3, 4])
+
+        long_hashes = [
+            self._register_tail(manager, full_hash, [100 + i, 200 + i, 300 + i])
+            for i in range(10)
+        ]
+        short_hashes = [
+            self._register_tail(manager, full_hash, [400 + i, 500 + i])
+            for i in range(8)
+        ]
+
+        hash_calls = 0
+        real_compute = paged_cache_mod.compute_block_hash
+
+        def counting_compute(*args, **kwargs):
+            nonlocal hash_calls
+            hash_calls += 1
+            return real_compute(*args, **kwargs)
+
+        monkeypatch.setattr(paged_cache_mod, "compute_block_hash", counting_compute)
+
+        # Miss: 1 full block hash + 2 distinct tail lengths (3 and 2).
+        blocks, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 901, 902, 903])
+        assert num_tokens == 4
+        assert [b.block_hash for b in blocks] == [full_hash]
+        assert hash_calls == 3
+
+        # Hit on oldest length-3 tail: 1 full block + 1 tail hash, and LRU promoted.
+        hash_calls = 0
+        blocks, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 100, 200, 300])
+        assert num_tokens == 7
+        assert [b.block_hash for b in blocks] == [full_hash, long_hashes[0]]
+        assert hash_calls == 2
+        assert list(manager._tail_index[full_hash])[-1] == long_hashes[0]
+
+        # Hit on length-2 tail after length-3 misses: 1 full block + 2 tail hashes.
+        hash_calls = 0
+        blocks, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 403, 503, 999])
+        assert num_tokens == 6
+        assert [b.block_hash for b in blocks] == [full_hash, short_hashes[3]]
+        assert hash_calls == 3
+
+        # All indexed lengths exceed remaining (1): 0 tail hashes.
+        hash_calls = 0
+        blocks, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 100])
+        assert num_tokens == 4
+        assert [b.block_hash for b in blocks] == [full_hash]
+        assert hash_calls == 1
+
+    def test_match_tail_block_edge_cases_and_extra_key_ranges(self, monkeypatch):
+        """Verify extra_key_ranges, length-mismatch guard, and cold-restore alloc failure."""
+        import omlx.cache.paged_cache as paged_cache_mod
+
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        ranges = [(0, ("img-a",))]
+        full_hash = compute_block_hash(
+            None, [1, 2, 3, 4], extra_keys=("img-a",), model_name="test-model"
+        )
+        full_block = manager.allocate_block()
+        assert full_block is not None
+        full_block.block_hash = full_hash
+        full_block.token_count = 4
+        full_block.ref_count = 0
+        manager.cached_block_hash_to_block.insert(full_hash, full_block)
+
+        tail_hashes = []
+        for i in range(6):
+            tokens = [10 + i, 20 + i]
+            h = compute_block_hash(
+                full_hash, tokens, extra_keys=("img-a",), model_name="test-model"
+            )
+            block = manager.allocate_block()
+            assert block is not None
+            block.block_hash = h
+            block.token_count = 2
+            block.ref_count = 0
+            manager.cached_block_hash_to_block.insert(h, block)
+            manager.register_tail_block(full_hash, h, 2)
+            tail_hashes.append(h)
+
+        hash_calls = 0
+        real_compute = paged_cache_mod.compute_block_hash
+
+        def counting_compute(*args, **kwargs):
+            nonlocal hash_calls
+            hash_calls += 1
+            return real_compute(*args, **kwargs)
+
+        monkeypatch.setattr(paged_cache_mod, "compute_block_hash", counting_compute)
+
+        blocks, num_tokens = manager.get_computed_blocks(
+            [1, 2, 3, 4, 12, 22], extra_key_ranges=ranges
+        )
+        assert num_tokens == 6
+        assert [b.block_hash for b in blocks] == [full_hash, tail_hashes[2]]
+        assert hash_calls == 2
+
+        # Corrupting the indexed length for tail_hashes[0] must prevent a false match.
+        manager._tail_index[full_hash][tail_hashes[0]] = 3
+        blocks, num_tokens = manager.get_computed_blocks(
+            [1, 2, 3, 4, 10, 20], extra_key_ranges=ranges
+        )
+        assert num_tokens == 4
+        assert [b.block_hash for b in blocks] == [full_hash]
+
+        # Cold-restore allocation failure must return None immediately without
+        # falling through to shorter tails.
+        cold_hash = compute_block_hash(
+            full_hash, [12, 22, 32], extra_keys=("img-a",), model_name="test-model"
+        )
+        manager.register_tail_block(full_hash, cold_hash, 3)
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h == cold_hash)
+        manager._paged_ssd_cache_manager = mock_ssd
+        monkeypatch.setattr(manager, "allocate_block", lambda: None)
+
+        blocks, num_tokens = manager.get_computed_blocks(
+            [1, 2, 3, 4, 12, 22, 32], extra_key_ranges=ranges
+        )
+        assert num_tokens == 4
+        assert [b.block_hash for b in blocks] == [full_hash]
 
     def test_get_computed_blocks_no_ssd_no_regression(self):
         """Test that without SSD cache manager, behavior is unchanged."""
@@ -1077,4 +1265,3 @@ class TestPrecomputedBlockHashAndLocking:
 
         assert found is block
         assert observed_lock_states == [False, False]
-

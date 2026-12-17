@@ -162,25 +162,15 @@
                 </a>
 
                 <!-- Sub-view dropdown menus -->
-                <div
-                    id="models-dropdown-menu"
-                    role="menu"
-                    aria-labelledby="tab-models"
-                    x-show="modelsDropdown"
-                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-models')"
-                    x-transition:enter="transition ease-out duration-150"
-                    x-transition:enter-start="opacity-0 translate-y-1"
-                    x-transition:enter-end="opacity-100 translate-y-0"
-                    x-transition:leave="transition ease-in duration-100"
-                    x-transition:leave-start="opacity-100 translate-y-0"
-                    x-transition:leave-end="opacity-0 translate-y-1"
-                    @mouseenter="cancelCloseTabDropdown()"
-                    @mouseleave="scheduleCloseTabDropdown('models')"
-                    :style="`left: ${tabDropdownLeft.models}px`"
-                    class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
-                    x-cloak
-                >
-                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                {% call ui.dropdown_panel(
+                    'modelsDropdown',
+                    extra_cls='top-full -translate-x-1/2 w-44',
+                    id_attr='models-dropdown-menu',
+                    close_expr='closeTabDropdowns(false)',
+                    trigger_id='tab-models',
+                    hover_bridge=True,
+                    attrs='@mouseenter="cancelCloseTabDropdown()" @mouseleave="scheduleCloseTabDropdown(\'models\')" :style="`left: ${tabDropdownLeft.models}px`"',
+                ) %}
                         {% for tab_key, icon, label_key in [
                             ('manager', 'hard-drive', 'navbar.dropdown.manager'),
                             ('downloader', 'cloud-download', 'navbar.dropdown.downloader'),
@@ -201,27 +191,16 @@
                             {{ t(label_key) }}
                         </button>
                         {% endfor %}
-                    </div>
-                </div>
-                <div
-                    id="settings-dropdown-menu"
-                    role="menu"
-                    aria-labelledby="tab-settings"
-                    x-show="settingsDropdown"
-                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-settings')"
-                    x-transition:enter="transition ease-out duration-150"
-                    x-transition:enter-start="opacity-0 translate-y-1"
-                    x-transition:enter-end="opacity-100 translate-y-0"
-                    x-transition:leave="transition ease-in duration-100"
-                    x-transition:leave-start="opacity-100 translate-y-0"
-                    x-transition:leave-end="opacity-0 translate-y-1"
-                    @mouseenter="cancelCloseTabDropdown()"
-                    @mouseleave="scheduleCloseTabDropdown('settings')"
-                    :style="`left: ${tabDropdownLeft.settings}px`"
-                    class="absolute top-full pt-1.5 -translate-x-1/2 w-52 z-[60]"
-                    x-cloak
-                >
-                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                {% endcall %}
+                {% call ui.dropdown_panel(
+                    'settingsDropdown',
+                    extra_cls='top-full -translate-x-1/2 w-52',
+                    id_attr='settings-dropdown-menu',
+                    close_expr='closeTabDropdowns(false)',
+                    trigger_id='tab-settings',
+                    hover_bridge=True,
+                    attrs='@mouseenter="cancelCloseTabDropdown()" @mouseleave="scheduleCloseTabDropdown(\'settings\')" :style="`left: ${tabDropdownLeft.settings}px`"',
+                ) %}
                         {% for tab_key, icon, label_key in [
                             ('global', 'globe', 'navbar.dropdown.global_settings'),
                             ('integrations', 'plug', 'navbar.dropdown.integration_settings'),
@@ -241,27 +220,16 @@
                             {{ t(label_key) }}
                         </button>
                         {% endfor %}
-                    </div>
-                </div>
-                <div
-                    id="bench-dropdown-menu"
-                    role="menu"
-                    aria-labelledby="tab-bench"
-                    x-show="benchDropdown"
-                    @keydown="window.omlxMenuTooltip?.handleMenuKeydown($event, () => closeTabDropdowns(false), 'tab-bench')"
-                    x-transition:enter="transition ease-out duration-150"
-                    x-transition:enter-start="opacity-0 translate-y-1"
-                    x-transition:enter-end="opacity-100 translate-y-0"
-                    x-transition:leave="transition ease-in duration-100"
-                    x-transition:leave-start="opacity-100 translate-y-0"
-                    x-transition:leave-end="opacity-0 translate-y-1"
-                    @mouseenter="cancelCloseTabDropdown()"
-                    @mouseleave="scheduleCloseTabDropdown('bench')"
-                    :style="`left: ${tabDropdownLeft.bench}px`"
-                    class="absolute top-full pt-1.5 -translate-x-1/2 w-44 z-[60]"
-                    x-cloak
-                >
-                    <div role="none" class="bg-white rounded-xl shadow-lg border border-neutral-200 py-1.5">
+                {% endcall %}
+                {% call ui.dropdown_panel(
+                    'benchDropdown',
+                    extra_cls='top-full -translate-x-1/2 w-44',
+                    id_attr='bench-dropdown-menu',
+                    close_expr='closeTabDropdowns(false)',
+                    trigger_id='tab-bench',
+                    hover_bridge=True,
+                    attrs='@mouseenter="cancelCloseTabDropdown()" @mouseleave="scheduleCloseTabDropdown(\'bench\')" :style="`left: ${tabDropdownLeft.bench}px`"',
+                ) %}
                         <button
                             type="button"
                             role="menuitem"
@@ -301,8 +269,7 @@
                             <i data-lucide="ruler" class="w-3.5 h-3.5"></i>
                             {{ t('navbar.dropdown.context') }}
                         </button>
-                    </div>
-                </div>
+                {% endcall %}
             </div>
 
             <!-- Right: Customize Dashboard + Theme Select + Logout -->

@@ -218,6 +218,7 @@ def test_chat_structured_error_card_retry_and_toasts():
 
     rendered = _render_template("chat.html", {"api_key": "test-key"})
     completion_calls = {"count": 0}
+    save_chat_should_fail = {"fail": False}
 
     def route_request(route):
         if _serve_static(route):
@@ -233,6 +234,12 @@ def test_chat_structured_error_card_retry_and_toasts():
             route.fulfill(status=200, json={"status": "ok"})
         elif path == "/admin/api/global-settings":
             route.fulfill(status=200, json={})
+        elif (
+            path.startswith("/admin/api/chats/")
+            and route.request.method == "PUT"
+            and save_chat_should_fail["fail"]
+        ):
+            route.fulfill(status=500, json={"detail": "Disk full"})
         elif path == "/v1/chat/completions":
             completion_calls["count"] += 1
             if completion_calls["count"] == 1:
@@ -252,8 +259,8 @@ def test_chat_structured_error_card_retry_and_toasts():
                     'data: [DONE]\n\n'
                 )
                 route.fulfill(status=200, content_type="text/event-stream", body=sse)
-        elif path == "/admin/api/chats/save-fail":
-            route.fulfill(status=500, json={"error": "storage full"})
+        elif path == "/admin/api/chats/fail-save" and route.request.method == "PUT":
+            route.fulfill(status=500, json={"detail": "disk full"})
         elif path.startswith("/admin/api/") or path.startswith("/v1/"):
             route.fulfill(status=200, json={})
         else:
@@ -342,16 +349,15 @@ def test_chat_structured_error_card_retry_and_toasts():
             page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
         ).to_be_visible()
 
-        # Failed server save in persistChatToServer triggers error toast
+        # Server save failure in persistChatToServer triggers error toast
         page.evaluate("""() => {
             const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
             app.chatHistoryPending = false;
-            return app.persistChatToServer({ id: 'save-fail', messages: [] });
+            return app.persistChatToServer({ id: 'fail-save', messages: [] });
         }""")
         playwright.expect(
             page.locator(
-                '[data-omlx-toast="error"]',
-                has_text="Failed to save chat history",
+                '[data-omlx-toast="error"]', has_text="Failed to save chat history"
             )
         ).to_be_visible()
 

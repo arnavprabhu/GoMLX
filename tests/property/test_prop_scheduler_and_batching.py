@@ -6,8 +6,10 @@ from __future__ import annotations
 import copy
 import math
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
@@ -40,6 +42,8 @@ from omlx.scheduler import (
     system_prefix_end,
 )
 from omlx.utils.sampling import seed_request_stream
+
+from .conftest import profile_settings
 
 # ---------------------------------------------------------------------------
 # Family 1.1: Scheduler Detokenizer, Stop Sequences & Generation Loop
@@ -690,3 +694,549 @@ class RequestLifecycleStateMachine(RuleBasedStateMachine):
 
 
 TestRequestLifecycleStateMachine = RequestLifecycleStateMachine.TestCase
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    family=st.sampled_from(
+        [
+            "deepseek_v41",
+            "glm5_next",
+            "hy_v3",
+            "qwen4_exp",
+            "qwen4_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            None,
+        ]
+    ),
+    experts=st.integers(min_value=1, max_value=512),
+    top_k=st.integers(min_value=1, max_value=16),
+)
+def test_packed_min_row_tokens_and_contended_finish_only_gating(
+    family: str | None,
+    experts: int,
+    top_k: int,
+) -> None:
+    from omlx.prefill.packed import (
+        packed_contended_finish_only,
+        packed_min_row_tokens,
+    )
+
+    assert packed_contended_finish_only(family) is (family == "deepseek_v41")
+
+    if family == "deepseek_v41":
+        model = SimpleNamespace(
+            model_type=family,
+            _language_model=SimpleNamespace(
+                _config=SimpleNamespace(
+                    n_routed_experts=experts,
+                    n_activated_experts=top_k,
+                )
+            ),
+            _vlm_model=None,
+        )
+    elif family == "hy_v3":
+        model = SimpleNamespace(
+            args=SimpleNamespace(
+                model_type=family,
+                num_experts=experts,
+                num_experts_per_tok=top_k,
+            )
+        )
+    else:
+        model = SimpleNamespace(
+            model_type=family,
+            _language_model=SimpleNamespace(
+                args=SimpleNamespace(
+                    n_routed_experts=experts,
+                    num_experts_per_tok=top_k,
+                )
+            ),
+            _vlm_model=None,
+        )
+
+    got = packed_min_row_tokens(model)
+    if family in {"glm5_next", "hy_v3", "deepseek_v41"}:
+        expected = max(64, -(-4 * experts // top_k))
+    else:
+        expected = 64
+    assert got == expected
+    assert got >= 64
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    cap_mult=st.integers(min_value=2, max_value=16),
+    row_min=st.integers(min_value=32, max_value=128),
+    head_rem=st.integers(min_value=64, max_value=1536),
+    comp_rems=st.lists(
+        st.integers(min_value=64, max_value=1536), min_size=1, max_size=3
+    ),
+    finish_only=st.booleans(),
+)
+def test_packed_contended_finish_only_budget_invariants(
+    cap_mult: int,
+    row_min: int,
+    head_rem: int,
+    comp_rems: list[int],
+    finish_only: bool,
+) -> None:
+    from omlx.scheduler import (
+        _CONTENDED_CHUNK_GRID,
+        Scheduler,
+        _ceil_to_contended_grid,
+        _PrefillChunkPlan,
+        _PrefillState,
+    )
+
+    cap = cap_mult * _CONTENDED_CHUNK_GRID
+    assume(_ceil_to_contended_grid(row_min) <= cap)
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.model = SimpleNamespace()
+    scheduler._packed_prefill_family = "deepseek_v41" if finish_only else "qwen3_5_moe"
+    scheduler._packed_min_row_tokens = row_min
+    scheduler._pending_abort_ids = set()
+
+    def _make_state(rid: str, rem: int) -> tuple[Request, _PrefillState]:
+        req = Request(request_id=rid, prompt="", sampling_params=SamplingParams())
+        req.packed_prefill_excluded = False
+        st_obj = _PrefillState.__new__(_PrefillState)
+        st_obj.request = req
+        st_obj.helper = None
+        st_obj.tokens_remaining = SimpleNamespace(shape=(1, rem))
+        return req, st_obj
+
+    head_req, head_state = _make_state("head", head_rem)
+    scheduler._prefill_states = {"head": head_state}
+    candidates: list[Request] = []
+    comp_map: dict[str, int] = {}
+    for idx, rem in enumerate(comp_rems):
+        rid = f"c{idx}"
+        req, st_obj = _make_state(rid, rem)
+        scheduler._prefill_states[rid] = st_obj
+        candidates.append(req)
+        comp_map[rid] = rem
+
+    def _plan_chunk(
+        state_obj: _PrefillState, *, limit: int | None = None, guarded: bool = True
+    ) -> _PrefillChunkPlan:
+        del guarded
+        rem = int(state_obj.tokens_remaining.shape[1])
+        tok = rem if limit is None else min(rem, limit)
+        return _PrefillChunkPlan(
+            state=state_obj,
+            tokens=tok,
+            requested_step=cap,
+            gathered_core=False,
+            qwen4_accounting=False,
+            throttled=False,
+            started=0.0,
+            helper=False,
+        )
+
+    with (
+        patch.object(Scheduler, "_contended_prefill_cap", return_value=cap),
+        patch.object(Scheduler, "_packed_prefill_fits", return_value=True),
+        patch.object(Scheduler, "_plan_prefill_chunk", side_effect=_plan_chunk),
+    ):
+        plans = Scheduler._plan_prefill_rows(scheduler, head_state, candidates)
+
+    assert len(plans) >= 1
+    assert plans[0].state.request.request_id == head_req.request_id
+    if len(plans) > 1:
+        assert sum(p.tokens for p in plans) <= cap
+        if finish_only:
+            if head_rem <= cap:
+                assert plans[0].tokens == head_rem
+            for comp_plan in plans[1:]:
+                rid = comp_plan.state.request.request_id
+                assert comp_plan.tokens == comp_map[rid]
+
+
+@given(
+    seq_len=st.integers(min_value=1, max_value=64).map(lambda k: k * 64),
+    active=st.booleans(),
+    wrap_mode=st.sampled_from(
+        ["direct", "_vlm_model", "_language_model", "language_model"]
+    ),
+)
+def test_qwen35_ane_causal_prefill_floor_and_block_alignment(
+    seq_len: int,
+    active: bool,
+    wrap_mode: str,
+) -> None:
+    """Active causal 2-chunk ANE pipeline sets floor to 2 * sequence_length across LLM and VLM wrappers."""
+    from omlx.scheduler import Scheduler
+
+    pipeline = SimpleNamespace(active=active, sequence_length=seq_len)
+    inner = SimpleNamespace(_omlx_ane_causal_pipeline_config=pipeline)
+    model = inner if wrap_mode == "direct" else SimpleNamespace(**{wrap_mode: inner})
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = model
+    causal_floor = sched._detect_qwen35_ane_causal_prefill_floor()
+    if active:
+        assert causal_floor == 2 * seq_len
+        assert sched._detect_qwen35_prefill_floor() == 2 * seq_len
+        assert sched._qwen35_ane_pipeline is pipeline
+    else:
+        assert causal_floor == 0
+
+
+@given(
+    ranges_a=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=120),
+            st.sampled_from(["h1", "h2", "h3"]),
+        ),
+        max_size=5,
+    ),
+    ranges_b=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=120),
+            st.sampled_from(["h1", "h2", "h3"]),
+        ),
+        max_size=5,
+    ),
+    limit=st.integers(min_value=0, max_value=140),
+)
+def test_multimodal_cache_keys_common_prefix_and_junction_bound(
+    ranges_a: list[tuple[int, str]],
+    ranges_b: list[tuple[int, str]],
+    limit: int,
+) -> None:
+    from collections import deque
+
+    from omlx.scheduler import Scheduler, SchedulerConfig, _cache_keys
+
+    req_a = SimpleNamespace(vlm_cache_key_ranges=ranges_a)
+    req_b = SimpleNamespace(vlm_cache_key_ranges=ranges_b)
+    ka = _cache_keys(req_a)
+    kb = _cache_keys(req_b)
+
+    def _active_key(ranges: tuple[tuple[int, str], ...], pos: int) -> str | None:
+        active: str | None = None
+        for start, key in ranges:
+            if start <= pos:
+                active = key
+            else:
+                break
+        return active
+
+    expected = limit
+    for i in range(limit):
+        if _active_key(ka.ranges, i) != _active_key(kb.ranges, i):
+            expected = i
+            break
+
+    got = Scheduler._common_key_prefix_len(ka, kb, limit)
+    assert got == expected
+
+    # Verify _log_prefix_divergence + _resolve_junction_end never exceeds expected.
+    sched = object.__new__(Scheduler)
+    sched._cache_probe_seqs = deque(maxlen=4)
+    sched._boundary_snapshot_required = True
+    sched.tokenizer = SimpleNamespace(decode=lambda ids: "")
+    sched.config = SchedulerConfig(paged_cache_block_size=32)
+    prompt = list(range(limit))
+    sched._cache_probe_seqs.append(("ref", prompt, ka))
+    probe_req = Request(
+        request_id="req-prop",
+        prompt="",
+        sampling_params=SamplingParams(),
+        prompt_token_ids=prompt,
+        cached_tokens=0,
+        vlm_cache_key_ranges=ranges_b,
+        generation_prompt_start=limit + 10,
+    )
+    sched._log_prefix_divergence(probe_req)
+    sched._resolve_junction_end(probe_req)
+    assert getattr(probe_req, "junction_end", 0) <= expected
+
+
+@given(
+    vocab_size=st.integers(min_value=8, max_value=48),
+    tokens=st.lists(st.integers(min_value=-5, max_value=80), min_size=1, max_size=12),
+)
+def test_detokenizer_out_of_range_token_index_error_resilience(
+    vocab_size: int,
+    tokens: list[int],
+) -> None:
+    from omlx.request import Request, RequestStatus, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    class _BoundedDetok:
+        def __init__(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, token: int) -> None:
+            if token < 0 or token >= vocab_size:
+                raise IndexError("out of vocab range")
+            self.last_segment = f"t{token}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    tok = _StubTokenizer()
+    tok.eos_token_id = vocab_size + 100
+    tok.eos_token_ids = {vocab_size + 100}
+    sched = Scheduler(model=_StubModel(), tokenizer=tok)
+    req = Request(
+        request_id="req-prop-oob",
+        prompt="hi",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=len(tokens) + 4),
+    )
+    req.status = RequestStatus.RUNNING
+    sched.running[req.request_id] = req
+    sched.uid_to_request_id[1] = req.request_id
+    sched.request_id_to_uid[req.request_id] = 1
+    sched._request_detokenizers[req.request_id] = _BoundedDetok()
+
+    for tok_id in tokens:
+        outputs, _ = sched._process_batch_responses(
+            [SimpleNamespace(uid=1, token=tok_id, finish_reason=None, logprobs=None)]
+        )
+        assert len(outputs) == 1
+        if 0 <= tok_id < vocab_size:
+            assert outputs[0].new_text == f"t{tok_id}"
+        else:
+            assert outputs[0].new_text == ""
+
+
+@given(
+    block_size=st.integers(min_value=2, max_value=16),
+    shared_len=st.integers(min_value=0, max_value=40),
+    waiter_tail=st.integers(min_value=1, max_value=12),
+    producer_tail=st.integers(min_value=1, max_value=12),
+    published=st.integers(min_value=0, max_value=32),
+    cached=st.integers(min_value=0, max_value=32),
+    keys_match=st.booleans(),
+)
+def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
+    block_size: int,
+    shared_len: int,
+    waiter_tail: int,
+    producer_tail: int,
+    published: int,
+    cached: int,
+    keys_match: bool,
+) -> None:
+    """Zero-copy _live_prefix_len must match slice-based reference spec and block bounds."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=SchedulerConfig(paged_cache_block_size=block_size),
+    )
+    sched.block_aware_cache = MagicMock()
+    shared = list(range(100, 100 + shared_len))
+    prompt = shared + [1000 + i for i in range(waiter_tail)]
+    source = shared + [2000 + i for i in range(producer_tail)]
+
+    producer = Request(
+        request_id="prod",
+        prompt=source,
+        prompt_token_ids=source,
+        sampling_params=SamplingParams(max_tokens=4),
+        cached_tokens=cached,
+        prefix_published_tokens=published,
+        vlm_image_hash="img-a" if not keys_match else None,
+        vlm_cache_key_start=0,
+    )
+    waiter = Request(
+        request_id="wait",
+        prompt=prompt,
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(max_tokens=4),
+        vlm_image_hash="img-b" if not keys_match else None,
+        vlm_cache_key_start=0,
+    )
+
+    got = sched._live_prefix_len(waiter, producer)
+    reusable = max(published, cached)
+    checked = reusable + block_size
+    limit = min(len(prompt), len(source) - 1)
+    if not keys_match or limit < checked or prompt[:checked] != source[:checked]:
+        expected = 0
+    else:
+        target = min(shared_len, limit)
+        restorable = (target // block_size) * block_size
+        expected = restorable if restorable - reusable >= block_size else 0
+
+    assert got == expected
+    assert got >= 0
+    assert got % block_size == 0
+    assert got <= max(0, limit)
+
+
+@given(
+    admitted=st.integers(min_value=0, max_value=4),
+    cached_tokens=st.integers(min_value=1, max_value=32),
+    outcome=st.sampled_from(["evict", "reject"]),
+)
+def test_prop_pre_restore_memory_pricing_gates_reconstruction(
+    admitted: int,
+    cached_tokens: int,
+    outcome: str,
+) -> None:
+    """When admitted > 0, preflight memory guard must fire before reconstruct_cache."""
+    from omlx.scheduler import (
+        PrefillEvictionRequest,
+        PrefillMemoryExceededError,
+        _PrefillEvictionNeeded,
+        _PreflightRejection,
+    )
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    table = SimpleNamespace(num_tokens=cached_tokens, block_ids=[1])
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.fetch_cache.return_value = (table, [99])
+    sched.block_aware_cache.reconstruct_cache.return_value = None
+
+    req = Request(
+        request_id="req-price",
+        prompt=list(range(cached_tokens + 1)),
+        prompt_token_ids=list(range(cached_tokens + 1)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+
+    if outcome == "evict":
+        check_patch = patch.object(
+            sched,
+            "_preflight_memory_check",
+            side_effect=_PrefillEvictionNeeded(
+                PrefillEvictionRequest(
+                    request_id=req.request_id,
+                    model_id="test-model",
+                    current_bytes=4096,
+                    target_cap_bytes=1024,
+                    predicted_transient_bytes=2048,
+                    reason="pressure",
+                )
+            ),
+        )
+    else:
+        check_patch = patch.object(
+            sched,
+            "_preflight_memory_check",
+            return_value=_PreflightRejection(
+                message="exceeded", estimated_bytes=4096, limit_bytes=1024
+            ),
+        )
+
+    with check_patch:
+        if admitted > 0:
+            exc_type = (
+                _PrefillEvictionNeeded
+                if outcome == "evict"
+                else PrefillMemoryExceededError
+            )
+            with pytest.raises(exc_type):
+                sched._prepare_prefix_cache_for_request(req, admitted=admitted)
+            sched.block_aware_cache.reconstruct_cache.assert_not_called()
+            if outcome == "evict":
+                assert req.block_table is table
+        else:
+            sched._prepare_prefix_cache_for_request(req, admitted=0)
+            sched.block_aware_cache.reconstruct_cache.assert_called_once()
+
+
+@given(
+    n_waiting=st.integers(min_value=0, max_value=5),
+    n_admitting=st.integers(min_value=0, max_value=2),
+    n_finished=st.integers(min_value=0, max_value=2),
+)
+def test_prop_request_memory_requeue_queued_only_retention(
+    n_waiting: int,
+    n_admitting: int,
+    n_finished: int,
+) -> None:
+    """request_memory_requeue retains queued requests iff all unfinished requests are in waiting."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(model=SimpleNamespace(layers=[]), tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    for i in range(n_waiting):
+        r = Request(
+            request_id=f"w-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        sched.requests[r.request_id] = r
+        sched.waiting.append(r)
+
+    for i in range(n_admitting):
+        r = Request(
+            request_id=f"a-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        sched.requests[r.request_id] = r
+
+    for i in range(n_finished):
+        r = Request(
+            request_id=f"f-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+            status=RequestStatus.FINISHED_STOPPED,
+        )
+        sched.requests[r.request_id] = r
+
+    got = sched.request_memory_requeue()
+    if n_waiting > 0 and n_admitting == 0:
+        assert got == n_waiting
+    else:
+        assert got == 0
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    bypass=st.booleans(),
+    skip_store=st.booleans(),
+    has_vlm_hash=st.booleans(),
+    has_cache=st.booleans(),
+    prompt_len=st.integers(min_value=1, max_value=32),
+)
+def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation(
+    bypass: bool,
+    skip_store: bool,
+    has_vlm_hash: bool,
+    has_cache: bool,
+    prompt_len: int,
+) -> None:
+    """bypass_prefix_cache implies skip_cache_store, null cache lookup, no drafter reuse, and 0 requeue store."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+
+    req = Request(
+        request_id="prop-bypass",
+        prompt=list(range(prompt_len)),
+        sampling_params=SamplingParams(max_tokens=2),
+        skip_cache_store=skip_store,
+        bypass_prefix_cache=bypass,
+        vlm_image_hash="img-hash" if has_vlm_hash else None,
+    )
+    cache_obj = object() if has_cache else None
+    sched_stub = Scheduler.__new__(Scheduler)
+    sched_stub.block_aware_cache = cache_obj
+
+    if bypass:
+        assert req.skip_cache_store is True
+        assert Scheduler._prefix_cache_for(sched_stub, req) is None
+        assert _can_reuse_drafter_context(req) is False
+        assert Scheduler._store_for_memory_requeue(sched_stub, req) == 0
+    else:
+        assert req.skip_cache_store is skip_store
+        assert Scheduler._prefix_cache_for(sched_stub, req) is cache_obj
+        assert _can_reuse_drafter_context(req) is (not has_vlm_hash)

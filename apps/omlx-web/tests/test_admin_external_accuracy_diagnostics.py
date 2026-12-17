@@ -46,11 +46,7 @@ def test_external_accuracy_diagnostic_i18n_keys_exist_in_every_locale():
         assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
 
 
-def test_benchmark_text_exports_preserve_literal_values():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for dashboard behavior tests")
-    script = r"""
+_DASHBOARD_DOWNLOAD_HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -64,9 +60,29 @@ const context = {
     URL: {createObjectURL: blob => {download = blob; return 'blob:test';},
           revokeObjectURL() {}},
 };
+const commonSource = fs.readFileSync('omlx_web/static/js/common.js', 'utf8');
 const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
-const state = vm.runInNewContext(source + '\n dashboard;', context)();
+const state = vm.runInNewContext(commonSource + '\n' + source + '\n dashboard;', context)();
+"""
 
+
+def _run_dashboard_download_script(body: str) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for dashboard behavior tests")
+        return
+    result = subprocess.run(
+        [node, "-e", _DASHBOARD_DOWNLOAD_HARNESS + body],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_benchmark_text_exports_preserve_literal_values():
+    _run_dashboard_download_script(r"""
 (async () => {
     for (const value of ['ordinary answer', "$$ $& $` $'", '한글\n日本語']) {
         for (const external of [false, true]) {
@@ -108,11 +124,7 @@ const state = vm.runInNewContext(source + '\n dashboard;', context)();
         question_results: [{id: 1, expected: 'answer', predicted: '', time_s: 1}]}, 'txt');
     assert.ok((await download.text()).includes('Raw response: (empty)\n'));
 })().catch(error => {console.error(error); process.exitCode = 1;});
-"""
-    result = subprocess.run(
-        [node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=30
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+""")
 
 
 def test_local_truncation_is_wired_to_dashboard():
@@ -144,25 +156,7 @@ def test_local_truncation_i18n_keys_exist_in_every_locale():
 
 
 def test_local_truncation_exports():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for dashboard behavior tests")
-    script = r"""
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-const catalog = JSON.parse(fs.readFileSync('omlx_web/i18n/en.json', 'utf8'));
-let download;
-const context = {
-    window: {t: key => catalog[key] ?? key},
-    localStorage: {getItem: () => null},
-    document: {createElement: () => ({click() {}})},
-    Blob,
-    URL: {createObjectURL: blob => {download = blob; return 'blob:test';},
-          revokeObjectURL() {}},
-};
-const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
-const state = vm.runInNewContext(source + '\n dashboard;', context)();
+    _run_dashboard_download_script(r"""
 const summary = 'Hit token limit: 2/5 (1 of them scored correct) · '
     + 'Accuracy on finished answers: 66.7% (n = 3)';
 
@@ -210,11 +204,7 @@ const summary = 'Hit token limit: 2/5 (1 of them scored correct) · '
     state.accDownloadResult(clean, 'txt');
     assert.ok(!(await download.text()).includes('Hit token limit'));
 })().catch(error => {console.error(error); process.exitCode = 1;});
-"""
-    result = subprocess.run(
-        [node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=30
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+""")
 
 
 def test_local_max_tokens_override_reaches_queue_request():

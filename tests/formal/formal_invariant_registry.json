@@ -1,12 +1,12 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 41,
-    "total_math_api_invariants": 59,
-    "total_quantization_invariants": 37,
-    "total_api_invariants": 22,
-    "total_invariants": 110,
-    "total_speculative_invariants": 10
+    "total_runtime_invariants": 55,
+    "total_math_api_invariants": 72,
+    "total_quantization_invariants": 45,
+    "total_api_invariants": 27,
+    "total_invariants": 143,
+    "total_speculative_invariants": 16
   },
   "invariants": {
     "INV-SCH-01": {
@@ -145,7 +145,11 @@
         "PagedCacheManager",
         "allocate_block",
         "increment_ref",
-        "free_block"
+        "free_block",
+        "release_for_eviction",
+        "touch",
+        "register_tail_block",
+        "evict_block_permanently"
       ]
     },
     "INV-CAC-04": {
@@ -182,7 +186,15 @@
       "production_symbols": [
         "SharedHotCacheBudget",
         "put",
-        "total_bytes"
+        "total_bytes",
+        "shrink_to",
+        "releasable_bytes",
+        "forget",
+        "forget_owner",
+        "touch",
+        "_leaf_heap",
+        "_children",
+        "_rebuild_leaf_heap"
       ]
     },
     "INV-CAC-07": {
@@ -548,7 +560,11 @@
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_bug_q2_turboquant_infer_head_dim",
       "production_target": "omlx/turboquant_kv.py",
       "production_symbols": [
-        "_infer_head_dim"
+        "_infer_packed_head_dim",
+        "_infer_head_dim",
+        "_rebuild_codecs",
+        "TurboQuantKVCache",
+        "BatchTurboQuantKVCache"
       ]
     },
     "INV-Q10": {
@@ -681,7 +697,7 @@
       "category": "quantization",
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q20_hessian_coordinate_descent_monotonicity",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q20_hessian_coordinate_descent_monotonicity",
       "production_target": "omlx/sym_block_int.py",
       "production_symbols": [
         "compute_block_hessian",
@@ -692,7 +708,7 @@
       "category": "quantization",
       "subsystem": "sym_block_int",
       "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax_bounds",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax",
       "production_target": "omlx/custom_kernels/quant_matmul/fast.py",
       "production_symbols": [
         "has_symbol",
@@ -707,7 +723,7 @@
       "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8",
       "production_target": "omlx/custom_kernels/quant_matmul/fast.py",
       "production_symbols": [
-        "has_symbol",
+        "sym_int_available",
         "sym_rmsnorm_a8_stage_a",
         "sym_qmv"
       ]
@@ -862,6 +878,75 @@
       "production_symbols": [
         "from_tensors",
         "OqhLinear"
+      ]
+    },
+    "INV-Q37": {
+      "category": "quantization",
+      "subsystem": "sym_streaming",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q37_expert_batch_gram_blending_and_floor",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q37_expert_batch_gram_blending_and_floor",
+      "production_target": "omlx/_sym_streaming.py",
+      "production_symbols": [
+        "_prepare_expert_batch_gram"
+      ]
+    },
+    "INV-Q38": {
+      "category": "quantization",
+      "subsystem": "sym_vq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q38_vq_cd_assign_and_pack_invariants",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q38_vq_cd_assign_and_pack_invariants",
+      "production_target": "omlx/_sym_vq.py",
+      "production_symbols": [
+        "_VQ_CD_SOURCE",
+        "get_vq_codebook",
+        "_assign_vq_nearest",
+        "pack_vq_words",
+        "pack_vq_weights"
+      ]
+    },
+    "INV-Q39": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q39_oq_refine_code_block_monotonic_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q39_oq_refine_code_block_monotonic_rollback",
+      "production_target": "omlx/oq.py",
+      "production_symbols": [
+        "_refine_code_block",
+        "_refine_affine_codes"
+      ]
+    },
+    "INV-Q40": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded",
+      "production_target": "omlx/oq.py",
+      "production_symbols": [
+        "_weighted_lsq_refit",
+        "_weighted_affine_quantize"
+      ]
+    },
+    "INV-Q41": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q41_oq_budget_conservation_atomic_group_and_routed_boosts",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q41_oq_budget_and_routed_layer_boosts",
+      "production_target": "omlx/oq.py",
+      "production_symbols": [
+        "_QuantBudget",
+        "_apply_routed_layer_boosts"
+      ]
+    },
+    "INV-Q42": {
+      "category": "quantization",
+      "subsystem": "oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q42_oq_unify_shared_bits_mtp_isolation_and_plan_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q42_oq_unify_shared_bits_mtp_head_and_quant_plan",
+      "production_target": "omlx/oq.py",
+      "production_symbols": [
+        "_unify_shared_bits",
+        "_plan_mtp_head",
+        "_build_quant_plan"
       ]
     },
     "INV-A1": {
@@ -1132,7 +1217,6 @@
         "_table_goes_to_ssd"
       ]
     },
-
     "INV-A18": {
       "category": "api",
       "subsystem": "inkling2",
@@ -1258,7 +1342,322 @@
         "generation_kickoff_index",
         "plan_specprefill_target"
       ]
-
+    },
+    "INV-Q43": {
+      "category": "quantization",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q43_gdn_rht_power_of_two_and_metadata_consistency",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q43_gdn_rht_power_of_two_and_metadata_consistency",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_gdn_rht_dimension_supported",
+        "_rht_supports",
+        "_validate_gdn_codec_metadata",
+        "_gdn_rht_metadata"
+      ]
+    },
+    "INV-Q44": {
+      "category": "quantization",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_encode_gdn_state",
+        "_verify_gdn_encode_checks",
+        "_validate_gdn_scale",
+        "_decode_gdn_state"
+      ]
+    },
+    "INV-CAC-11": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_11_boundary_snapshot_cancellation_drain_bmc",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_11_boundary_snapshot_cancellation_drain",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_write_inline",
+        "_process_write_item",
+        "cleanup_request",
+        "cleanup_all",
+        "_dec_cancelled"
+      ]
+    },
+    "INV-CAC-12": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_12_boundary_snapshot_pending_bytes_accounting",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_12_boundary_snapshot_pending_bytes_accounting",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_release_pending_reservation_locked",
+        "_write_inline",
+        "pending_bytes"
+      ]
+    },
+    "INV-A23": {
+      "category": "api",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a23_multimodal_cache_keys_prefix_and_junction_bound",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a23_multimodal_cache_keys_prefix_and_junction_bound",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_CacheKeys",
+        "_cache_keys",
+        "_common_key_prefix_len"
+      ]
+    },
+    "INV-A24": {
+      "category": "api",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a24_detokenizer_out_of_range_token_bounds_guard",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a24_detokenizer_out_of_range_token_bounds_guard",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_process_batch_responses"
+      ]
+    },
+    "INV-A25": {
+      "category": "api",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a25_ssd_read_mtime_lru_and_ram_only_close_gate",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "PagedSSDCacheManager",
+        "load_block",
+        "close"
+      ]
+    },
+    "INV-SPEC-11": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_11_dflash_padded_selection_uniqueness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_11_dflash_padded_selection_uniqueness",
+      "production_target": "omlx/speculative/dflash/vocabulary.py",
+      "production_symbols": [
+        "DraftVocabulary",
+        "_LOGIT_WIDTH_STEP",
+        "_make"
+      ]
+    },
+    "INV-SPEC-12": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_12_dflash_select_fused_valid_vocab_masking",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_12_dflash_select_fused_valid_vocab_masking",
+      "production_target": "omlx/speculative/dflash/selection.py",
+      "production_symbols": [
+        "select_fused"
+      ]
+    },
+    "INV-SPEC-13": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_13_sparse_verify_detailed_balance",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_13_sparse_verify_detailed_balance",
+      "production_target": "omlx/patches/mlx_lm_mtp/batch_generator.py",
+      "production_symbols": [
+        "SparseDraftQ",
+        "_verify_on_support"
+      ]
+    },
+    "INV-SPEC-14": {
+      "category": "speculative",
+      "subsystem": "speculative_dflash",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_14_dflash_bound_pending_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_14_dflash_bound_pending_conservation",
+      "production_target": "omlx/speculative/dflash/drafter.py",
+      "production_symbols": [
+        "DFlashDrafter",
+        "_bound_pending"
+      ]
+    },
+    "INV-SCH-10": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_10_live_prefix_deferral_and_async_publish",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_10_live_prefix_deferral_and_async_publish",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_live_prefix_len",
+        "_should_defer_for_live_prefix",
+        "_publish_live_prefix"
+      ]
+    },
+    "INV-SCH-11": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_11_pre_restore_memory_pricing_ordering",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_11_pre_restore_memory_pricing_ordering",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_prepare_prefix_cache_for_request",
+        "_preflight_memory_check"
+      ]
+    },
+    "INV-SCH-12": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_12_queued_only_retention_under_hard_pressure",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_12_queued_only_retention_under_hard_pressure",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "request_memory_requeue"
+      ]
+    },
+    "INV-SCH-13": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_13_abortable_requeue_store_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_13_abortable_requeue_store_isolation",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_process_pending_memory_requeue",
+        "_store_live_cache"
+      ]
+    },
+    "INV-SPEC-15": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_15_batch_qsa_kv_cache_trim_right_tail_and_width_invariants",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_15_batch_qsa_kv_cache_trim_right_tail_and_width_invariants",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
+      "production_symbols": [
+        "BatchQSAKVCache",
+        "trim_right",
+        "ragged_tails"
+      ]
+    },
+    "INV-SPEC-16": {
+      "category": "speculative",
+      "subsystem": "speculative_mtp",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement",
+      "production_target": "omlx/patches/mlx_lm_mtp/fused_batch.py",
+      "production_symbols": [
+        "_is_plain_batch_kv",
+        "_mixed_rows_agree",
+        "_ragged_trim_rows"
+      ]
+    },
+    "INV-SCH-14": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_14_prefix_cache_bypass_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_14_prefix_cache_bypass_isolation",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_prefix_cache_for",
+        "_can_reuse_drafter_context",
+        "_store_for_memory_requeue"
+      ]
+    },
+    "INV-A26": {
+      "category": "api",
+      "subsystem": "server",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a26_admin_trace_exclusion_and_cache_header_precedence",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence",
+      "production_target": "omlx/server.py",
+      "production_symbols": [
+        "DebugRequestLoggingMiddleware",
+        "_cache_kwargs"
+      ]
+    },
+    "INV-A27": {
+      "category": "api",
+      "subsystem": "model_loading",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a27_pinned_remote_code_verification_soundness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a27_pinned_remote_code_verification_soundness",
+      "production_target": "omlx/patches/trusted_remote_code.py",
+      "production_symbols": [
+        "apply_trusted_remote_code_patch"
+      ]
+    },
+    "INV-DS41-01": {
+      "category": "runtime",
+      "subsystem": "deepseek_v41",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ds41_01_ced_tail_window_reach_coverage",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ds41_01_ced_tail_window_reach_coverage",
+      "production_target": "omlx/patches/deepseek_v41/config.py",
+      "production_symbols": [
+        "ModelConfig",
+        "ced_tail"
+      ]
+    },
+    "INV-DS41-02": {
+      "category": "runtime",
+      "subsystem": "deepseek_v41",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ds41_02_v5_replay_span_divisibility_and_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ds41_02_v5_replay_span_divisibility_and_bounds",
+      "production_target": "omlx/cache/deepseek_v41_delta.py",
+      "production_symbols": [
+        "compact_snapshot",
+        "prepare_replay",
+        "restore_chain"
+      ]
+    },
+    "INV-DS41-03": {
+      "category": "runtime",
+      "subsystem": "deepseek_v41",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ds41_03_dspark_batch_offset_alignment",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ds41_03_dspark_batch_offset_alignment",
+      "production_target": "omlx/patches/mlx_lm_mtp/deepseek_v4_dspark.py",
+      "production_symbols": [
+        "take_primed"
+      ]
+    },
+    "INV-ERN-01": {
+      "category": "runtime",
+      "subsystem": "ernie5_5_prefill",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate",
+      "production_target": "omlx/patches/ernie5_5/language.py",
+      "production_symbols": [
+        "_DENSE_PREFILL_ROWS",
+        "_use_dense_prefill"
+      ]
+    },
+    "INV-SCH-15": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_15_packed_contended_finish_only_budget_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_15_packed_contended_finish_only_budget_conservation",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_plan_prefill_rows"
+      ]
+    },
+    "INV-ANE-01": {
+      "category": "runtime",
+      "subsystem": "ane_pipeline",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ane_01_async_ring_slot_bounds_and_reuse_order",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order",
+      "production_target": "omlx/patches/qwen35_ane_prefill.py",
+      "production_symbols": [
+        "run_qwen35_causal_pipeline_layers",
+        "_run_causal_staggered_pair"
+      ]
+    },
+    "INV-SCH-16": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_detect_qwen35_ane_causal_prefill_floor",
+        "_detect_qwen35_prefill_floor"
+      ]
     }
   }
 }
