@@ -6,8 +6,8 @@ Modeled on tests/property/test_catalog_coverage.py, this gate enforces:
    proof test (top-level or class-scoped) across all proof files in tests/formal/.
 2. Every proof_node, live_test_node, extra_live_test_nodes entry, and
    production_target resolves via AST / filesystem without importing mlx.
-3. 100% live conformance pairing for every runtime (43/43), quantization
-   (41/41), api (22/22), and speculative (10/10) invariant, plus zero
+3. 100% live conformance pairing for every runtime (41/41), quantization
+   (39/39), api (22/22), and speculative (10/10) invariant, plus zero
    unregistered live tests.
 4. Non-vacuity and mutation discipline: every proof test (top-level or
    class-scoped) calls assert_proven_invariant and zero proof tests call bare
@@ -349,19 +349,19 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
 
     assert metadata["schema_version"] == 2
     assert metadata["total_runtime_invariants"] == 43
-    assert metadata["total_math_api_invariants"] == 63
-    assert metadata["total_quantization_invariants"] == 41
+    assert metadata["total_math_api_invariants"] == 67
+    assert metadata["total_quantization_invariants"] == 45
     assert metadata["total_api_invariants"] == 22
     assert metadata["total_speculative_invariants"] == 10
-    assert metadata["total_invariants"] == 116
-    assert len(invariants) == 116
+    assert metadata["total_invariants"] == 120
+    assert len(invariants) == 120
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
     assert len(runtime_ids) == 43
-    assert len(quant_ids) == 41
+    assert len(quant_ids) == 45
     assert len(api_ids) == 22
     assert len(spec_ids) == 10
     assert len(runtime_ids) + len(quant_ids) + len(api_ids) + len(spec_ids) == len(
@@ -377,7 +377,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 116
+    assert len(discovered_proof_nodes) == 120
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
     symbol_cache: dict[Path, set[str]] = {}
@@ -456,7 +456,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 116
+    assert len(discovered_proof_nodes) == 120
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes
