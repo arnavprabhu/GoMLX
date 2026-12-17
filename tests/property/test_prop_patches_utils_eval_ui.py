@@ -475,6 +475,192 @@ def test_qwen4_global_attention_layer_type_parity(
     assert all(indices == expected_indices for indices in oq_indices)
 
 
+@given(
+    paddings=st.tuples(
+        st.integers(min_value=0, max_value=6),
+        st.integers(min_value=0, max_value=6),
+        st.integers(min_value=0, max_value=6),
+    ),
+    trim_rounds=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=3),
+            st.integers(min_value=0, max_value=3),
+            st.integers(min_value=0, max_value=3),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_qwen4_batch_qsa_deferred_ragged_rollback_invariants(
+    paddings: tuple[int, int, int],
+    trim_rounds: list[tuple[int, int, int]],
+) -> None:
+    import importlib
+
+    import mlx.core as mx
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches import qwen35_deferred_realign as deferred
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    cache = qwen4_lang.BatchQSAKVCache(list(paddings))
+    init_w = 16
+    kv = mx.ones((3, 2, init_w, 8), dtype=mx.float32)
+    idx_k = mx.ones((3, init_w, 8), dtype=mx.float32)
+    idx_p = mx.broadcast_to(mx.arange(init_w, dtype=mx.int32)[None, :], (3, init_w))
+    cache.update_and_fetch(kv, kv)
+    cache.update_indexer(idx_k, idx_p)
+    expected_tokens = [init_w - p for p in paddings]
+
+    for rp in trim_rounds:
+        blk_len = 4
+        blk_kv = mx.ones((3, 2, blk_len, 8), dtype=mx.float32)
+        blk_ik = mx.ones((3, blk_len, 8), dtype=mx.float32)
+        blk_ip = mx.broadcast_to(
+            mx.arange(blk_len, dtype=mx.int32)[None, :], (3, blk_len)
+        )
+        cache.update_and_fetch(blk_kv, blk_kv)
+        cache.update_indexer(blk_ik, blk_ip)
+        expected_tokens = [tok + blk_len for tok in expected_tokens]
+
+        cache.trim_right(list(rp))
+        expected_tokens = [tok - r for tok, r in zip(expected_tokens, rp)]
+        tails = cache.ragged_tails()
+        assert cache.index_offset == cache._idx
+        assert tails is None or (min(tails) == 0 and max(tails) <= deferred._MAX_TAIL)
+        eff_tails = tails or [0, 0, 0]
+        actual_tokens = [
+            int(cache._idx) - int(cache.left_padding[i].item()) - eff_tails[i]
+            for i in range(3)
+        ]
+        assert actual_tokens == expected_tokens
+
+    cache.realign_tails()
+    assert cache.ragged_tails() is None
+    assert cache.index_offset == cache._idx
+    assert [
+        int(cache._idx) - int(cache.left_padding[i].item()) for i in range(3)
+    ] == expected_tokens
+
+
+@given(
+    prefix=st.sampled_from(
+        [
+            "language_model.model.mtp.",
+            "model.mtp.",
+            "language_model.mtp.",
+            "model.language_model.mtp.",
+            "mtp.",
+        ]
+    ),
+    tensor_suffix=st.sampled_from(
+        ["fc_hidden.weight", "pre_fc_norm_embedding.weight", "norm.weight"]
+    ),
+    stale_pads=st.lists(st.integers(min_value=1, max_value=12), min_size=2, max_size=2),
+)
+def test_qwen4_stale_decode_pad_clearing_and_mtp_prefix_binding_invariants(
+    prefix: str,
+    tensor_suffix: str,
+    stale_pads: list[int],
+) -> None:
+    import importlib
+    import json
+
+    import mlx.core as mx
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.utils import model_loading
+
+    assert any(
+        f"{prefix}{tensor_suffix}".startswith(p)
+        for p in model_loading._MTP_WEIGHT_PREFIXES
+    )
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_qwen4_mtp_"))
+    try:
+        (tmp_dir / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"weight_map": {f"{prefix}{tensor_suffix}": "model.safetensors"}}
+            ),
+            encoding="utf-8",
+        )
+        assert model_loading._checkpoint_has_mtp_weights(tmp_dir) is True
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4_exp = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+    qwen4_cfg = importlib.import_module("mlx_vlm.models.qwen4_exp.config")
+    qwen4_lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    text_cfg = qwen4_cfg.TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=3,
+        num_experts=2,
+        num_experts_per_tok=1,
+        shared_expert_intermediate_size=16,
+        moe_intermediate_size=16,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        hc_count=2,
+        hc_lowrank=8,
+        head_dim=8,
+        layer_types=["linear_attention", "qwen_sparse_attention"],
+        full_attention_interval=2,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=8,
+        indexer_compress_ratio=2,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [2, 1, 1],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    model_cfg = qwen4_cfg.ModelConfig(
+        text_config=text_cfg, vision_config=None, model_type="qwen4_exp"
+    )
+    from unittest.mock import patch
+
+    with patch.object(
+        qwen4_exp, "get_mtp_runtime", lambda: SimpleNamespace(enabled=True)
+    ):
+        vlm_model = qwen4_exp.Model(model_cfg)
+        anchor_key = (
+            "model.layers.0.input_layernorm.weight"
+            if prefix == "model.mtp."
+            else "language_model.model.layers.0.input_layernorm.weight"
+        )
+        raw = {
+            anchor_key: mx.ones((32,), dtype=mx.float32),
+            f"{prefix}{tensor_suffix}": mx.ones((32,), dtype=mx.float32),
+        }
+        sanitized = vlm_model.sanitize(raw)
+        assert f"mtp.{tensor_suffix}" in sanitized
+
+    lm = qwen4_lang.LanguageModel(text_cfg, model_cfg)
+    caches = [c for c in lm.make_cache()]
+    for layer_cache in caches:
+        layer_cache._qwen3_5_decode_left_padding = list(stale_pads)
+    out = lm(mx.array([[1, 2]], dtype=mx.int32), cache=caches)
+    mx.eval(out.logits)
+    for layer_cache in caches:
+        assert not hasattr(layer_cache, "_qwen3_5_decode_left_padding")
+
+
 # ---------------------------------------------------------------------------
 # Family 11.4: Upstream mlx-lm/mlx-vlm Runtime Patches & KV Capacity
 # ---------------------------------------------------------------------------
@@ -1402,6 +1588,102 @@ def test_ming3_and_tiny_flow_cache_cardinality_and_graph_reuse(
     assert set(tiny_state._fns.keys()) == {
         (branch, steps, mx.bfloat16) for branch in expected_branches
     }
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    prefix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=12,
+    ),
+    suffix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd", "Zs")),
+        max_size=12,
+    ),
+    n_literal=st.integers(min_value=0, max_value=4),
+    model_type=st.sampled_from(["qwen3_vl", "gemma3", "paddleocr_vl", "inkling2"]),
+)
+def test_unified_vlm_literal_media_guard_escapes_and_preserves_model_dispatch(
+    prefix: str,
+    suffix: str,
+    n_literal: int,
+    model_type: str,
+) -> None:
+    from omlx.engine.vlm import (
+        OCR_MODEL_GENERATION_DEFAULTS,
+        OCR_MODEL_PROMPTS,
+        OCR_MODEL_TYPES,
+        VLMBatchedEngine,
+    )
+    from omlx.model_discovery import VLM_MODEL_TYPES
+
+    assert "paddleocr_vl" in VLM_MODEL_TYPES
+    assert "paddleocr_vl" in OCR_MODEL_TYPES
+    assert OCR_MODEL_PROMPTS["paddleocr_vl"] == "OCR:"
+    assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["temperature"] == 0.0
+
+    token = (
+        "<|unused_200054|>"
+        if model_type == "inkling2"
+        else ("<start_of_image>" if model_type == "gemma3" else "<|image_pad|>")
+    )
+    body = prefix + (token * n_literal) + suffix
+    messages = [{"role": "user", "content": body}]
+    tools = [{"type": "function", "function": {"name": "f", "description": body}}]
+    ct_kwargs = {"hint": body}
+
+    engine = object.__new__(VLMBatchedEngine)
+    if model_type == "inkling2":
+        vocab = {token: 10, "<|unused_200055|>": 11}
+        tok_stub = SimpleNamespace(
+            get_vocab=lambda: vocab,
+            convert_tokens_to_ids=lambda t: vocab.get(t, -1),
+            chat_template=None,
+        )
+        engine.__dict__.update(
+            {
+                "_model_name": f"{model_type}-prop",
+                "_vlm_model": SimpleNamespace(
+                    config=SimpleNamespace(model_type=model_type)
+                ),
+                "_processor": SimpleNamespace(
+                    image_token=token,
+                    image_token_id=10,
+                    chat_template="plain",
+                    tokenizer=tok_stub,
+                ),
+                "_tokenizer": tok_stub,
+            }
+        )
+    else:
+        engine.__dict__.update(
+            {
+                "_model_name": f"{model_type}-prop",
+                "_vlm_model": SimpleNamespace(
+                    config=SimpleNamespace(model_type=model_type)
+                ),
+                "_processor": SimpleNamespace(image_token=token),
+                "_tokenizer": None,
+            }
+        )
+
+    g_msgs, g_tools, g_ct, guard = VLMBatchedEngine._guard_literal_media_inputs(
+        engine, messages, tools, ct_kwargs, model_type=model_type
+    )
+    assert token not in g_msgs[0]["content"]
+    assert g_tools is not None and token not in g_tools[0]["function"]["description"]
+    assert g_ct is not None and token not in g_ct["hint"]
+
+    if model_type == "inkling2":
+        if n_literal == 0:
+            assert guard is None
+        else:
+            assert guard is not None
+            assert guard.restore_text(g_msgs[0]["content"]) == body
+    else:
+        assert guard is None
+        escaped = f"{token[0]}\u200b{token[1:]}"
+        assert g_msgs[0]["content"].count(escaped) == n_literal
 
 
 @profile_settings(ci_max_examples=25)

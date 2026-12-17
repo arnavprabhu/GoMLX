@@ -33,6 +33,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -187,6 +188,7 @@ OCR_MODEL_TYPES = {
     "unlimited-ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -200,6 +202,7 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "unlimited-ocr": "document parsing.",
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
+    "paddleocr_vl": "OCR:",
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -252,7 +255,101 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.0,
         "max_tokens": 8192,
     },
+    "paddleocr_vl": {
+        "temperature": 0.0,
+        "max_tokens": 8192,
+    },
 }
+
+_KEEPS_LITERAL_MEDIA_TOKENS: frozenset[str] = frozenset(INKLING2_MODEL_TYPES)
+_MEDIA_RE_UNSET = object()
+_LITERAL_MEDIA_TOKEN_ATTRS = (
+    "image_token",
+    "video_token",
+    "audio_token",
+    "boi_token",
+    "eoi_token",
+    "boa_token",
+    "eoa_token",
+    "bov_token",
+    "eov_token",
+    "vision_start_token",
+    "vision_end_token",
+)
+_LITERAL_MEDIA_TOKEN_ID_ATTRS = (
+    "image_token_id",
+    "image_token_index",
+    "video_token_id",
+    "video_token_index",
+    "audio_token_id",
+    "audio_token_index",
+    "boi_token_index",
+    "eoi_token_index",
+    "boa_token_index",
+    "eoa_token_index",
+    "vision_start_token_id",
+    "vision_end_token_id",
+)
+
+
+def _escape_literal_media_match(match: re.Match[str]) -> str:
+    token = match.group(0)
+    return f"{token[0]}\u200b{token[1:]}"
+
+
+def _escape_literal_media_in_value(value: object, pattern: re.Pattern[str]) -> object:
+    if isinstance(value, str):
+        return pattern.sub(_escape_literal_media_match, value)
+    if isinstance(value, list):
+        return [_escape_literal_media_in_value(item, pattern) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_escape_literal_media_in_value(item, pattern) for item in value)
+    if isinstance(value, dict):
+        return {
+            (
+                pattern.sub(_escape_literal_media_match, k) if isinstance(k, str) else k
+            ): _escape_literal_media_in_value(v, pattern)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _compile_literal_media_token_re(
+    processor: object,
+    vlm_model: object = None,
+    tokenizer: object = None,
+) -> re.Pattern[str] | None:
+    tokens: set[str] = set()
+    proc_tokenizer = getattr(processor, "tokenizer", None)
+    for source in (processor, tokenizer, proc_tokenizer):
+        if source is None:
+            continue
+        for attr in _LITERAL_MEDIA_TOKEN_ATTRS:
+            val = getattr(source, attr, None)
+            if isinstance(val, str) and len(val) >= 2:
+                tokens.add(val)
+
+    tok = tokenizer if tokenizer is not None else proc_tokenizer
+    convert_ids = (
+        getattr(tok, "convert_ids_to_tokens", None) if tok is not None else None
+    )
+    config = getattr(vlm_model, "config", None)
+    if config is not None and callable(convert_ids):
+        for attr in _LITERAL_MEDIA_TOKEN_ID_ATTRS:
+            token_id = getattr(config, attr, None)
+            if (
+                isinstance(token_id, int)
+                and not isinstance(token_id, bool)
+                and token_id >= 0
+            ):
+                converted = convert_ids(token_id)
+                if isinstance(converted, str) and len(converted) >= 2:
+                    tokens.add(converted)
+
+    if not tokens:
+        return None
+    ordered = sorted(tokens, key=len, reverse=True)
+    return re.compile("|".join(re.escape(tok_str) for tok_str in ordered))
 
 
 def _read_config_model_type(model_path: str | Path) -> str | None:
@@ -1866,6 +1963,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         self._vlm_model = None
         self._processor = None
+        self._literal_media_token_re: re.Pattern[str] | None | object = _MEDIA_RE_UNSET
         self._prefill_helper: PrefillHelperManager | None = None
         self._native_video = False
         self._adapter = None
@@ -2329,6 +2427,9 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
+        self._literal_media_token_re = _compile_literal_media_token_re(
+            self._processor, self._vlm_model, self._tokenizer
+        )
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -3835,23 +3936,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "image, audio, or video input.",
                 field="messages",
             )
-        literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
-            self, messages, tools, chat_template_kwargs, model_type=model_type
+        messages, tools, chat_template_kwargs, literal_image_guard = (
+            VLMBatchedEngine._guard_literal_media_inputs(
+                self, messages, tools, chat_template_kwargs, model_type=model_type
+            )
         )
-        if literal_image_guard is not None:
-            guarded_messages = literal_image_guard.replace_in_value(messages)
-            if isinstance(guarded_messages, list):
-                messages = guarded_messages
-            if tools is not None:
-                guarded_tools = literal_image_guard.replace_in_value(tools)
-                if isinstance(guarded_tools, list):
-                    tools = guarded_tools
-            if chat_template_kwargs is not None:
-                guarded_ct_kwargs = literal_image_guard.replace_in_value(
-                    chat_template_kwargs
-                )
-                if isinstance(guarded_ct_kwargs, dict):
-                    chat_template_kwargs = guarded_ct_kwargs
         if model_type == COHERE2_MOE_MODEL_TYPE and (
             num_images > 0 or num_audios > 0
         ):
@@ -4987,26 +5076,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         if prepared is not None:
             num_tokens = len(prepared[1])
         else:
-            literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
-                self, text_messages, template_tools, ct_kwargs
+            guarded_messages, guarded_tools, guarded_ct_kwargs, literal_image_guard = (
+                VLMBatchedEngine._guard_literal_media_inputs(
+                    self, text_messages, template_tools, ct_kwargs
+                )
             )
-            guarded_messages = text_messages
-            guarded_tools = template_tools
-            guarded_ct_kwargs = ct_kwargs
-            if literal_image_guard is not None:
-                replaced_messages = literal_image_guard.replace_in_value(text_messages)
-                if isinstance(replaced_messages, list):
-                    guarded_messages = replaced_messages
-                if template_tools is not None:
-                    replaced_tools = literal_image_guard.replace_in_value(
-                        template_tools
-                    )
-                    if isinstance(replaced_tools, list):
-                        guarded_tools = replaced_tools
-                if ct_kwargs is not None:
-                    replaced_ct_kwargs = literal_image_guard.replace_in_value(ct_kwargs)
-                    if isinstance(replaced_ct_kwargs, dict):
-                        guarded_ct_kwargs = replaced_ct_kwargs
             prompt = self._apply_chat_template(
                 guarded_messages,
                 guarded_tools,
@@ -5462,6 +5536,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 f"Please use only 1 image."
             )
 
+        messages, tools, chat_template_kwargs, literal_image_guard = (
+            VLMBatchedEngine._guard_literal_media_inputs(
+                self, messages, tools, chat_template_kwargs, model_type=model_type
+            )
+        )
+
         try:
             formatted_messages, _ = self._format_messages_for_vlm_template(
                 messages, num_images=num_images, num_audios=0
@@ -5498,7 +5578,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         template_target = self._chat_template_target(model_type)
         try:
-            return template_target.apply_chat_template(
+            rendered = template_target.apply_chat_template(
                 formatted_messages, **template_kwargs
             )
         except TypeError:
@@ -5507,7 +5587,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     template_kwargs.pop(key, None)
             template_kwargs.pop("tools", None)
             template_kwargs.pop("enable_thinking", None)
-            return template_target.apply_chat_template(
+            rendered = template_target.apply_chat_template(
                 formatted_messages, **template_kwargs
             )
         except ValueError:
@@ -5515,7 +5595,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             if fallback is None or fallback is template_target:
                 raise
             try:
-                return fallback.apply_chat_template(
+                rendered = fallback.apply_chat_template(
                     formatted_messages, **template_kwargs
                 )
             except TypeError:
@@ -5524,9 +5604,22 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         template_kwargs.pop(key, None)
                 template_kwargs.pop("tools", None)
                 template_kwargs.pop("enable_thinking", None)
-                return fallback.apply_chat_template(
+                rendered = fallback.apply_chat_template(
                     formatted_messages, **template_kwargs
                 )
+        if isinstance(rendered, str):
+            return (
+                literal_image_guard.restore_text(rendered)
+                if literal_image_guard is not None
+                else rendered
+            )
+        if isinstance(rendered, list):
+            return (
+                literal_image_guard.restore_token_ids(rendered)
+                if literal_image_guard is not None
+                else rendered
+            )
+        return str(rendered)
 
     def _prepare_diffusion_inputs_from_prompt(
         self,
@@ -5812,11 +5905,19 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self._diffusion_cancel_events.discard(cancel_event)
                 self._diffusion_active_requests -= 1
 
-    def _inkling_literal_image_guard(
+    def _guard_literal_media_inputs(
         self,
-        *payloads: object,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        *,
         model_type: str | None = None,
-    ) -> Inkling2LiteralImageTokenGuard | None:
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict] | None,
+        dict[str, Any] | None,
+        Inkling2LiteralImageTokenGuard | None,
+    ]:
         resolved_model_type = model_type
         if resolved_model_type is None:
             resolved_model_type = getattr(self, "model_type", None)
@@ -5824,13 +5925,58 @@ class VLMBatchedEngine(_BatchedEngineBase):
             model_name = getattr(self, "_model_name", None)
             if isinstance(model_name, str) and model_name:
                 resolved_model_type = _read_config_model_type(model_name)
-        if resolved_model_type not in INKLING2_MODEL_TYPES:
-            return None
-        return Inkling2LiteralImageTokenGuard.build(
-            getattr(self, "_processor", None),
-            *payloads,
-            tokenizer=getattr(self, "_tokenizer", None),
-        )
+
+        if resolved_model_type in INKLING2_MODEL_TYPES:
+            guard = Inkling2LiteralImageTokenGuard.build(
+                getattr(self, "_processor", None),
+                messages,
+                tools,
+                chat_template_kwargs,
+                tokenizer=getattr(self, "_tokenizer", None),
+            )
+            if guard is None:
+                return messages, tools, chat_template_kwargs, None
+            guarded_messages = guard.replace_in_value(messages)
+            if isinstance(guarded_messages, list):
+                messages = guarded_messages
+            if tools is not None:
+                guarded_tools = guard.replace_in_value(tools)
+                if isinstance(guarded_tools, list):
+                    tools = guarded_tools
+            if chat_template_kwargs is not None:
+                guarded_ct_kwargs = guard.replace_in_value(chat_template_kwargs)
+                if isinstance(guarded_ct_kwargs, dict):
+                    chat_template_kwargs = guarded_ct_kwargs
+            return messages, tools, chat_template_kwargs, guard
+
+        if resolved_model_type in _KEEPS_LITERAL_MEDIA_TOKENS:
+            return messages, tools, chat_template_kwargs, None
+
+        pattern = getattr(self, "_literal_media_token_re", _MEDIA_RE_UNSET)
+        if pattern is _MEDIA_RE_UNSET:
+            processor = getattr(self, "_processor", None)
+            vlm_model = getattr(self, "_vlm_model", None)
+            tokenizer = getattr(self, "_tokenizer", None)
+            pattern = _compile_literal_media_token_re(processor, vlm_model, tokenizer)
+            if processor is not None or vlm_model is not None:
+                self._literal_media_token_re = pattern
+        if not isinstance(pattern, re.Pattern):
+            return messages, tools, chat_template_kwargs, None
+
+        escaped_messages = _escape_literal_media_in_value(messages, pattern)
+        if isinstance(escaped_messages, list):
+            messages = escaped_messages
+        if tools is not None:
+            escaped_tools = _escape_literal_media_in_value(tools, pattern)
+            if isinstance(escaped_tools, list):
+                tools = escaped_tools
+        if chat_template_kwargs is not None:
+            escaped_ct_kwargs = _escape_literal_media_in_value(
+                chat_template_kwargs, pattern
+            )
+            if isinstance(escaped_ct_kwargs, dict):
+                chat_template_kwargs = escaped_ct_kwargs
+        return messages, tools, chat_template_kwargs, None
 
     def _prepare_chat_prompt_messages(
         self, messages: list[dict[str, Any]]
@@ -5846,24 +5992,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
     ) -> tuple[str, list[int]]:
-        """Render and tokenize a chat prompt while guarding literal Inkling2 image tokens."""
-        literal_image_guard = VLMBatchedEngine._inkling_literal_image_guard(
-            self, messages, tools, chat_template_kwargs
+        """Render and tokenize a chat prompt while guarding literal media tokens."""
+        messages, tools, chat_template_kwargs, literal_image_guard = (
+            VLMBatchedEngine._guard_literal_media_inputs(
+                self, messages, tools, chat_template_kwargs
+            )
         )
-        if literal_image_guard is not None:
-            replaced_messages = literal_image_guard.replace_in_value(messages)
-            if isinstance(replaced_messages, list):
-                messages = replaced_messages
-            if tools is not None:
-                replaced_tools = literal_image_guard.replace_in_value(tools)
-                if isinstance(replaced_tools, list):
-                    tools = replaced_tools
-            if chat_template_kwargs is not None:
-                replaced_ct_kwargs = literal_image_guard.replace_in_value(
-                    chat_template_kwargs
-                )
-                if isinstance(replaced_ct_kwargs, dict):
-                    chat_template_kwargs = replaced_ct_kwargs
         prompt, token_ids = _BatchedEngineBase.prepare_chat_prompt(
             self,
             messages,

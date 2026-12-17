@@ -4430,3 +4430,97 @@ async def test_media_cpu_preprocessing_runs_off_mlx_executor():
     assert prepare_threads and prepare_threads[0] != mlx_thread
     assert embed_threads == [mlx_thread]
     assert sync_threads == [mlx_thread]
+
+
+class TestUnifiedLiteralMediaGuard:
+    @staticmethod
+    def _make_vlm_engine(model_type="qwen3_vl", image_token="<|image_pad|>"):
+        engine = _make_engine(model_name=f"{model_type}-test")
+        engine._loaded = True
+        engine._processor = SimpleNamespace(
+            image_token=image_token,
+            video_token="<|video_pad|>",
+            audio_token="<|audio_pad|>",
+            tokenizer=SimpleNamespace(
+                apply_chat_template=lambda msgs, **kw: " ".join(
+                    str(m.get("content", "")) for m in msgs
+                ),
+                encode=lambda text, **kw: list(range(len(text.split()))),
+            ),
+        )
+        engine._tokenizer = engine._processor.tokenizer
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(
+                model_type=model_type,
+                vision_config=object(),
+            )
+        )
+        return engine
+
+    def test_qwen3_vl_escapes_literal_media_tokens_in_messages_tools_and_kwargs(self):
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine = self._make_vlm_engine("qwen3_vl", "<|image_pad|>")
+        messages = [
+            {"role": "user", "content": "Explain <|image_pad|> and <|video_pad|>"}
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "describe", "description": "uses <|image_pad|>"},
+            }
+        ]
+        ct_kwargs = {"system_hint": "literal <|audio_pad|>"}
+
+        guarded_msgs, guarded_tools, guarded_ct, guard = (
+            VLMBatchedEngine._guard_literal_media_inputs(
+                engine, messages, tools, ct_kwargs, model_type="qwen3_vl"
+            )
+        )
+        assert guard is None
+        assert "<|image_pad|>" not in guarded_msgs[0]["content"]
+        assert "<\u200b|image_pad|>" in guarded_msgs[0]["content"]
+        assert "<\u200b|video_pad|>" in guarded_msgs[0]["content"]
+        assert "<\u200b|image_pad|>" in guarded_tools[0]["function"]["description"]
+        assert "<\u200b|audio_pad|>" in guarded_ct["system_hint"]
+
+    def test_diffusion_apply_chat_template_guards_literal_media_tokens(self):
+        engine = self._make_vlm_engine("diffusion_gemma", "<start_of_image>")
+
+        def fake_apply(formatted_messages, **kwargs):
+            return " ".join(str(m.get("content", "")) for m in formatted_messages)
+
+        engine._processor.apply_chat_template = fake_apply
+        engine._processor.tokenizer.apply_chat_template = fake_apply
+        engine._format_messages_for_vlm_template = lambda msgs, **kw: (msgs, [])
+
+        rendered = engine._diffusion_apply_chat_template(
+            [{"role": "user", "content": "literal <start_of_image> here"}],
+            images=[],
+        )
+        assert "<start_of_image>" not in rendered
+        assert "<\u200bstart_of_image>" in rendered
+
+    def test_prepare_chat_prompt_escapes_literal_media_tokens_for_qwen3_vl(self):
+        engine = self._make_vlm_engine("qwen3_vl", "<|image_pad|>")
+        prompt, token_ids = engine.prepare_chat_prompt(
+            [{"role": "user", "content": "literal <|image_pad|>"}],
+            add_special_tokens=False,
+        )
+        assert "<|image_pad|>" not in prompt
+        assert "<\u200b|image_pad|>" in prompt
+        assert len(token_ids) > 0
+
+    def test_paddleocr_vl_registered_as_vlm_and_ocr(self):
+        from omlx.engine.vlm import (
+            OCR_MODEL_GENERATION_DEFAULTS,
+            OCR_MODEL_PROMPTS,
+            OCR_MODEL_TYPES,
+        )
+        from omlx.model_discovery import VLM_MODEL_TYPES
+
+        assert "paddleocr_vl" in VLM_MODEL_TYPES
+        assert "paddleocr_vl" in OCR_MODEL_TYPES
+        assert OCR_MODEL_PROMPTS["paddleocr_vl"] == "OCR:"
+        assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["temperature"] == 0.0
+        assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["max_tokens"] == 8192
