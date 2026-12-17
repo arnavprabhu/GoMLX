@@ -506,6 +506,72 @@ class TestChatCompletionRequest:
 
         assert req.max_tokens == 4096
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": None,
+                "max_completion_tokens": 4096,
+            },
+            {
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_completion_tokens": 4096,
+                "max_tokens": None,
+            },
+        ],
+    )
+    def test_null_max_tokens_falls_back_to_max_completion_tokens(self, payload):
+        """Test explicit null max_tokens does not discard max_completion_tokens."""
+        original = dict(payload)
+
+        req_from_dict = ChatCompletionRequest.model_validate(payload)
+        req_from_json = ChatCompletionRequest.model_validate_json(json.dumps(payload))
+
+        assert req_from_dict.max_tokens == 4096
+        assert req_from_json.max_tokens == 4096
+        assert payload == original
+
+    def test_both_max_tokens_and_max_completion_tokens_null(self):
+        """Test both token cap keys set to null resolves to None."""
+        req = ChatCompletionRequest.model_validate(
+            {
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": None,
+                "max_completion_tokens": None,
+            }
+        )
+
+        assert req.max_tokens is None
+
+    @pytest.mark.parametrize("bad_value", [0, -1])
+    def test_null_max_tokens_still_validates_max_completion_tokens(self, bad_value):
+        """Test gt=0 validation still applies to max_completion_tokens when max_tokens is null."""
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest.model_validate(
+                {
+                    "model": "gpt-4",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "max_tokens": None,
+                    "max_completion_tokens": bad_value,
+                }
+            )
+
+    def test_invalid_non_null_max_tokens_not_dropped_for_alias(self):
+        """Test non-null invalid max_tokens still fails validation instead of falling back."""
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest.model_validate(
+                {
+                    "model": "gpt-4",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "max_tokens": 0,
+                    "max_completion_tokens": 4096,
+                }
+            )
+
     def test_request_validation_requires_model(self):
         """Test that model is required."""
         with pytest.raises(ValidationError):
