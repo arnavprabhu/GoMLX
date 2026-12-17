@@ -2996,6 +2996,154 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
     )
 
 
+def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
+    """INV-SCH-15: Contended finish-only packing conserves cap, preserves finishing head, and skips partial companions."""
+    grid = 64
+
+    def ceil_grid(v):
+        return ((v + grid - 1) / grid) * grid
+
+    def snap_grid(v):
+        return (v / grid) * grid
+
+    def build_model(*, enforce_finish_only_skip: bool):
+        tag = "good" if enforce_finish_only_skip else "mut"
+        cap = z3.Int(f"cap_{tag}")
+        row_min = z3.Int(f"row_min_{tag}")
+        head_rem = z3.Int(f"head_rem_{tag}")
+        c1_rem = z3.Int(f"c1_rem_{tag}")
+        c2_rem = z3.Int(f"c2_rem_{tag}")
+        finish_only = z3.Bool(f"finish_only_{tag}")
+
+        min_grid = ceil_grid(row_min)
+        premises = [
+            cap >= grid,
+            cap <= 8192,
+            cap % grid == 0,
+            row_min >= 1,
+            row_min <= cap,
+            min_grid <= cap,
+            head_rem >= 1,
+            head_rem <= 16384,
+            c1_rem >= 1,
+            c1_rem <= 16384,
+            c2_rem >= c1_rem,
+            c2_rem <= 16384,
+        ]
+
+        floor = z3.If(
+            z3.And(finish_only, head_rem <= cap),
+            head_rem,
+            z3_min(head_rem, min_grid),
+        )
+        budget0 = cap - floor
+
+        def alloc_companion(want, budget):
+            avail = z3_max(budget, 0)
+            skip = (
+                z3.And(finish_only, want > avail)
+                if enforce_finish_only_skip
+                else z3.BoolVal(False)
+            )
+            raw_share = z3_min(want, avail)
+            snapped = z3.If(raw_share < want, snap_grid(raw_share), raw_share)
+            bounded = z3.If(snapped < row_min, 0, snapped)
+            share = z3.If(skip, 0, bounded)
+            return share, budget - share
+
+        head_want = head_rem - floor
+
+        def alloc_head(budget):
+            avail = z3_max(budget, 0)
+            raw_share = z3_min(head_want, avail)
+            snapped = z3.If(raw_share < head_want, snap_grid(raw_share), raw_share)
+            return floor + snapped, budget - snapped
+
+        h1, b1a = alloc_head(budget0)
+        s1_1, b1b = alloc_companion(c1_rem, b1a)
+        s2_1, _ = alloc_companion(c2_rem, b1b)
+
+        s1_2, b2a = alloc_companion(c1_rem, budget0)
+        h2, b2b = alloc_head(b2a)
+        s2_2, _ = alloc_companion(c2_rem, b2b)
+
+        s1_3, b3a = alloc_companion(c1_rem, budget0)
+        s2_3, b3b = alloc_companion(c2_rem, b3a)
+        h3, _ = alloc_head(b3b)
+
+        ord1 = head_rem <= c1_rem
+        ord2 = z3.And(head_rem > c1_rem, head_rem <= c2_rem)
+
+        lim_h = z3.If(ord1, h1, z3.If(ord2, h2, h3))
+        lim_1 = z3.If(ord1, s1_1, z3.If(ord2, s1_2, s1_3))
+        lim_2 = z3.If(ord1, s2_1, z3.If(ord2, s2_2, s2_3))
+
+        fin_tokens = z3.If(lim_1 == c1_rem, lim_1, 0) + z3.If(lim_2 == c2_rem, lim_2, 0)
+        lim_h_final = z3.If(
+            z3.And(fin_tokens > 0, lim_h - floor > fin_tokens),
+            floor,
+            lim_h,
+        )
+
+        total = lim_h_final + lim_1 + lim_2
+        violation = z3.Or(
+            total > cap,
+            lim_h_final < floor,
+            lim_1 < 0,
+            lim_2 < 0,
+            z3.And(finish_only, head_rem <= cap, lim_h_final != head_rem),
+            z3.And(finish_only, lim_1 > 0, lim_1 < c1_rem),
+            z3.And(finish_only, lim_2 > 0, lim_2 < c2_rem),
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_finish_only_skip=True)
+    mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
+    assert_proven_invariant(
+        name="INV-SCH-10",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate():
+    """INV-ERN-01: ERNIE 5.5 _use_dense_prefill activates iff rows >= 1024, mxfp8, and GPU gen in [13, 16]."""
+
+    def build_model(*, max_gpu_gen: int):
+        tag = f"g{max_gpu_gen}"
+        rows = z3.Int(f"rows_{tag}")
+        is_mxfp8 = z3.Bool(f"is_mxfp8_{tag}")
+        gpu_gen = z3.Int(f"gpu_gen_{tag}")
+
+        premises = [rows >= 0, gpu_gen >= 0, gpu_gen <= 32]
+        use_dense = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= max_gpu_gen,
+        )
+        expected = z3.And(
+            rows >= 1024,
+            is_mxfp8,
+            gpu_gen >= 13,
+            gpu_gen <= 16,
+        )
+        violation = use_dense != expected
+        return premises, violation
+
+    premises, violation = build_model(max_gpu_gen=16)
+    mut_premises, mut_violation = build_model(max_gpu_gen=17)
+    assert_proven_invariant(
+        name="INV-ERN-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 # ---------------------------------------------------------------------------
 # DeepSeek-V4.1 CED, SSD v5 Replay & Batched DSpark (INV-DS41-01 .. INV-DS41-03)
 # ---------------------------------------------------------------------------

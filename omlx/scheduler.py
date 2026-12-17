@@ -37,9 +37,73 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+from .api.thinking import final_turn_start
+from .decode_activity import get_decode_activity
+from .exceptions import (
+    InvalidRequestError,
+    PrefillMemoryExceededError,
+    describe_ceiling_binding,
+    is_cache_corruption_error,
+)
+from .model_settings import is_qwen4_exp_model_type
+from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .patches.inkling2.kernels import (
+    prefill_mask_elements as inkling2_prefill_mask_elements,
+)
+from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
+from .prefill.packed import (
+    PackedRow,
+    install_packed_prefill,
+    packed_contended_finish_only,
+    packed_min_row_tokens,
+    packed_prefill_family,
+    run_packed_prefill,
+)
+from .prefill_boundaries import (
+    clamp_prefill_chunk_to_boundary,
+    should_emit_prefill_boundary,
+    spread_throttled_chunk,
+)
+from .prefill_helper.adapter import Capture
+from .prefill_helper.client import HelperError
+from .prefill_helper.session import MIN_TOKENS, HelperPrefill, PrefillHelperSession
+from .prefill_progress import get_prefill_tracker
+from .prefill_transient_tracker import PrefillTransientTracker
+from .request import (
+    Request,
+    RequestOutput,
+    RequestStatus,
+    SamplingParams,
+    TokenLogprob,
+)
+from .server_metrics import get_server_metrics
+from .speculative.processing_sampler import (
+    MTPProcessingSampler,
+    MTPProcessorContractError,
+    supports_vlm_mtp_processing,
+)
+from .utils.fatal import (
+    FATAL_TEARDOWN_TIMEOUT_S,
+    fatal_exit,
+    is_command_buffer_error,
+)
+from .utils.generation_config import load_generation_config_token_ids
+from .utils.hardware import format_bytes
+from .utils.proc_memory import (
+    get_graphics_footprint,
+    get_graphics_footprint_compressed,
+    get_phys_footprint,
+)
+from .utils.sampling import (
+    make_no_repeat_ngram_processor,
+    seed_request_stream,
+    select_logprobs,
+)
+from .utils.sampling import make_sampler as omlx_make_sampler
+from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
+from .utils.tokenizer import create_streaming_detokenizer
 
-# Lazy-loaded upstream mlx-lm / mlx-vlm bindings (populated on first Scheduler /
-# batching use or when those modules are imported externally).
+
 @dataclass(frozen=True, slots=True)
 class _CacheKeys:
     """Sorted (token_start, media_key) boundaries active across a prompt."""
@@ -68,6 +132,8 @@ def _cache_keys(request: object) -> _CacheKeys:
     return _EMPTY_CACHE_KEYS
 
 
+# Lazy-loaded upstream mlx-lm / mlx-vlm bindings (populated on first Scheduler /
+# batching use or when those modules are imported externally).
 _mlx_lm_lock = threading.RLock()
 _mlx_lm_loaded = False
 _vlm_cache_loaded = False
@@ -76,71 +142,6 @@ _vlm_cache_mod: Any = None
 _STEP_GROWN_KV_CACHE_TYPES: tuple[type, ...] = ()
 _REGULAR_SINGLETON_CACHE_TYPES: tuple[type, ...] = ()
 _TQ_SINGLETON_CACHE_TYPE: type[Any] | None = None
-
-from .api.thinking import final_turn_start
-from .decode_activity import get_decode_activity
-from .exceptions import (
-    InvalidRequestError,
-    PrefillMemoryExceededError,
-    describe_ceiling_binding,
-    is_cache_corruption_error,
-)
-from .model_settings import is_qwen4_exp_model_type
-from .server_metrics import get_server_metrics
-from .patches.inkling2 import INKLING2_MODEL_TYPES
-from .patches.inkling2.kernels import (
-    prefill_mask_elements as inkling2_prefill_mask_elements,
-)
-from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
-from .prefill.packed import (
-    PackedRow,
-    install_packed_prefill,
-    packed_min_row_tokens,
-    packed_prefill_family,
-    run_packed_prefill,
-)
-from .prefill_boundaries import (
-    clamp_prefill_chunk_to_boundary,
-    should_emit_prefill_boundary,
-    spread_throttled_chunk,
-)
-from .prefill_helper.adapter import Capture
-from .prefill_helper.client import HelperError
-from .prefill_helper.session import MIN_TOKENS, HelperPrefill, PrefillHelperSession
-from .prefill_progress import get_prefill_tracker
-from .prefill_transient_tracker import PrefillTransientTracker
-from .request import (
-    Request,
-    RequestOutput,
-    RequestStatus,
-    SamplingParams,
-    TokenLogprob,
-)
-from .speculative.processing_sampler import (
-    MTPProcessingSampler,
-    MTPProcessorContractError,
-    supports_vlm_mtp_processing,
-)
-from .utils.fatal import (
-    FATAL_TEARDOWN_TIMEOUT_S,
-    fatal_exit,
-    is_command_buffer_error,
-)
-from .utils.generation_config import load_generation_config_token_ids
-from .utils.hardware import format_bytes
-from .utils.proc_memory import (
-    get_graphics_footprint,
-    get_graphics_footprint_compressed,
-    get_phys_footprint,
-)
-from .utils.sampling import (
-    make_no_repeat_ngram_processor,
-    seed_request_stream,
-    select_logprobs,
-)
-from .utils.sampling import make_sampler as omlx_make_sampler
-from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
-from .utils.tokenizer import create_streaming_detokenizer
 
 if TYPE_CHECKING:
     from .cache.prefix_cache import PrefixLookupResult
@@ -8319,6 +8320,13 @@ class Scheduler:
             stats["rows"] += len(plans)
             stats["tokens"] += total_tokens
             stats["max_rows"] = max(stats["max_rows"], len(plans))
+            logger.info(
+                "Packed prefill forward: rows=%d total=%d chunks=%s ms=%.1f",
+                len(plans),
+                total_tokens,
+                [plan.tokens for plan in plans],
+                _trace_model_ms,
+            )
         # Full-size single-row chunks only: boundary/tail slivers
         # under-measure, and packed forwards run faster per token than the
         # single chunks the contended cap must bound.
@@ -8428,6 +8436,12 @@ class Scheduler:
             state = plan.state
             chunk = state.tokens_remaining[:, : plan.tokens]
             state.tokens_remaining = state.tokens_remaining[:, plan.tokens :]
+            remaining = state.tokens_remaining.shape[1]
+            next_n = (
+                Scheduler._next_prefill_chunk_len(self, state, plan.tokens)
+                if remaining > 0
+                else 0
+            )
             state.request.text_positions_proven = True
             rows.append(
                 PackedRow(
@@ -8435,6 +8449,7 @@ class Scheduler:
                     tokens=chunk,
                     cache=state.cache,
                     rope_delta=getattr(state.request, "rope_deltas", 0.0) or 0.0,
+                    next_prefill_tokens=next_n,
                 )
             )
         run_packed_prefill(self.model, rows)
@@ -8727,13 +8742,16 @@ class Scheduler:
                 companions.append(companion)
         cap = Scheduler._contended_prefill_cap(self) if companions else 0
         row_min = self._packed_min_row_tokens or 1
+        finish_only = packed_contended_finish_only(self._packed_prefill_family)
         limits: dict[int, int] = {}
         if cap:
             rows = [state, *companions]
             grid = _CONTENDED_CHUNK_GRID
-            # The head keeps the shortest packable grid chunk.
-            floor = min(
-                int(state.tokens_remaining.shape[1]), _ceil_to_contended_grid(row_min)
+            head_rem = int(state.tokens_remaining.shape[1])
+            floor = (
+                head_rem
+                if finish_only and head_rem <= cap
+                else min(head_rem, _ceil_to_contended_grid(row_min))
             )
             budget = cap - floor
             for index in sorted(
@@ -8742,6 +8760,9 @@ class Scheduler:
                 want = int(rows[index].tokens_remaining.shape[1]) - (
                     floor if index == 0 else 0
                 )
+                if index and finish_only and want > max(budget, 0):
+                    limits[index] = 0
+                    continue
                 share = min(want, max(budget, 0))
                 if share < want:
                     # A partial chunk ends on the grid; whole remainders finish.
