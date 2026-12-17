@@ -36,6 +36,20 @@ from .utils.fatal import is_command_buffer_error
 
 logger = logging.getLogger(__name__)
 
+_PENDING_TRANSIENT_BYTES = 0
+_MAX_PENDING_TRANSIENT_BYTES = 48 * 1024 * 1024
+_MIN_ASYNC_TRANSIENT_BYTES = 4 * 1024 * 1024
+
+
+def _retire_transient(output, nbytes: int, force_async: bool = False) -> None:
+    global _PENDING_TRANSIENT_BYTES
+    _PENDING_TRANSIENT_BYTES += nbytes
+    if _PENDING_TRANSIENT_BYTES >= _MAX_PENDING_TRANSIENT_BYTES:
+        mx.eval(output)
+        _PENDING_TRANSIENT_BYTES = 0
+    elif force_async or nbytes >= _MIN_ASYNC_TRANSIENT_BYTES:
+        mx.async_eval(output)
+
 
 class Affine4Codec:
     """Signed affine codec with deterministic orthonormal rotation."""
@@ -756,12 +770,19 @@ class Affine4KVCache(TurboQuantKVCache):
         step = max(1, _affine4._MAX_SCORE_ELEMENTS // max(1, batch * heads * tokens))
         sinks = None if sinks is None else sinks.astype(queries.dtype)
         if query_length <= step:
+            attention_mask = self._attention_mask(mask, query_length, tokens)
+            if (
+                isinstance(attention_mask, mx.array)
+                and attention_mask.dtype != mx.bool_
+                and attention_mask.dtype != queries.dtype
+            ):
+                attention_mask = attention_mask.astype(queries.dtype)
             return mx.fast.scaled_dot_product_attention(
                 queries,
                 keys,
                 values,
                 scale=scale,
-                mask=self._attention_mask(mask, query_length, tokens),
+                mask=attention_mask,
                 sinks=sinks,
             )
 
@@ -776,16 +797,27 @@ class Affine4KVCache(TurboQuantKVCache):
                 tile_mask = positions[:, None] >= mx.arange(tokens)[None, :]
             elif isinstance(mask, mx.array) and mask.ndim >= 2 and mask.shape[-2] != 1:
                 tile_mask = mask[..., start:end, :]
+            attention_mask = self._attention_mask(tile_mask, end - start, tokens)
+            if (
+                isinstance(attention_mask, mx.array)
+                and attention_mask.dtype != mx.bool_
+                and attention_mask.dtype != queries.dtype
+            ):
+                attention_mask = attention_mask.astype(queries.dtype)
             output = mx.fast.scaled_dot_product_attention(
                 queries[..., start:end, :],
                 keys,
                 values,
                 scale=scale,
-                mask=self._attention_mask(tile_mask, end - start, tokens),
+                mask=attention_mask,
                 sinks=sinks,
             )
             # Retire each tile's score buffer before scheduling the next tile.
-            mx.eval(output)
+            _retire_transient(
+                output,
+                batch * heads * (end - start) * tokens * 4,
+                force_async=True,
+            )
             outputs.append(output)
         return mx.concatenate(outputs, axis=-2)
 
@@ -822,28 +854,31 @@ class Affine4KVCache(TurboQuantKVCache):
         )
         if (
             mx.default_device() == mx.gpu
-            and queries.dtype == mx.bfloat16
-            and queries.shape[-2] > 4
+            and queries.dtype in (mx.float16, mx.bfloat16)
             and _state_length(keys_state) >= _MIN_NATIVE_TOKENS
             and self.key_codec.dim == self.value_codec.dim
-            and self.key_codec.dim in (64, 72, 80, 96, 128, 256)
-            and (effective_mask is None or isinstance(effective_mask, str))
+            and self.key_codec.dim in (64, 72, 80, 96, 128, 192, 256)
+            and (
+                effective_mask is None
+                or isinstance(effective_mask, str)
+                or (
+                    isinstance(effective_mask, mx.array)
+                    and effective_mask.dtype == mx.bool_
+                )
+            )
         ):
             # Attention sinks add one logit per head to the softmax denominator. They
             # do not depend on K/V, so the orthonormal rotation leaves them unchanged.
-            fused_sinks = None if sinks is None else sinks.astype(mx.bfloat16)
+            query_dtype = queries.dtype
+            fused_sinks = None if sinks is None else sinks.astype(query_dtype)
             rotated_queries = self.key_codec.prepare_queries(queries).astype(
-                mx.bfloat16
+                query_dtype
             )
-            rotated_keys = self.key_codec.dequantize_rotated(
-                keys_state, mx.bfloat16
-            )
+            rotated_keys = self.key_codec.dequantize_rotated(keys_state, query_dtype)
             rotated_values = self.value_codec.dequantize_rotated(
-                values_state, mx.bfloat16
+                values_state, query_dtype
             )
-            if self._mlx_fused_attention_available(
-                queries, keys_state, values_state
-            ):
+            if self._mlx_fused_attention_available(queries, keys_state, values_state):
                 rotated_output = mx.fast.scaled_dot_product_attention(
                     rotated_queries,
                     rotated_keys,
@@ -865,23 +900,28 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
-            # Detach large unpacked KV workspaces so later layers do not retain them.
-            if rotated_keys.nbytes + rotated_values.nbytes >= 4 * 1024 * 1024:
-                mx.eval(output)
+            # Bound unpacked KV workspaces retained by the lazy graph.
+            _retire_transient(output, rotated_keys.nbytes + rotated_values.nbytes)
             return output
-        rotated_keys = self.key_codec.dequantize_rotated(keys_state)
-        rotated_values = self.value_codec.dequantize_rotated(values_state)
+        fallback_dtype = (
+            queries.dtype if queries.dtype in (mx.float16, mx.bfloat16) else mx.float32
+        )
+        rotated_keys = self.key_codec.dequantize_rotated(keys_state, fallback_dtype)
+        rotated_values = self.value_codec.dequantize_rotated(
+            values_state, fallback_dtype
+        )
         rotated_output = self._portable_attention(
-            self.key_codec.prepare_queries(queries),
+            self.key_codec.prepare_queries(queries).astype(fallback_dtype),
             rotated_keys,
             rotated_values,
             scale,
             mask,
             sinks,
         )
-        output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
-        if rotated_keys.nbytes + rotated_values.nbytes >= 4 * 1024 * 1024:
-            mx.eval(output)
+        output = self.value_codec._rotate_inverse(
+            rotated_output.astype(mx.float32)
+        ).astype(queries.dtype)
+        _retire_transient(output, rotated_keys.nbytes + rotated_values.nbytes)
         return output
 
     decode_attention = attention

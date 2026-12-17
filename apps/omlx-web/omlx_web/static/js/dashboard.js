@@ -1556,6 +1556,10 @@
             },
 
             handleModelSettingsEscape() {
+                if (this.tip?.visible) {
+                    this.hideTip(true);
+                    return;
+                }
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();

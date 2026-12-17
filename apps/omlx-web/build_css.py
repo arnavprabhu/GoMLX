@@ -8,6 +8,7 @@ Usage:
     make web                           # From the repo root
     cd apps/omlx-web
     python build_css.py                # Build minified CSS
+    python build_css.py --check        # Verify committed CSS matches compiled output
     python build_css.py --watch        # Watch mode for development
     python build_css.py --no-download  # Offline mode using cached CLI
 """
@@ -141,10 +142,16 @@ def ensure_binary(allow_download: bool = True) -> Path:
 def main(argv: list[str] | None = None) -> None:
     """Compile omlx-web Tailwind CSS using the verified standalone CLI."""
     parser = argparse.ArgumentParser(description="Build omlx-web Tailwind CSS.")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--watch",
         action="store_true",
         help="Watch for file changes and rebuild continuously.",
+    )
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify committed tailwind.css matches compiled output without modifying it.",
     )
     parser.add_argument(
         "--no-download",
@@ -162,6 +169,43 @@ def main(argv: list[str] | None = None) -> None:
     input_css = WEB_DIR / "src" / "input.css"
     output_css = WEB_DIR / "omlx_web" / "static" / "css" / "tailwind.css"
     config = WEB_DIR / "tailwind.config.js"
+
+    if args.check:
+        fd, tmp_name = tempfile.mkstemp(prefix="tailwind-check-", suffix=".css")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            cmd = [
+                str(binary),
+                "-i",
+                str(input_css),
+                "-o",
+                str(tmp_path),
+                "-c",
+                str(config),
+                "--minify",
+            ]
+            print(f"Checking: {' '.join(cmd)}")
+            result = subprocess.run(cmd, cwd=WEB_DIR)
+            if result.returncode != 0:
+                sys.exit(result.returncode)
+            compiled = tmp_path.read_bytes()
+            if not output_css.is_file():
+                print(
+                    f"Error: {output_css} is missing. Run `make web` to rebuild Tailwind CSS.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if output_css.read_bytes() != compiled:
+                print(
+                    f"Error: {output_css} is out of date. Run `make web` to rebuild Tailwind CSS.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(f"Tailwind CSS is up to date: {output_css} ({len(compiled):,} bytes)")
+            sys.exit(0)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     output_css.parent.mkdir(parents=True, exist_ok=True)
 
