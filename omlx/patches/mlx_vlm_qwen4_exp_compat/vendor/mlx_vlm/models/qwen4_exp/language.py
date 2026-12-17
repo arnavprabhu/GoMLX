@@ -992,7 +992,7 @@ class BatchQSAKVCache:
             return self._append_indexer(keys, position_ids)
         start = self.index_offset
         length = int(keys.shape[1])
-        out = self._append_indexer(keys, position_ids)
+        self._append_indexer(keys, position_ids)
         positions = _promote_indexer_positions(self._index_position_ids, position_ids)[1]
         for row, tail in enumerate(tails):
             if not tail:
@@ -1002,7 +1002,7 @@ class BatchQSAKVCache:
             self._index_position_ids[..., row : row + 1, begin : begin + length] = (
                 positions[..., row : row + 1, :]
             )
-        return out
+        return self.index_keys, self.index_position_ids
 
     def _append_indexer(self, keys: mx.array, position_ids: mx.array):
         cached_keys = self.index_keys
