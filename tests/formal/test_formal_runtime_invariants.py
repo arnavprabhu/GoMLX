@@ -531,15 +531,17 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
     """INV-CAC-03: Pool partition (in_alloc xor in_free) and refcount >= 0 invariants."""
     steps = 4
 
-    def build_pool(guard_ref_ge_1: bool):
-        in_alloc = [z3.Bool(f"alloc_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        in_free = [z3.Bool(f"free_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
-        ref = [z3.Int(f"ref_{guard_ref_ge_1}_{t}") for t in range(steps + 1)]
+    def build_pool(clamp_free_ref: bool):
+        in_alloc = [z3.Bool(f"alloc_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        in_free = [z3.Bool(f"free_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ref = [z3.Int(f"ref_{clamp_free_ref}_{t}") for t in range(steps + 1)]
+        ops = [z3.Int(f"op_{clamp_free_ref}_{t}") for t in range(steps)]
 
         premises = [z3.Not(in_alloc[0]), in_free[0], ref[0] == 0]
         for t in range(steps):
-            op = z3.Int(f"op_{guard_ref_ge_1}_{t}")
-            premises.extend([op >= 0, op <= 3])
+            op = ops[t]
+            premises.extend([op >= 0, op <= 5])
+            # op == 0: allocate_block
             c0 = z3.And(
                 op == 0,
                 in_free[t],
@@ -548,6 +550,7 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == 1,
             )
+            # op == 1: increment_ref
             c1 = z3.And(
                 op == 1,
                 in_alloc[t],
@@ -555,14 +558,18 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Not(in_free[t + 1]),
                 ref[t + 1] == ref[t] + 1,
             )
+            # op == 2: free_block
+            next_ref = (
+                z3.If(ref[t] > 0, ref[t] - 1, 0) if clamp_free_ref else (ref[t] - 1)
+            )
             c2 = z3.And(
                 op == 2,
                 in_alloc[t],
-                ref[t] >= 1 if guard_ref_ge_1 else z3.BoolVal(True),
-                ref[t + 1] == ref[t] - 1,
-                in_alloc[t + 1] == (ref[t] > 1),
-                in_free[t + 1] == (ref[t] == 1),
+                ref[t + 1] == next_ref,
+                in_alloc[t + 1] == (next_ref > 0),
+                in_free[t + 1] == (next_ref <= 0),
             )
+            # op == 3: evict_block_permanently
             c3 = z3.And(
                 op == 3,
                 in_alloc[t],
@@ -571,7 +578,22 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 in_free[t + 1],
                 ref[t + 1] == 0,
             )
-            premises.append(z3.Or(c0, c1, c2, c3))
+            # op == 4: release_for_eviction
+            c4 = z3.And(
+                op == 4,
+                in_alloc[t],
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == z3.If(ref[t] > 0, ref[t] - 1, 0),
+            )
+            # op == 5: touch
+            c5 = z3.And(
+                op == 5,
+                in_alloc[t + 1],
+                z3.Not(in_free[t + 1]),
+                ref[t + 1] == ref[t] + 1,
+            )
+            premises.append(z3.Or(c0, c1, c2, c3, c4, c5))
 
         bad = []
         for t in range(steps + 1):
@@ -582,23 +604,14 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Implies(in_free[t], ref[t] == 0),
             )
             bad.append(z3.Not(inv))
-        return premises, z3.Or(*bad)
+        return premises, z3.Or(*bad), ops
 
-    premises, violation = build_pool(guard_ref_ge_1=True)
-    # Mutation: allow free_block when in_free (double-free without ref >= 1 guard)
-    in_alloc_m = [z3.Bool(f"alloc_m_{t}") for t in range(steps + 1)]
-    in_free_m = [z3.Bool(f"free_m_{t}") for t in range(steps + 1)]
-    ref_m = [z3.Int(f"ref_m_{t}") for t in range(steps + 1)]
-    mut_premises = [z3.Not(in_alloc_m[0]), in_free_m[0], ref_m[0] == 0]
-    for t in range(steps):
-        mut_premises.append(
-            z3.And(
-                in_alloc_m[t + 1] == in_alloc_m[t],
-                in_free_m[t + 1] == in_free_m[t],
-                ref_m[t + 1] == ref_m[t] - 1,
-            )
-        )
-    mut_violation = z3.Or(*[ref_m[t] < 0 for t in range(steps + 1)])
+    premises, violation, ops = build_pool(clamp_free_ref=True)
+    reach = z3.Solver()
+    reach.add(*premises, z3.Or(*[ops[t] == 3 for t in range(steps)]))
+    assert reach.check() == z3.sat
+
+    mut_premises, mut_violation, _ = build_pool(clamp_free_ref=False)
     assert_proven_invariant(
         name="INV-CAC-03",
         premises=premises,
@@ -748,6 +761,128 @@ def test_bug_04_and_inv_cac_06_shared_hot_cache_budget():
         premises=premises,
         violation=build_violation(reject_oversized=True),
         mutated_violation=build_violation(reject_oversized=False),
+    )
+
+    # Sub-proof A: _children refcount conservation across put overwrite, forget, and forget_owner
+    p0_present, p1_present, c_present = z3.Bools("p0_present p1_present c_present")
+    old_parent, new_parent, op = z3.Ints("old_parent new_parent op")
+    oversized_c = z3.Bool("oversized_c")
+    ch_premises = [
+        z3.Or(old_parent == 0, old_parent == 1),
+        z3.Or(new_parent == 0, new_parent == 1),
+        z3.Or(op == 0, op == 1, op == 2),  # 0=put(c), 1=forget(c), 2=forget_owner
+    ]
+
+    def build_children_violation(decrement_old: bool):
+        ch0_before = z3.If(z3.And(c_present, old_parent == 0), 1, 0)
+        ch1_before = z3.If(z3.And(c_present, old_parent == 1), 1, 0)
+
+        dec0 = z3.If(z3.And(c_present, old_parent == 0), 1, 0) if decrement_old else 0
+        dec1 = z3.If(z3.And(c_present, old_parent == 1), 1, 0) if decrement_old else 0
+        inc0 = z3.If(z3.And(op == 0, z3.Not(oversized_c), new_parent == 0), 1, 0)
+        inc1 = z3.If(z3.And(op == 0, z3.Not(oversized_c), new_parent == 1), 1, 0)
+
+        ch0_after = z3.If(op == 2, 0, ch0_before - dec0 + inc0)
+        ch1_after = z3.If(op == 2, 0, ch1_before - dec1 + inc1)
+
+        c_after = z3.And(op == 0, z3.Not(oversized_c))
+        exp_ch0 = z3.If(z3.And(c_after, new_parent == 0), 1, 0)
+        exp_ch1 = z3.If(z3.And(c_after, new_parent == 1), 1, 0)
+
+        p0_after = z3.And(p0_present, op != 2)
+        p0_restored_leaf = z3.Implies(
+            z3.And(p0_after, ch0_before > 0, exp_ch0 == 0),
+            ch0_after == 0,
+        )
+        return z3.Or(
+            ch0_after != exp_ch0,
+            ch1_after != exp_ch1,
+            ch0_after < 0,
+            ch1_after < 0,
+            z3.Not(p0_restored_leaf),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-children-refcount",
+        premises=ch_premises,
+        violation=build_children_violation(decrement_old=True),
+        mutated_violation=build_children_violation(decrement_old=False),
+    )
+
+    # Sub-proof B: leaf-first and rootedness eviction priority
+    order_p, order_c, order_u = z3.Ints("order_p order_c order_u")
+    children_p, children_c, children_u = z3.Ints("children_p children_c children_u")
+    u_present = z3.Bool("u_present")
+    prio_premises = [
+        order_p > 0,
+        order_c > 0,
+        order_p < order_c,  # internal parent is older than its rooted leaf child
+        order_u < 0,  # unrooted leaf receives negative order in _touch
+        children_p >= 1,
+        children_c == 0,
+        children_u == 0,
+    ]
+
+    def build_priority_violation(enforce_leaf_and_rooted: bool):
+        # victim encoding: 0=internal parent p, 1=rooted leaf c, 2=unrooted leaf u
+        if enforce_leaf_and_rooted:
+            victim = z3.If(
+                z3.And(u_present, children_u == 0, order_u < order_c),
+                2,
+                z3.If(children_c == 0, 1, 0),
+            )
+        else:
+            # Mutated model ignores leaf constraint and picks oldest rooted entry when u absent
+            victim = z3.If(u_present, 2, z3.If(order_p < order_c, 0, 1))
+        return z3.Or(
+            victim == 0,
+            z3.And(u_present, victim != 2),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-leaf-and-rooted-priority",
+        premises=prio_premises,
+        violation=build_priority_violation(enforce_leaf_and_rooted=True),
+        mutated_violation=build_priority_violation(enforce_leaf_and_rooted=False),
+    )
+
+    # Sub-proof C: protected_hashes deferral and fallback during _evict_until / shrink_to
+    sz_r, sz_l, target = z3.Ints("sz_r sz_l target")
+    prot_r, prot_l = z3.Bools("prot_r prot_l")
+    prot_premises = [sz_r >= 0, sz_l >= 0, target >= 0]
+
+    def build_protected_violation(respect_protected: bool):
+        total_before = sz_r + sz_l
+        prot_total = z3.If(prot_r, sz_r, 0) + z3.If(prot_l, sz_l, 0)
+        releasable = z3.If(z3.Not(prot_r), sz_r, 0) + z3.If(z3.Not(prot_l), sz_l, 0)
+
+        can_evict_l = z3.Not(prot_l) if respect_protected else z3.BoolVal(True)
+        evict_l = z3.And(total_before > target, can_evict_l)
+        rem_after_l = total_before - z3.If(evict_l, sz_l, 0)
+
+        # Fallback evicts unprotected root when all leaves are protected (or after leaf evicted)
+        can_evict_r = z3.Not(prot_r) if respect_protected else z3.BoolVal(True)
+        evict_r = z3.And(rem_after_l > target, can_evict_r)
+
+        leaf_after = z3.Not(evict_l)
+        root_after = z3.Not(evict_r)
+        total_after = z3.If(root_after, sz_r, 0) + z3.If(leaf_after, sz_l, 0)
+        freed = z3.If(evict_l, sz_l, 0) + z3.If(evict_r, sz_r, 0)
+
+        return z3.Or(
+            z3.And(prot_l, z3.Not(leaf_after)),
+            z3.And(prot_r, z3.Not(root_after)),
+            total_after > z3_max(target, prot_total),
+            freed > releasable,
+            total_before - total_after != freed,
+            z3.And(total_before > target, prot_l, z3.Not(prot_r), root_after),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-06-protected-deferral",
+        premises=prot_premises,
+        violation=build_protected_violation(respect_protected=True),
+        mutated_violation=build_protected_violation(respect_protected=False),
     )
 
 
@@ -2032,6 +2167,10 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
     origin_matches_netloc = z3.Bool("origin_matches_netloc")
     bind_loopback = z3.Bool("bind_loopback")
     skip_auth = z3.Bool("skip_auth")
+    api_key_configured = z3.Bool("api_key_configured")
+    has_bearer = z3.Bool("has_bearer")
+    is_html_request = z3.Bool("is_html_request")
+    is_admin_api_path = z3.Bool("is_admin_api_path")
 
     foreign_page = z3.Or(
         z3.And(has_origin, z3.Not(origin_matches_netloc)),
@@ -2049,9 +2188,23 @@ def test_inv_auth_01_local_origin_and_cross_site_lockout():
         lockout_exempt = z3.And(peer_is_local, is_local_origin)
         no_auth_allowed = z3.And(bind_loopback, skip_auth, is_local_origin)
         first_key_setup_allowed = z3.And(bind_loopback, peer_loopback, is_local_origin)
+        unconfigured_admin_api_allowed = z3.And(
+            z3.Not(api_key_configured),
+            z3.Not(has_bearer),
+            z3.Not(is_html_request),
+            is_admin_api_path,
+            bind_loopback,
+            peer_loopback,
+            is_local_origin,
+        )
         return z3.And(
             foreign_page,
-            z3.Or(lockout_exempt, no_auth_allowed, first_key_setup_allowed),
+            z3.Or(
+                lockout_exempt,
+                no_auth_allowed,
+                first_key_setup_allowed,
+                unconfigured_admin_api_allowed,
+            ),
         )
 
     assert_proven_invariant(
