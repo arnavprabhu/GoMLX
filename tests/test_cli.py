@@ -224,14 +224,17 @@ class TestLifecycleCommand:
     ):
         """`omlx stop` waits past the 2s connect timeout when --timeout allows."""
 
+        release = threading.Event()
+
         def responder(cmd, _count):
             assert cmd == "stop"
-            time.sleep(2.3)
+            release.wait(0.2)
             return {"ok": True, "status": "stopped", "state": "stopped"}
 
         received, close = self._start_unix_control_server(sock_path, responder)
         try:
             cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
             assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
             assert capsys.readouterr().out.strip() == "oMLX stopped"
             assert received == ["stop"]
@@ -244,8 +247,10 @@ class TestLifecycleCommand:
     ):
         """`omlx stop` returns exit code 1 when the control socket times out."""
 
+        release = threading.Event()
+
         def responder(_cmd, _count):
-            time.sleep(1.0)
+            release.wait()
             return {"ok": True, "status": "stopped", "state": "stopped"}
 
         _, close = self._start_unix_control_server(sock_path, responder)
@@ -256,6 +261,7 @@ class TestLifecycleCommand:
             assert "Failed to control oMLX.app" in out
             assert "oMLX stopped" not in out
         finally:
+            release.set()
             close()
 
     def test_app_bundle_stop_post_connect_error_returns_error(
@@ -281,9 +287,11 @@ class TestLifecycleCommand:
     ):
         """`omlx restart` sends one restart request even when shutdown takes >2s."""
 
+        release = threading.Event()
+
         def responder(cmd, _count):
             if cmd == "restart":
-                time.sleep(2.4)
+                release.wait(0.2)
                 return {
                     "ok": True,
                     "status": "starting",
@@ -295,6 +303,7 @@ class TestLifecycleCommand:
         received, close = self._start_unix_control_server(sock_path, responder)
         try:
             cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
             assert cli.lifecycle_command(self._args("restart", timeout=6.0)) == 0
             assert received.count("restart") == 1
             assert "restarted on port 8000" in capsys.readouterr().out
@@ -306,8 +315,10 @@ class TestLifecycleCommand:
     ):
         """`_send_app_control_with_launch` must not retry after writing a command."""
 
+        release = threading.Event()
+
         def responder(_cmd, _count):
-            time.sleep(1.0)
+            release.wait()
             return {"ok": True, "status": "starting", "state": "starting", "port": 8000}
 
         received, close = self._start_unix_control_server(sock_path, responder)
@@ -317,6 +328,7 @@ class TestLifecycleCommand:
             assert received == ["restart"]
             assert "Failed to control oMLX.app" in capsys.readouterr().out
         finally:
+            release.set()
             close()
 
     def test_app_bundle_start_exits_quickly_on_failed_state_with_message(

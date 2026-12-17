@@ -833,11 +833,14 @@ def _send_app_control(
     command: str,
     timeout: float | None = None,
     *,
-    connect_timeout: float = _APP_CONTROL_CONNECT_TIMEOUT,
+    connect_timeout: float | None = None,
 ) -> dict[str, object]:
     import json
     import socket
     import time
+
+    if connect_timeout is None:
+        connect_timeout = _APP_CONTROL_CONNECT_TIMEOUT
 
     read_timeout = (
         timeout
