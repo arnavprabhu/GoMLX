@@ -9,12 +9,13 @@ UPSTREAM_REPO_SLUG = "jundot/omlx"
 
 REPO_URL = f"https://github.com/{DEFAULT_REPO_SLUG}"
 RELEASES_URL = f"{REPO_URL}/releases"
+CUDA_HELPER_IMAGE = "ghcr.io/arnavprabhu/omlx-cuda-helper"
 HOMEBREW_TAP_COMMAND = f"brew tap {DEFAULT_REPO_SLUG} {REPO_URL}"
 HOMEBREW_INSTALL_COMMAND = f"brew install --HEAD {DEFAULT_REPO_SLUG}/omlx"
 HOMEBREW_KERNEL_REINSTALL_COMMAND = (
     f"brew reinstall --HEAD {DEFAULT_REPO_SLUG}/omlx --with-custom-kernel"
 )
-HOMEBREW_UPGRADE_COMMAND = f"brew upgrade {DEFAULT_REPO_SLUG}/omlx"
+HOMEBREW_UPGRADE_COMMAND = f"brew upgrade --fetch-HEAD {DEFAULT_REPO_SLUG}/omlx"
 
 RELEASE_REPO_ENV_VAR = "OMLX_RELEASES_REPO"
 

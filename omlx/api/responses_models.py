@@ -20,6 +20,16 @@ from .shared_models import IDPrefix, generate_id, get_unix_timestamp
 # =============================================================================
 
 
+_TOOL_OUTPUT_TEXT_TYPES = ("input_text", "text", "output_text")
+
+
+class ReasoningSummaryPart(BaseModel):
+    """A single part of a reasoning summary."""
+
+    type: str = "summary_text"
+    text: str = ""
+
+
 class InputItem(BaseModel):
     """A single item in the Responses API input array.
 
@@ -39,6 +49,8 @@ class InputItem(BaseModel):
     arguments: Optional[str] = None
     # function_call_output fields
     output: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    # reasoning fields
+    summary: list[ReasoningSummaryPart] | None = None
     # status field (present on many item types)
     status: Optional[str] = None
 
@@ -60,6 +72,22 @@ class InputItem(BaseModel):
                 data = {**data, "output": json.dumps(output)}
         return data
 
+    @field_validator("output")
+    @classmethod
+    def _validate_output_text_parts(
+        cls, value: str | list[Any] | dict[str, Any] | None
+    ) -> str | list[Any] | dict[str, Any] | None:
+        if isinstance(value, list):
+            for part in value:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") in _TOOL_OUTPUT_TEXT_TYPES
+                ):
+                    raw_text = part.get("text")
+                    if raw_text is not None and not isinstance(raw_text, str):
+                        raise ValueError("Content part 'text' must be a string or null")
+        return value
+
 
 class ResponsesTool(BaseModel):
     """Tool definition in Responses API format.
@@ -73,8 +101,13 @@ class ResponsesTool(BaseModel):
     description: Optional[str] = None
     parameters: Optional[Dict[str, Any]] = None
     strict: Optional[bool] = None
+    # namespace tool members
+    tools: list["ResponsesTool"] | None = None
 
     model_config = {"extra": "allow"}
+
+
+ResponsesTool.model_rebuild()
 
 
 class TextFormatConfig(BaseModel):
@@ -154,13 +187,6 @@ class OutputContent(BaseModel):
     type: str = "output_text"
     text: str = ""
     annotations: List[Any] = Field(default_factory=list)
-
-
-class ReasoningSummaryPart(BaseModel):
-    """A single part of a reasoning summary."""
-
-    type: str = "summary_text"
-    text: str = ""
 
 
 class OutputItem(BaseModel):

@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Conversion utilities for the OpenAI Responses API."""
 
+import asyncio
 import copy
 import json
 import logging
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from pydantic import ValidationError
+
 from ..exceptions import InvalidRequestError
 from .responses_models import (
+    _TOOL_OUTPUT_TEXT_TYPES,
     InputItem,
     InputTokensDetails,
     OutputContent,
@@ -19,7 +24,11 @@ from .responses_models import (
     ResponseUsage,
 )
 from .shared_models import IDPrefix, generate_id
-from .utils import _consolidate_system_messages, _try_parse_json
+from .utils import (
+    _consolidate_system_messages,
+    _extract_text_from_content_list,
+    _try_parse_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +45,12 @@ class ResponseStateCorruptError(ResponseStateError):
     """Raised when a stored response chain is incomplete or invalid."""
 
 
-_TOOL_OUTPUT_TEXT_TYPES = ("input_text", "text", "output_text")
+def _extract_optional_text(raw_text: Any, label: str = "Content part 'text'") -> str:
+    if raw_text is None:
+        return ""
+    if isinstance(raw_text, str):
+        return raw_text
+    raise InvalidRequestError(f"{label} must be a string or null", field="input")
 
 
 def _extract_tool_output_text(
@@ -65,7 +79,7 @@ def _extract_tool_output_text(
         elif isinstance(part, dict):
             part_type = part.get("type")
             if part_type in _TOOL_OUTPUT_TEXT_TYPES:
-                text_parts.append(part.get("text", ""))
+                text_parts.append(_extract_optional_text(part.get("text")))
             elif part_type == "input_image":
                 if image_parts is not None:
                     image_url = part.get("image_url", part.get("url", ""))
@@ -286,7 +300,10 @@ def convert_responses_input_to_messages(
             # the server is deferring placement until the template is known.
             if role == "system":
                 if consolidate_system_messages:
-                    system_parts.append(content or "")
+                    if isinstance(content, list):
+                        system_parts.append(_extract_text_from_content_list(content))
+                    else:
+                        system_parts.append(content or "")
                 else:
                     messages.append({"role": "system", "content": content or ""})
             else:
@@ -305,12 +322,25 @@ def convert_responses_input_to_messages(
                 else None
             )
             if summary:
+                if not isinstance(summary, list):
+                    raise InvalidRequestError(
+                        "Reasoning 'summary' must be a list",
+                        field="input",
+                    )
                 parts = []
                 for s in summary:
                     if isinstance(s, dict):
-                        parts.append(s.get("text", ""))
+                        raw_text = s.get("text")
+                    elif hasattr(s, "text"):
+                        raw_text = s.text
                     else:
-                        parts.append(getattr(s, "text", ""))
+                        raise InvalidRequestError(
+                            "Reasoning summary part must be an object",
+                            field="input",
+                        )
+                    parts.append(
+                        _extract_optional_text(raw_text, "Reasoning summary 'text'")
+                    )
                 pending_reasoning = "\n".join(p for p in parts if p)
 
         elif item.type == "function_call":
@@ -369,7 +399,8 @@ def convert_responses_input_to_messages(
 
     # Insert merged system message at position 0
     if system_parts:
-        messages.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
+        merged_system = "\n\n".join(p for p in system_parts if p)
+        messages.insert(0, {"role": "system", "content": merged_system})
 
     return (
         _consolidate_system_messages(messages)
@@ -440,7 +471,13 @@ def convert_responses_tools(
         if tool.type == "namespace" and tool.name:
             for member in getattr(tool, "tools", None) or []:
                 if isinstance(member, dict):
-                    member = ResponsesTool(**member)
+                    try:
+                        member = ResponsesTool(**member)
+                    except ValidationError as exc:
+                        raise InvalidRequestError(
+                            f"Invalid namespace tool member: {exc}",
+                            field="tools",
+                        ) from exc
                 if not isinstance(member, ResponsesTool) or not member.name:
                     continue
                 wire = _namespace_wire_name(tool.name, member.name, taken)
@@ -605,9 +642,32 @@ class ResponseStore:
         self._store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._max_size = max_size
         self._state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
+        self._io_executor: ThreadPoolExecutor | None = None
         if self._state_dir:
             self._state_dir.mkdir(parents=True, exist_ok=True)
             self._load_persisted_records()
+
+    def _ensure_io_executor(self) -> ThreadPoolExecutor:
+        if self._io_executor is None:
+            self._io_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="omlx-response-store",
+            )
+        return self._io_executor
+
+    def close(self) -> None:
+        """Drain pending disk I/O and shut down the worker thread."""
+        executor = self._io_executor
+        self._io_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    async def aclose(self) -> None:
+        """Drain pending disk I/O and shut down the worker thread asynchronously."""
+        executor = self._io_executor
+        self._io_executor = None
+        if executor is not None:
+            await asyncio.to_thread(executor.shutdown, wait=True)
 
     @property
     def state_dir(self) -> Optional[Path]:
@@ -672,9 +732,24 @@ class ResponseStore:
             return
         path.unlink()
 
-    def _evict_oldest(self) -> None:
+    def _pop_evicted_ids(self) -> list[str]:
+        evicted: list[str] = []
         while len(self._store) > self._max_size:
             response_id, _record = self._store.popitem(last=False)
+            evicted.append(response_id)
+        return evicted
+
+    def _evict_oldest(self) -> None:
+        for response_id in self._pop_evicted_ids():
+            self._remove_persisted_record(response_id)
+
+    def _persist_and_evict(
+        self,
+        record: dict[str, Any],
+        evicted_ids: list[str],
+    ) -> None:
+        self._persist_record(record)
+        for response_id in evicted_ids:
             self._remove_persisted_record(response_id)
 
     def _load_persisted_records(self) -> None:
@@ -715,6 +790,29 @@ class ResponseStore:
         self._store[response_id] = record
         self._persist_record(record)
         self._evict_oldest()
+
+    async def aput(
+        self,
+        response_id: str,
+        response_data: dict[str, Any],
+        copy_record: bool = True,
+    ) -> None:
+        """Store response state asynchronously, offloading disk I/O to a worker thread."""
+        record = self._normalize_record(
+            response_id, response_data, copy_data=copy_record
+        )
+        if response_id in self._store:
+            self._store.move_to_end(response_id)
+        self._store[response_id] = record
+        evicted_ids = self._pop_evicted_ids()
+        if self._state_dir is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                self._ensure_io_executor(),
+                self._persist_and_evict,
+                record,
+                evicted_ids,
+            )
 
     def get_record(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve a stored response-state record."""
@@ -768,6 +866,20 @@ class ResponseStore:
             return False
         del self._store[response_id]
         self._remove_persisted_record(response_id)
+        return True
+
+    async def adelete(self, response_id: str) -> bool:
+        """Delete a stored response asynchronously. Returns True if found."""
+        if response_id not in self._store:
+            return False
+        del self._store[response_id]
+        if self._state_dir is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                self._ensure_io_executor(),
+                self._remove_persisted_record,
+                response_id,
+            )
         return True
 
     def __len__(self) -> int:

@@ -852,8 +852,13 @@ class TestExceptionHandlers:
         )
         assert response.status_code == 400
         body = response.json()
-        assert body["error"]["param"] == param
-        assert ("type" in body) == path.startswith("/v1/messages")
+        if path.startswith("/v1/messages"):
+            assert body["type"] == "error"
+            assert body["error"]["type"] == "invalid_request_error"
+            assert set(body["error"].keys()) == {"type", "message"}
+        else:
+            assert "type" not in body
+            assert body["error"]["param"] == param
 
     def test_anthropic_method_not_allowed(self, client):
         response = client.get("/v1/messages")
@@ -872,15 +877,40 @@ class TestExceptionHandlers:
         assert body["error"]["param"] == "prompt"
 
     @pytest.mark.parametrize(
-        ("exc", "status", "code"),
+        ("exc", "status", "expected_type"),
         [
-            (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
-            (srv.DistributedInferenceError("rank 1 is down"), 503, None),
-            (RuntimeError("boom"), 500, None),
-            (srv._ToolCallGenerationError({"message": "m", "code": "bad"}), 500, "bad"),
+            (
+                srv.SchedulerQueueFullError(current_depth=32, max_depth=32),
+                503,
+                "overloaded_error",
+            ),
+            (
+                srv.DistributedInferenceError("rank 1 is down"),
+                503,
+                "overloaded_error",
+            ),
+            (RuntimeError("boom"), 500, "api_error"),
+            (
+                srv._ToolCallGenerationError({"message": "m", "code": "bad"}),
+                500,
+                "api_error",
+            ),
+            (
+                HTTPException(status_code=403, detail="forbidden"),
+                403,
+                "permission_error",
+            ),
+            (
+                HTTPException(status_code=413, detail="too big"),
+                413,
+                "request_too_large",
+            ),
+            (HTTPException(status_code=529, detail="busy"), 529, "overloaded_error"),
         ],
     )
-    def test_anthropic_server_errors(self, client, monkeypatch, exc, status, code):
+    def test_anthropic_server_errors(
+        self, client, monkeypatch, exc, status, expected_type
+    ):
         monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(side_effect=exc))
         response = client.post(
             "/v1/messages",
@@ -893,8 +923,8 @@ class TestExceptionHandlers:
         assert response.status_code == status
         body = response.json()
         assert body["type"] == "error"
-        assert body["error"]["type"] == "api_error"
-        assert body["error"]["code"] == code
+        assert body["error"]["type"] == expected_type
+        assert set(body["error"].keys()) == {"type", "message"}
 
     def test_non_api_validation_error_with_value_error_ctx_returns_422(self):
         """A ValueError-raising validator on a non-/v1/ route must 422, not 500.
@@ -2533,6 +2563,117 @@ def test_resolve_stream_terminal_tool_calls_prompt_opened_discarded_tool_and_len
     assert trunc_thinking == truncated_text
 
 
+def test_resolve_stream_terminal_tool_calls_preserves_thinking_and_prose_for_native_tool_calls():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    engine = _StreamingPromptThinkingEngine([])
+    native_calls = [
+        {
+            "id": "call_weather_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Tokyo"}',
+        }
+    ]
+    accumulated = (
+        '<think>Check Tokyo weather.<tool_call>{"name": "noop", "arguments": {}}</tool_call></think>'
+        "Let me check Tokyo.<|im_end|>"
+    )
+    last_output = GenerationOutput(
+        text=accumulated,
+        tool_calls=native_calls,
+        finish_reason="tool_calls",
+    )
+
+    (
+        cleaned_text,
+        tool_calls,
+        tool_failure,
+        parse_errors,
+        cleaned_thinking,
+        regular_content,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        last_output,
+        accumulated,
+        tools,
+        leading_only=True,
+        start_in_thinking=False,
+    )
+    assert cleaned_text == "Let me check Tokyo."
+    assert regular_content == "Let me check Tokyo.<|im_end|>"
+    assert tool_failure is None
+    assert parse_errors == ()
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function.name == "get_weather"
+    assert tool_calls[0].function.arguments == '{"city": "Tokyo"}'
+    assert "Check Tokyo weather." in cleaned_thinking
+    assert "<tool_call>" not in cleaned_thinking
+
+    trunc_output = GenerationOutput(
+        text="Still reasoning before tool",
+        tool_calls=native_calls,
+        finish_reason="length",
+    )
+    (
+        trunc_text,
+        trunc_calls,
+        trunc_failure,
+        trunc_errors,
+        trunc_thinking,
+        trunc_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        trunc_output,
+        "Still reasoning before tool",
+        tools,
+        leading_only=True,
+        start_in_thinking=True,
+    )
+    assert trunc_text == ""
+    assert trunc_regular == ""
+    assert trunc_thinking == "Still reasoning before tool"
+    assert trunc_failure is None
+    assert trunc_errors == ()
+    assert len(trunc_calls) == 1
+
+    tool_only_output = GenerationOutput(
+        text="",
+        tool_calls=native_calls,
+        finish_reason="tool_calls",
+    )
+    (
+        empty_text,
+        empty_calls,
+        empty_failure,
+        empty_errors,
+        empty_thinking,
+        empty_regular,
+    ) = srv._resolve_stream_terminal_tool_calls(
+        engine,
+        tool_only_output,
+        "",
+        tools,
+        leading_only=True,
+        start_in_thinking=False,
+    )
+    assert empty_text == ""
+    assert empty_thinking == ""
+    assert empty_regular == ""
+    assert empty_failure is None
+    assert empty_errors == ()
+    assert len(empty_calls) == 1
+
+
 def _parse_sse_json_events(chunks: list[str]) -> list[dict]:
     parsed = []
     for chunk in chunks:
@@ -2891,6 +3032,161 @@ async def test_stream_responses_api_prompt_opened_thinking_finalization(with_too
     assert trunc_done_text == ""
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_content_active", [False, True])
+async def test_stream_responses_api_native_tool_calls_preserves_reasoning_and_prose(
+    monkeypatch, stream_content_active
+):
+    from omlx.api.responses_models import ResponsesRequest
+
+    if not stream_content_active:
+        monkeypatch.setattr(
+            srv.ToolCallStreamFilter,
+            "active",
+            property(lambda self: False),
+        )
+
+    class _ExplicitThinkTokenizer(_PromptOpenedLeadingOnlyTokenizer):
+        def apply_chat_template(
+            self, messages: list[dict], tokenize: bool = False, **kwargs
+        ) -> str:
+            return "user: Hi\nassistant:"
+
+    class _NativeToolEngine:
+        def __init__(self, outputs: list[GenerationOutput]):
+            self.tokenizer = _ExplicitThinkTokenizer()
+            self._outputs = outputs
+
+        async def stream_chat(self, messages, **kwargs):
+            for out in self._outputs:
+                yield out
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    native_calls = [
+        {
+            "id": "call_weather_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Tokyo"}',
+        }
+    ]
+    first_chunk = "<think>Check Tokyo weather first.</think>"
+    second_chunk = "Let me look up Tokyo."
+    engine = _NativeToolEngine(
+        [
+            GenerationOutput(
+                text=first_chunk,
+                new_text=first_chunk,
+                completion_tokens=6,
+                finished=False,
+            ),
+            GenerationOutput(
+                text=first_chunk + second_chunk,
+                new_text=second_chunk,
+                tool_calls=native_calls,
+                completion_tokens=12,
+                finished=True,
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+    request = ResponsesRequest(model="Qwen/Qwen3-8B", input="Weather?", stream=True)
+    chunks = [
+        chunk
+        async for chunk in srv.stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Weather?"}],
+            request,
+            store_response=False,
+            max_tokens=256,
+            tools=tools,
+        )
+    ]
+    events = _parse_sse_json_events(chunks)
+    reasoning_deltas = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.reasoning_summary_text.delta"
+    )
+    message_deltas = "".join(
+        ev.get("delta", "")
+        for ev in events
+        if ev.get("type") == "response.output_text.delta"
+    )
+    done_text = next(
+        ev["text"] for ev in events if ev.get("type") == "response.output_text.done"
+    )
+    fn_calls = [
+        ev["item"]
+        for ev in events
+        if ev.get("type") == "response.output_item.done"
+        and ev.get("item", {}).get("type") == "function_call"
+    ]
+    assert reasoning_deltas == "Check Tokyo weather first."
+    assert message_deltas == "Let me look up Tokyo."
+    assert done_text == "Let me look up Tokyo."
+    assert len(fn_calls) == 1
+    assert fn_calls[0]["name"] == "get_weather"
+    assert fn_calls[0]["arguments"] == '{"city": "Tokyo"}'
+
+    if not stream_content_active:
+        tool_only_engine = _NativeToolEngine(
+            [
+                GenerationOutput(
+                    text="",
+                    new_text="",
+                    tool_calls=native_calls,
+                    completion_tokens=4,
+                    finished=True,
+                    finish_reason="tool_calls",
+                )
+            ]
+        )
+        tool_only_chunks = [
+            chunk
+            async for chunk in srv.stream_responses_api(
+                tool_only_engine,
+                [{"role": "user", "content": "Weather?"}],
+                request,
+                store_response=False,
+                max_tokens=256,
+                tools=tools,
+            )
+        ]
+        tool_only_events = _parse_sse_json_events(tool_only_chunks)
+        reasoning_items = [
+            ev
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_item.added"
+            and ev.get("item", {}).get("type") == "reasoning"
+        ]
+        tool_only_done_text = next(
+            ev["text"]
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_text.done"
+        )
+        tool_only_fn_calls = [
+            ev["item"]
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_item.done"
+            and ev.get("item", {}).get("type") == "function_call"
+        ]
+        assert reasoning_items == []
+        assert tool_only_done_text == ""
+        assert len(tool_only_fn_calls) == 1
+        assert tool_only_fn_calls[0]["name"] == "get_weather"
+
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
@@ -3032,3 +3328,195 @@ def test_systemone_text_question_requires_d1_model(monkeypatch, is_decision):
 
     assert response.status_code == 400
     assert "d1" in response.text
+
+
+def _setup_completion_route_client(monkeypatch, engine):
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+
+def test_completions_streaming_rejects_invalid_logit_bias_before_sse_commit(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    stream_called = False
+
+    async def fail_if_called(**kwargs):
+        nonlocal stream_called
+        stream_called = True
+        if False:
+            yield None
+
+    engine.stream_generate = fail_if_called
+    _setup_completion_route_client(monkeypatch, engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logit_bias": {"not-a-token-id": 1.0},
+            },
+        )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["param"] == "logit_bias"
+    assert not stream_called
+
+
+def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    calls = []
+
+    async def streamed(**kwargs):
+        calls.append(kwargs)
+        prompt = kwargs["prompt"]
+        if prompt == "first":
+            yield GenerationOutput(
+                text="A",
+                new_text="A",
+                prompt_tokens=3,
+                completion_tokens=1,
+                cached_tokens=1,
+                finished=False,
+            )
+            yield GenerationOutput(
+                text="AB",
+                new_text="B",
+                prompt_tokens=3,
+                completion_tokens=2,
+                cached_tokens=1,
+                finished=True,
+                finish_reason="stop",
+            )
+        else:
+            yield GenerationOutput(
+                text="Z",
+                new_text="Z",
+                prompt_tokens=5,
+                completion_tokens=1,
+                cached_tokens=2,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    engine.stream_generate = streamed
+    _setup_completion_route_client(monkeypatch, engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": ["first", "second"],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert [c["prompt"] for c in calls] == ["first", "second"]
+    assert all("_request_id" not in c for c in calls)
+
+    data_lines = [
+        line.removeprefix("data: ")
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert data_lines[-1] == "[DONE]"
+    events = [json.loads(line) for line in data_lines[:-1]]
+
+    choice_events = [
+        ev
+        for ev in events
+        if ev.get("choices")
+        and (ev["choices"][0]["text"] or ev["choices"][0]["finish_reason"] is not None)
+    ]
+    assert [
+        (
+            ev["choices"][0]["index"],
+            ev["choices"][0]["text"],
+            ev["choices"][0]["finish_reason"],
+        )
+        for ev in choice_events
+    ] == [
+        (0, "A", None),
+        (0, "B", "stop"),
+        (1, "Z", "stop"),
+    ]
+
+    usage_events = [ev for ev in events if ev.get("usage")]
+    assert len(usage_events) == 1
+    assert usage_events[0]["usage"]["prompt_tokens"] == 8
+    assert usage_events[0]["usage"]["completion_tokens"] == 3
+    assert usage_events[0]["usage"]["total_tokens"] == 11
+
+
+@pytest.mark.asyncio
+async def test_stream_completion_closes_each_prompt_iterator_on_later_failure():
+    from fastapi import HTTPException
+
+    from omlx.api.openai_models import CompletionRequest
+    from omlx.server import stream_completion
+
+    closed_prompts = []
+
+    class _Engine:
+        tokenizer = None
+
+        async def stream_generate(self, **kwargs):
+            prompt = kwargs["prompt"]
+            try:
+                if prompt == "p0":
+                    yield GenerationOutput(
+                        text="ok",
+                        new_text="ok",
+                        prompt_tokens=2,
+                        completion_tokens=1,
+                        finished=True,
+                        finish_reason="stop",
+                    )
+                else:
+                    raise HTTPException(status_code=429, detail="rate limited")
+            finally:
+                closed_prompts.append(prompt)
+
+    request = CompletionRequest(model="model", prompt=["p0", "p1"], stream=True)
+    chunks = [
+        chunk
+        async for chunk in stream_completion(
+            _Engine(),
+            ["p0", "p1"],
+            request,
+            prompt_token_ids=[[1, 2], [3, 4]],
+            inference_request_id="shared-id",
+        )
+    ]
+
+    assert closed_prompts == ["p0", "p1"]
+    assert chunks[-1] == "data: [DONE]\n\n"
+    first_chunk = json.loads(chunks[0].removeprefix("data: ").strip())
+    assert first_chunk["choices"][0]["index"] == 0
+    assert first_chunk["choices"][0]["text"] == "ok"
+    err_chunk = json.loads(chunks[-2].removeprefix("data: ").strip())
+    assert err_chunk["error"]["type"] == "rate_limit_error"
+    assert err_chunk["error"]["message"] == "rate limited"
