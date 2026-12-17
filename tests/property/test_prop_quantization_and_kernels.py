@@ -1230,7 +1230,7 @@ def _dequant_vq_cpu(packed: mx.array, scales: mx.array, bits: int) -> mx.array:
     use_fp16=st.booleans(),
     hadamard=st.booleans(),
     mse_clip=st.booleans(),
-    scale_mag=st.sampled_from([0.0, 1e-7, 0.05, 5.0]),
+    scale_mag=st.sampled_from([0.0, 1e-7, 0.05, 5.0, 60000.0]),
 )
 def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     n: int,
@@ -1246,7 +1246,10 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     if scale_mag == 0.0:
         w = mx.zeros((n, k), dtype=dtype)
     else:
-        w = (mx.random.normal((n, k), dtype=mx.float32) * scale_mag).astype(dtype)
+        raw = mx.random.normal((n, k), dtype=mx.float32) * scale_mag
+        if use_fp16:
+            raw = mx.clip(raw, -65504.0, 65504.0)
+        w = raw.astype(dtype)
 
     packed, scales = pack_sym_weights(
         w, bits=bits, hadamard=hadamard, mse_clip=mse_clip
@@ -1257,6 +1260,8 @@ def test_v2_pack_sym_weights_bounds_and_underflow_properties(
     assert scales.shape == (n, k // 128)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert float(mx.min(scales).item()) >= 0.0
+    if scales.dtype == mx.float16:
+        assert float(np.asarray(mx.max(scales).item()).item()) <= 65504.0
     if scale_mag == 0.0:
         assert float(mx.max(scales).item()) == 0.0
 
@@ -1608,6 +1613,203 @@ def test_sym_v4_multi_tier_knapsack_budget_and_monotonicity(
     assert 0 <= used <= budget
     if target_bpw <= base_eff + 0.125:
         assert all(b == tiers[0] for b in plan.values())
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    bits=st.sampled_from([4, 6]),
+    bad_val=st.sampled_from([-5.0, -1.0, 16.0, 64.0, 128.0]),
+    pack_bits=st.sampled_from([2, 4, 14]),
+    lane_idx=st.integers(min_value=0, max_value=127),
+    seed=st.integers(min_value=1, max_value=1000),
+)
+def test_hessian_refine_full_gpu_clips_adversarial_codes_and_pack_isolates_lanes(
+    bits: int,
+    bad_val: float,
+    pack_bits: int,
+    lane_idx: int,
+    seed: int,
+) -> None:
+    """Adversarial GPU refinement outputs are clipped to [qmin, qmax] and bit packing isolates lanes."""
+    from omlx.sym_block_int import _pack_sym_uint_indices
+
+    mx.random.seed(seed)
+    n, k = 4, 128
+    qmin = -(1 << (bits - 1))
+    qmax = (1 << (bits - 1)) - 1
+    wf = mx.random.normal((n, 1, k), dtype=mx.float32) * 0.2
+    scales_f = mx.ones((n, 1), dtype=mx.float32) * 0.1
+    q_init = mx.zeros((n, 1, k), dtype=mx.int32)
+    h_eye = mx.eye(k, dtype=mx.float32)[None]
+    u3_bad = mx.full((1, n, k), bad_val, dtype=mx.float32)
+
+    def _adv_refine_block(_w3, _u3, _s64, _b64, _h, _b, _gs):
+        return u3_bad, 10.0, 1.0
+
+    def _adv_kernel(*, inputs, **_kwargs):
+        u_blk = inputs[0]
+        return mx.full(u_blk.shape, bad_val, dtype=mx.float32), mx.zeros_like(u_blk)
+
+    with (
+        patch.object(oq, "_refine_code_block", side_effect=_adv_refine_block),
+        patch.object(oq, "_code_refine_kernel", return_value=_adv_kernel),
+    ):
+        q_out, _ = _hessian_refine_full_gpu(
+            wf,
+            scales_f,
+            q_init,
+            h_eye,
+            bits,
+            mx.float16,
+            rounds=1,
+            refit_scales=False,
+        )
+    mx.eval(q_out)
+    q_np = np.array(q_out)
+    assert int(q_np.min()) >= qmin
+    assert int(q_np.max()) <= qmax
+
+    rng = np.random.default_rng(seed)
+    n_lev = 4 if pack_bits == 2 else 16
+    base = rng.integers(0, n_lev, size=(2, 128), dtype=np.int32)
+    dirty = base.copy()
+    dirty[0, lane_idx] = int(bad_val)
+    p_clean = _pack_sym_uint_indices(mx.array(base), pack_bits)
+    p_dirty = _pack_sym_uint_indices(mx.array(dirty), pack_bits)
+    if pack_bits == 4:
+        c_clean = np.array(_unpack_sym_codes(p_clean, 4))
+        c_dirty = np.array(_unpack_sym_codes(p_dirty, 4))
+    else:
+        c_clean = _unpack_nonuniform_indices_cpu(p_clean, pack_bits)
+        c_dirty = _unpack_nonuniform_indices_cpu(p_dirty, pack_bits)
+    mask = np.ones(128, dtype=bool)
+    mask[lane_idx] = False
+    np.testing.assert_array_equal(c_dirty[0, mask], c_clean[0, mask])
+    np.testing.assert_array_equal(c_dirty[1], c_clean[1])
+
+
+@profile_settings(ci_max_examples=8)
+@given(
+    n=st.sampled_from([4, 8]),
+    k=st.sampled_from([128, 256]),
+    bits=st.sampled_from([2, 3, 5, 14]),
+    mse_clip=st.booleans(),
+    seed=st.integers(min_value=1, max_value=1000),
+)
+def test_nonuniform_block_diagonal_hessian_refinement_monotonicity(
+    n: int,
+    k: int,
+    bits: int,
+    mse_clip: bool,
+    seed: int,
+) -> None:
+    """Block-diagonal (G, 128, 128) Hessian refinement on non-uniform bits is monotonically non-increasing."""
+    from omlx.sym_block_int import compute_block_hessian
+
+    mx.random.seed(seed)
+    g = k // 128
+    w = (mx.random.normal((n, k), dtype=mx.float32) * 0.2).astype(mx.bfloat16)
+    x_cal = mx.random.normal((24, k), dtype=mx.float32)
+    x_rot = mx.hadamard_transform(x_cal.reshape(24, g, 128)).reshape(24, k)
+    h_blk = compute_block_hessian(x_rot, hadamard=False)
+    assert h_blk.shape == (g, 128, 128)
+
+    diag_h = mx.maximum(mx.diagonal(h_blk, axis1=-2, axis2=-1), 1e-12).reshape(k)
+    pw_base, sc_base = pack_sym_weights(
+        w,
+        bits,
+        hadamard=True,
+        mse_clip=mse_clip,
+        imatrix=diag_h if not mse_clip else None,
+    )
+    pw_ref, sc_ref = pack_sym_weights(
+        w, bits, hadamard=True, mse_clip=mse_clip, hessian=h_blk
+    )
+    mx.eval(pw_base, sc_base, pw_ref, sc_ref)
+
+    assert bool(mx.all(mx.isfinite(sc_ref)).item())
+    assert float(np.asarray(mx.min(sc_ref).item()).item()) >= 0.0
+    assert float(np.asarray(mx.max(sc_ref).item()).item()) <= 65504.0
+
+    lut = _sym_lut_array(bits)
+    w_rot = mx.hadamard_transform(w.astype(mx.float32).reshape(n, g, 128))
+    idx_ref = mx.array(_unpack_nonuniform_indices_cpu(pw_ref, bits).reshape(n, g, 128))
+    inv_ref = mx.where(
+        sc_ref.astype(mx.float32) > 0,
+        1.0 / mx.maximum(sc_ref.astype(mx.float32), 1e-30),
+        0.0,
+    )
+    idx_unrefined = _nearest_lut_idx(w_rot * inv_ref[..., None], lut)
+
+    e_before = (
+        w_rot - lut[idx_unrefined] * sc_ref.astype(mx.float32)[..., None]
+    ).transpose(1, 0, 2)
+    e_after = (w_rot - lut[idx_ref] * sc_ref.astype(mx.float32)[..., None]).transpose(
+        1, 0, 2
+    )
+    obj_before = float(
+        np.asarray(mx.sum(mx.matmul(e_before, h_blk) * e_before).item()).item()
+    )
+    obj_after = float(
+        np.asarray(mx.sum(mx.matmul(e_after, h_blk) * e_after).item()).item()
+    )
+    assert obj_after <= obj_before + 1e-3
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    tiers=st.sampled_from(
+        [
+            (4, 14, 6, 8),
+            (2, 22, 3, 6),
+            (3, 23, 14, 6),
+            (2, 22, 25, 3, 23, 4, 14, 6, 8),
+        ]
+    ),
+    target_bpw=st.floats(
+        min_value=2.0, max_value=8.5, allow_nan=False, allow_infinity=False
+    ),
+    n_layers=st.integers(min_value=1, max_value=6),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_sym_knapsack_equal_width_tier_dominance_and_budget(
+    tiers: tuple[int, ...],
+    target_bpw: float,
+    n_layers: int,
+    seed: int,
+) -> None:
+    """Two-phase knapsack selects minimum-error equal-width tiers within exact half-bit budget."""
+    from omlx.sym_block_int import _solve_bit_knapsack, _sym_eff_bits
+
+    rng = np.random.default_rng(seed)
+    ordered = tuple(sorted(tiers, key=_sym_eff_bits))
+    eff_hb = {b: int(round(_sym_eff_bits(b) * 2)) for b in ordered}
+    base_eff = _sym_eff_bits(ordered[0])
+    base_hb = eff_hb[ordered[0]]
+
+    sens: dict[str, tuple[dict[int, float], int]] = {}
+    for i in range(n_layers):
+        elems = int(rng.integers(1, 9)) * 128 * 32
+        errs = {b: float(rng.uniform(0.01, 2.0)) for b in ordered}
+        sens[f"layer.{i}"] = (errs, elems)
+
+    plan = _solve_bit_knapsack(sens, target_bpw, tiers=tiers)
+    assert set(plan.keys()) == set(sens.keys())
+    assert set(plan.values()).issubset(set(ordered))
+
+    total_elems = sum(elems for _, elems in sens.values())
+    budget_hb = int(max(0.0, target_bpw - (base_eff + 0.125)) * total_elems * 2.0)
+    used_hb = sum((eff_hb[plan[p]] - base_hb) * elems for p, (_, elems) in sens.items())
+    assert 0 <= used_hb <= budget_hb
+
+    for p, (errs, _elems) in sens.items():
+        chosen_b = plan[p]
+        chosen_hb = eff_hb[chosen_b]
+        same_hb = [b for b in ordered if eff_hb[b] == chosen_hb]
+        min_same_err = min(errs[b] for b in same_hb)
+        assert errs[chosen_b] <= min_same_err + 1e-12
+        if target_bpw <= base_eff + 0.125:
+            assert chosen_hb == base_hb
 
 
 def _write_ordered_safetensors(path: Path, items: list[tuple[str, mx.array]]) -> None:
