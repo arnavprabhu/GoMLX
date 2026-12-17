@@ -172,22 +172,35 @@ def _extract_error_detail(resp: requests.Response) -> str:
     return resp.reason or f"HTTP {resp.status_code}"
 
 
-def _raise_for_http_error(resp: requests.Response) -> None:
+def _raise_for_http_error(
+    resp: requests.Response, *, has_api_key: bool = False
+) -> None:
     code = resp.status_code
     if code < 400:
         return
     detail = _extract_error_detail(resp)
     if code == 401:
-        if "no server api key" in detail.lower():
-            raise CLIError(
-                f"Authentication failed (HTTP 401): {detail}. "
+        detail_lower = detail.lower()
+        if "no server api key" in detail_lower:
+            hint = (
                 "Remove --api-key / unset OMLX_API_KEY for local unconfigured "
                 "servers, or configure an API key on the server."
             )
-        raise CLIError(
-            f"Authentication failed (HTTP 401): {detail}. "
-            "Pass --api-key or set OMLX_API_KEY."
-        )
+        elif "no api key" in detail_lower or "direct loopback" in detail_lower:
+            hint = (
+                "Configure an API key on the server (via --api-key, OMLX_API_KEY, "
+                "or /admin/login), or connect directly over loopback."
+            )
+        elif "invalid api key" in detail_lower:
+            hint = (
+                "Check the value passed to --api-key or OMLX_API_KEY "
+                "(or omit it if the server has no API key configured)."
+            )
+        elif has_api_key:
+            hint = "Check the value passed to --api-key or OMLX_API_KEY."
+        else:
+            hint = "Pass --api-key or set OMLX_API_KEY."
+        raise CLIError(f"Authentication failed (HTTP 401): {detail}. {hint}")
     if code == 404:
         raise CLIError(f"Not found (HTTP 404): {detail}")
     if code == 409:
@@ -304,7 +317,7 @@ class CLIModelClient:
         except requests.RequestException as exc:
             raise self._connection_error() from exc
 
-        _raise_for_http_error(resp)
+        _raise_for_http_error(resp, has_api_key=bool(self._api_key))
         try:
             data = resp.json()
         except ValueError:
@@ -381,7 +394,7 @@ class CLIModelClient:
                 sys.stdout.flush()
 
         with resp:
-            _raise_for_http_error(resp)
+            _raise_for_http_error(resp, has_api_key=bool(self._api_key))
             try:
                 for raw_line in resp.iter_lines(decode_unicode=True):
                     if not raw_line:

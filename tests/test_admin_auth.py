@@ -423,6 +423,21 @@ class TestUnconfiguredLoopbackAdminApi:
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Invalid API key"
 
+    @pytest.mark.parametrize("api_key", ["", "   ", "\t\n"])
+    def test_blank_api_key_is_treated_as_unconfigured(self, monkeypatch, api_key: str):
+        """Empty or whitespace-only API keys count as unconfigured."""
+        gs = self._make_gs(api_key=api_key, skip=False, host="127.0.0.1")
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+
+        req = self._make_request(headers={"accept": "application/json"})
+        assert asyncio.run(admin_auth.require_admin(req)) is True
+
+        bearer_req = self._make_request(headers={"authorization": "Bearer any-key"})
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(admin_auth.require_admin(bearer_req))
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == "No server API key is configured"
+
 
 class TestInitAuth:
     """Tests for init_auth() persistent secret key initialization."""

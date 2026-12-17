@@ -537,6 +537,14 @@ def _active_bind_host(gs) -> str:
     return active_host if isinstance(active_host, str) else ""
 
 
+def _has_configured_api_key(gs) -> bool:
+    """Return whether a non-empty main API key is configured."""
+    api_key = gs.auth.api_key
+    if isinstance(api_key, str):
+        return bool(api_key.strip())
+    return bool(api_key)
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
@@ -560,6 +568,7 @@ async def require_admin(request: Request) -> bool:
         ...     return {"settings": "..."}
     """
     gs = _get_global_settings() if _get_global_settings is not None else None
+    has_configured_api_key = gs is not None and _has_configured_api_key(gs)
     if (
         gs is not None
         and gs.auth.skip_api_key_verification
@@ -573,7 +582,9 @@ async def require_admin(request: Request) -> bool:
 
     token = _bearer_token(request)
     if token is not None:
-        main_key = gs.auth.api_key if gs is not None else None
+        main_key = (
+            gs.auth.api_key if gs is not None and has_configured_api_key else None
+        )
         if not main_key:
             logger.warning(
                 "Rejected admin API key while no server API key is configured (fp=%s)",
@@ -595,7 +606,7 @@ async def require_admin(request: Request) -> bool:
 
     accept = request.headers.get("accept", "")
     is_html_request = "text/html" in accept.lower()
-    if not is_html_request and gs is not None and gs.auth.api_key is None:
+    if not is_html_request and gs is not None and not has_configured_api_key:
         path = getattr(getattr(request, "url", None), "path", "")
         peer_host = getattr(getattr(request, "client", None), "host", None)
         if (
