@@ -79,7 +79,9 @@ class ServerMetrics:
             self._new_preflight_rejection_counters()
         )
         self._http_errors: dict[str, dict[str, int]] = self._new_http_error_counters()
-        self._stream_aborts: dict[str, int] = self._new_stream_abort_counters()
+        self._stream_aborts: dict[str, dict[str, int]] = (
+            self._new_stream_abort_counters()
+        )
         self._tool_failures: dict[str, int] = self._new_tool_failure_counters()
 
         # All-time totals (persisted across restarts)
@@ -121,8 +123,11 @@ class ServerMetrics:
         }
 
     @staticmethod
-    def _new_stream_abort_counters() -> dict[str, int]:
-        return {reason: 0 for reason in _STREAM_ABORT_REASONS}
+    def _new_stream_abort_counters() -> dict[str, dict[str, int]]:
+        return {
+            route: {reason: 0 for reason in _STREAM_ABORT_REASONS}
+            for route in _ROUTE_GROUPS
+        }
 
     @staticmethod
     def _new_tool_failure_counters() -> dict[str, int]:
@@ -301,12 +306,14 @@ class ServerMetrics:
         with self._lock:
             self._http_errors[route_group][status_class] += 1
 
-    def record_stream_abort(self, reason: str) -> None:
-        """Record a stream abort by bounded reason."""
+    def record_stream_abort(self, reason: str, route_group: str = "other") -> None:
+        """Record a stream abort by bounded reason and bounded route group."""
+        if reason not in _STREAM_ABORT_REASONS:
+            reason = "stream_error"
+        if route_group not in _ROUTE_GROUPS:
+            route_group = "other"
         with self._lock:
-            if reason not in self._stream_aborts:
-                reason = "stream_error"
-            self._stream_aborts[reason] += 1
+            self._stream_aborts[route_group][reason] += 1
 
     def record_tool_failure(self, route_group: str = "other") -> None:
         """Record a terminal tool-parsing failure for a bounded route group."""
@@ -319,6 +326,10 @@ class ServerMetrics:
         """Build a copy of session reliability counters. Called within lock."""
         total_4xx = sum(counts["4xx"] for counts in self._http_errors.values())
         total_5xx = sum(counts["5xx"] for counts in self._http_errors.values())
+        stream_abort_totals = {
+            reason: sum(counts[reason] for counts in self._stream_aborts.values())
+            for reason in _STREAM_ABORT_REASONS
+        }
         return {
             "http_errors": {
                 "total": total_4xx + total_5xx,
@@ -330,8 +341,12 @@ class ServerMetrics:
                 },
             },
             "stream_aborts": {
-                "total": sum(self._stream_aborts.values()),
-                **dict(self._stream_aborts),
+                "total": sum(stream_abort_totals.values()),
+                **stream_abort_totals,
+                "by_route": {
+                    route: {reason: counts[reason] for reason in _STREAM_ABORT_REASONS}
+                    for route, counts in self._stream_aborts.items()
+                },
             },
             "preflight_rejections": {
                 "total": sum(self.preflight_rejections.values()),

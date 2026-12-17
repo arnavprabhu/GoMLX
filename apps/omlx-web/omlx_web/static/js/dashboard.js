@@ -589,6 +589,10 @@
             logDownloading: false,
             logExporting: false,
             _logRefreshTimer: null,
+            _logInFlight: false,
+            _logRequestSeq: 0,
+            _logEtag: null,
+            _logEtagKey: '',
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -1027,13 +1031,17 @@
                 };
                 window.addEventListener('beforeunload', this._handleBeforeUnload);
 
-                // Pause stats polling when tab is hidden to reduce server load
+                // Pause polling when tab is hidden to reduce server load
                 document.addEventListener('visibilitychange', () => {
                     if (document.hidden) {
                         this.stopStatsRefresh();
+                        this.stopLogRefresh();
                     } else if (this.mainTab === 'status') {
                         this.loadStats();
                         this.startStatsRefresh();
+                    } else if (this.mainTab === 'logs') {
+                        this.loadLogs();
+                        this.startLogRefresh();
                     }
                 });
             },
@@ -1537,6 +1545,10 @@
             },
 
             handleModelSettingsEscape() {
+                if (this.tip?.visible) {
+                    this.hideTip(true);
+                    return;
+                }
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
@@ -7948,6 +7960,8 @@
             changeLogFile() {
                 this.logSelectedKey = '';
                 this.logRows = [];
+                this._logEtag = null;
+                this._logEtagKey = '';
                 this.loadLogs();
             },
 
@@ -7982,11 +7996,24 @@
                 if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
-            async loadLogs() {
+            async loadLogs({ background = false } = {}) {
+                if (background && this._logInFlight) {
+                    return;
+                }
+
+                const reqSeq = ++this._logRequestSeq;
+                this._logInFlight = true;
                 this.logLoading = true;
                 this.logError = '';
 
                 try {
+                    const currentFile = this.logFile || 'server.log';
+                    const etagKey = `${currentFile}|${this.logLines}`;
+                    if (this._logEtagKey !== etagKey) {
+                        this._logEtag = null;
+                        this._logEtagKey = etagKey;
+                    }
+
                     const params = new URLSearchParams({
                         lines: this.logLines.toString(),
                     });
@@ -7994,10 +8021,35 @@
                         params.append('file', this.logFile);
                     }
 
-                    const response = await fetch(`/admin/api/logs?${params}`);
+                    const fetchOptions = this._logEtag
+                        ? { headers: { 'If-None-Match': this._logEtag } }
+                        : undefined;
+                    const response = fetchOptions
+                        ? await fetch(`/admin/api/logs?${params}`, fetchOptions)
+                        : await fetch(`/admin/api/logs?${params}`);
+
+                    if (reqSeq !== this._logRequestSeq) {
+                        return;
+                    }
+
+                    if (response.status === 304) {
+                        const nextEtag = response.headers?.get?.('ETag');
+                        if (nextEtag) {
+                            this._logEtag = nextEtag;
+                            this._logEtagKey = etagKey;
+                        }
+                        this.logLastUpdated = new Date().toLocaleTimeString();
+                        return;
+                    }
 
                     if (response.ok) {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
+                        const nextEtag = response.headers?.get?.('ETag');
+                        this._logEtag = nextEtag || null;
+                        this._logEtagKey = etagKey;
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
@@ -8013,13 +8065,21 @@
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
                         this.logError = data.detail || window.t('js.error.load_logs_failed');
                     }
                 } catch (err) {
-                    console.error('Failed to load logs:', err);
-                    this.logError = window.t('js.error.load_logs_failed');
+                    if (reqSeq === this._logRequestSeq) {
+                        console.error('Failed to load logs:', err);
+                        this.logError = window.t('js.error.load_logs_failed');
+                    }
                 } finally {
-                    this.logLoading = false;
+                    if (reqSeq === this._logRequestSeq) {
+                        this._logInFlight = false;
+                        this.logLoading = false;
+                    }
                 }
             },
 
@@ -8029,7 +8089,10 @@
                 if (this.logRefreshInterval > 0) {
                     this.logAutoRefresh = true;
                     this._logRefreshTimer = setInterval(() => {
-                        this.loadLogs();
+                        if (typeof document !== 'undefined' && document.hidden) {
+                            return;
+                        }
+                        this.loadLogs({ background: true });
                     }, this.logRefreshInterval * 1000);
                 }
             },
