@@ -717,6 +717,7 @@ def test_rotating_kv_cache_prefill_in_place_verify_write_invariants(
     seed_v = seed_k + 10.0
     cache.update_and_fetch(seed_k, seed_v)
     ref.update_and_fetch(seed_k, seed_v)
+    init_cap = int(cache.keys.shape[2])
 
     blk_k = mx.arange(steps * 2, dtype=mx.float32).reshape(1, 1, steps, 2) + 100.0
     blk_v = blk_k + 10.0
@@ -732,8 +733,8 @@ def test_rotating_kv_cache_prefill_in_place_verify_write_invariants(
     assert cache._idx == cache.offset
     cap = int(cache.keys.shape[2])
     assert cache.offset <= cap <= max_size
-    if cap > init_len and cap != max_size:
-        assert (cap - init_len) % RotatingKVCache.step == 0
+    if cap > init_cap and cap != max_size:
+        assert (cap - init_cap) % RotatingKVCache.step == 0
     assert mx.array_equal(got_k, exp_k).item()
     assert mx.array_equal(got_v, exp_v).item()
 
