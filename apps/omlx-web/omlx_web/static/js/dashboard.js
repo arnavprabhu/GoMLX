@@ -5387,9 +5387,29 @@
             dashRemoveBlock(id) {
                 const el = this._dashBlockEl(id);
                 if (!dashGrid || !this.dashEditing || !el?.gridstackNode) return;
+                if (id === 'serving_stats') this.dashTilePickerOpen = false;
                 this._dashPark(el);
                 this.dashPlacedIds = this.dashPlacedIds.filter(placed => placed !== id);
                 dashGrid.compact();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_removed')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const trayBtn = document.querySelector(
+                            `.dash-tray-pill[data-block="${id}"] button.dash-tray-add`,
+                        );
+                        if (trayBtn && !trayBtn.disabled) {
+                            trayBtn.focus();
+                            return;
+                        }
+                        const fallback = this.$refs.dashGrid?.querySelector(
+                            '.dash-block:not(.dash-block-parked) .dash-block-actions button:not([disabled])',
+                        );
+                        fallback?.focus?.();
+                    });
+                }
             },
             _dashAfterLayoutChange() {
                 this.$nextTick(() => {
