@@ -11,6 +11,7 @@ This module provides OpenAI-compatible audio endpoints:
 import asyncio
 import base64
 import contextlib
+import importlib
 import io
 import json
 import logging
@@ -19,9 +20,10 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import AsyncIterator, Optional
+from typing import Annotated, Optional
 
 import anyio
 from fastapi import (
@@ -49,8 +51,6 @@ from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
-
-import importlib
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SPEECH_MODEL_TYPES": ("..engine.lfm3_speech", "SPEECH_MODEL_TYPES"),
@@ -593,16 +593,16 @@ async def _stream_transcription_events(
 
 @router.post("/v1/audio/transcriptions", response_model=AudioTranscriptionResponse)
 async def create_transcription(
-    file: UploadFile = File(...),
-    model: str = Form(...),
-    language: Optional[str] = Form(None),
-    prompt: Optional[str] = Form(None),
-    response_format: str = Form("json"),
-    temperature: float = Form(0.0),
-    stream: bool = Form(False),
-    max_tokens: Optional[int] = Form(None, gt=0),
-    word_timestamps: bool = Form(False),
-    chunking_strategy: str | None = Form(None),
+    file: Annotated[UploadFile, File()],
+    model: Annotated[str, Form()],
+    language: Annotated[str | None, Form()] = None,
+    prompt: Annotated[str | None, Form()] = None,
+    response_format: Annotated[str, Form()] = "json",
+    temperature: Annotated[float, Form()] = 0.0,
+    stream: Annotated[bool, Form()] = False,
+    max_tokens: Annotated[int | None, Form(gt=0)] = None,
+    word_timestamps: Annotated[bool, Form()] = False,
+    chunking_strategy: Annotated[str | None, Form()] = None,
 ):
     """OpenAI-compatible audio transcription endpoint (Speech-to-Text).
 
@@ -1780,8 +1780,8 @@ async def create_speech(request: AudioSpeechRequest):
 
 @router.post("/v1/audio/process")
 async def process_audio(
-    file: UploadFile = File(...),
-    model: str = Form(...),
+    file: Annotated[UploadFile, File()],
+    model: Annotated[str, Form()],
 ):
     """Audio processing endpoint (speech enhancement, source separation, STS).
 

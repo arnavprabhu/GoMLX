@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 from omlx import server
 from omlx.admin import routes as admin_routes
 from omlx.engine_core import _raise_request_output_error
+from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import RequestAbortedError
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 from omlx.request import RequestOutput
 
 UNLOAD_ABORT_MESSAGE = "Request aborted because model 'model-a' is being unloaded"
@@ -298,3 +300,85 @@ async def test_unload_all_models_when_none_loaded():
         "message": "No models currently loaded.",
     }
     pool.request_unload.assert_not_awaited()
+
+
+def test_admin_load_unload_path_ids_aliases_and_unload_all(tmp_path):
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="chat-a",
+        model_path="/models/chat-a",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+    )
+    pool._entries["chat-a"] = entry
+
+    captured_runtime_settings: list[ModelSettings | None] = []
+
+    async def _get_engine(model_id: str, runtime_settings=None):
+        assert model_id == "chat-a"
+        captured_runtime_settings.append(runtime_settings)
+        entry.engine = object()
+        return entry.engine
+
+    async def _request_unload(model_id: str, *, reason: str = ""):
+        assert model_id == "chat-a"
+        entry.engine = None
+        return True
+
+    pool.get_engine = AsyncMock(side_effect=_get_engine)
+    pool.request_unload = AsyncMock(side_effect=_request_unload)
+
+    settings_manager = ModelSettingsManager(base_path=tmp_path)
+    settings_manager.set_settings(
+        "chat-a",
+        ModelSettings(model_alias="org/a", max_context_window=32768, ttl_seconds=600),
+    )
+
+    test_app = FastAPI()
+    test_app.include_router(admin_routes.router)
+    test_app.dependency_overrides[admin_routes.require_admin] = lambda: True
+
+    with (
+        patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+        patch.object(
+            admin_routes, "_get_settings_manager", return_value=settings_manager
+        ),
+        TestClient(test_app) as client,
+    ):
+        for identifier in ("org/a", "org%2Fa", "omlx/chat-a"):
+            load_resp = client.post(
+                f"/admin/api/models/{identifier}/load",
+                json={"ttl_seconds": 120},
+            )
+            assert load_resp.status_code == 200, identifier
+            assert load_resp.json() == {
+                "status": "ok",
+                "model_id": "chat-a",
+                "message": "Loaded chat-a",
+            }
+            rs = captured_runtime_settings[-1]
+            assert rs is not None
+            assert rs.max_context_window == 32768
+            assert rs.ttl_seconds == 120
+
+            unload_resp = client.post(f"/admin/api/models/{identifier}/unload")
+            assert unload_resp.status_code == 200, identifier
+            assert unload_resp.json() == {
+                "status": "ok",
+                "model_id": "chat-a",
+                "message": "Unloaded chat-a",
+            }
+
+        missing_load = client.post("/admin/api/models/org/missing/load")
+        missing_unload = client.post("/admin/api/models/org/missing/unload")
+        assert missing_load.status_code == 404
+        assert missing_load.json()["detail"] == "Model not found: org/missing"
+        assert missing_unload.status_code == 404
+        assert missing_unload.json()["detail"] == "Model not found: org/missing"
+
+        # Verify POST /admin/api/models/unload-all still matches unload_all_models.
+        entry.engine = object()
+        unload_all_resp = client.post("/admin/api/models/unload-all")
+        assert unload_all_resp.status_code == 200
+        assert unload_all_resp.json()["unloaded"] == ["chat-a"]

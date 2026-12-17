@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 import anyio
 from fastapi import HTTPException
@@ -20,7 +20,7 @@ from .anthropic_utils import create_content_block_stop_event, create_error_event
 from .responses_utils import format_sse_event
 
 
-class StreamProtocol(str, Enum):
+class StreamProtocol(StrEnum):
     """Canonical streaming API protocols supported by oMLX."""
 
     OPENAI_CHAT = "openai_chat"
