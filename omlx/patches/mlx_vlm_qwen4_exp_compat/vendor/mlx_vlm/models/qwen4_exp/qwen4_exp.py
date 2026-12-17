@@ -30,6 +30,7 @@ _NGRAM_STORAGE_RE = re.compile(
 )
 _MTP_PREFIXES = (
     "model.language_model.mtp.",
+    "language_model.model.mtp.",
     "language_model.mtp.",
     "model.mtp.",
     "mtp.",
@@ -37,6 +38,7 @@ _MTP_PREFIXES = (
 # mlx-lm: its Qwen4 conversion saves the text model at the top level.
 _MLX_LM_PREFIXES = (
     ("model.vision_tower.", "vision_tower."),
+    ("model.mtp.", "mtp."),
     ("model.", "language_model.model."),
     ("lm_head.", "language_model.lm_head."),
 )

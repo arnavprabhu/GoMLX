@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from omlx.utils import model_loading
@@ -1457,3 +1458,139 @@ def test_deepseek_switchglu_keeps_small_windows_off_the_block_kernels(monkeypatc
     mx.eval(y)
     assert y.shape == (1, 8, 8, 128)
     assert calls == {"single": 0}
+
+
+def _reference_block_masks(
+    topk_indices,
+    *,
+    length,
+    key_length,
+    q_block_size,
+    k_block_size,
+    causal,
+    causal_prefix_indices,
+    causal_prefix_rows,
+):
+    arr = np.array(topk_indices)
+    batch, _, l_in, topk = arr.shape
+    q_blocks = (length + q_block_size - 1) // q_block_size
+    k_blocks = (key_length + k_block_size - 1) // k_block_size
+    compact = (
+        causal_prefix_indices
+        and causal_prefix_rows > 0
+        and l_in == length - causal_prefix_rows
+    )
+    block_mask = np.zeros((batch, 1, q_blocks, k_blocks), dtype=bool)
+    token_mask = np.zeros((batch, 1, length, k_blocks), dtype=np.uint32)
+    for b in range(batch):
+        for q_pos in range(length):
+            q_abs = (key_length - length) + q_pos
+            if causal_prefix_indices and q_pos < causal_prefix_rows:
+                valid_length = min(key_length, q_abs + 1)
+                prefix_blocks = (valid_length + k_block_size - 1) // k_block_size
+                for j in range(min(prefix_blocks, topk)):
+                    q_block, k_block = q_pos // q_block_size, j
+                    if q_block >= q_blocks or k_block >= k_blocks:
+                        continue
+                    block_mask[b, 0, q_block, k_block] = True
+                    block_start = k_block * k_block_size
+                    tokens = min(k_block_size, valid_length - block_start)
+                    bits = (
+                        (1 << k_block_size) - 1
+                        if tokens == k_block_size
+                        else (1 << tokens) - 1
+                    )
+                    token_mask[b, 0, q_pos, k_block] = bits
+                continue
+            topk_row = q_pos - causal_prefix_rows if compact else q_pos
+            for j in range(topk):
+                k_pos = int(arr[b, 0, topk_row, j])
+                if k_pos >= key_length or (causal and k_pos > q_abs):
+                    continue
+                q_block, k_block = q_pos // q_block_size, k_pos // k_block_size
+                if q_block >= q_blocks or k_block >= k_blocks:
+                    continue
+                block_mask[b, 0, q_block, k_block] = True
+                token_mask[b, 0, q_pos, k_block] |= np.uint32(1) << np.uint32(
+                    k_pos - k_block * k_block_size
+                )
+    return block_mask, token_mask
+
+
+def test_block_mask_kernels_reuse_templates_across_lengths(monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    from omlx.patches.glm_moe_dsa import sparse_mla
+
+    kernel = sparse_mla._make_topk_indices_to_block_masks_kernel()
+    templates = []
+
+    def capture(**kwargs):
+        templates.append(dict(kwargs["template"]))
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(
+        sparse_mla, "_make_topk_indices_to_block_masks_kernel", lambda: capture
+    )
+    rng = np.random.default_rng(11)
+    dynamic = {"K", "L", "K_BLOCKS", "Q_BLOCKS", "PREFIX_ROWS", "TOPK_ROWS"}
+    for length, key_length in ((32, 32), (64, 64), (96, 128), (256, 512)):
+        topk_indices = np.array(
+            rng.integers(0, key_length, (1, 1, length, 8)), dtype=np.uint32
+        )
+        block_mask, token_mask = sparse_mla.topk_indices_to_block_masks(
+            mx.array(topk_indices),
+            L=length,
+            K=key_length,
+            q_block_size=16,
+            k_block_size=8,
+            causal=True,
+        )
+        expected = _reference_block_masks(
+            topk_indices,
+            length=length,
+            key_length=key_length,
+            q_block_size=16,
+            k_block_size=8,
+            causal=True,
+            causal_prefix_indices=False,
+            causal_prefix_rows=0,
+        )
+        assert np.array_equal(np.array(block_mask), expected[0])
+        assert np.array_equal(np.array(token_mask), expected[1])
+    regular_templates = list(templates)
+    assert regular_templates
+    assert len({repr(template) for template in regular_templates}) == 1
+    assert not (dynamic & set(regular_templates[0]))
+
+    templates.clear()
+    for length, prefix in ((64, 8), (128, 16), (256, 32)):
+        l_in = length - prefix
+        topk_indices = np.array(
+            rng.integers(0, length, (1, 1, l_in, 8)), dtype=np.uint32
+        )
+        block_mask, token_mask = sparse_mla.topk_indices_to_block_masks(
+            mx.array(topk_indices),
+            L=length,
+            K=length,
+            q_block_size=16,
+            k_block_size=8,
+            causal=True,
+            causal_prefix_indices=True,
+            causal_prefix_rows=prefix,
+        )
+        expected = _reference_block_masks(
+            topk_indices,
+            length=length,
+            key_length=length,
+            q_block_size=16,
+            k_block_size=8,
+            causal=True,
+            causal_prefix_indices=True,
+            causal_prefix_rows=prefix,
+        )
+        assert np.array_equal(np.array(block_mask), expected[0])
+        assert np.array_equal(np.array(token_mask), expected[1])
+    prefix_templates = list(templates)
+    assert prefix_templates
+    assert len({repr(template) for template in prefix_templates}) == 1
+    assert not (dynamic & set(prefix_templates[0]))

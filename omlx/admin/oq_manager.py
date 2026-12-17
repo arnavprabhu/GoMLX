@@ -6,7 +6,7 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 """
 
 import asyncio
-import enum
+import functools
 import hashlib
 import json
 import logging
@@ -14,9 +14,12 @@ import shutil
 import struct
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Callable, Optional
+
+from pydantic import BaseModel, Field, PrivateAttr
 
 try:
     import mlx.core as mx
@@ -30,7 +33,10 @@ except ImportError:
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
 from ..quant_preflight import format_size, validate_quant_preflight
-from ._path_confinement import resolve_confined_model_path
+from ._path_confinement import (
+    resolve_confined_imatrix_cache_path,
+    resolve_confined_model_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +47,7 @@ class _QuantCancelled(Exception):
     pass
 
 
-class QuantStatus(str, enum.Enum):
+class QuantStatus(StrEnum):
     """Status of a quantization task."""
 
     PENDING = "pending"
@@ -102,27 +108,21 @@ def default_hadamard_for_format(quant_format: str) -> bool:
     )
 
 
-@dataclass
-class QuantTask:
-    """Represents a single oQ quantization task."""
+_ESTIMATE_ERRORS = (
+    ValueError,
+    KeyError,
+    OSError,
+    json.JSONDecodeError,
+    struct.error,
+    ImportError,
+)
 
-    task_id: str
-    model_name: str
-    model_path: str
-    oq_level: float
-    output_name: str
-    output_path: str
-    status: QuantStatus = QuantStatus.PENDING
-    progress: float = 0.0
-    phase: str = ""
-    progress_detail: str = ""
-    progress_meta: dict = field(default_factory=dict)
-    error: str = ""
-    created_at: float = field(default_factory=time.time)
-    started_at: float = 0.0
-    completed_at: float = 0.0
-    source_size: int = 0
-    output_size: int = 0
+
+class QuantOptions(BaseModel):
+    """Shared quantization options backed by QUANT_DEFAULTS."""
+
+    quant_format: str = QUANT_DEFAULTS.quant_format
+    oq_level: float = QUANT_DEFAULTS.oq_level
     group_size: int = QUANT_DEFAULTS.group_size
     sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
     text_only: bool = QUANT_DEFAULTS.text_only
@@ -137,14 +137,53 @@ class QuantTask:
     imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
     mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
     preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
-    hadamard: bool = QUANT_DEFAULTS.oq_hadamard
-    trust_remote_code: bool = False
-    quant_format: str = QUANT_DEFAULTS.quant_format
-    sym_preset: str = ""
+    sym_preset: str = QUANT_DEFAULTS.sym_preset
     sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
     sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
     sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
+
+    def oq_kwargs(self) -> dict[str, object]:
+        """Extract keyword arguments for OQManager.start_quantization."""
+        return {
+            name: getattr(self, name)
+            for name in QuantOptions.model_fields
+            if name != "quant_format" and not name.startswith("sym_")
+        }
+
+    def sym_kwargs(self) -> dict[str, object]:
+        """Extract keyword arguments for OQManager.start_sym_quantization."""
+        return {
+            name.removeprefix("sym_"): getattr(self, name)
+            for name in QuantOptions.model_fields
+            if name.startswith("sym_")
+        }
+
+
+class QuantTask(QuantOptions):
+    """Represents a single oQ quantization task."""
+
+    task_id: str
+    model_name: str
+    model_path: str
+    oq_level: float
+    output_name: str
+    output_path: str
+    status: QuantStatus = QuantStatus.PENDING
+    progress: float = 0.0
+    phase: str = ""
+    progress_detail: str = ""
+    progress_meta: dict[str, object] = Field(default_factory=dict)
+    error: str = ""
+    created_at: float = Field(default_factory=time.time)
+    started_at: float = 0.0
+    completed_at: float = 0.0
+    source_size: int = 0
+    output_size: int = 0
+    hadamard: bool = QUANT_DEFAULTS.oq_hadamard
+    trust_remote_code: bool = False
+    sym_preset: str = ""
+    _last_progress_callback_at: float = PrivateAttr(default=0.0)
 
     @property
     def variant(self) -> str:
@@ -380,6 +419,82 @@ class OQManager:
 
         return await asyncio.to_thread(_scan)
 
+    def _resolve_confined_model(
+        self,
+        model_path: str,
+        *,
+        label: str = "Model path",
+        not_found_prefix: str = "Model",
+    ) -> Path:
+        resolved = resolve_confined_model_path(
+            model_path, self._model_dirs, label=label
+        )
+        if not resolved.exists() or not (resolved / "config.json").exists():
+            raise ValueError(f"{not_found_prefix} not found: {model_path}")
+        return resolved
+
+    @staticmethod
+    def _require_source_weights(source: Path, model_path: str) -> tuple[int, str, str]:
+        source_size = _safetensors_size(source)
+        if source_size == 0:
+            raise ValueError(f"No .safetensors files found in {model_path}")
+        model_name, output_base_name = _source_model_names(source)
+        return source_size, model_name, output_base_name
+
+    def _check_output_conflicts(self, output_path: Path) -> None:
+        if output_path.exists():
+            raise ValueError(
+                f"Output directory already exists: {output_path}. "
+                "Delete it first via the Manager tab."
+            )
+        for task in self._tasks.values():
+            if task.output_path == str(output_path) and task.status in _ACTIVE_STATUSES:
+                raise ValueError(f"Another quantization is writing to {output_path}")
+
+    async def _run_preflight_estimate(
+        self,
+        estimator: Callable[[], dict[str, object]],
+        *,
+        output_key: str,
+        ram_key: str,
+        fallback_output_bytes: int,
+        fallback_ram_bytes: int = 0,
+        default_memory_mode: str = "streaming",
+        allow_low_memory: bool = False,
+    ) -> None:
+        try:
+            est = await asyncio.to_thread(estimator)
+            raw_output = est.get(output_key)
+            raw_ram = est.get(ram_key)
+            est_output_bytes = (
+                int(raw_output)
+                if isinstance(raw_output, (int, float)) and raw_output
+                else fallback_output_bytes
+            )
+            est_ram_bytes = (
+                int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram else 0
+            )
+            memory_mode = str(est.get("memory_mode") or default_memory_mode)
+        except _ESTIMATE_ERRORS:
+            est_output_bytes = fallback_output_bytes
+            est_ram_bytes = fallback_ram_bytes
+            memory_mode = default_memory_mode
+
+        self._validate_preflight(
+            est_output_bytes,
+            est_ram_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode=memory_mode,
+        )
+
+    def _queue_task(self, task: QuantTask, log_message: str) -> QuantTask:
+        self._tasks[task.task_id] = task
+        self._active_tasks[task.task_id] = asyncio.create_task(
+            self._run_quantization(task.task_id)
+        )
+        logger.info(log_message)
+        return task
+
     def _validate_preflight(
         self,
         estimated_output_bytes: int,
@@ -460,23 +575,15 @@ class OQManager:
         if dtype not in OQ_DTYPES:
             raise ValueError(f"Invalid dtype {dtype!r}. Must be one of {OQ_DTYPES}")
 
-        source = resolve_confined_model_path(
-            model_path, self._model_dirs, label="Model path"
-        )
-        if not source.exists() or not (source / "config.json").exists():
-            raise ValueError(f"Model not found: {model_path}")
+        source = self._resolve_confined_model(model_path)
 
         resolved_sensitivity = ""
         if sensitivity_model_path:
-            sensitivity = resolve_confined_model_path(
+            sensitivity = self._resolve_confined_model(
                 sensitivity_model_path,
-                self._model_dirs,
                 label="Sensitivity model path",
+                not_found_prefix="Sensitivity model",
             )
-            if not sensitivity.exists() or not (sensitivity / "config.json").exists():
-                raise ValueError(
-                    f"Sensitivity model not found: {sensitivity_model_path}"
-                )
             resolved_sensitivity = str(sensitivity)
 
         with open(source / "config.json") as f:
@@ -490,11 +597,9 @@ class OQManager:
             )
         _validate_oq_dtype_for_model(config, dtype)
 
-        source_size = _safetensors_size(source)
-        if source_size == 0:
-            raise ValueError(f"No .safetensors files found in {model_path}")
-
-        model_name, output_base_name = _source_model_names(source)
+        source_size, model_name, output_base_name = self._require_source_weights(
+            source, model_path
+        )
 
         if preserve_mtp and not _checkpoint_has_mtp_weights(source):
             logger.warning(
@@ -511,15 +616,11 @@ class OQManager:
             )
         resolved_assistant = ""
         if mtp_assistant_model_path:
-            assistant = resolve_confined_model_path(
+            assistant = self._resolve_confined_model(
                 mtp_assistant_model_path,
-                self._model_dirs,
                 label="Assistant model path",
+                not_found_prefix="Assistant model",
             )
-            if not assistant.exists() or not (assistant / "config.json").exists():
-                raise ValueError(
-                    f"Assistant model not found: {mtp_assistant_model_path}"
-                )
             resolved_assistant = str(assistant)
             with open(assistant / "config.json") as f:
                 assistant_config = json.load(f)
@@ -550,12 +651,6 @@ class OQManager:
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
-        if output_path.exists():
-            raise ValueError(
-                f"Output directory already exists: {output_path}. "
-                "Delete it first via the Manager tab."
-            )
-
         # Check for duplicate active tasks (same level + dtype combo)
         for task in self._tasks.values():
             if (
@@ -572,18 +667,30 @@ class OQManager:
                     f"{'h' if hadamard else ('e' if enhanced else '')} "
                     f"({dtype}) is already in progress"
                 )
-            # A failed job removes its output directory.
-            if task.output_path == str(output_path) and task.status in _ACTIVE_STATUSES:
-                raise ValueError(f"Another quantization is writing to {output_path}")
+        self._check_output_conflicts(output_path)
+
+        resolved_imatrix_cache_path = ""
+        if imatrix_cache_path:
+            resolved_imatrix_cache_path = str(
+                resolve_confined_imatrix_cache_path(
+                    imatrix_cache_path,
+                    self._model_dirs,
+                    label="Imatrix cache path",
+                )
+            )
 
         if enhanced:
-            if imatrix_num_samples < 1:
-                raise ValueError("imatrix_num_samples must be >= 1")
-            if imatrix_seq_length < 1:
-                raise ValueError("imatrix_seq_length must be >= 1")
-            if not imatrix_cache_path:
+            if not 1 <= imatrix_num_samples <= 4096:
+                raise ValueError(
+                    "Invalid imatrix_num_samples. Must be between 1 and 4096."
+                )
+            if not 64 <= imatrix_seq_length <= 8192:
+                raise ValueError(
+                    "Invalid imatrix_seq_length. Must be between 64 and 8192."
+                )
+            if not resolved_imatrix_cache_path:
                 digest = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
-                imatrix_cache_path = str(
+                resolved_imatrix_cache_path = str(
                     self._output_dir
                     / ".oqe_imatrix"
                     / (
@@ -594,8 +701,8 @@ class OQManager:
 
         from ..oq import estimate_bpw_and_size
 
-        try:
-            est = await asyncio.to_thread(
+        await self._run_preflight_estimate(
+            functools.partial(
                 estimate_bpw_and_size,
                 str(source),
                 oq_level,
@@ -605,25 +712,11 @@ class OQManager:
                 text_only=text_only,
                 dtype=dtype,
                 mtp_assistant_model_path=resolved_assistant,
-            )
-            est_output_bytes = int(est.get("output_size_bytes") or source_size)
-            est_ram_bytes = int(est.get("memory_streaming_bytes") or 0)
-        except (
-            ValueError,
-            KeyError,
-            OSError,
-            json.JSONDecodeError,
-            struct.error,
-            ImportError,
-        ):
-            est_output_bytes = source_size
-            est_ram_bytes = 0
-
-        self._validate_preflight(
-            est_output_bytes,
-            est_ram_bytes,
+            ),
+            output_key="output_size_bytes",
+            ram_key="memory_streaming_bytes",
+            fallback_output_bytes=source_size,
             allow_low_memory=allow_low_memory,
-            memory_mode="streaming",
         )
 
         task_id = str(uuid.uuid4())
@@ -642,7 +735,7 @@ class OQManager:
             preserve_mtp=preserve_mtp,
             auto_proxy_sensitivity=auto_proxy_sensitivity,
             enhanced=enhanced,
-            imatrix_cache_path=imatrix_cache_path,
+            imatrix_cache_path=resolved_imatrix_cache_path,
             imatrix_reuse_cache=imatrix_reuse_cache,
             imatrix_strict=imatrix_strict,
             imatrix_num_samples=imatrix_num_samples,
@@ -652,18 +745,12 @@ class OQManager:
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
         )
-        self._tasks[task_id] = task
-
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_quantization(task_id)
-        )
-
-        logger.info(
+        return self._queue_task(
+            task,
             f"oQ quantization queued: {model_name} -> "
             f"oQ{oq_level:g}{task.variant} "
-            f"(task_id={task_id})"
+            f"(task_id={task_id})",
         )
-        return task
 
     async def start_sym_quantization(
         self,
@@ -689,16 +776,10 @@ class OQManager:
             raise ValueError(
                 f"Invalid GoMLX preset {preset!r}. Must be one of {sorted(PRESETS)}"
             )
-        source = resolve_confined_model_path(
-            model_path, self._model_dirs, label="Model path"
+        source = self._resolve_confined_model(model_path)
+        source_size, model_name, output_base_name = self._require_source_weights(
+            source, model_path
         )
-        if not source.exists() or not (source / "config.json").exists():
-            raise ValueError(f"Model not found: {model_path}")
-        source_size = _safetensors_size(source)
-        if source_size == 0:
-            raise ValueError(f"No .safetensors files found in {model_path}")
-
-        model_name, output_base_name = _source_model_names(source)
         preset_tag = preset.replace("_", "-").upper()
         suffix = f"-GoMLX-{preset_tag}"
         if hessian_refine:
@@ -706,49 +787,25 @@ class OQManager:
         output_name = f"{output_base_name}{suffix}"
         output_path = self._output_dir / output_name
 
-        if output_path.exists():
-            raise ValueError(
-                f"Output directory already exists: {output_path}. "
-                "Delete it first via the Manager tab."
-            )
-        for existing in self._tasks.values():
-            if existing.output_path == str(output_path) and existing.status in _ACTIVE_STATUSES:
-                raise ValueError(f"Another quantization is writing to {output_path}")
+        self._check_output_conflicts(output_path)
 
-        try:
-            est = await asyncio.to_thread(
+        await self._run_preflight_estimate(
+            functools.partial(
                 estimate_sym_block_int,
                 str(source),
                 preset,
                 quantize_experts=quantize_experts,
                 include_quantized=include_quantized,
                 hessian_refine=hessian_refine,
-            )
-            est_output_bytes = int(est.get("estimated_size_bytes") or source_size)
-            est_ram_bytes = int(est.get("memory_streaming") or 0)
-            mem_mode = str(
-                est.get("memory_mode")
-                or ("full_model" if hessian_refine else "streaming")
-            )
-        except (
-            ValueError,
-            KeyError,
-            OSError,
-            json.JSONDecodeError,
-            struct.error,
-            ImportError,
-        ):
-            est_output_bytes = source_size
-            est_ram_bytes = (
+            ),
+            output_key="estimated_size_bytes",
+            ram_key="memory_streaming",
+            fallback_output_bytes=source_size,
+            fallback_ram_bytes=(
                 int(source_size * 1.35) + 512 * 1024 * 1024 if hessian_refine else 0
-            )
-            mem_mode = "full_model" if hessian_refine else "streaming"
-
-        self._validate_preflight(
-            est_output_bytes,
-            est_ram_bytes,
+            ),
+            default_memory_mode="full_model" if hessian_refine else "streaming",
             allow_low_memory=allow_low_memory,
-            memory_mode=mem_mode,
         )
 
         dense_bits, _ = PRESETS[preset]
@@ -770,17 +827,11 @@ class OQManager:
             sym_hessian_refine=hessian_refine,
             sym_include_quantized=include_quantized,
         )
-        self._tasks[task_id] = task
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_quantization(task_id)
+        return self._queue_task(
+            task,
+            f"GoMLX SymBlock quantization queued: {model_name} -> "
+            f"{output_name} (task_id={task_id})",
         )
-        logger.info(
-            "GoMLX SymBlock quantization queued: %s -> %s (task_id=%s)",
-            model_name,
-            output_name,
-            task_id,
-        )
-        return task
 
     async def cancel_quantization(self, task_id: str) -> bool:
         """Cancel an active quantization task."""

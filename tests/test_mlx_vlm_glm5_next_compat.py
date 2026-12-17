@@ -4065,6 +4065,39 @@ def test_pool_compress_matches_the_composed_window_softmax(dtype):
 
 
 @pytest.mark.usefixtures("glm5_fused_decode")
+def test_pool_compress_reuses_template_across_sequence_lengths(monkeypatch):
+    kernel = dk._pool_compress_kernel()
+    templates = []
+
+    def capture(**kwargs):
+        templates.append(dict(kwargs["template"]))
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(dk, "_pool_compress_kernel", lambda: capture)
+    mx.random.seed(17)
+    ape = (mx.random.normal((4, 128)) * 0.5).astype(mx.bfloat16)
+    for dtype in (mx.bfloat16, mx.float16):
+        before = len(templates)
+        for batch, rows in ((1, 4), (1, 64), (2, 256), (1, 2048)):
+            keys = (mx.random.normal((batch, rows, 128)) * 3).astype(dtype)
+            gate = (mx.random.normal((batch, rows, 128)) * 3).astype(dtype)
+            usable = rows // 4 * 4
+            k = keys[:, :usable].reshape(batch, -1, 4, 128)
+            g = gate[:, :usable].reshape(batch, -1, 4, 128)
+            reference = mx.sum(
+                mx.softmax(g + ape.astype(dtype)[None, None], axis=2) * k,
+                axis=2,
+            )
+            got = dk.pool_compress(keys, gate, ape.astype(dtype))
+            assert got is not None and got.shape == reference.shape
+            assert _mismatches(got, reference) == 0, (dtype, batch, rows)
+        entries = templates[before:]
+        assert entries
+        assert len({repr(entry) for entry in entries}) == 1
+        assert not ({"NWIN", "ROWS"} & set(entries[0]))
+
+
+@pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("kv_len", [1, 300, 4099])
 @pytest.mark.parametrize("width", [1, 7, 2051])
 def test_dsa_gather_selected_is_bitwise_reference(kv_len, width):
