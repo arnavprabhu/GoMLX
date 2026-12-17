@@ -427,4 +427,5 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     outline: 2px solid var(--focus-ring-color) !important;
     outline-offset: 2px;
     scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
+    scroll-margin-bottom: calc(var(--dashboard-sticky-bottom-height, 0px) + 1rem);
 }

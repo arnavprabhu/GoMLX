@@ -69,7 +69,28 @@ def test_focus_ring_uses_theme_aware_two_pixel_outline():
     assert "outline: 2px solid var(--focus-ring-color) !important;" in body
     assert "outline-offset: 2px;" in body
     assert "scroll-margin-top:" in body
+    assert (
+        "scroll-margin-bottom: calc(var(--dashboard-sticky-bottom-height, 0px) + 1rem);"
+        in body
+    )
     assert "var(--text-primary" not in body
+    settings_layout_rule = re.search(
+        r"\.settings-layout\s*\{([^}]*)\}", DASHBOARD, re.DOTALL
+    )
+    assert settings_layout_rule is not None
+    assert "--dashboard-sticky-bottom-height:" in settings_layout_rule.group(1)
+    sticky_bar_rule = re.search(
+        r"\.settings-sticky-bar\s*\{([^}]*)\}", DASHBOARD, re.DOTALL
+    )
+    assert sticky_bar_rule is not None
+    assert "--dashboard-sticky-bottom-height: 0px;" in sticky_bar_rule.group(1)
+    narrow_settings_rule = re.search(
+        r"@media\s*\(max-width:\s*640px\)\s*\{.*?\.settings-layout\s*\{([^}]*)\}",
+        DASHBOARD,
+        re.DOTALL,
+    )
+    assert narrow_settings_rule is not None
+    assert "--dashboard-sticky-bottom-height:" in narrow_settings_rule.group(1)
     mouse_focus_rule = re.search(
         r":focus:not\(:focus-visible\)\s*\{([^}]*)\}", THEME, re.DOTALL
     )

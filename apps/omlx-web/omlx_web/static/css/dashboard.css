@@ -531,6 +531,7 @@
 
     /* === Global settings section rail === */
     .settings-layout {
+        --dashboard-sticky-bottom-height: 5.5rem;
         display: grid;
         grid-template-columns: 11rem minmax(0, 1fr);
         gap: 1.5rem;
@@ -590,6 +591,7 @@
         background-color: var(--bg-tertiary);
     }
     .settings-sticky-bar {
+        --dashboard-sticky-bottom-height: 0px;
         position: sticky;
         bottom: 1.25rem;
         z-index: 30;
@@ -632,6 +634,9 @@
         flex-shrink: 0;
     }
     @media (max-width: 640px) {
+        .settings-layout {
+            --dashboard-sticky-bottom-height: 8rem;
+        }
         .settings-sticky-bar {
             border-radius: 1rem;
             padding: 0.75rem 1rem;

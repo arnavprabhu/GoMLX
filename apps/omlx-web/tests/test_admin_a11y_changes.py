@@ -25,7 +25,11 @@ def test_viewport_does_not_lock_zoom():
 
 
 def test_a11y_i18n_keys_exist_in_every_locale():
-    required = ("a11y.skip_to_main", "navbar.primary_nav_label", "chat.sidebar_nav_label")
+    required = (
+        "a11y.skip_to_main",
+        "navbar.primary_nav_label",
+        "chat.sidebar_nav_label",
+    )
     for locale_path in sorted(I18N.glob("*.json")):
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         for key in required:
@@ -106,7 +110,9 @@ def test_all_modals_use_native_dialog_macro_and_shared_focus_helper():
             label = attrs.get("aria-label")
             assert labelledby or label
             if labelledby:
-                assert labelledby in parser.ids, f"Missing id={labelledby} in {template_name}"
+                assert (
+                    labelledby in parser.ids
+                ), f"Missing id={labelledby} in {template_name}"
                 found_labelledby.add(labelledby)
         assert expected_titles.issubset(found_labelledby)
 
@@ -171,9 +177,9 @@ def _assert_heading_outline(page):
     prev_level = 0
     for h in headings:
         if prev_level:
-            assert h["level"] <= prev_level + 1, (
-                f"Skipped heading level from h{prev_level} to h{h['level']}: {headings}"
-            )
+            assert (
+                h["level"] <= prev_level + 1
+            ), f"Skipped heading level from h{prev_level} to h{h['level']}: {headings}"
         prev_level = h["level"]
     return headings
 
@@ -481,7 +487,9 @@ def test_dashboard_skip_link_landmarks_and_headings(keyboard_page):
                 .map(el => (el.getAttribute('aria-label') || '').trim());
         }""")
         assert all(nav_labels), f"Unlabeled nav on {tab_id}: {nav_labels}"
-        assert len(nav_labels) == len(set(nav_labels)), f"Duplicate nav labels on {tab_id}: {nav_labels}"
+        assert len(nav_labels) == len(
+            set(nav_labels)
+        ), f"Duplicate nav labels on {tab_id}: {nav_labels}"
 
 
 @pytest.mark.integration
@@ -516,7 +524,9 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
         page.route("**/*", _route_static_and_html(chat_html))
         page.goto("http://127.0.0.1/admin/chat")
         playwright.expect(page.locator("main#main-content")).to_be_visible()
-        playwright.expect(page.locator('nav[aria-label="Chat history"]')).to_be_visible()
+        playwright.expect(
+            page.locator('nav[aria-label="Chat history"]')
+        ).to_be_visible()
         skip = page.locator("a.skip-link")
         skip.focus()
         page.keyboard.press("Enter")
@@ -530,7 +540,9 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
             data.chatHistory = [{ id: 'chat-1', title: 'Accessibility Audit', messages: [] }];
             data.messages = [{ id: 'm1', role: 'user', content: 'Hello', _web: {} }];
         }""")
-        playwright.expect(page.locator("h1.sr-only")).to_have_text("Accessibility Audit")
+        playwright.expect(page.locator("h1.sr-only")).to_have_text(
+            "Accessibility Audit"
+        )
         populated_headings = _assert_heading_outline(page)
         assert populated_headings[0] == {"level": 1, "text": "Accessibility Audit"}
         page.close()
@@ -679,7 +691,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     assert version_box["x"] >= brand_box["x"] + brand_box["width"]
 
     models_panel = page.locator("#panel-models")
-    clear_search = models_panel.locator('button[\\@click="managerSearch = \'\'"]')
+    clear_search = models_panel.locator("button[\\@click=\"managerSearch = ''\"]")
     favorite = models_panel.locator('button[\\@click\\.stop*="is_favorite"]').first
     copy_name = models_panel.locator('button[\\@click\\.stop*="apiModelName"]').first
     expect(clear_search).to_be_visible()
@@ -711,9 +723,12 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         current_lang="en",
         version="test",
     )
-    rendered = env.get_template("chat.html").render(api_key="").replace(
-        "</body>",
-        f"""<script>
+    rendered = (
+        env.get_template("chat.html")
+        .render(api_key="")
+        .replace(
+            "</body>",
+            f"""<script>
         const originalChatApp = chatApp;
         chatApp = () => {{
             const data = originalChatApp();
@@ -734,6 +749,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             return data;
         }};
         </script></body>""",
+        )
     )
 
     def route_request(route):
@@ -760,7 +776,9 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         page.goto("http://omlx.test/admin/chat")
         playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
-        brand = page.locator('a[href="/admin/dashboard"]', has_text=locale["chat.brand"])
+        brand = page.locator(
+            'a[href="/admin/dashboard"]', has_text=locale["chat.brand"]
+        )
         version = page.locator('a[aria-describedby="chat-version-tooltip"]')
         brand_box = _assert_min_target_size(brand)
         version_box = _assert_min_target_size(version)
@@ -769,7 +787,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             or version_box["y"] >= brand_box["y"] + brand_box["height"]
         )
 
-        clear_search = page.locator('button[\\@click="chatSearchQuery = \'\'"]')
+        clear_search = page.locator("button[\\@click=\"chatSearchQuery = ''\"]")
         stop_streaming = page.locator(
             'button[\\@click="stopChatStreaming(chat.id)"]'
         ).first
@@ -898,9 +916,7 @@ def _assert_visible_icon_buttons_named(page):
 @pytest.mark.integration
 def test_dashboard_rendered_svgs_and_icon_buttons_accessibility(keyboard_page):
     page, expect = keyboard_page
-    page.wait_for_function(
-        "() => document.querySelectorAll('svg.lucide').length > 0"
-    )
+    page.wait_for_function("() => document.querySelectorAll('svg.lucide').length > 0")
     _assert_rendered_svgs_hidden(page)
     _assert_visible_icon_buttons_named(page)
 
@@ -1119,7 +1135,6 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
         assert not errors
 
 
-
 def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
     chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
 
@@ -1305,6 +1320,7 @@ def test_chat_focus_within_actions_and_composer_focus_visible(chat_page, theme):
         page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle")
         == "none"
     )
+
 
 def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
     from jinja2 import Environment, FileSystemLoader, UndefinedError
@@ -1627,3 +1643,78 @@ def test_dashboard_layout_keyboard_editing_accessibility(keyboard_page):
     expect(page.locator(".dash-tray")).not_to_be_visible()
     assert serving_body.evaluate("el => el.inert") is False
     assert serving_body.get_attribute("inert") is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("viewport", "expected_scroll_margin"),
+    [
+        ({"width": 1440, "height": 800}, "104px"),
+        ({"width": 390, "height": 844}, "144px"),
+    ],
+)
+def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
+    keyboard_page, viewport, expected_scroll_margin
+):
+    page, expect = keyboard_page
+    page.set_viewport_size(viewport)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'settings';
+        app.activeTab = 'global';
+        app.globalSettingsLoaded = true;
+        app.globalSettingsSnapshot = JSON.stringify(app.globalSettings);
+    }""")
+    expect(page.locator("#panel-settings")).to_be_visible()
+    expect(page.locator(".settings-layout")).to_be_visible()
+
+    first_input = page.locator("#settings-auth input, #settings-server input").first
+    first_input.focus()
+    first_input.fill("dirty-settings-check")
+
+    sticky_bar = page.locator(".settings-sticky-bar")
+    expect(sticky_bar).to_be_visible()
+
+    checked_controls = 0
+    for _ in range(45):
+        page.keyboard.press("Tab")
+        state = page.evaluate("""() => {
+            const el = document.activeElement;
+            const bar = document.querySelector('.settings-sticky-bar');
+            if (!el || !bar) return null;
+            const inBar = bar.contains(el);
+            const inLayout = !!el.closest('.settings-layout');
+            const rect = el.getBoundingClientRect();
+            const barRect = bar.getBoundingClientRect();
+            return {
+                inBar,
+                inLayout,
+                id: el.id || el.tagName,
+                top: rect.top,
+                bottom: rect.bottom,
+                barTop: barRect.top,
+                barBottom: barRect.bottom,
+                scrollMarginBottom: getComputedStyle(el).scrollMarginBottom,
+            };
+        }""")
+        assert state is not None
+        if state["inBar"]:
+            break
+        if not state["inLayout"]:
+            continue
+        checked_controls += 1
+        assert state["scrollMarginBottom"] == expected_scroll_margin
+        assert state["bottom"] <= state["barTop"], (
+            f"Focused control {state['id']} (bottom={state['bottom']}) "
+            f"obscured by .settings-sticky-bar (top={state['barTop']}) "
+            f"at viewport {viewport}"
+        )
+
+    assert checked_controls >= 15
+
+    sticky_button = sticky_bar.locator("button").first
+    sticky_button.focus()
+    assert (
+        sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
+        == "16px"
+    )
