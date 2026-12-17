@@ -73,6 +73,14 @@
         // i18n locale strings
         window._t = {{ locale_data | tojson }};
         window.t = function(key) { return window._t[key] !== undefined ? window._t[key] : key; };
+        // Distribution metadata
+        window._distribution = {{ {
+            "product_name": product_name | default('GoMLX'),
+            "repo_url": repo_url | default('https://github.com/arnavprabhu/GoMLX'),
+            "homebrew_install_command": homebrew_install_command | default('brew install --HEAD arnavprabhu/GoMLX/omlx'),
+            "homebrew_upgrade_command": homebrew_upgrade_command | default('brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx'),
+            "cuda_helper_image": cuda_helper_image | default('ghcr.io/arnavprabhu/omlx-cuda-helper'),
+        } | tojson }};
     </script>
 
     <style>
