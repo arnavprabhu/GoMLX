@@ -88,10 +88,9 @@ make install                # Installs server + web UI + native M5 NAX kernels (
 # Start the server (OpenAI & Anthropic APIs on http://localhost:8000, Web UI at /admin)
 omlx serve --model-dir ~/.omlx/models
 
-# Manage and chat with models over the running server API
-omlx pull mlx-community/Qwen3-8B-4bit
+# Run a model directly (auto-pulls if not yet downloaded) and list local models
+omlx run mlx-community/Qwen3-8B-4bit "Hello!"
 omlx ls
-omlx run Qwen3-8B-4bit "Hello!"
 
 # Quantize any local BF16/FP16 model into GoMLX format
 omlx quantize /path/to/model ~/.omlx/models/my-model-4bpw --preset v4_4bpw --hessian-refine

@@ -102,20 +102,15 @@ def test_each_state_section_is_guarded_by_its_state_machine_value():
 
     for state in WIZARD_STATES:
         assert f'data-cluster-state="{state}"' in template, state
-    # Each guarded state marker sits on an element whose x-show pins exactly
-    # the state it names.
-    for match in re.finditer(
-        r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-        template,
-    ):
+    # Each guarded state marker sits on an element whose x-show (or shared
+    # ui.status_banner show_expr) pins exactly the state it names.
+    guard_pattern = (
+        r'(?:x-show=|ui\.status_banner\()"wizardState\(\) === \'(\w+)\'"'
+        r'[^>)]*data-cluster-state="(\w+)"'
+    )
+    for match in re.finditer(guard_pattern, template):
         assert match.group(1) == match.group(2)
-    guarded = {
-        m.group(2)
-        for m in re.finditer(
-            r'x-show="wizardState\(\) === \'(\w+)\'"[^>]*data-cluster-state="(\w+)"',
-            template,
-        )
-    }
+    guarded = {m.group(2) for m in re.finditer(guard_pattern, template)}
     # device_card shares its section guard with later states, so it is checked
     # separately; every other state must be guarded 1:1.
     assert guarded >= {
@@ -233,7 +228,7 @@ def test_version_mismatch_banner_is_actionable_and_keeps_the_device():
     assert "data-cluster-version-mismatch" in template
     assert "cluster.version_mismatch.title" in template
     assert "homebrew_upgrade_command" in template
-    assert "brew upgrade arnavprabhu/GoMLX/omlx" in template
+    assert "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx" in template
     assert "brew upgrade omlx" not in template
     assert "versionMismatches()" in javascript
     # The banner compares peer vs self versions and names both.
@@ -1550,6 +1545,8 @@ process.stdout.write(JSON.stringify({ local, lan }));
     )
     # A bridge or Thunderbolt address usually ends in .1.
     assert "--pair 192.168.1.30:8000" in result["local"]
+    assert "ghcr.io/arnavprabhu/omlx-cuda-helper" in result["local"]
+    assert "jundot/omlx-cuda-helper" not in result["local"]
     # The address the page was opened at reaches this Mac.
     assert "--pair 192.168.2.1:8000" in result["lan"]
 
@@ -2572,7 +2569,7 @@ def test_staging_progress_rows_render_per_node_file_counts():
     assert "node.files_completed || 0" in template
     assert "Math.max(node.files_total || 0, 1)" in template
     # The bar is hidden for already-staged nodes (files_total === 0).
-    assert 'x-show="(node.files_total || 0) > 0"' in template
+    assert "show_expr='(node.files_total || 0) > 0'" in template
     # The activate button narrates the phase.
     assert "stagingButtonLabel()" in template
 

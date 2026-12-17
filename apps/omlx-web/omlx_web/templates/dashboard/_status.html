@@ -253,8 +253,9 @@
                                             {{ ui.icon_button('plus', "dashResizeBlock('" ~ block_id ~ "', 6)", aria_label=t('status.layout.wider'), title=t('status.layout.wider'), cls='dash-block-action', icon_cls='w-3.5 h-3.5', disabled_expr="!dashCanResizeBlock('" ~ block_id ~ "', 6)", attrs='data-dash-action="wider"') }}
                                             <span class="dash-block-divider" aria-hidden="true"></span>
                                             {% if block_id == 'serving_stats' %}
-                                            <div class="relative" @click.outside="dashTilePickerOpen = false" @keydown.escape="dashTilePickerOpen = false">
+                                            <div class="relative" @click.outside="dashTilePickerOpen = false" @keydown.escape="if (dashTilePickerOpen) { $event.stopPropagation(); dashTilePickerOpen = false; $nextTick(() => $refs.dashTilePickerTrigger?.focus()); }">
                                                 <button type="button" class="dash-block-remove"
+                                                    x-ref="dashTilePickerTrigger"
                                                     @click="dashTilePickerOpen = !dashTilePickerOpen"
                                                     :class="dashTilePickerOpen ? 'dash-block-remove--active' : ''"
                                                     :title="window.t('status.layout.tiles')"
@@ -309,7 +310,7 @@
                                             </button>
                                         </div>
                                     </div>
-                                    <div class="dash-block-body">
+                                    <div class="dash-block-body" :inert="dashEditing">
                                         {% include 'dashboard/blocks/' ~ partial %}
                                     </div>
                                 </div>

@@ -2825,7 +2825,17 @@
   "status.layout.dir_left": "left",
   "status.layout.dir_right": "right",
   "status.layout.announce_added": "{block} added to dashboard",
+  "status.layout.announce_removed": "{block} removed from dashboard",
   "status.layout.announce_moved": "{block} moved {direction}",
   "status.layout.announce_resized": "{block} width set to {width} of {columns} columns",
-  "status.layout.announce_tile_moved": "{tile} moved to position {position} of {total}"
+  "status.layout.announce_tile_moved": "{tile} moved to position {position} of {total}",
+  "cluster.staging.progress_aria_label": "Staging progress for {name}",
+  "modal.model_settings.prefill_helper_copy_progress_aria": "Prefill helper copy progress",
+  "modal.model_settings.qwen_ane_tune_progress_aria": "ANE tuning progress",
+  "status.active_models.prefill_progress_aria": "Prefill progress",
+  "status.active_models.memory_pressure_aria": "Active models memory pressure",
+  "models.recommend.memory_meter_aria": "Model memory usage",
+  "models.recommend.mac_memory_meter_aria": "Usable Mac memory",
+  "chat.status.prompt_profile_saved": "Saved prompt profile {name}",
+  "chat.status.prompt_profile_deleted": "Deleted prompt profile {name}"
 }

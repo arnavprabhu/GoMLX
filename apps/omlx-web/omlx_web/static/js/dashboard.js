@@ -770,6 +770,10 @@
             logDownloading: false,
             logExporting: false,
             _logRefreshTimer: null,
+            _logInFlight: false,
+            _logRequestSeq: 0,
+            _logEtag: null,
+            _logEtagKey: '',
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -1209,13 +1213,17 @@
                 };
                 window.addEventListener('beforeunload', this._handleBeforeUnload);
 
-                // Pause stats polling when tab is hidden to reduce server load
+                // Pause polling when tab is hidden to reduce server load
                 document.addEventListener('visibilitychange', () => {
                     if (document.hidden) {
                         this.stopStatsRefresh();
+                        this.stopLogRefresh();
                     } else if (this.mainTab === 'status') {
                         this.loadStats();
                         this.startStatsRefresh();
+                    } else if (this.mainTab === 'logs') {
+                        this.loadLogs();
+                        this.startLogRefresh();
                     }
                 });
             },
@@ -2060,6 +2068,10 @@
             },
 
             handleModelSettingsEscape() {
+                if (this.tip?.visible) {
+                    this.hideTip(true);
+                    return;
+                }
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
@@ -5904,9 +5916,29 @@
             dashRemoveBlock(id) {
                 const el = this._dashBlockEl(id);
                 if (!dashGrid || !this.dashEditing || !el?.gridstackNode) return;
+                if (id === 'serving_stats') this.dashTilePickerOpen = false;
                 this._dashPark(el);
                 this.dashPlacedIds = this.dashPlacedIds.filter(placed => placed !== id);
                 dashGrid.compact();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_removed')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const trayBtn = document.querySelector(
+                            `.dash-tray-pill[data-block="${id}"] button.dash-tray-add`,
+                        );
+                        if (trayBtn && !trayBtn.disabled) {
+                            trayBtn.focus();
+                            return;
+                        }
+                        const fallback = this.$refs.dashGrid?.querySelector(
+                            '.dash-block:not(.dash-block-parked) .dash-block-actions button:not([disabled])',
+                        );
+                        fallback?.focus?.();
+                    });
+                }
             },
             _dashAfterLayoutChange() {
                 this.$nextTick(() => {
@@ -8240,12 +8272,7 @@
                 }
 
                 const blob = new Blob([content], { type: mime });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                window.omlxCommon.downloadBlob(blob, filename);
             },
 
             // Log viewer functions
@@ -8394,12 +8421,7 @@
                         response.headers.get('Content-Disposition'),
                         this.logFile || 'server.log'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to download log:', err);
                     this.logError = window.t('js.error.download_log_failed');
@@ -8428,12 +8450,7 @@
                         response.headers.get('Content-Disposition'),
                         'omlx-diagnostics.zip'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to export diagnostics:', err);
                     this.logError = window.t('js.error.export_diagnostics_failed');
@@ -8477,6 +8494,8 @@
             changeLogFile() {
                 this.logSelectedKey = '';
                 this.logRows = [];
+                this._logEtag = null;
+                this._logEtagKey = '';
                 this.loadLogs();
             },
 
@@ -8511,11 +8530,24 @@
                 if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
-            async loadLogs() {
+            async loadLogs({ background = false } = {}) {
+                if (background && this._logInFlight) {
+                    return;
+                }
+
+                const reqSeq = ++this._logRequestSeq;
+                this._logInFlight = true;
                 this.logLoading = true;
                 this.logError = '';
 
                 try {
+                    const currentFile = this.logFile || 'server.log';
+                    const etagKey = `${currentFile}|${this.logLines}`;
+                    if (this._logEtagKey !== etagKey) {
+                        this._logEtag = null;
+                        this._logEtagKey = etagKey;
+                    }
+
                     const params = new URLSearchParams({
                         lines: this.logLines.toString(),
                     });
@@ -8523,10 +8555,35 @@
                         params.append('file', this.logFile);
                     }
 
-                    const response = await fetch(`/admin/api/logs?${params}`);
+                    const fetchOptions = this._logEtag
+                        ? { headers: { 'If-None-Match': this._logEtag } }
+                        : undefined;
+                    const response = fetchOptions
+                        ? await fetch(`/admin/api/logs?${params}`, fetchOptions)
+                        : await fetch(`/admin/api/logs?${params}`);
+
+                    if (reqSeq !== this._logRequestSeq) {
+                        return;
+                    }
+
+                    if (response.status === 304) {
+                        const nextEtag = response.headers?.get?.('ETag');
+                        if (nextEtag) {
+                            this._logEtag = nextEtag;
+                            this._logEtagKey = etagKey;
+                        }
+                        this.logLastUpdated = new Date().toLocaleTimeString();
+                        return;
+                    }
 
                     if (response.ok) {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
+                        const nextEtag = response.headers?.get?.('ETag');
+                        this._logEtag = nextEtag || null;
+                        this._logEtagKey = etagKey;
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
@@ -8542,13 +8599,21 @@
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
                         this.logError = data.detail || window.t('js.error.load_logs_failed');
                     }
                 } catch (err) {
-                    console.error('Failed to load logs:', err);
-                    this.logError = window.t('js.error.load_logs_failed');
+                    if (reqSeq === this._logRequestSeq) {
+                        console.error('Failed to load logs:', err);
+                        this.logError = window.t('js.error.load_logs_failed');
+                    }
                 } finally {
-                    this.logLoading = false;
+                    if (reqSeq === this._logRequestSeq) {
+                        this._logInFlight = false;
+                        this.logLoading = false;
+                    }
                 }
             },
 
@@ -8558,7 +8623,10 @@
                 if (this.logRefreshInterval > 0) {
                     this.logAutoRefresh = true;
                     this._logRefreshTimer = setInterval(() => {
-                        this.loadLogs();
+                        if (typeof document !== 'undefined' && document.hidden) {
+                            return;
+                        }
+                        this.loadLogs({ background: true });
                     }, this.logRefreshInterval * 1000);
                 }
             },
@@ -9354,16 +9422,10 @@
                         groups: window.OmlxCustomTheme.GROUPS,
                         version,
                     });
-                    const link = document.createElement('a');
                     const now = new Date();
                     const pad = value => String(value).padStart(2, '0');
                     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`;
-                    link.href = URL.createObjectURL(blob);
-                    link.download = `omlx-theme-${stamp}.png`;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    window.omlxCommon.downloadBlob(blob, `omlx-theme-${stamp}.png`, { revokeDelayMs: 1000 });
                 } catch (error) {
                     console.error('Failed to save the theme image:', error);
                     this.themeImageError = window.t('settings.theme.image_failed');
