@@ -3896,7 +3896,8 @@ function clusterWizard() {
         },
 
         cudaGuideSteps() {
-            const image = 'jundot/omlx-cuda-helper';
+            const image = (window._distribution && window._distribution.cuda_helper_image)
+                || 'ghcr.io/arnavprabhu/omlx-cuda-helper';
             const run = 'sudo docker run -d --name omlx-helper --restart unless-stopped --gpus all '
                 + `--network host -v omlx-helper:/data ${image}\nsudo docker logs -f omlx-helper`;
             if (this.cudaGuideOs === 'windows') {
@@ -3954,7 +3955,8 @@ function clusterWizard() {
         },
 
         copyInstallCommand() {
-            const command = 'brew install arnavprabhu/GoMLX/omlx';
+            const command = (window._distribution && window._distribution.homebrew_install_command)
+                || 'brew install --HEAD arnavprabhu/GoMLX/omlx';
             return window.omlxCommon.copyText(command, {
                 announceKey: 'cluster.common.copied',
             }).then(() => {

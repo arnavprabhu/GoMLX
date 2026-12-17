@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from playwright_helpers import launch_chromium
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -29,13 +30,6 @@ def _render_template(template_name: str, extra_context: dict | None = None) -> s
         version="test",
     )
     return env.get_template(template_name).render(**(extra_context or {}))
-
-
-def _launch_chrome(driver):
-    return driver.chromium.launch(
-        channel="chrome",
-        args=["--no-sandbox", "--disable-gpu"],
-    )
 
 
 def _serve_static(route):
@@ -95,7 +89,7 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = _launch_chrome(driver)
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(5000)
         errors = []
@@ -264,7 +258,7 @@ def test_chat_structured_error_card_retry_and_toasts():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = _launch_chrome(driver)
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(5000)
         errors = []
