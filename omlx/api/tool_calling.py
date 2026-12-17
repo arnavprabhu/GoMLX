@@ -23,6 +23,7 @@ import logging
 import math
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -30,6 +31,7 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..exceptions import InvalidRequestError
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import (
     FunctionCall,
@@ -3074,7 +3076,14 @@ def parse_qwen_tool_calls(
     prose: list[str] = []
     errors: list[str] = []
     pos = 0
-    while match := _next_call_opener(text, pos, allow_unclosed_quoted=True):
+    while match := _next_call_opener(text, pos, allow_unclosed_quoted=False):
+        if (
+            match.group() == "<tool_call>"
+            and _find_marker_span_end(text, match.end(), "</tool_call>") is None
+        ):
+            earlier = _QWEN_OPEN_RE.search(text, pos)
+            if earlier is not None and earlier.start() < match.start():
+                match = earlier
         start = match.start()
         paired = match.group() == "<tool_call>"
         before = text[pos:start]
@@ -3093,20 +3102,33 @@ def parse_qwen_tool_calls(
         function_end = None
         if text.startswith(_XML_FUNCTION_OPEN, function_start):
             scan_end = found[0] if found else len(text)
-            relative_end = _naked_function_end(
-                text[function_start:scan_end], len(_XML_FUNCTION_OPEN)
-            )
+            body = text[function_start:scan_end]
+            relative_end = _naked_function_end(body, len(_XML_FUNCTION_OPEN))
             if relative_end is not None:
-                function_end = function_start + relative_end
-                if (
-                    paired
-                    and found is not None
-                    and function_end < found[0]
-                    and _QWEN_OPEN_RE.search(text[function_end : found[0]])
-                ):
-                    # The outer close belongs to a later call. Split here so
-                    # the first call is not merged into the second.
-                    found = None
+                if paired and found is not None:
+                    cursor = _skip_ws(body, relative_end)
+                    while cursor < len(body) and body.startswith(
+                        _XML_FUNCTION_OPEN, cursor
+                    ):
+                        sibling_end = _naked_function_end(
+                            body, cursor + len(_XML_FUNCTION_OPEN)
+                        )
+                        if sibling_end is None:
+                            relative_end = None
+                            break
+                        relative_end = sibling_end
+                        cursor = _skip_ws(body, relative_end)
+                    if relative_end is not None:
+                        function_end = function_start + relative_end
+                        if (
+                            function_end < found[0]
+                            and "<tool_call>" in body[relative_end:]
+                        ):
+                            # The outer close belongs to a later call. Split here so
+                            # the first call is not merged into the second.
+                            found = None
+                else:
+                    function_end = function_start + relative_end
             elif (
                 paired
                 and found
@@ -4898,6 +4920,13 @@ class ToolCallStreamFilter:
                     self._buffer, idx + len("<tool_call>")
                 )
                 if tc_status == "yes":
+                    if (
+                        _find_marker_span_end(
+                            self._buffer, idx + len("<tool_call>"), "</tool_call>"
+                        )
+                        is None
+                    ):
+                        return "break"
                     self._release_quoted(out, idx)
                     return "continue"
                 if tc_status == "no":
@@ -5376,6 +5405,39 @@ def _extract_json_span(text: str) -> Optional[Tuple[Any, str]]:
     return None
 
 
+def _normalize_response_format(
+    response_format: ResponseFormat | Mapping[str, Any],
+) -> Mapping[str, Any]:
+    if isinstance(response_format, ResponseFormat):
+        rf_dict: dict[str, Any] = {"type": response_format.type, "json_schema": None}
+        if response_format.json_schema:
+            rf_dict["json_schema"] = {
+                "name": response_format.json_schema.name,
+                "description": response_format.json_schema.description,
+                "schema": response_format.json_schema.schema_,
+                "strict": response_format.json_schema.strict,
+            }
+        return rf_dict
+    if not isinstance(response_format, Mapping):
+        raise InvalidRequestError(
+            "response_format must be an object",
+            field="response_format",
+        )
+    return response_format
+
+
+def _extract_json_schema_spec(rf_dict: Mapping[str, Any]) -> Mapping[str, Any]:
+    json_schema_spec = rf_dict.get("json_schema")
+    if json_schema_spec is None:
+        return {}
+    if not isinstance(json_schema_spec, Mapping):
+        raise InvalidRequestError(
+            "response_format.json_schema must be an object",
+            field="response_format",
+        )
+    return json_schema_spec
+
+
 def parse_json_output(
     text: str, response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None
 ) -> Tuple[str, Optional[Dict[str, Any]], bool, Optional[str]]:
@@ -5400,18 +5462,7 @@ def parse_json_output(
     if response_format is None:
         return text, None, True, None
 
-    # Normalize response_format to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -5433,7 +5484,7 @@ def parse_json_output(
 
     # json_schema - validate against schema
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
 
         if schema:
@@ -5469,18 +5520,7 @@ def build_json_system_prompt(
     if response_format is None:
         return None
 
-    # Normalize to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -5500,7 +5540,7 @@ def build_json_system_prompt(
         )
 
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
