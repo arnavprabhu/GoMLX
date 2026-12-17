@@ -144,10 +144,13 @@ minimax_msa_block_scores(
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint neg_inf_key = minimax_msa_ordered_key(-INFINITY);
+  const uint lane = simd_lane_id;
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < decltype(mma_op.Ctile)::kTileRows; ++i) {
     const int row = c_row + mma_op.sm + i * mma_t::TM_stride;
     const int row_local = mma_op.sm + i * mma_t::TM_stride;
+    uint local_key = neg_inf_key;
     STEEL_PRAGMA_UNROLL
     for (short j = 0; j < decltype(mma_op.Ctile)::kTileCols; ++j) {
       const int col_base = c_col + mma_op.sn + j * mma_t::TN_stride;
@@ -159,13 +162,17 @@ minimax_msa_block_scores(
         if (row < M && col < N && col <= q_abs) {
           float score = float(frag[e]) * scale;
           if (score == score) {
-            atomic_fetch_max_explicit(
-                &row_max[row_local],
-                minimax_msa_ordered_key(score),
-                memory_order_relaxed);
+            local_key = max(local_key, minimax_msa_ordered_key(score));
           }
         }
       }
+    }
+    // The 8x8 MMA fragment gives a row to lanes differing in bits 0 and 3.
+    local_key = max(local_key, simd_shuffle_xor(local_key, ushort(1)));
+    local_key = max(local_key, simd_shuffle_xor(local_key, ushort(8)));
+    if ((lane & 9u) == 0u && local_key != neg_inf_key) {
+      atomic_fetch_max_explicit(
+          &row_max[row_local], local_key, memory_order_relaxed);
     }
   }
 
@@ -211,88 +218,111 @@ minimax_msa_topk_select(
     local_start = 0;
   }
 
-  threadgroup float scores_s[THREADS];
-  threadgroup int indices_s[THREADS];
+  constexpr int kWarps = THREADS / 32;
+  threadgroup float warp_scores[kWarps * TOPK];
+  threadgroup int warp_indices[kWarps * TOPK];
   threadgroup int selected_s[TOPK];
 
-  if (tid < TOPK) {
-    selected_s[tid] = num_blocks;
+  const int lane = int(tid) & 31;
+  const int warp = int(tid) >> 5;
+
+  thread float local_s[TOPK];
+  thread int local_i[TOPK];
+  int local_n = 0;
+  for (int block = int(tid); block < num_blocks; block += THREADS) {
+    if (block > cur_block) {
+      continue;
+    }
+    const size_t offset = ((size_t(b) * H + h) * L + q_idx) * num_blocks +
+        block;
+    float score = block_scores[offset];
+    if (score != score) {
+      score = -INFINITY;
+    }
+    if (init_blocks > 0 && block < init_blocks) {
+      score = 1.0e30f;
+    }
+    if (
+        local_blocks > 0 && block >= local_start && block <= cur_block) {
+      score = 1.0e29f;
+    }
+    if (local_n < TOPK) {
+      int pos = local_n;
+      while (pos > 0 &&
+             (score > local_s[pos - 1] ||
+              (score == local_s[pos - 1] && block < local_i[pos - 1]))) {
+        local_s[pos] = local_s[pos - 1];
+        local_i[pos] = local_i[pos - 1];
+        --pos;
+      }
+      local_s[pos] = score;
+      local_i[pos] = block;
+      ++local_n;
+    } else if (
+        score > local_s[TOPK - 1] ||
+        (score == local_s[TOPK - 1] && block < local_i[TOPK - 1])) {
+      int pos = TOPK - 1;
+      while (pos > 0 &&
+             (score > local_s[pos - 1] ||
+              (score == local_s[pos - 1] && block < local_i[pos - 1]))) {
+        local_s[pos] = local_s[pos - 1];
+        local_i[pos] = local_i[pos - 1];
+        --pos;
+      }
+      local_s[pos] = score;
+      local_i[pos] = block;
+    }
+  }
+
+  int ptr = 0;
+  for (int slot = 0; slot < TOPK; ++slot) {
+    float cs = (ptr < local_n) ? local_s[ptr] : -INFINITY;
+    int ci = (ptr < local_n) ? local_i[ptr] : num_blocks;
+    float best_s = simd_max(cs);
+    int best_i = simd_min((cs == best_s) ? ci : 0x7fffffff);
+    if (ptr < local_n && cs == best_s && ci == best_i) {
+      ++ptr;
+    }
+    if (lane == 0) {
+      warp_scores[warp * TOPK + slot] = best_s;
+      warp_indices[warp * TOPK + slot] = best_i;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int slot = 0; slot < TOPK; ++slot) {
-    float best_score = -INFINITY;
-    int best_idx = num_blocks;
-    for (int block = int(tid); block < num_blocks; block += THREADS) {
-      bool valid = block <= cur_block;
-      bool already = false;
-      for (int prev = 0; prev < slot; ++prev) {
-        already = already || (selected_s[prev] == block);
+  if (warp == 0) {
+    int wptr = 0;
+    for (int slot = 0; slot < TOPK; ++slot) {
+      float cs = -INFINITY;
+      int ci = num_blocks;
+      if (lane < kWarps && wptr < TOPK) {
+        cs = warp_scores[lane * TOPK + wptr];
+        ci = warp_indices[lane * TOPK + wptr];
       }
-      if (!valid || already) {
-        continue;
+      float best_s = simd_max(cs);
+      int best_i = simd_min((cs == best_s) ? ci : 0x7fffffff);
+      if (lane < kWarps && wptr < TOPK && cs == best_s && ci == best_i) {
+        ++wptr;
       }
-
-      const size_t offset = ((size_t(b) * H + h) * L + q_idx) * num_blocks +
-          block;
-      float score = block_scores[offset];
-      if (score != score) {
-        score = -INFINITY;
-      }
-      if (init_blocks > 0 && block < init_blocks) {
-        score = 1.0e30f;
-      }
-      if (
-          local_blocks > 0 && block >= local_start && block <= cur_block) {
-        score = 1.0e29f;
-      }
-      if (score > best_score || (score == best_score && block < best_idx)) {
-        best_score = score;
-        best_idx = block;
+      if (lane == 0) {
+        selected_s[slot] = best_i;
       }
     }
-
-    scores_s[tid] = best_score;
-    indices_s[tid] = best_idx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = THREADS / 2; stride > 0; stride >>= 1) {
-      if (tid < stride) {
-        float other_score = scores_s[tid + stride];
-        int other_idx = indices_s[tid + stride];
-        float cur_score = scores_s[tid];
-        int cur_idx = indices_s[tid];
-        if (
-            other_score > cur_score ||
-            (other_score == cur_score && other_idx < cur_idx)) {
-          scores_s[tid] = other_score;
-          indices_s[tid] = other_idx;
+    if (lane == 0) {
+      for (int i = 0; i < TOPK; ++i) {
+        for (int j = i + 1; j < TOPK; ++j) {
+          if (selected_s[j] < selected_s[i]) {
+            int tmp = selected_s[i];
+            selected_s[i] = selected_s[j];
+            selected_s[j] = tmp;
+          }
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (tid == 0) {
-      selected_s[slot] = indices_s[0];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  if (tid == 0) {
-    for (int i = 0; i < TOPK; ++i) {
-      for (int j = i + 1; j < TOPK; ++j) {
-        if (selected_s[j] < selected_s[i]) {
-          int tmp = selected_s[i];
-          selected_s[i] = selected_s[j];
-          selected_s[j] = tmp;
-        }
+      const int out_base = int(row) * TOPK;
+      for (int i = 0; i < TOPK; ++i) {
+        int idx = selected_s[i];
+        topk_idx[out_base + i] = idx < num_blocks ? idx : -1;
       }
-    }
-
-    const int out_base = int(row) * TOPK;
-    for (int i = 0; i < TOPK; ++i) {
-      int idx = selected_s[i];
-      topk_idx[out_base + i] = idx < num_blocks ? idx : -1;
     }
   }
 }
