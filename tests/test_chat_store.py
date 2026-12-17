@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for omlx.chat_store SQLite and content-addressed blob storage."""
+
+import base64
+import hashlib
+import sqlite3
+
+import pytest
+
+from omlx.chat_store import (
+    ATTACHMENT_URL_PREFIX,
+    ChatStore,
+    format_data_url,
+    parse_data_url,
+    validate_attachment_mime_type,
+)
+
+
+def _sample_png_bytes() -> bytes:
+    # Minimal valid 1x1 transparent PNG
+    return base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+
+
+def test_wal_mode_and_schema_version(tmp_path):
+    store = ChatStore(tmp_path)
+    conn = sqlite3.connect(store.db_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_corrupt_database_is_preserved_and_recovered(tmp_path):
+    db_path = tmp_path / "chats.sqlite3"
+    db_path.write_bytes(b"not a valid sqlite database at all")
+    store = ChatStore(tmp_path)
+    assert (tmp_path / "chats.sqlite3.corrupt").exists()
+    assert store.list_chats() == []
+    saved = store.upsert_chat({"id": "chat_ok", "title": "Recovered", "messages": []})
+    assert saved["id"] == "chat_ok"
+
+
+def test_content_addressed_attachment_dedup_and_confinement(tmp_path):
+    store = ChatStore(tmp_path)
+    payload = _sample_png_bytes()
+    expected_id = hashlib.sha256(payload).hexdigest()
+
+    first = store.save_attachment(
+        payload, mime_type="image/png", filename="cat.png", kind="image"
+    )
+    second = store.save_attachment(
+        payload, mime_type="image/png", filename="cat-copy.png", kind="image"
+    )
+    assert first["id"] == expected_id
+    assert second["id"] == expected_id
+    assert first["url"] == f"{ATTACHMENT_URL_PREFIX}{expected_id}"
+    assert (store.attachments_dir / expected_id).read_bytes() == payload
+
+    loaded = store.get_attachment(expected_id)
+    assert loaded is not None
+    meta, path = loaded
+    assert meta["mime_type"] == "image/png"
+    assert path.resolve().is_relative_to(store.attachments_dir.resolve())
+
+    # Path traversal and invalid IDs are rejected
+    assert store.get_attachment("../chats.sqlite3") is None
+    assert store.get_attachment("not-a-sha256") is None
+    with pytest.raises(ValueError):
+        store._confined_attachment_path("../../etc/passwd")
+
+
+def test_list_chats_returns_metadata_without_messages(tmp_path):
+    store = ChatStore(tmp_path)
+    store.upsert_chat(
+        {
+            "id": "chat_1",
+            "title": "Older",
+            "pinned": False,
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "messages": [{"id": "m1", "role": "user", "content": "secret payload"}],
+        }
+    )
+    store.upsert_chat(
+        {
+            "id": "chat_2",
+            "title": "Pinned",
+            "pinned": True,
+            "updatedAt": "2025-01-01T00:00:00Z",
+            "messages": [{"id": "m2", "role": "user", "content": "pinned payload"}],
+        }
+    )
+    listing = store.list_chats()
+    assert [c["id"] for c in listing] == ["chat_2", "chat_1"]
+    assert all("messages" not in c for c in listing)
+
+    full = store.get_chat("chat_1")
+    assert full is not None
+    assert full["messages"][0]["content"] == "secret payload"
+
+
+def test_branch_shares_attachments_and_delete_gc_respects_refcount(tmp_path):
+    store = ChatStore(tmp_path)
+    img_bytes = _sample_png_bytes()
+    doc_bytes = b"%PDF-1.4 sample document bytes"
+    tool_bytes = b"\x89PNG\r\n\x1a\nfake-tool-image"
+
+    img_data_url = format_data_url("image/png", img_bytes)
+    doc_data_url = format_data_url("application/pdf", doc_bytes)
+    tool_data_url = format_data_url("image/png", tool_bytes)
+
+    orig = store.upsert_chat(
+        {
+            "id": "chat_orig",
+            "title": "Original",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_data_url}},
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "report.pdf",
+                                "mime_type": "application/pdf",
+                                "file_data": doc_data_url,
+                            },
+                        },
+                        {"type": "text", "text": "Analyze these"},
+                    ],
+                },
+                {
+                    "id": "t1",
+                    "role": "tool",
+                    "content": "ok",
+                    "_images": [tool_data_url],
+                },
+            ],
+        }
+    )
+
+    img_id = hashlib.sha256(img_bytes).hexdigest()
+    doc_id = hashlib.sha256(doc_bytes).hexdigest()
+    tool_id = hashlib.sha256(tool_bytes).hexdigest()
+
+    assert orig["messages"][0]["content"][0]["image_url"]["attachment_id"] == img_id
+    assert orig["messages"][0]["content"][1]["file"]["attachment_id"] == doc_id
+    assert "file_data" not in orig["messages"][0]["content"][1]["file"]
+    assert orig["messages"][1]["_images"] == [f"{ATTACHMENT_URL_PREFIX}{tool_id}"]
+
+    for att_id in (img_id, doc_id, tool_id):
+        assert (store.attachments_dir / att_id).is_file()
+
+    # Branch shares image and document, drops tool image
+    store.upsert_chat(
+        {
+            "id": "chat_branch",
+            "title": "Branch of Original",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "messages": [orig["messages"][0]],
+        }
+    )
+
+    # Deleting original removes unreferenced tool image, keeps shared image & doc
+    deleted, removed_blobs = store.delete_chat("chat_orig")
+    assert deleted is True
+    assert removed_blobs == 1
+    assert not (store.attachments_dir / tool_id).exists()
+    assert (store.attachments_dir / img_id).is_file()
+    assert (store.attachments_dir / doc_id).is_file()
+
+    # Deleting branch removes the remaining blobs
+    deleted, removed_blobs = store.delete_chat("chat_branch")
+    assert deleted is True
+    assert removed_blobs == 2
+    assert not (store.attachments_dir / img_id).exists()
+    assert not (store.attachments_dir / doc_id).exists()
+
+
+def test_export_and_reimport_roundtrip_and_over_100_chats(tmp_path):
+    store = ChatStore(tmp_path / "source")
+    img_bytes = _sample_png_bytes()
+    img_data_url = format_data_url("image/png", img_bytes)
+
+    for i in range(105):
+        content = (
+            [
+                {"type": "image_url", "image_url": {"url": img_data_url}},
+                {"type": "text", "text": f"msg {i}"},
+            ]
+            if i == 0
+            else f"msg {i}"
+        )
+        store.upsert_chat(
+            {
+                "id": f"chat_{i:03d}",
+                "title": f"Chat {i}",
+                "updatedAt": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                "messages": [{"id": f"u_{i}", "role": "user", "content": content}],
+            }
+        )
+
+    assert len(store.list_chats()) == 105
+    exported = store.export_chats(include_attachments=True)
+    assert len(exported) == 105
+
+    chat0 = next(c for c in exported if c["id"] == "chat_000")
+    exported_url = chat0["messages"][0]["content"][0]["image_url"]["url"]
+    assert exported_url.startswith("data:image/png;base64,")
+    assert parse_data_url(exported_url) == ("image/png", img_bytes)
+
+    # Re-import into a fresh store
+    dest = ChatStore(tmp_path / "dest")
+    count = dest.import_chats(exported)
+    assert count == 105
+    # Re-importing same snapshot with only_missing=True creates 0 duplicates
+    assert dest.import_chats(exported, only_missing=True) == 0
+    assert len(dest.list_chats()) == 105
+    reloaded = dest.get_chat("chat_000")
+    assert reloaded is not None
+    att_id = reloaded["messages"][0]["content"][0]["image_url"]["attachment_id"]
+    assert (dest.attachments_dir / att_id).read_bytes() == img_bytes
+
+
+def test_mime_validation_rejects_invalid_and_mismatched_types(tmp_path):
+    store = ChatStore(tmp_path)
+    assert validate_attachment_mime_type("IMAGE/PNG; charset=x", "image") == "image/png"
+    assert (
+        validate_attachment_mime_type("text/plain; charset=utf-8", "document")
+        == "text/plain"
+    )
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("not a mime type", "document")
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("text/html", "image")
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("application/x-msdownload", "document")
+    with pytest.raises(ValueError):
+        validate_attachment_mime_type("image/png", "other")
+    assert parse_data_url("data:image/png;charset=utf-8;base64,AQID") == (
+        "image/png",
+        b"\x01\x02\x03",
+    )
+    assert parse_data_url("data:bad mime;base64,AQID") is None
+    with pytest.raises(ValueError):
+        store.save_attachment(b"x", mime_type="text/html", kind="image")
+
+
+def test_failed_upsert_rolls_back_newly_uploaded_attachments(tmp_path):
+    store = ChatStore(tmp_path)
+    img_bytes = _sample_png_bytes()
+    doc_bytes = b"%PDF-1.4 document"
+    with pytest.raises(ValueError, match="exceeds limit"):
+        store.upsert_chat(
+            {
+                "id": "chat_failed",
+                "messages": [
+                    {
+                        "id": "u1",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format_data_url("image/png", img_bytes)
+                                },
+                            },
+                            {
+                                "type": "file",
+                                "file": {
+                                    "filename": "big.pdf",
+                                    "mime_type": "application/pdf",
+                                    "file_data": format_data_url(
+                                        "application/pdf", doc_bytes
+                                    ),
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+            max_image_bytes=1024,
+            max_document_bytes=4,
+        )
+    assert store.list_chats() == []
+    assert list(store.attachments_dir.iterdir()) == []
+    conn = sqlite3.connect(store.db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_delete_and_clear_remove_orphan_blob_files(tmp_path):
+    store = ChatStore(tmp_path)
+    chat = store.upsert_chat({"id": "chat_1", "messages": []})
+    assert chat["id"] == "chat_1"
+    orphan_blob = store.attachments_dir / ("f" * 64)
+    orphan_blob.write_bytes(b"orphaned")
+    deleted, removed = store.delete_chat("chat_1")
+    assert deleted is True
+    assert removed == 1
+    assert not orphan_blob.exists()
+
+    store.upsert_chat({"id": "chat_2", "messages": []})
+    orphan_blob.write_bytes(b"orphaned again")
+    assert store.clear_all_chats() == 1
+    assert not orphan_blob.exists()
