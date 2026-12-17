@@ -1166,8 +1166,12 @@ def _ensure_deps() -> None:
                 if dim > 0:
                     self._head_dim = dim
 
-        TurboQuantKVCache.meta_state = property(_tq_meta_state_get, _tq_meta_state_set)
-        TurboQuantKVCache._omlx_head_dim_meta_state = True
+        type.__setattr__(
+            TurboQuantKVCache,
+            "meta_state",
+            property(_tq_meta_state_get, _tq_meta_state_set),
+        )
+        type.__setattr__(TurboQuantKVCache, "_omlx_head_dim_meta_state", True)
     g = globals()
     g.update(
         {
