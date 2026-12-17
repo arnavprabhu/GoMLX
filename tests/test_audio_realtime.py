@@ -30,6 +30,8 @@ from omlx.api.audio_routes import _realtime_api_key, realtime_router
 from omlx.engine import lfm3_realtime
 from omlx.engine.qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from omlx.engine.realtime_voice import (
+    MAX_INPUT_SECONDS,
+    SAMPLE_RATE,
     FunctionCall,
     RealtimeVoiceError,
     RealtimeVoiceSession,
@@ -412,6 +414,7 @@ def _ws_client(engine):
 
     pool = MagicMock()
     pool.get_engine = AsyncMock(return_value=engine)
+    pool.release_engine = AsyncMock()
     return (
         patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
         patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
@@ -623,6 +626,7 @@ class TestRealtimeWebSocket:
         pool = MagicMock()
         engine = _make_realtime_engine(_StubRealtimeSession())
         pool.get_engine = AsyncMock(return_value=engine)
+        pool.release_engine = AsyncMock()
 
         with (
             patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
@@ -671,6 +675,129 @@ class TestRealtimeWebSocket:
                     }
                 )
                 assert ws.receive_json() == {"type": "ready"}
+
+    def test_engine_lease_acquired_and_released_on_normal_and_disconnect_exits(self):
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        for send_stop in (True, False):
+            stub = _StubRealtimeSession(polls=[["hi"]], final=["!"])
+            engine = _make_realtime_engine(stub)
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(return_value=engine)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": "whisper-tiny", "api_key": "k"})
+                assert ws.receive_json() == {"type": "ready"}
+                if send_stop:
+                    assert ws.receive_json() == {
+                        "type": "transcript.delta",
+                        "delta": "hi",
+                    }
+                    ws.send_json({"type": "stop"})
+                    assert ws.receive_json() == {
+                        "type": "transcript.delta",
+                        "delta": "!",
+                    }
+                    assert ws.receive_json() == {
+                        "type": "transcript.done",
+                        "text": "hi!",
+                    }
+            pool.get_engine.assert_awaited_once_with("whisper-tiny", _lease=True)
+            pool.release_engine.assert_awaited_once_with("whisper-tiny")
+            assert stub.released
+
+    def test_engine_lease_released_on_rejection_and_session_errors(self):
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        non_stt = MagicMock()
+        non_rt = MagicMock(spec=STTEngine)
+        non_rt.supports_realtime_stt.return_value = False
+        busy = MagicMock(spec=STTEngine)
+        busy.supports_realtime_stt.return_value = True
+        busy.create_realtime_session = AsyncMock(
+            side_effect=RuntimeError("already active")
+        )
+        failing_stub = _StubRealtimeSession()
+        failing_stub.poll = AsyncMock(side_effect=RuntimeError("decode failed"))
+        failing = _make_realtime_engine(failing_stub)
+
+        for model_name, engine, expect_ready in (
+            ("llama", non_stt, False),
+            ("qwen3-asr", non_rt, False),
+            ("whisper-busy", busy, False),
+            ("whisper-fail", failing, True),
+        ):
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(return_value=engine)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": model_name, "api_key": "k"})
+                if expect_ready:
+                    assert ws.receive_json() == {"type": "ready"}
+                msg = ws.receive_json()
+                assert msg["type"] == "error"
+            pool.get_engine.assert_awaited_once_with(model_name, _lease=True)
+            pool.release_engine.assert_awaited_once_with(model_name)
+
+        assert failing_stub.released
+
+    def test_model_not_found_and_load_failure_close_codes(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        from omlx.exceptions import ModelNotFoundError
+
+        app = FastAPI()
+        app.include_router(realtime_router)
+
+        cases = (
+            (
+                "missing-model",
+                ModelNotFoundError("missing-model", available_models=["whisper"]),
+                1008,
+                "Model 'missing-model' not found",
+            ),
+            (
+                "broken-model",
+                RuntimeError("weights corrupted"),
+                1011,
+                "Failed to load model 'broken-model': weights corrupted",
+            ),
+        )
+        for model_name, error, expected_code, expected_detail in cases:
+            pool = MagicMock()
+            pool.get_engine = AsyncMock(side_effect=error)
+            pool.release_engine = AsyncMock()
+            with (
+                patch("omlx.api.audio_routes._get_engine_pool", return_value=pool),
+                patch("omlx.api.audio_routes._verify_ws_api_key", return_value=True),
+                patch("omlx.api.audio_routes._resolve_model", side_effect=lambda m: m),
+                TestClient(app) as client,
+                client.websocket_connect(WS_PATH) as ws,
+            ):
+                ws.send_json({"type": "start", "model": model_name, "api_key": "k"})
+                assert ws.receive_json() == {
+                    "type": "error",
+                    "detail": expected_detail,
+                }
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_json()
+                assert exc_info.value.code == expected_code
+            pool.get_engine.assert_awaited_once_with(model_name, _lease=True)
+            pool.release_engine.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1569,6 +1696,111 @@ class TestRealtimeVoiceWebSocket:
                 headers={"Authorization": "Bearer inert-configured-key"},
             ) as ws:
                 assert ws.receive_json()["type"] == "session.created"
+
+    def test_cumulative_pending_audio_cap_unit(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        ten_seconds = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+        half_cap = MAX_INPUT_SECONDS // 2
+
+        for _ in range(2):
+            for _ in range(half_cap // 10):
+                session.append(ten_seconds)
+            session.commit()
+        assert session._pending is not None
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.append(ten_seconds)
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == 0
+
+        # If staged bytes somehow exceed the remaining budget, commit leaves _pending intact.
+        session._buffer.extend(ten_seconds)
+        with pytest.raises(RealtimeVoiceError) as exc_info:
+            session.commit()
+        assert exc_info.value.code == "input_audio_buffer_too_large"
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+        assert len(session._buffer) == len(ten_seconds)
+
+        # Clearing staged audio leaves already-committed audio intact.
+        session.clear()
+        assert len(session._buffer) == 0
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_clear_preserves_remaining_budget_for_later_commits(self):
+        engine = _voice_engine(_StubVoiceBackend(), self.executor)
+        session = engine.create_realtime_session.return_value
+        chunk = np.zeros(SAMPLE_RATE * 10, dtype="<i2").tobytes()
+
+        for _ in range(10):
+            session.append(chunk)
+        session.commit()
+        assert session._pending is not None
+        assert session._pending.size == SAMPLE_RATE * 100
+
+        session.append(chunk)
+        session.clear()
+        session.append(chunk)
+        session.append(chunk)
+        session.commit()
+        assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+    def test_cumulative_pending_audio_cap_websocket(self):
+        backend = _StubVoiceBackend()
+        engine = _voice_engine(backend, self.executor)
+        session = engine.create_realtime_session.return_value
+        (p1, p2, p3), _, client = _voice_client(engine)
+        chunk_b64 = _pcm(10)
+
+        with p1, p2, p3, client, client.websocket_connect(VOICE_PATH) as ws:
+            ws.receive_json()
+
+            # Two 60 s commits fill MAX_INPUT_SECONDS (120 s) cleanly.
+            committed_ids = []
+            for _ in range(2):
+                for _ in range(6):
+                    ws.send_json(
+                        {"type": "input_audio_buffer.append", "audio": chunk_b64}
+                    )
+                ws.send_json({"type": "input_audio_buffer.commit"})
+                msg = ws.receive_json()
+                assert msg["type"] == "input_audio_buffer.committed"
+                expected_prev = committed_ids[-1] if committed_ids else None
+                assert msg["previous_item_id"] == expected_prev
+                committed_ids.append(msg["item_id"])
+
+            assert session._pending is not None
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # A third 60 s batch overflows the cumulative turn cap.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": chunk_b64})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["error"]["code"] == "input_audio_buffer_too_large"
+            assert session._pending.size == MAX_INPUT_SECONDS * SAMPLE_RATE
+
+            # Client can still clear staged buffer and create a response on committed audio.
+            ws.send_json({"type": "input_audio_buffer.clear"})
+            assert ws.receive_json()["type"] == "input_audio_buffer.cleared"
+            ws.send_json({"type": "response.create"})
+            done = _until(ws, "response.done")[-1]
+            assert done["response"]["status"] == "completed"
+            assert session._pending is None
+
+            # After start_response consumes _pending, a fresh turn succeeds.
+            ws.send_json({"type": "input_audio_buffer.append", "audio": _pcm(0.2)})
+            ws.send_json({"type": "input_audio_buffer.commit"})
+            next_commit = ws.receive_json()
+            assert next_commit["type"] == "input_audio_buffer.committed"
+            assert (
+                next_commit["previous_item_id"] == done["response"]["output"][0]["id"]
+            )
+
+        assert backend.turns == [
+            (MAX_INPUT_SECONDS * SAMPLE_RATE, "Speak briefly.", "chelsie")
+        ]
 
 
 # ---------------------------------------------------------------------------
