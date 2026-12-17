@@ -4897,28 +4897,6 @@ class BlockAwarePrefixCache(CacheManager):
         if not cache_data:
             return False
 
-        # Cache types that support per-block KV slicing. When cache type
-        # metadata is present, do not let non-KV hybrid states define the
-        # expected seq_len for KVCache layers.
-        sliceable_types = {
-            "KVCache",
-            "BatchKVCache",
-            "TurboQuantKVCache",
-            "BatchTurboQuantKVCache",
-            "Affine4KVCache",
-            "BatchAffine4KVCache",
-            "Affine8KVCache",
-            "BatchAffine8KVCache",
-            "MiniMaxM3KVCache",
-        }
-        non_sliceable_types = {
-            "ArraysCache",
-            "RotatingKVCache",
-            "BatchRotatingKVCache",
-            "CacheList",
-            "MiniMaxM3BatchKVCache",
-        }
-
         expected_seq_len = None
 
         for layer_idx, layer_data in enumerate(cache_data):
@@ -4927,6 +4905,10 @@ class BlockAwarePrefixCache(CacheManager):
                 cache_type = None
                 if layer_cache_types and layer_idx < len(layer_cache_types):
                     cache_type = layer_cache_types[layer_idx]
+                is_non_sliceable = (
+                    cache_type is not None
+                    and not CacheTypeRegistry.is_known_sliceable(cache_type)
+                )
 
                 # CacheList: sub-cache list format, skip standard (keys, values) unpacking
                 if cache_type == "CacheList":
@@ -4950,7 +4932,7 @@ class BlockAwarePrefixCache(CacheManager):
                     elements = layer_data[2]
                     # Non-sliceable layers may hold a single array (LFM2's
                     # conv-only ArraysCache) and skip the KV checks below.
-                    min_elements = 1 if cache_type in non_sliceable_types else 2
+                    min_elements = 1 if is_non_sliceable else 2
                     if (
                         not isinstance(elements, (list, tuple))
                         or len(elements) < min_elements
@@ -4960,7 +4942,7 @@ class BlockAwarePrefixCache(CacheManager):
                             "invalid N-tuple state"
                         )
                         return False
-                    if cache_type in non_sliceable_types:
+                    if is_non_sliceable:
                         continue
                     keys, values = elements[0], elements[1]
                 else:
@@ -4969,9 +4951,7 @@ class BlockAwarePrefixCache(CacheManager):
                 # Skip seq_len check for non-sliceable types (e.g., ArraysCache, RotatingKVCache)
                 # This includes placeholder entries (1D tensors from non-last blocks)
                 # used by the last-block-only RotatingKVCache storage strategy
-                if cache_type in non_sliceable_types:
-                    continue
-                if layer_cache_types and cache_type not in sliceable_types:
+                if is_non_sliceable:
                     continue
 
                 # Check for None after non-sliceable N-tuple caches have been
