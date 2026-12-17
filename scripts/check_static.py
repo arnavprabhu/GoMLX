@@ -98,8 +98,40 @@ def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _rev_parse(rev: str, cwd: Path) -> str | None:
+    proc = _run_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
 def _rev_exists(rev: str, cwd: Path) -> bool:
-    return _run_git(["rev-parse", "--verify", "--quiet", rev], cwd).returncode == 0
+    return _rev_parse(rev, cwd) is not None
+
+
+def _parents(rev: str, cwd: Path) -> list[str]:
+    proc = _run_git(["rev-list", "--parents", "-n", "1", rev], cwd)
+    if proc.returncode != 0:
+        return []
+    parts = proc.stdout.split()
+    return parts[1:] if parts else []
+
+
+def _is_ancestor(ancestor: str, descendant: str, cwd: Path) -> bool:
+    proc = _run_git(["merge-base", "--is-ancestor", ancestor, descendant], cwd)
+    return proc.returncode == 0
+
+
+def _branch_base(head: str, cwd: Path) -> str | None:
+    head_sha = _rev_parse(head, cwd)
+    for ref in ("origin/main", "main"):
+        ref_sha = _rev_parse(ref, cwd)
+        if ref_sha is None or ref_sha == head_sha:
+            continue
+        mb = _run_git(["merge-base", ref, head], cwd)
+        if mb.returncode == 0 and mb.stdout.strip():
+            return mb.stdout.strip()
+    return None
 
 
 def _resolve_local_base(cwd: Path) -> str:
@@ -113,11 +145,24 @@ def _resolve_local_base(cwd: Path) -> str:
 
 def _resolve_explicit_base(base: str, head: str, cwd: Path) -> str | None:
     if base == ZERO_SHA or not _rev_exists(base, cwd):
-        parent = _run_git(["rev-parse", "--verify", "--quiet", f"{head}~1"], cwd)
-        if parent.returncode == 0 and parent.stdout.strip():
-            return parent.stdout.strip()
-        return None
-    return base
+        branch_base = _branch_base(head, cwd)
+        if branch_base is not None:
+            return branch_base
+        return _rev_parse(f"{head}~1", cwd)
+
+    mb = _run_git(["merge-base", base, head], cwd)
+    if mb.returncode != 0 or not mb.stdout.strip():
+        return base
+    resolved = mb.stdout.strip()
+    if len(_parents(head, cwd)) >= 2:
+        advanced = _branch_base(head, cwd)
+        if (
+            advanced is not None
+            and advanced != resolved
+            and _is_ancestor(resolved, advanced, cwd)
+        ):
+            resolved = advanced
+    return resolved
 
 
 def _filter_python_path(

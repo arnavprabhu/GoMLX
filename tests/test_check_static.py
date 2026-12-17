@@ -549,3 +549,125 @@ def test_staged_excludes_vendor_files(tmp_path: Path) -> None:
 
     rc = check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
     assert rc == 0
+
+
+def _repo_with_main_merged_into_feature(
+    tmp_path: Path, branch_content: str
+) -> tuple[Path, str]:
+    repo, initial_sha = _init_repo(
+        tmp_path,
+        {
+            "pkg/branch_side.py": "def branch_helper(v: int) -> int:\n    return v\n",
+            "pkg/main_side.py": "def main_helper(v: int) -> int:\n    return v\n",
+        },
+    )
+
+    _git(repo, "checkout", "-b", "feature")
+    _commit_changes(repo, {"pkg/branch_side.py": branch_content})
+
+    _git(repo, "checkout", "main")
+    _commit_changes(
+        repo,
+        {
+            "pkg/main_side.py": (
+                "import os\ndef main_helper(v:int)->int:\n    return 'wrong'\n"
+            ),
+        },
+    )
+
+    _git(repo, "checkout", "feature")
+    _git(repo, "merge", "--no-edit", "main")
+    return repo, initial_sha
+
+
+@_REQUIRES_ALL_TOOLS
+def test_merge_commit_excludes_merged_main_violations(tmp_path: Path) -> None:
+    clean_branch = "def branch_helper(v: int) -> int:\n    return v + 1\n"
+    repo, initial_sha = _repo_with_main_merged_into_feature(tmp_path, clean_branch)
+
+    for base in (initial_sha, check_static.ZERO_SHA):
+        rc = check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        assert rc == 0, base
+
+
+@pytest.mark.parametrize(
+    ("check_name", "branch_content"),
+    [
+        (
+            "ruff",
+            "import os\n\n\ndef branch_helper(v: int) -> int:\n    return v + 1\n",
+        ),
+        (
+            "black",
+            "def branch_helper(v:int)->int:\n    return v+1\n",
+        ),
+        (
+            "mypy",
+            "def branch_helper(v: int) -> int:\n    return 'not-an-int'\n",
+        ),
+    ],
+)
+def test_merge_commit_still_fails_on_branch_violations(
+    tmp_path: Path, check_name: str, branch_content: str
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    repo, initial_sha = _repo_with_main_merged_into_feature(tmp_path, branch_content)
+
+    for base in (initial_sha, check_static.ZERO_SHA):
+        rc = check_static.main(
+            [
+                "--check",
+                check_name,
+                "--base",
+                base,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        assert rc != 0, base
+
+
+@_REQUIRES_ALL_TOOLS
+def test_merge_commit_on_main_checks_merged_changes(tmp_path: Path) -> None:
+    repo, prev_main_sha = _init_repo(
+        tmp_path,
+        {"pkg/mod.py": "def helper(v: int) -> int:\n    return v\n"},
+    )
+    _git(repo, "checkout", "-b", "feature")
+    _commit_changes(
+        repo,
+        {
+            "pkg/mod.py": "import os\ndef helper(v:int)->int:\n    return 'wrong'\n",
+        },
+    )
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "--no-edit", "feature")
+
+    for base in (prev_main_sha, check_static.ZERO_SHA):
+        rc = check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        assert rc != 0, base
