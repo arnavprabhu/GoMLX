@@ -1385,18 +1385,6 @@
 {% endblock %}
 
 {% block content %}
-<script>
-    // Apply theme immediately before render to prevent flash (match applyTheme / Alpine default)
-    // Literal key on purpose: THEME_STORAGE_KEY is declared in the later app script block
-    (function () {
-        const stored = localStorage.getItem('omlx-chat-theme');
-        let theme = stored || 'auto';
-        if (theme === 'auto') {
-            theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        }
-        document.documentElement.setAttribute('data-theme', theme);
-    })();
-</script>
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
@@ -3037,13 +3025,13 @@
                                     <span class="text-xs font-medium truncate" style="color: var(--text-primary);"
                                         x-text="window.t('chat.allow_svg')"></span>
                                 </div>
-                                <button type="button" role="switch" class="svg-allow-switch"
-                                    :class="{ 'is-on': allowSvg }"
-                                    :aria-checked="allowSvg ? 'true' : 'false'"
-                                    :aria-label="window.t('chat.allow_svg')"
-                                    @click="setAllowSvg(!allowSvg)">
-                                    <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                                </button>
+                                {{ ui.inline_switch(
+                                    'allowSvg',
+                                    'setAllowSvg(!allowSvg)',
+                                    track_cls='svg-allow-switch',
+                                    knob_cls='svg-allow-switch-knob',
+                                    aria_label_expr="window.t('chat.allow_svg')",
+                                ) }}
                             </div>
                             <p class="svg-allow-warning" x-text="window.t('chat.allow_svg_warning')"></p>
                         </div>
@@ -3060,13 +3048,13 @@
                                 <i data-lucide="arrow-down-to-line" class="w-4 h-4 shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="text-xs font-medium truncate" style="color: var(--text-primary);" x-text="window.t('chat.show_jump_button')"></span>
                             </div>
-                            <button type="button" role="switch" class="svg-allow-switch"
-                                :class="{ 'is-on': chatSettings.showScrollButton }"
-                                :aria-checked="chatSettings.showScrollButton ? 'true' : 'false'"
-                                aria-label="{{ t('chat.show_jump_button') }}"
-                                @click="chatSettings.showScrollButton = !chatSettings.showScrollButton; saveChatSettings()">
-                                <span class="svg-allow-switch-knob" aria-hidden="true"></span>
-                            </button>
+                            {{ ui.inline_switch(
+                                'chatSettings.showScrollButton',
+                                'chatSettings.showScrollButton = !chatSettings.showScrollButton; saveChatSettings()',
+                                track_cls='svg-allow-switch',
+                                knob_cls='svg-allow-switch-knob',
+                                aria_label=t('chat.show_jump_button'),
+                            ) }}
                         </div>
                         <p class="svg-allow-warning" x-text="window.t('chat.scroll_behavior_hint')"></p>
                         <div class="pt-3 border-t border-line space-y-1.5">
@@ -5923,14 +5911,7 @@
     },
 
     downloadBlob(blob, filename) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        window.omlxCommon.downloadBlob(blob, filename);
     },
 
     exportChatAsMarkdown(chat) {

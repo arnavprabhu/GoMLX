@@ -108,13 +108,14 @@
                 <span class="text-xs font-semibold text-blue-800 tabular-nums"
                       x-text="activationProgressPercent() + '%'">0%</span>
             </div>
-            <div class="mt-2 h-2 rounded-full bg-blue-100 overflow-hidden"
-                 role="progressbar" aria-label="{{ t('cluster.progress.aria_label') }}"
-                 :aria-valuenow="activationProgressPercent()" aria-valuemin="0" aria-valuemax="100">
-                <div class="h-full rounded-full bg-blue-600 transition-[width] duration-500 ease-out"
-                     :style="'width: ' + activationProgressPercent() + '%'"
-                     data-cluster-activation-progress-bar></div>
-            </div>
+            {{ ui.progress_bar(
+                'activationProgressPercent()',
+                aria_label=t('cluster.progress.aria_label'),
+                valuenow_expr='activationProgressPercent()',
+                track_cls='mt-2 h-2 rounded-full bg-blue-100 overflow-hidden',
+                fill_cls='h-full rounded-full bg-blue-600 transition-[width] duration-500 ease-out',
+                fill_attrs='data-cluster-activation-progress-bar',
+            ) }}
         </div>
 
         <!-- Error state: banner with recovery, never a modal. -->

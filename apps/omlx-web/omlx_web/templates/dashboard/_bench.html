@@ -231,15 +231,13 @@
                                     </button>
                                 </div>
                             </div>
-                            <div class="w-full bg-neutral-200 rounded-full h-2"
-                                 role="progressbar"
-                                 aria-valuemin="0"
-                                 aria-valuemax="100"
-                                 :aria-valuenow="Math.round(benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0)"
-                                 aria-label="{{ t('bench.progress.aria_label') }}">
-                                <div class="bg-neutral-900 h-2 rounded-full transition-all duration-500"
-                                     :style="'width: ' + (benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0) + '%'"></div>
-                            </div>
+                            {{ ui.progress_bar(
+                                'benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0',
+                                aria_label=t('bench.progress.aria_label'),
+                                valuenow_expr='Math.round(benchProgress?.total > 0 ? (benchProgress.current / benchProgress.total * 100) : 0)',
+                                track_cls='w-full bg-neutral-200 rounded-full h-2',
+                                fill_cls='bg-neutral-900 h-2 rounded-full transition-all duration-500',
+                            ) }}
                         </div>
                     </div>
 

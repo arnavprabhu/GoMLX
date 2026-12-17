@@ -7743,12 +7743,7 @@
                 }
 
                 const blob = new Blob([content], { type: mime });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                window.omlxCommon.downloadBlob(blob, filename);
             },
 
             // Log viewer functions
@@ -7897,12 +7892,7 @@
                         response.headers.get('Content-Disposition'),
                         this.logFile || 'server.log'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to download log:', err);
                     this.logError = window.t('js.error.download_log_failed');
@@ -7931,12 +7921,7 @@
                         response.headers.get('Content-Disposition'),
                         'omlx-diagnostics.zip'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to export diagnostics:', err);
                     this.logError = window.t('js.error.export_diagnostics_failed');
@@ -8908,16 +8893,10 @@
                         groups: window.OmlxCustomTheme.GROUPS,
                         version,
                     });
-                    const link = document.createElement('a');
                     const now = new Date();
                     const pad = value => String(value).padStart(2, '0');
                     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`;
-                    link.href = URL.createObjectURL(blob);
-                    link.download = `omlx-theme-${stamp}.png`;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    window.omlxCommon.downloadBlob(blob, `omlx-theme-${stamp}.png`, { revokeDelayMs: 1000 });
                 } catch (error) {
                     console.error('Failed to save the theme image:', error);
                     this.themeImageError = window.t('settings.theme.image_failed');
