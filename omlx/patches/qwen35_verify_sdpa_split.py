@@ -891,16 +891,23 @@ def install_chain_attention(attention_cls) -> bool:
     if getattr(original, "_omlx_chain_attention", False):
         return True
 
+    dispatcher = [original]
+
     def scaled_dot_product_attention(
         queries, keys, values, cache=None, scale=1.0, mask=None, **kwargs
     ):
         if isinstance(cache, ChainKVCache):
             return cache.attention(queries, scale, mask)
-        return original(
+        return dispatcher[0](
             queries, keys, values, cache=cache, scale=scale, mask=mask, **kwargs
         )
 
-    scaled_dot_product_attention._omlx_chain_attention = True
+    def rebind(new_dispatcher):
+        dispatcher[0] = new_dispatcher
+
+    attrs = vars(scaled_dot_product_attention)
+    attrs["_omlx_chain_attention"] = True
+    attrs["_omlx_rebind_sdpa"] = rebind
     module.scaled_dot_product_attention = scaled_dot_product_attention
     return True
 

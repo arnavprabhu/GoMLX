@@ -796,7 +796,12 @@ def install_sdpa_hook(
         prefix = f"{pkg_prefix}."
         for mod_name, mod in list(sys.modules.items()):
             if mod is not None and mod_name.startswith(prefix):
-                if getattr(mod, "scaled_dot_product_attention", None) is original:
+                current = getattr(mod, "scaled_dot_product_attention", None)
+                if current is original:
                     mod.scaled_dot_product_attention = wrapped
+                elif current is not None and current is not wrapped:
+                    rebind = getattr(current, "_omlx_rebind_sdpa", None)
+                    if callable(rebind):
+                        rebind(wrapped)
         patched_any = True
     return patched_any

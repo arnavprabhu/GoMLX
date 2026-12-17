@@ -595,7 +595,12 @@ def _build_batch_class(tq_base):
             if self._row_ends is not None:
                 return list(self._row_ends)
             if isinstance(self._offset, int):
-                return [self._idx]
+                lp0 = (
+                    self._left_padding_host[0]
+                    if self._left_padding_host is not None
+                    else int(self._left_padding[0].item())
+                )
+                return [self._offset + lp0]
             return [self._phys_end] * int(self._offset.shape[0])
 
         def _set_ends(self, ends: list[int]) -> None:
@@ -690,8 +695,10 @@ def _build_batch_class(tq_base):
 
         def update_and_fetch(self, keys: mx.array, values: mx.array):
             self._head_dim = int(keys.shape[-1])
-            if isinstance(self._offset, int):
-                return super().update_and_fetch(keys, values)
+            if isinstance(self._offset, int) and not self._has_left_padding():
+                result = super().update_and_fetch(keys, values)
+                self._phys_end = self._offset
+                return result
             if self._row_ends is not None:
                 return self._update_rows(keys, values)
             T_new = keys.shape[2]
@@ -735,7 +742,21 @@ def _build_batch_class(tq_base):
         ):
             offset = self._offset
             if isinstance(offset, int):
-                return create_attention_mask(N, offset, return_array, window_size)
+                if not self._has_left_padding():
+                    return globals()["create_attention_mask"](
+                        N, offset, return_array, window_size
+                    )
+                lp0 = (
+                    self._left_padding_host[0]
+                    if self._left_padding_host is not None
+                    else int(self._left_padding[0].item())
+                )
+                return globals()["create_causal_mask"](
+                    N,
+                    offset=offset + lp0,
+                    window_size=window_size,
+                    left_padding=self._left_padding,
+                )
             if self._row_ends is not None:
                 ends = mx.array(self._row_ends)[:, None, None]
                 queries = ends + mx.arange(N)[None, :, None]

@@ -2703,7 +2703,7 @@ process.stdout.write(JSON.stringify({state: component.wizardState(), active: com
     assert result == {"state": "device_card", "active": False}
     template = _read(TEMPLATE)
     assert "data-cluster-join-cleanup" in template
-    assert 'x-show="join.cleanup_pending"' in template
+    assert "ui.status_banner('join.cleanup_pending'" in template
 
 
 def test_ssd_hydration_defaults_on_but_preserves_explicit_choice():

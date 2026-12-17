@@ -942,6 +942,36 @@ def test_minimax_batch_verify_rollback_keeps_each_rows_accepted_prefix():
             ).item()
 
 
+def test_stale_submodule_without_parent_is_replaced():
+    import subprocess
+    import sys
+
+    script = """
+import importlib, sys, types
+from pathlib import Path
+
+fake = types.ModuleType("mlx_vlm.models.minimax_m3_vl.language")
+sys.modules["mlx_vlm.models.minimax_m3_vl.language"] = fake
+
+from omlx.patches.mlx_vlm_minimax_m3_compat import (
+    _VENDOR_MLX_VLM,
+    apply_mlx_vlm_minimax_m3_compat_patch,
+)
+
+assert apply_mlx_vlm_minimax_m3_compat_patch() is True
+language = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+assert language is not fake
+assert Path(language.__file__).resolve().is_relative_to(_VENDOR_MLX_VLM.resolve())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
 def test_minimax_m3_preimported_upstream_is_replaced_with_warning():
     import subprocess
     import sys

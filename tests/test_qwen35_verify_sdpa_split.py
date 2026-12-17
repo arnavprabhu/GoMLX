@@ -145,6 +145,27 @@ def test_chain_tail_matches_cache_writes(prefix):
     assert base.offset == prefix
 
 
+def test_chain_attention_rebinds_when_sdpa_dispatcher_is_replaced(monkeypatch):
+    import sys
+    import types
+
+    from omlx.patches.qwen35_verify_sdpa_split import install_chain_attention
+
+    module = types.ModuleType("mlx_lm.models._omlx_test_chain_sdpa")
+    module.scaled_dot_product_attention = lambda *args, **kwargs: "initial"
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    class FakeAttention:
+        pass
+
+    FakeAttention.__module__ = module.__name__
+    assert install_chain_attention(FakeAttention)
+    wrapper = module.scaled_dot_product_attention
+    assert wrapper(None, None, None, cache=None) == "initial"
+    wrapper._omlx_rebind_sdpa(lambda *args, **kwargs: "replacement")
+    assert wrapper(None, None, None, cache=None) == "replacement"
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 def test_eligibility_gates():
     q = mx.random.normal((1, HQ, 4, HD)).astype(mx.bfloat16)

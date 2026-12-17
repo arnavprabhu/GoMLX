@@ -517,7 +517,7 @@
                                         {{ t('cluster.pairing.approve') }}
                                     </button>
                                 </div>
-                                {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-600 mt-2', attrs=':id="\'cluster-pending-pair-error-\' + deviceRowKey(device)" x-text="pairing.error"') %}{% endcall %}
+                                {% call ui.status_banner('pairing.error', kind='alert', cls='text-xs text-red-600 mt-2', id_expr="'cluster-pending-pair-error-' + deviceRowKey(device)", attrs='x-text="pairing.error"') %}{% endcall %}
                             </div>
                         </template>
                     </div>

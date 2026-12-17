@@ -90,6 +90,7 @@ _loaded_homebrew_upgrade_command: str = (
     "brew upgrade --fetch-HEAD arnavprabhu/GoMLX/omlx"
 )
 templates.env.globals["custom_theme"] = lambda: None
+templates.env.globals["version"] = ""
 templates.env.globals["current_lang"] = "en"
 templates.env.globals["product_name"] = "GoMLX"
 templates.env.globals["repo_url"] = "https://github.com/arnavprabhu/GoMLX"

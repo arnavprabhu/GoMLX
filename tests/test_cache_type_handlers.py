@@ -254,6 +254,10 @@ class TestMiniMaxM3CacheHandlers:
 
         module.MiniMaxM3KVCache = MiniMaxM3KVCache
         module.MiniMaxM3BatchKVCache = MiniMaxM3BatchKVCache
+        monkeypatch.setattr(
+            "omlx.patches.mlx_vlm_minimax_m3_compat.apply_mlx_vlm_minimax_m3_compat_patch",
+            lambda: False,
+        )
         monkeypatch.setitem(
             sys.modules,
             "mlx_vlm.models.minimax_m3_vl.language",

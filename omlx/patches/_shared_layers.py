@@ -217,7 +217,10 @@ def register_vendored_package(
         for name in [n for n in list(sys.modules) if n == qualname or n.startswith(prefix)]:
             sys.modules.pop(name, None)
         leaf = qualname.rsplit(".", 1)[-1]
-        if getattr(mlx_vlm_models_pkg, leaf, None) is existing_pkg:
+        if (
+            existing_pkg is not None
+            and getattr(mlx_vlm_models_pkg, leaf, None) is existing_pkg
+        ):
             delattr(mlx_vlm_models_pkg, leaf)
         importlib.invalidate_caches()
 

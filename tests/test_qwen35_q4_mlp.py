@@ -8,6 +8,32 @@ import mlx.nn as nn
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _fresh_qwen35_mlp_patch(monkeypatch):
+    import omlx.patches.qwen35_q4_mlp as q4patch
+
+    monkeypatch.setattr(q4patch, "_PATCHED", False)
+    for module_name, class_name in (
+        ("mlx_lm.models.qwen3_5", "MLP"),
+        ("mlx_vlm.models.qwen3_5.language", "Qwen3_5MLP"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        cls = getattr(module, class_name, None)
+        if cls is None:
+            continue
+        original = cls.__dict__.get("_omlx_q4_mlp_original_call")
+        monkeypatch.setattr(
+            cls,
+            "__call__",
+            original if original is not None else cls.__call__,
+        )
+        monkeypatch.delattr(cls, "_omlx_q4_mlp_patched", raising=False)
+        monkeypatch.delattr(cls, "_omlx_q4_mlp_original_call", raising=False)
+
+
 def _require_q4_kernel():
     from omlx.custom_kernels.quant_matmul import fast
 

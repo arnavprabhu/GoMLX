@@ -1168,7 +1168,9 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
     if fast.has_symbol("sym_rmsnorm_a8_stage_a"):
         nw = mx.random.normal((K,)).astype(mx.bfloat16)
         plain, qa, sa = fast.sym_rmsnorm_a8_stage_a(x_tok, nw, 1e-6, hadamard=True)
-        plain_ref = mx.fast.rms_norm(x_tok, nw, 1e-6)
+        plain_ref = mx.fast.rms_norm(
+            x_tok.astype(mx.float32), nw.astype(mx.float32), 1e-6
+        ).astype(x_tok.dtype)
         qa_ref, sa_ref = fast.sym_a8_stage_a(plain_ref, hadamard=True)
         mx.eval(plain, qa, sa, plain_ref, qa_ref, sa_ref)
         assert plain.shape == plain_ref.shape
@@ -1177,8 +1179,12 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
         assert float(mx.min(sa).item()) >= 0.0
         assert bool(mx.all(mx.isfinite(sa)).item())
-        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa[..., None].astype(mx.float32)
-        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref[..., None].astype(mx.float32)
+        deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa.T[
+            ..., None
+        ].astype(mx.float32)
+        deq_ref = qa_ref.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa_ref.T[
+            ..., None
+        ].astype(mx.float32)
         a8_rel = float(
             (
                 mx.sqrt(mx.mean((deq - deq_ref) ** 2))

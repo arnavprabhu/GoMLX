@@ -400,7 +400,7 @@ async def test_cancel_during_scoring_drains_only_current_score(
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tmp_path):
     bench = cls()
-    module = importlib.import_module(cls.__module__)
+    sandbox = importlib.import_module("omlx.eval.sandbox")
     marker = tmp_path / "started"
     release = tmp_path / "release"
     body = (
@@ -432,14 +432,14 @@ async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tm
         bench, "format_prompt", lambda item: [{"role": "user", "content": item["id"]}]
     )
     temp_files = []
-    original_temp = module.tempfile.NamedTemporaryFile
+    original_temp = sandbox.tempfile.NamedTemporaryFile
 
     def tracked_temp(*args, **kwargs):
         result = original_temp(*args, **kwargs)
         temp_files.append(result.name)
         return result
 
-    monkeypatch.setattr(module.tempfile, "NamedTemporaryFile", tracked_temp)
+    monkeypatch.setattr(sandbox.tempfile, "NamedTemporaryFile", tracked_temp)
 
     async def wait_for_file():
         while not marker.exists() or not marker.read_text():
