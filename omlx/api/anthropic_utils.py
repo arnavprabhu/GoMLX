@@ -221,21 +221,30 @@ def _parse_harmony_tool_result(
     raw_content: Any,
     max_tool_result_tokens: int | None,
     tokenizer: Any | None,
+    *,
+    is_error: bool = False,
 ) -> Any:
     if isinstance(raw_content, str):
         try:
             parsed = json.loads(raw_content)
         except (json.JSONDecodeError, ValueError):
             parsed = raw_content
-        return _format_harmony_tool_result(
+        result = _format_harmony_tool_result(
             raw_content if parsed is None else parsed,
             max_tool_result_tokens,
             tokenizer,
         )
-    if isinstance(raw_content, list):
+    elif isinstance(raw_content, list):
         extracted = _extract_tool_result_content(raw_content)
-        return _format_harmony_tool_result(extracted, max_tool_result_tokens, tokenizer)
-    return raw_content
+        result = _format_harmony_tool_result(
+            extracted, max_tool_result_tokens, tokenizer
+        )
+    else:
+        result = raw_content
+
+    if is_error:
+        return {"is_error": True, "error": result}
+    return result
 
 
 def _iter_anthropic_list_messages(
@@ -319,8 +328,8 @@ def convert_anthropic_to_internal(
         image_parts: list[dict] = []
         audio_parts: list[dict] = []
         tool_calls: list[dict] = []
+        tool_results: list[dict[str, Any]] = []
         thinking_parts: list[str] = []
-        saw_tool_result = False
         saw_tool_markup = False
         native_role = native_tool_calling and role in ("assistant", "user")
 
@@ -351,14 +360,7 @@ def convert_anthropic_to_internal(
                     saw_tool_markup = True
             elif block_type == "tool_result":
                 if native_role and role == "user":
-                    msg_dict = _build_message_from_parts(
-                        role, text_parts, image_parts, audio_parts
-                    )
-                    if msg_dict:
-                        processed_messages.append(msg_dict)
-                    text_parts, image_parts, audio_parts = [], [], []
-                    saw_tool_result = True
-                    processed_messages.append(
+                    tool_results.append(
                         {
                             "role": "tool",
                             "tool_call_id": block_dict.get("tool_use_id", ""),
@@ -366,6 +368,7 @@ def convert_anthropic_to_internal(
                                 block_dict.get("content", ""),
                                 max_tokens=max_tool_result_tokens,
                                 tokenizer=tokenizer,
+                                is_error=bool(block_dict.get("is_error")),
                             ),
                         }
                     )
@@ -397,9 +400,10 @@ def convert_anthropic_to_internal(
 
         msg_dict = _build_message_from_parts(role, text_parts, image_parts, audio_parts)
         if native_role and role == "user":
+            processed_messages.extend(tool_results)
             if msg_dict:
                 processed_messages.append(msg_dict)
-            elif not saw_tool_result:
+            elif not tool_results:
                 processed_messages.append({"role": role, "content": ""})
             continue
 
@@ -480,6 +484,7 @@ def convert_anthropic_to_internal_harmony(
                             block_dict.get("content", ""),
                             max_tool_result_tokens,
                             tokenizer,
+                            is_error=bool(block_dict.get("is_error")),
                         ),
                     }
                 )
@@ -663,6 +668,8 @@ def _extract_tool_result_content(
     content: Any,
     max_tokens: int | None = None,
     tokenizer: Any | None = None,
+    *,
+    is_error: bool = False,
 ) -> str:
     """Extract text from tool result content.
 
@@ -670,6 +677,7 @@ def _extract_tool_result_content(
         content: Raw tool result content (str, list, or dict).
         max_tokens: Maximum token count for the result. If exceeded, content is truncated.
         tokenizer: Tokenizer instance for token counting and truncation.
+        is_error: If True, prefix extracted text with ``[Tool Error]: ``.
 
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
@@ -695,6 +703,9 @@ def _extract_tool_result_content(
             result_text = json.dumps(content)
     else:
         result_text = str(content)
+
+    if is_error:
+        result_text = f"[Tool Error]: {result_text}"
 
     # Truncate by token count if configured
     if max_tokens and tokenizer and result_text:
