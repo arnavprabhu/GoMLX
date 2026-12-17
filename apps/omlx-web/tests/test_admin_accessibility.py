@@ -761,8 +761,24 @@ def test_shared_progress_bar_macro_and_async_progress_bars():
     settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
         encoding="utf-8"
     )
+    cluster = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    modal_settings = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    recommendations = (
+        ROOT / "omlx_web/templates/dashboard/_recommendations.html"
+    ).read_text(encoding="utf-8")
+    active_models = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_active_models.html"
+    ).read_text(encoding="utf-8")
     assert models.count("ui.progress_bar(") >= 3
     assert settings.count("ui.progress_bar(") >= 2
+    assert cluster.count("ui.progress_bar(") >= 1
+    assert modal_settings.count("ui.progress_bar(") >= 2
+    assert recommendations.count("ui.progress_bar(") >= 1
+    assert active_models.count("ui.progress_bar(") >= 1
 
     class _RenderedProgressParser(HTMLParser):
         def __init__(self):
@@ -776,10 +792,82 @@ def test_shared_progress_bar_macro_and_async_progress_bars():
 
     parser = _RenderedProgressParser()
     parser.feed(_render_template("dashboard.html"))
-    assert len(parser.bars) >= 9
+    assert len(parser.bars) >= 14
     for attrs in parser.bars:
         assert attrs.get("aria-valuemin") == "0"
         assert attrs.get("aria-valuemax") == "100"
+        assert ":aria-valuenow" in attrs
+        assert attrs.get("aria-label") or attrs.get(":aria-label")
+
+
+def test_shared_meter_bar_macro_and_memory_gauges():
+    ui_macros = (ROOT / "omlx_web/templates/components/ui.html").read_text(
+        encoding="utf-8"
+    )
+    macro = re.search(
+        r"\{% macro meter_bar\(.*?\{%- endmacro %\}", ui_macros, re.DOTALL
+    )
+    assert macro is not None
+    body = macro.group(0)
+    assert 'role="meter"' in body
+    assert 'aria-valuemin="{{ min_value }}"' in body
+    assert 'aria-valuemax="{{ max_value }}"' in body
+    assert ":aria-valuenow=" in body
+    assert "missing_aria_label_on_meter_bar()" in body
+
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_meter_bar"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.meter_bar('50', width_expr='50') }}"
+        ).render()
+
+    direct_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.meter_bar('50', aria_label='Memory', width_expr='50', valuetext_expr=\"'50%'\") }}"
+    ).render()
+    assert 'role="meter"' in direct_html
+    assert 'aria-label="Memory"' in direct_html
+    assert ':aria-valuenow="50"' in direct_html
+    assert ":aria-valuetext=\"'50%'\"" in direct_html
+
+    slot_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.meter_bar('75', aria_label='Pressure', fill_style_expr='barStyle') %}"
+        "<div data-threshold-marker></div>"
+        "{% endcall %}"
+    ).render()
+    assert 'role="meter"' in slot_html
+    assert "data-threshold-marker" in slot_html
+
+    recommendations = (
+        ROOT / "omlx_web/templates/dashboard/_recommendations.html"
+    ).read_text(encoding="utf-8")
+    active_models = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_active_models.html"
+    ).read_text(encoding="utf-8")
+    assert recommendations.count("ui.meter_bar(") >= 3
+    assert active_models.count("ui.meter_bar(") >= 2
+
+    class _RenderedMeterParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.meters = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "meter":
+                self.meters.append(attr_map)
+
+    parser = _RenderedMeterParser()
+    parser.feed(_render_template("dashboard.html"))
+    assert len(parser.meters) >= 5
+    for attrs in parser.meters:
+        assert attrs.get("aria-valuemin") is not None
+        assert attrs.get("aria-valuemax") is not None
         assert ":aria-valuenow" in attrs
         assert attrs.get("aria-label") or attrs.get(":aria-label")
 
@@ -815,6 +903,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/dashboard/_usage.html": [
             "ui.status_banner('error'",
             "ui.status_banner('disabled'",
+            "ui.status_banner('loading && !data && !disabled'",
+            "ui.status_banner('data.totals.requests === 0'",
         ],
         "omlx_web/templates/dashboard/_logs.html": [
             "ui.status_banner('logError'",
@@ -825,15 +915,23 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('recommendationsError && !recommendations'",
         ],
         "omlx_web/templates/dashboard/_cluster.html": [
+            "ui.status_banner(\"wizardState() === 'error'\"",
+            "ui.status_banner(\"versionMismatches().length && wizardState() !== 'error'\"",
             "ui.status_banner('manualError'",
             "ui.status_banner(\"join.state === 'error'\"",
             "ui.status_banner(\"join.state === 'awaiting_approval' && join.error\"",
             "ui.status_banner('pairing.error'",
+            "ui.status_banner('planLoading'",
+            "ui.status_banner('planError'",
+            "ui.status_banner('planFitFailure'",
+            "ui.status_banner('stagingError'",
+            "ui.status_banner('membershipError'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
             "ui.status_banner('saveSuccess'",
             "ui.status_banner('saveError'",
+            "ui.status_banner('globalSettingsDirty || saveError'",
             "ui.status_banner('restartServer.message'",
             "ui.status_banner('splashPath.error'",
             "ui.status_banner('splashOptionsError'",
@@ -875,6 +973,7 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
+            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
@@ -883,6 +982,22 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         source = (ROOT / rel_path).read_text(encoding="utf-8")
         for snippet in snippets:
             assert snippet in source, f"{rel_path} missing {snippet}"
+
+    cluster_source = (ROOT / "omlx_web/templates/dashboard/_cluster.html").read_text(
+        encoding="utf-8"
+    )
+    assert cluster_source.count("ui.status_banner('pairing.error'") >= 3
+
+    settings_source = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    sticky_bar = re.search(
+        r'class="settings-sticky-bar".*?class="settings-sticky-bar__actions"',
+        settings_source,
+        re.DOTALL,
+    )
+    assert sticky_bar is not None
+    assert "aria-live=" not in sticky_bar.group(0)
 
 
 def test_cluster_toasts_use_region_without_duplicate_live_roles():
@@ -1004,6 +1119,21 @@ def test_chat_streaming_and_warnings_expose_status_semantics():
         "window.omlxAnnounce(window.t('cluster.common.copied') || 'Copied!', 'polite')"
         in chat_html
     )
+    save_fn = re.search(
+        r"savePromptProfile\(\)\s*\{.*?deletePromptProfile\(", chat_html, re.DOTALL
+    )
+    assert save_fn is not None
+    assert "window.omlxAnnounce(" in save_fn.group(0)
+    assert "chat.status.prompt_profile_saved" in save_fn.group(0)
+
+    delete_fn = re.search(
+        r"deletePromptProfile\(name\)\s*\{.*?startRenamingPromptProfile\(",
+        chat_html,
+        re.DOTALL,
+    )
+    assert delete_fn is not None
+    assert "window.omlxAnnounce(" in delete_fn.group(0)
+    assert "chat.status.prompt_profile_deleted" in delete_fn.group(0)
 
 
 def test_replace_icon_hides_decorative_lucide_svgs():

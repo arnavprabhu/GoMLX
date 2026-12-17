@@ -462,10 +462,14 @@
                                 <p class="text-xs"
                                    :class="prefillHelper.status?.state === 'error' ? 'text-red-600' : (['offline', 'stopped'].includes(prefillHelper.status?.state) ? 'text-amber-700' : 'text-neutral-600')"
                                    x-text="prefillHelperPending() ? window.t('modal.model_settings.prefill_helper_not_applied') : prefillHelperStatusText()"></p>
-                                <div x-show="prefillHelper.status?.state === 'copying'" class="h-1.5 bg-neutral-200 rounded-full overflow-hidden">
-                                    <div class="h-full bg-black transition-all duration-500"
-                                         :style="'width: ' + Math.min(100, Math.round(100 * (prefillHelper.status?.done || 0) / Math.max(1, prefillHelper.status?.bytes || 1))) + '%'"></div>
-                                </div>
+                                {{ ui.progress_bar(
+                                    'Math.min(100, Math.round(100 * (prefillHelper.status?.done || 0) / Math.max(1, prefillHelper.status?.bytes || 1)))',
+                                    aria_label=t('modal.model_settings.prefill_helper_copy_progress_aria'),
+                                    valuenow_expr='Math.min(100, Math.round(100 * (prefillHelper.status?.done || 0) / Math.max(1, prefillHelper.status?.bytes || 1)))',
+                                    track_cls='h-1.5 bg-neutral-200 rounded-full overflow-hidden',
+                                    fill_cls='h-full bg-black transition-all duration-500',
+                                    show_expr="prefillHelper.status?.state === 'copying'"
+                                ) }}
                                 <p x-show="prefillHelper.status?.on_battery && ['ready', 'working'].includes(prefillHelper.status?.state)" class="text-xs text-amber-700"
                                    x-text="window.t('modal.model_settings.prefill_helper_battery').replace('{name}', prefillHelper.status?.name || '')"></p>
                                 <button type="button" x-show="prefillHelperPending()" :disabled="prefillHelper.busy"
@@ -1139,10 +1143,13 @@
                                         <div class="text-xs text-neutral-600">
                                             <span class="block break-words" x-text="aneTuning.status?.message || '{{ t('modal.model_settings.qwen_ane_tune_preparing')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></span>
                                         </div>
-                                        <div class="h-1.5 overflow-hidden rounded-full bg-neutral-200">
-                                            <div class="h-full rounded-full bg-neutral-900 transition-all duration-300"
-                                                 :style="`width: ${aneTuningProgressPercent()}%`"></div>
-                                        </div>
+                                        {{ ui.progress_bar(
+                                            'aneTuningProgressPercent()',
+                                            aria_label=t('modal.model_settings.qwen_ane_tune_progress_aria'),
+                                            valuenow_expr='Math.round(aneTuningProgressPercent())',
+                                            track_cls='h-1.5 overflow-hidden rounded-full bg-neutral-200',
+                                            fill_cls='h-full rounded-full bg-neutral-900 transition-all duration-300'
+                                        ) }}
                                     </div>
 
                                     <p x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.recommendation"
