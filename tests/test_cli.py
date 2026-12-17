@@ -3060,6 +3060,56 @@ class TestCLIModelCommands:
                 {"command": "rm", "model_id": "Qwen3-8B-4bit", "yes": True},
             ),
             (
+                ["ls", "--detailed"],
+                {"command": "ls", "detailed": True, "json": False},
+            ),
+            (
+                [
+                    "search",
+                    "qwen3",
+                    "--source",
+                    "ms",
+                    "--format",
+                    "all",
+                    "--sort",
+                    "downloads",
+                    "--limit",
+                    "5",
+                    "--json",
+                ],
+                {
+                    "command": "search",
+                    "query": "qwen3",
+                    "source": "ms",
+                    "format": "all",
+                    "sort": "downloads",
+                    "limit": 5,
+                    "json": True,
+                },
+            ),
+            (
+                ["recommended", "--source", "ms", "--json"],
+                {"command": "recommended", "source": "ms", "json": True},
+            ),
+            (
+                [
+                    "show",
+                    "mlx-community/Qwen3-8B-4bit",
+                    "--source",
+                    "hf",
+                    "--token",
+                    "hf_tok",
+                    "--json",
+                ],
+                {
+                    "command": "show",
+                    "model_id": "mlx-community/Qwen3-8B-4bit",
+                    "source": "hf",
+                    "token": "hf_tok",
+                    "json": True,
+                },
+            ),
+            (
                 ["run", "Qwen3-8B-4bit", "Hi", "--system", "Be brief"],
                 {
                     "command": "run",
@@ -3088,6 +3138,9 @@ class TestCLIModelCommands:
             patch("omlx.cli_models.unload_command", _capture),
             patch("omlx.cli_models.rm_command", _capture),
             patch("omlx.cli_models.run_command", _capture),
+            patch("omlx.cli_models.search_command", _capture),
+            patch("omlx.cli_models.recommended_command", _capture),
+            patch("omlx.cli_models.show_command", _capture),
         ):
             with pytest.raises(SystemExit) as exc:
                 cli.main()
@@ -3292,6 +3345,10 @@ class TestCLIModelCommandsEndToEnd:
                 {
                     "id": "Qwen3-8B-4bit",
                     "model_format": "mlx",
+                    "config_model_type": "qwen3",
+                    "model_context_length": 40960,
+                    "source_type": "huggingface",
+                    "source_repo_id": "mlx-community/Qwen3-8B-4bit",
                     "estimated_size": 4_500_000_000,
                     "estimated_size_formatted": "4.19GB",
                     "actual_size": 4_600_000_000,
@@ -3303,6 +3360,10 @@ class TestCLIModelCommandsEndToEnd:
                 {
                     "id": "Llama-3-8B",
                     "model_format": "gguf",
+                    "config_model_type": "llama",
+                    "model_context_length": 8192,
+                    "source_type": "local",
+                    "source_repo_id": None,
                     "estimated_size": 5_000_000_000,
                     "estimated_size_formatted": "4.66GB",
                     "actual_size": 0,
@@ -3312,6 +3373,143 @@ class TestCLIModelCommandsEndToEnd:
                     "pinned": False,
                 },
             ],
+            "hf_search_models": [
+                {
+                    "repo_id": "mlx-community/Qwen3-8B-4bit",
+                    "name": "mlx-community/Qwen3-8B-4bit",
+                    "size": 4 * 1024**3,
+                    "size_formatted": "4.00GB",
+                    "params": 8_000_000_000,
+                    "params_formatted": "8B",
+                    "downloads": 12000,
+                },
+                {
+                    "repo_id": "mlx-community/Qwen3-14B-8bit",
+                    "name": "mlx-community/Qwen3-14B-8bit",
+                    "size": 14 * 1024**3,
+                    "size_formatted": "14.00GB",
+                    "params": 14_000_000_000,
+                    "params_formatted": "14B",
+                    "downloads": 5000,
+                },
+                {
+                    "repo_id": "mlx-community/Qwen3-72B-4bit",
+                    "name": "mlx-community/Qwen3-72B-4bit",
+                    "size": 40 * 1024**3,
+                    "size_formatted": "40.00GB",
+                    "params": 72_000_000_000,
+                    "params_formatted": "72B",
+                    "downloads": 2000,
+                },
+                {
+                    "repo_id": "someone/Qwen3-GGUF",
+                    "name": "someone/Qwen3-GGUF",
+                    "size": 0,
+                    "size_formatted": "",
+                    "params": None,
+                    "params_formatted": None,
+                    "downloads": 300,
+                },
+            ],
+            "ms_search_models": [
+                {
+                    "repo_id": "Qwen/Qwen3-8B-MLX",
+                    "name": "Qwen3-8B-MLX",
+                    "size": 4 * 1024**3,
+                    "size_formatted": "4.00GB",
+                    "params": 8_000_000_000,
+                    "params_formatted": "8B",
+                    "downloads": 8000,
+                },
+            ],
+            "hf_recommendations": {
+                "device": {"chip": "Apple M4 Max"},
+                "memory": {
+                    "total_bytes": 32 * 1024**3,
+                    "static_ceiling_bytes": 16 * 1024**3,
+                    "scenarios": {
+                        "now": {
+                            "ceiling_bytes": 16 * 1024**3,
+                            "usable_bytes": 16 * 1024**3,
+                        }
+                    },
+                },
+                "sections": {
+                    "best": [
+                        {
+                            "repo_id": "mlx-community/Qwen3-8B-4bit",
+                            "name": "Qwen3-8B",
+                            "quant_label": "oQ4e",
+                            "download_bytes": 4_500_000_000,
+                            "tokens_per_second": 92.4,
+                            "max_context": 32768,
+                        }
+                    ],
+                    "bigger": [],
+                    "precise": [],
+                    "faster": [
+                        {
+                            "repo_id": "mlx-community/Qwen3-4B-4bit",
+                            "name": "Qwen3-4B",
+                            "quant_label": "oQ4e",
+                            "download_bytes": 2_200_000_000,
+                            "tokens_per_second": 150.0,
+                            "max_context": 32768,
+                        }
+                    ],
+                    "unlock": [],
+                },
+                "disk": {
+                    "model_dir": "/tmp/omlx-models",
+                    "free_bytes": 120 * 1024**3,
+                },
+            },
+            "ms_recommended": {
+                "trending": [
+                    {
+                        "repo_id": "Qwen/Qwen3-8B-MLX",
+                        "name": "Qwen3-8B-MLX",
+                        "params_formatted": "8B",
+                        "size": 4 * 1024**3,
+                        "size_formatted": "4.00GB",
+                        "downloads": 9500,
+                    }
+                ],
+                "popular": [
+                    {
+                        "repo_id": "Qwen/Qwen2.5-7B-MLX",
+                        "name": "Qwen2.5-7B-MLX",
+                        "params_formatted": "7B",
+                        "size": 3_800_000_000,
+                        "size_formatted": "3.54GB",
+                        "downloads": 25000,
+                    }
+                ],
+            },
+            "hf_model_info": {
+                "repo_id": "mlx-community/Qwen3-8B-4bit",
+                "name": "mlx-community/Qwen3-8B-4bit",
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+                "download_all_size": 4_500_000_000,
+                "disk_free": 120 * 1024**3,
+                "pipeline_tag": "text-generation",
+                "tags": ["mlx", "qwen3", "4bit"],
+            },
+            "ms_model_info": {
+                "repo_id": "Qwen/Qwen3-8B-MLX",
+                "name": "Qwen3-8B-MLX",
+                "params": None,
+                "params_formatted": None,
+                "size": 4_200_000_000,
+                "size_formatted": "3.91GB",
+                "disk_free": 100 * 1024**3,
+                "pipeline_tag": "text-generation",
+                "tags": ["mlx", "modelscope"],
+            },
+            "hf_tokens_seen": [],
             "health_loading": False,
         }
 
@@ -3395,6 +3593,27 @@ class TestCLIModelCommandsEndToEnd:
                     state["pull_polls"] += 1
                     task = seq[idx]
                     self._send_json(200, {"tasks": [task]})
+                    return
+                if self.path.startswith("/admin/api/hf/search"):
+                    models = list(state["hf_search_models"])
+                    self._send_json(200, {"models": models, "total": len(models)})
+                    return
+                if self.path.startswith("/admin/api/ms/search"):
+                    models = list(state["ms_search_models"])
+                    self._send_json(200, {"models": models, "total": len(models)})
+                    return
+                if self.path == "/admin/api/hf/recommendations":
+                    self._send_json(200, state["hf_recommendations"])
+                    return
+                if self.path == "/admin/api/ms/recommended":
+                    self._send_json(200, state["ms_recommended"])
+                    return
+                if self.path.startswith("/admin/api/hf/model-info"):
+                    state["hf_tokens_seen"].append(self.headers.get("x-hf-token"))
+                    self._send_json(200, state["hf_model_info"])
+                    return
+                if self.path.startswith("/admin/api/ms/model-info"):
+                    self._send_json(200, state["ms_model_info"])
                     return
                 self._send_json(404, {"detail": "Not found"})
 
@@ -4346,6 +4565,265 @@ class TestCLIModelCommandsEndToEnd:
             "secret chain of thought" not in msg["content"]
             for msg in chat_posts[2]["messages"]
         )
+
+    def test_ls_detailed_flag(self, mock_server, capsys):
+        from omlx.cli_models import ls_command
+
+        port, _ = mock_server
+        # Default output remains 4 columns without --detailed
+        default_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            json=False,
+            detailed=False,
+        )
+        assert ls_command(default_args) == 0
+        default_out = capsys.readouterr().out
+        header_line = default_out.splitlines()[0]
+        assert header_line.split() == ["ID", "FORMAT", "SIZE", "STATE"]
+
+        # --detailed adds ARCHITECTURE, CONTEXT, and SOURCE
+        detailed_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            json=False,
+            detailed=True,
+        )
+        assert ls_command(detailed_args) == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()[0].split() == [
+            "ID",
+            "FORMAT",
+            "ARCHITECTURE",
+            "CONTEXT",
+            "SIZE",
+            "STATE",
+            "SOURCE",
+        ]
+        assert "qwen3" in out
+        assert "40960" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "llama" in out
+        assert "8192" in out
+        assert "local" in out
+
+    def test_search_hf_and_ms_table_fit_and_json(self, mock_server, capsys):
+        from omlx.cli_models import search_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            query="qwen3",
+            source="hf",
+            format="mlx",
+            sort="trending",
+            limit=10,
+            json=False,
+        )
+        assert search_command(args) == 0
+        out = capsys.readouterr().out
+        assert out.splitlines()[0].split() == ["ID", "FORMAT", "PARAMS", "SIZE", "FIT"]
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "fits" in out
+        assert "tight" in out
+        assert "too large" in out
+        assert "unknown" in out
+
+        # JSON output includes memory_fit and memory_ceiling_bytes
+        json_args = SimpleNamespace(**{**vars(args), "json": True})
+        assert search_command(json_args) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["memory_ceiling_bytes"] == 16 * 1024**3
+        fits_by_id = {m["repo_id"]: m["memory_fit"] for m in payload["models"]}
+        assert fits_by_id["mlx-community/Qwen3-8B-4bit"] == "fits"
+        assert fits_by_id["mlx-community/Qwen3-14B-8bit"] == "tight"
+        assert fits_by_id["mlx-community/Qwen3-72B-4bit"] == "too large"
+        assert fits_by_id["someone/Qwen3-GGUF"] == "unknown"
+
+        # ModelScope search hits /admin/api/ms/search
+        ms_args = SimpleNamespace(**{**vars(args), "source": "ms", "format": "all"})
+        assert search_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert any(
+            method == "GET" and path.startswith("/admin/api/ms/search?")
+            for method, path, _ in state["requests"]
+        )
+
+    def test_recommended_hf_and_ms_and_json(self, mock_server, capsys):
+        from omlx.cli_models import recommended_command
+
+        port, _ = mock_server
+        hf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            source="hf",
+            json=False,
+        )
+        assert recommended_command(hf_args) == 0
+        out = capsys.readouterr().out
+        assert "Free disk: 120.00GB (/tmp/omlx-models)" in out
+        assert "Best fit:" in out
+        assert "Faster:" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+        assert "oQ4e" in out
+        assert "92.4 tok/s" in out
+
+        hf_json = SimpleNamespace(**{**vars(hf_args), "json": True})
+        assert recommended_command(hf_json) == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed["disk"]["free_bytes"] == 120 * 1024**3
+        assert len(parsed["sections"]["best"]) == 1
+
+        ms_args = SimpleNamespace(**{**vars(hf_args), "source": "ms"})
+        assert recommended_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Trending:" in ms_out
+        assert "Popular:" in ms_out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "Qwen/Qwen2.5-7B-MLX" in ms_out
+
+    def test_show_local_and_remote_and_json(self, mock_server, capsys):
+        from omlx.cli_models import show_command
+
+        port, state = mock_server
+        # Local model
+        local_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            source="hf",
+            token="",
+            json=False,
+        )
+        assert show_command(local_args) == 0
+        out = capsys.readouterr().out
+        assert "Qwen3-8B-4bit" in out
+        assert "qwen3" in out
+        assert "40960" in out
+        assert "4.28GB" in out
+        assert "loaded" in out
+        assert "mlx-community/Qwen3-8B-4bit" in out
+
+        local_json = SimpleNamespace(**{**vars(local_args), "json": True})
+        assert show_command(local_json) == 0
+        assert json.loads(capsys.readouterr().out)["config_model_type"] == "qwen3"
+
+        # Remote HF model with --token
+        hf_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Qwen3-8B-4bit",
+            source="hf",
+            token="hf_secret_123",
+            json=False,
+        )
+        assert show_command(hf_args) == 0
+        hf_out = capsys.readouterr().out
+        assert "mlx-community/Qwen3-8B-4bit" in hf_out
+        assert "8B" in hf_out
+        assert "4.19GB" in hf_out
+        assert "120.00GB" in hf_out
+        assert "mlx, qwen3, 4bit" in hf_out
+        assert "hf_secret_123" in state["hf_tokens_seen"]
+
+        hf_json = SimpleNamespace(**{**vars(hf_args), "json": True})
+        assert show_command(hf_json) == 0
+        assert (
+            json.loads(capsys.readouterr().out)["repo_id"]
+            == "mlx-community/Qwen3-8B-4bit"
+        )
+
+        # Remote MS model
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen/Qwen3-8B-MLX",
+            source="ms",
+            token="",
+            json=False,
+        )
+        assert show_command(ms_args) == 0
+        ms_out = capsys.readouterr().out
+        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "ModelScope" in ms_out
+        assert "100.00GB" in ms_out
+
+        # Unknown non-repo ID fails clearly
+        missing_args = SimpleNamespace(
+            **{**vars(local_args), "model_id": "nonexistent"}
+        )
+        assert show_command(missing_args) == 1
+        assert "not found locally" in capsys.readouterr().err
+
+    def test_pull_short_name_interactive_tty_and_non_tty(self, mock_server, capsys):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="qwen3",
+            source="hf",
+            token="",
+        )
+
+        # Non-TTY stdin prints candidates to stderr and exits non-zero without blocking
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "mlx-community/Qwen3-8B-4bit" in err
+        assert "omlx pull mlx-community/Qwen3-8B-4bit" in err
+
+        # Interactive TTY prompts and downloads the chosen repository
+        state["pull_polls"] = 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="2"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Successfully pulled mlx-community/Qwen3-14B-8bit" in out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {"repo_id": "mlx-community/Qwen3-14B-8bit"},
+        ) in state["requests"]
+
+        # Interactive TTY cancel
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="q"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 0
+        assert "Aborted." in capsys.readouterr().out
+
+        # Interactive TTY out-of-range selection
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="99"),
+        ):
+            rc = pull_command(args, poll_interval=0.0)
+        assert rc == 1
+        assert "out of range" in capsys.readouterr().err
 
 
 class TestCLIQuantizeAndHelpOverhaul:
