@@ -132,6 +132,115 @@
         return true;
     }
 
+    function handlePopoverKeydown(event, closeFn, triggerRef) {
+        if (!event || event.altKey || event.ctrlKey || event.metaKey) return false;
+        if (event.key !== 'Escape') return false;
+        event.preventDefault();
+        if (typeof event.stopPropagation === 'function') event.stopPropagation();
+        const containerEl = event.currentTarget;
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        const focusInside = Boolean(
+            !containerEl
+            || (active && typeof containerEl.contains === 'function' && containerEl.contains(active))
+        );
+        if (typeof closeFn === 'function') closeFn();
+        if (focusInside) {
+            const triggerEl = resolveElement(triggerRef);
+            if (triggerEl && typeof triggerEl.focus === 'function') {
+                triggerEl.focus();
+            }
+        }
+        return true;
+    }
+
+    function omlxMenu(config = {}) {
+        return {
+            open: false,
+
+            toggle() {
+                if (this.open) {
+                    this.closeMenu(false);
+                } else {
+                    this.openMenu(false);
+                }
+            },
+
+            openMenu(focusPos = false) {
+                this.open = true;
+                if (focusPos) {
+                    const position = focusPos === 'last' ? 'last' : 'first';
+                    const focus = () => focusMenuItem(this.$refs?.panel || config.panelId || null, position);
+                    if (typeof this.$nextTick === 'function') {
+                        this.$nextTick(focus);
+                    } else {
+                        focus();
+                    }
+                }
+            },
+
+            closeMenu(restoreFocus = false) {
+                const wasOpen = this.open;
+                this.open = false;
+                if (restoreFocus && wasOpen) {
+                    const triggerEl = resolveElement(this.$refs?.trigger || config.triggerId || null);
+                    if (triggerEl && typeof triggerEl.focus === 'function') {
+                        triggerEl.focus();
+                    }
+                }
+            },
+
+            onTriggerKeydown(event) {
+                return handleMenuTriggerKeydown(event, {
+                    isOpen: () => Boolean(this.open),
+                    open: (focusPos) => this.openMenu(focusPos),
+                    close: (restoreFocus) => this.closeMenu(restoreFocus),
+                });
+            },
+
+            onPanelKeydown(event) {
+                return handleMenuKeydown(
+                    event,
+                    () => this.closeMenu(false),
+                    this.$refs?.trigger || config.triggerId || null
+                );
+            },
+        };
+    }
+
+    function omlxPopover(config = {}) {
+        return {
+            open: false,
+
+            toggle() {
+                this.open = !this.open;
+            },
+
+            openPopover() {
+                this.open = true;
+            },
+
+            closePopover(restoreFocus = false) {
+                const wasOpen = this.open;
+                this.open = false;
+                if (restoreFocus && wasOpen) {
+                    const triggerEl = resolveElement(this.$refs?.trigger || config.triggerId || null);
+                    if (triggerEl && typeof triggerEl.focus === 'function') {
+                        triggerEl.focus();
+                    }
+                }
+            },
+
+            onKeydown(event) {
+                if (!this.open) return false;
+                return handlePopoverKeydown(
+                    event,
+                    () => this.closePopover(false),
+                    this.$refs?.trigger || config.triggerId || null
+                );
+            },
+        };
+    }
+
     function handleDocumentEscape(event) {
         if (!event || event.key !== 'Escape' || event.defaultPrevented) return;
         let dismissed = false;
@@ -248,10 +357,13 @@
         focusMenuItem,
         handleMenuTriggerKeydown,
         handleMenuKeydown,
+        handlePopoverKeydown,
         handleDocumentEscape,
         registerDismissible,
         linkDescribedBy,
         unlinkDescribedBy,
+        omlxMenu,
+        omlxPopover,
         omlxTooltip,
     };
 
@@ -259,6 +371,8 @@
 
     if (global) {
         global.omlxMenuTooltip = api;
+        global.omlxMenu = omlxMenu;
+        global.omlxPopover = omlxPopover;
         global.omlxTooltip = omlxTooltip;
     }
 

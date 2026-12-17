@@ -6,12 +6,35 @@ import Foundation
 import Observation
 
 /// Model, prompt, and output options used for one conversation.
-struct AskAIProfile: Equatable, Sendable {
+struct AskAIProfile: Codable, Equatable, Sendable {
     var model: String
     var systemPrompt: String
     var allowThinking: Bool
     var autoCopy: Bool
     var tools = AskAIToolPrefs()
+
+    init(
+        model: String,
+        systemPrompt: String,
+        allowThinking: Bool,
+        autoCopy: Bool,
+        tools: AskAIToolPrefs = AskAIToolPrefs()
+    ) {
+        self.model = model
+        self.systemPrompt = systemPrompt
+        self.allowThinking = allowThinking
+        self.autoCopy = autoCopy
+        self.tools = tools
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = c.lenient(String.self, .model) ?? ""
+        systemPrompt = c.lenient(String.self, .systemPrompt) ?? ""
+        allowThinking = c.lenient(Bool.self, .allowThinking) ?? false
+        autoCopy = c.lenient(Bool.self, .autoCopy) ?? false
+        tools = c.lenient(AskAIToolPrefs.self, .tools) ?? AskAIToolPrefs()
+    }
 }
 
 /// Tools the model may call while it answers. Off until tool calling is on.
@@ -224,6 +247,8 @@ struct AskAIEndpoint: Equatable, Sendable {
 }
 
 struct AskAIPrefs: Codable, Equatable, Sendable {
+    /// Sentinel value for `newConversationAfter` meaning never reset automatically.
+    static let neverResetInterval: TimeInterval = -1
     static let defaultPanelWidth: Double = 680
     static let defaultPrompt = """
         You are Ask AI, a quick assistant the user opens over any app on their Mac.

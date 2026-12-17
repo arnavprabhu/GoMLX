@@ -4,12 +4,22 @@
 
 import Foundation
 
-struct ChatMessage: Equatable, Sendable {
-    enum Role: String, Sendable { case system, user, assistant, tool }
+/// A non-image file sent to `/v1/chat/completions` as an OpenAI `type: "file"` part.
+struct ChatFileAttachment: Codable, Equatable, Sendable {
+    let filename: String
+    let mimeType: String
+    /// Raw base64-encoded file bytes.
+    let fileData: String
+}
+
+struct ChatMessage: Codable, Equatable, Sendable {
+    enum Role: String, Codable, Sendable { case system, user, assistant, tool }
     let role: Role
     let content: String
     /// `data:` image URLs, sent as image parts before the text.
     var imageURLs: [String] = []
+    /// Non-image attachments sent as OpenAI `type: "file"` parts.
+    var files: [ChatFileAttachment] = []
     /// Calls made by an assistant message, whose content may be empty.
     var toolCalls: [ChatToolCall] = []
     /// The call a tool message answers.
@@ -17,7 +27,7 @@ struct ChatMessage: Equatable, Sendable {
 }
 
 /// A function call the model asked for, with its arguments as JSON text.
-struct ChatToolCall: Equatable, Sendable {
+struct ChatToolCall: Codable, Equatable, Sendable {
     var id: String
     var name: String
     var arguments: String
@@ -75,11 +85,12 @@ enum ChatStreamError: LocalizedError, Equatable {
 }
 
 struct ChatCompletionBody: Encodable {
-    /// Plain string content, or OpenAI content parts when images are attached.
+    /// Plain string content, or OpenAI content parts when images or files are attached.
     struct Message: Encodable {
         let role: String
         let content: String
         let imageURLs: [String]
+        var files: [ChatFileAttachment] = []
         var toolCalls: [ChatToolCall] = []
         var toolCallID: String?
 
@@ -97,9 +108,15 @@ struct ChatCompletionBody: Encodable {
 
         private struct Part: Encodable {
             struct ImageURL: Encodable { let url: String }
+            struct File: Encodable {
+                let filename: String
+                let mimeType: String
+                let fileData: String
+            }
             let type: String
             var text: String?
             var imageUrl: ImageURL?
+            var file: File?
         }
 
         func encode(to encoder: Encoder) throws {
@@ -111,11 +128,14 @@ struct ChatCompletionBody: Encodable {
                 }, forKey: .toolCalls)
             }
             try container.encodeIfPresent(toolCallID, forKey: .toolCallId)
-            guard !imageURLs.isEmpty else {
+            guard !imageURLs.isEmpty || !files.isEmpty else {
                 try container.encode(content, forKey: .content)
                 return
             }
             var parts = imageURLs.map { Part(type: "image_url", imageUrl: .init(url: $0)) }
+            parts += files.map {
+                Part(type: "file", file: .init(filename: $0.filename, mimeType: $0.mimeType, fileData: $0.fileData))
+            }
             if !content.isEmpty {
                 parts.append(Part(type: "text", text: content))
             }
@@ -171,7 +191,7 @@ struct ChatCompletionBody: Encodable {
         self.model = model
         self.messages = messages.map {
             Message(role: $0.role.rawValue, content: $0.content, imageURLs: $0.imageURLs,
-                    toolCalls: $0.toolCalls, toolCallID: $0.toolCallID)
+                    files: $0.files, toolCalls: $0.toolCalls, toolCallID: $0.toolCallID)
         }
         self.chatTemplateKwargs = allowThinking ? nil : TemplateKwargs(enableThinking: false)
         self.gpuPowerLimitW = gpuPowerLimitW

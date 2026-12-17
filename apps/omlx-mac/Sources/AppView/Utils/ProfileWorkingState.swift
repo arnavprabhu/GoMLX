@@ -33,81 +33,14 @@ enum ActiveProfileState: Equatable {
     }
 }
 
-/// Snapshot of all editable model-settings fields used to detect dirty
-/// state. The VM stores one of these on `load()` and compares the live
-/// observable values against it to decide whether to surface the
-/// Working banner.
-///
-/// Equality is intentionally permissive: empty string == nil, since the
-/// editor uses `""` for "unset" and the server sends `null`. Same for
-/// numeric strings parsing as the same number.
-struct ModelSettingsSnapshot: Equatable {
-    var alias: String
-    var modelTypeOverride: String
-    var contextLength: String
-    var maxTokens: String
-    var temperature: String
-    var topP: String
-    var topK: String
-    var minP: String
-    var repetitionPenalty: String
-    var presencePenalty: String
-    var ttlSeconds: String
-
-    var enableThinking: Bool
-    var thinkingBudgetEnabled: Bool
-    var thinkingBudgetTokens: String
-    var limitToolResults: Bool
-    var toolResultLimitTokens: String
-    var forceSampling: Bool
-    var isPinned: Bool
-
-    var trustRemoteCode: Bool
-    var reasoningParser: String
-
-    var chatTemplateEntries: [ChatTemplateKwargEntry]
-
-    var turboquantKvEnabled: Bool
-    var turboquantKvScheme: String
-    var turboquantKvBits: String
-    var qwen35AnePrefillEnabled: Bool
-    var qwen35AnePrefillSequenceLength: String
-    var qwen35AnePrefillTailPaddingMinTokens: String
-    var qwen35AnePrefillFraction: String
-    var qwen35AnePrefillMaxLayers: String
-    var qwen35AnePrefillDualAne: Bool
-    var qwen35AnePrefillGdn: Bool
-    var qwen35AnePrefillGdnFraction: String
-    var qwen35AnePrefillGdnMaxLayers: String
-    var qwen35AnePrefillCpuEnabled: Bool
-    var qwen35AnePrefillCpuFraction: String
-    var qwen35AnePrefillCpuThreads: String
-    var indexCacheEnabled: Bool
-    var indexCacheFreq: String
-    var specprefillEnabled: Bool
-    var specprefillDraftModel: String
-    var specprefillKeepPct: String
-    var specprefillThreshold: String
-    var dflashEnabled: Bool
-    var dflashDraftModel: String
-    var dflashDraftQuantEnabled: Bool
-    var dflashDraftQuantWeightBits: String
-    var dflashDraftQuantGroupSize: String
-    var dflashBlockSize: String
-    var dflashVerifyMode: String
-    var dflashDraftWindowSize: String
-    var mtpEnabled: Bool
-}
-
 /// Settings keys the server understands inside the free-form `settings`
 /// dict on /profile-templates and /models/{id}/profiles. Mirrors
 /// `UNIVERSAL_PROFILE_FIELDS` + `MODEL_SPECIFIC_PROFILE_FIELDS` from
 /// `omlx/model_profiles.py`. Each key is snake_case; values are JSON-
 /// compatible scalars.
 ///
-/// The list is kept here (not derived from the snapshot) so a field
-/// renamed on either side surfaces as a build break rather than a
-/// silent drop on save.
+/// Explicit key constants ensure a field renamed on either side surfaces
+/// as a build break rather than a silent drop on save.
 enum ProfileSettingsKey {
     // Universal — both templates and model profiles
     static let modelAlias = "model_alias"

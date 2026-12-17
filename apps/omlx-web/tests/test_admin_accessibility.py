@@ -177,27 +177,20 @@ class _InteractiveControlParser(HTMLParser):
 
 
 def test_interactive_controls_never_suppress_keyboard_focus_outline():
-    # The chat composer textarea is the one deliberate exception: it is
-    # borderless inside .input-container, whose :focus-within border is the
-    # focus indicator, so its own outline stays suppressed on purpose.
     composer_wrapper = re.search(
         r"\.input-container:focus-within\s*\{([^}]*)\}", CHAT, re.DOTALL
     )
     assert composer_wrapper is not None
     assert "border-color:" in composer_wrapper.group(1)
-    composer_focus = re.search(
-        r"\.input-container textarea:focus\s*\{([^}]*)\}", CHAT, re.DOTALL
+    assert "outline: none !important" not in CHAT
+    assert (
+        re.search(
+            r'\.reasoning-slider input\[type="range"\]:focus\s*\{[^}]*outline:\s*none',
+            CHAT,
+            re.DOTALL,
+        )
+        is None
     )
-    assert composer_focus is not None
-    assert "outline: none !important;" in composer_focus.group(1)
-    # The reasoning slider likewise trades the outline for its thumb ring.
-    range_focus = re.search(
-        r'\.reasoning-slider input\[type="range"\]:focus\s*\{([^}]*)\}',
-        CHAT,
-        re.DOTALL,
-    )
-    assert range_focus is not None
-    assert "outline: none !important;" in range_focus.group(1)
 
     violations = []
     for page in PAGES:
@@ -231,8 +224,6 @@ def test_interactive_controls_never_suppress_keyboard_focus_outline():
             if "outline-none" in tokens and not any(
                 token.startswith(FOCUS_FALLBACK_PREFIXES) for token in tokens
             ):
-                if tag == "textarea" and attrs.get("x-ref") == "messageInput":
-                    continue
                 violations.append(
                     f"{page.relative_to(ROOT)}:{line_no}: <{tag}> bare outline-none"
                 )
@@ -563,7 +554,12 @@ def test_toggle_controls_expose_their_state():
         tags += [
             tag
             for tag in COMPOSER_SWITCH_BTN.findall(source)
-            if 'role="switch"' not in tag or "aria-checked" not in tag
+            if (
+                'role="switch"' not in tag
+                and 'role="menuitemcheckbox"' not in tag
+                and 'role="{{ role }}"' not in tag
+            )
+            or "aria-checked" not in tag
         ]
         unexposed += [
             f"{page.relative_to(ROOT)} {' '.join(tag.split())}" for tag in tags
@@ -1552,6 +1548,334 @@ def test_auth_forms_use_credential_input_and_programmatic_error_links():
     assert chat_key["@input"] == "apiKeyError = ''"
 
 
+def test_error_attrs_and_switch_macro_error_bindings():
+    for autoescape in (False, True):
+        env = Environment(
+            loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+            autoescape=autoescape,
+        )
+
+        def render_macro(call: str, _env=env) -> str:
+            return str(
+                _env.from_string(
+                    '{% import "components/ui.html" as ui %}' + call
+                ).render()
+            )
+
+        class _SingleTagParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.attrs: dict[str, str] = {}
+
+            def handle_starttag(self, tag, attrs):
+                if not self.attrs:
+                    self.attrs = {k: (v or "") for k, v in attrs}
+
+        def parse_tag(html: str) -> dict[str, str]:
+            parser = _SingleTagParser()
+            parser.feed(html)
+            return parser.attrs
+
+        basic = parse_tag(
+            render_macro("<input {{ ui.error_attrs('fieldErr', 'field-err-id') }}>")
+        )
+        assert basic[":aria-invalid"] == "fieldErr ? 'true' : 'false'"
+        assert basic[":aria-describedby"] == "fieldErr ? 'field-err-id' : null"
+
+        with_hint = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('fieldErr', 'field-err-id', error_expr='formErr', hint_id='field-hint') }}>"
+            )
+        )
+        assert with_hint[":aria-invalid"] == "fieldErr ? 'true' : 'false'"
+        assert (
+            with_hint[":aria-describedby"]
+            == "formErr ? 'field-hint field-err-id' : 'field-hint'"
+        )
+
+        dynamic = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('pairing.error', \"'row-err-' + row.id\", dynamic_error_id=True) }}>"
+            )
+        )
+        assert dynamic[":aria-invalid"] == "pairing.error ? 'true' : 'false'"
+        assert (
+            dynamic[":aria-describedby"]
+            == "pairing.error ? ('row-err-' + row.id) : null"
+        )
+
+        dynamic_with_hint = parse_tag(
+            render_macro(
+                "<input {{ ui.error_attrs('pairing.error', \"'row-err-' + row.id\", hint_id='row-hint', dynamic_error_id=True) }}>"
+            )
+        )
+        assert (
+            dynamic_with_hint[":aria-describedby"]
+            == "pairing.error ? ('row-hint ' + ('row-err-' + row.id)) : 'row-hint'"
+        )
+
+        plain_switch = parse_tag(
+            render_macro("{{ ui.switch('enabled', 'enabled = !enabled') }}")
+        )
+        assert ":aria-invalid" not in plain_switch
+        assert ":aria-describedby" not in plain_switch
+
+        validated_switch = parse_tag(
+            render_macro(
+                "{{ ui.switch('enabled', 'enabled = !enabled', id_attr='sw-1', "
+                "invalid_expr=\"err.field === 'sw'\", error_expr='err.msg', error_id='sw-err') }}"
+            )
+        )
+        assert validated_switch["id"] == "sw-1"
+        assert (
+            validated_switch[":aria-invalid"] == "err.field === 'sw' ? 'true' : 'false'"
+        )
+        assert validated_switch[":aria-describedby"] == "err.msg ? 'sw-err' : null"
+
+
+def test_dashboard_forms_expose_programmatic_aria_error_bindings():
+    class _DashboardFormParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.id_counts: Counter[str] = Counter()
+            self.by_id: dict[str, tuple[str, dict[str, str]]] = {}
+            self.elements: list[tuple[str, dict[str, str], list[dict[str, str]]]] = []
+            self._stack: list[tuple[str, dict[str, str]]] = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            elem_id = attr_map.get("id", "").strip()
+            if elem_id:
+                self.id_counts[elem_id] += 1
+                self.by_id[elem_id] = (tag, attr_map)
+            ancestors = [item[1] for item in self._stack]
+            self.elements.append((tag, attr_map, ancestors))
+            if tag not in {"input", "img", "br", "hr", "meta", "link"}:
+                self._stack.append((tag, attr_map))
+
+        def handle_endtag(self, tag):
+            for idx in range(len(self._stack) - 1, -1, -1):
+                if self._stack[idx][0] == tag:
+                    del self._stack[idx:]
+                    break
+
+    parser = _DashboardFormParser()
+    parser.feed(_render_template("dashboard.html"))
+
+    expected_banner_ids = (
+        "ms-error-a8-prefill",
+        "ms-error-gpu-power-limit",
+        "ms-error-qwen35-ane",
+        "cluster-manual-error-empty",
+        "cluster-manual-error-discovering",
+        "cluster-plan-manual-error",
+        "cluster-membership-manual-error",
+        "cluster-target-pair-error",
+        "cluster-membership-pair-error",
+        "settings-sub-key-error",
+        "settings-splash-path-error",
+        "settings-custom-theme-validation-error",
+        "models-hf-repo-id-error",
+        "models-ms-repo-id-error",
+    )
+    for banner_id in expected_banner_ids:
+        assert parser.id_counts[banner_id] == 1, (
+            f"dashboard.html must render unique banner #{banner_id}, "
+            f"found {parser.id_counts[banner_id]}"
+        )
+
+    # Model Settings: 1 switch + 12 validated numeric inputs linked to 3 alert banners.
+    model_settings_controls = {
+        "ms-field-a8-prefill": ("a8_prefill_enabled", "ms-error-a8-prefill"),
+        "ms-field-a8-prefill-min-tokens": (
+            "a8_prefill_min_tokens",
+            "ms-error-a8-prefill",
+        ),
+        "ms-field-gpu-power-limit-w": (
+            "gpu_power_limit_w",
+            "ms-error-gpu-power-limit",
+        ),
+        "ms-field-qwen35-ane-seq-len": (
+            "qwen35_ane_prefill_sequence_length",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-tail-padding": (
+            "qwen35_ane_prefill_tail_padding_min_tokens",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-fraction": (
+            "qwen35_ane_prefill_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-max-layers": (
+            "qwen35_ane_prefill_max_layers",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-fraction": (
+            "qwen35_ane_prefill_cpu_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-down-fraction": (
+            "qwen35_ane_prefill_cpu_down_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-gdn-fraction": (
+            "qwen35_ane_prefill_cpu_gdn_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-cpu-threads": (
+            "qwen35_ane_prefill_cpu_threads",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-gdn-fraction": (
+            "qwen35_ane_prefill_gdn_fraction",
+            "ms-error-qwen35-ane",
+        ),
+        "ms-field-qwen35-ane-gdn-max-layers": (
+            "qwen35_ane_prefill_gdn_max_layers",
+            "ms-error-qwen35-ane",
+        ),
+    }
+    for ctrl_id, (field_name, banner_id) in model_settings_controls.items():
+        assert ctrl_id in parser.by_id, f"missing #{ctrl_id}"
+        attrs = parser.by_id[ctrl_id][1]
+        assert (
+            attrs[":aria-invalid"]
+            == f"modelSettingsValidation.field === '{field_name}' ? 'true' : 'false'"
+        )
+        assert (
+            attrs[":aria-describedby"]
+            == f"modelSettingsValidation.field === '{field_name}' ? '{banner_id}' : null"
+        )
+
+    # Cluster Setup: 4 rendered peer IP inputs and 3 pairing code inputs.
+    manual_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "manualAddr"
+    ]
+    assert len(manual_inputs) == 4
+    assert {attrs[":aria-describedby"] for attrs in manual_inputs} == {
+        "manualError ? 'cluster-manual-error-empty' : null",
+        "manualError ? 'cluster-manual-error-discovering' : null",
+        "manualError ? 'cluster-plan-manual-error' : null",
+        "manualError ? 'cluster-membership-manual-error' : null",
+    }
+    for attrs in manual_inputs:
+        assert attrs[":aria-invalid"] == "manualError ? 'true' : 'false'"
+
+    pairing_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "pairing.code"
+    ]
+    assert len(pairing_inputs) == 3
+    assert {attrs[":aria-describedby"] for attrs in pairing_inputs} == {
+        "pairing.error ? ('cluster-pending-pair-error-' + deviceRowKey(device)) : null",
+        "pairing.error ? 'cluster-target-pair-error' : null",
+        "pairing.error ? 'cluster-membership-pair-error' : null",
+    }
+    for attrs in pairing_inputs:
+        assert attrs[":aria-invalid"] == "pairing.error ? 'true' : 'false'"
+
+    dynamic_pairing_banners = [
+        (attrs, ancestors)
+        for tag, attrs, ancestors in parser.elements
+        if tag == "div"
+        and attrs.get(":id") == "'cluster-pending-pair-error-' + deviceRowKey(device)"
+    ]
+    assert len(dynamic_pairing_banners) == 1
+    assert any(
+        anc.get("role") == "alert" and anc.get("aria-live") == "assertive"
+        for anc in dynamic_pairing_banners[0][1]
+    )
+
+    target_pairing_banners = [
+        ancestors
+        for tag, attrs, ancestors in parser.elements
+        if tag == "div" and attrs.get("id") == "cluster-target-pair-error"
+    ]
+    assert len(target_pairing_banners) == 1
+    assert any(
+        anc.get("role") == "alert" and anc.get("aria-live") == "assertive"
+        for anc in target_pairing_banners[0]
+    )
+
+    # Global Settings: sub-key name + credential_input, Splash path, and theme hex inputs.
+    sub_key_names = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "newSubKeyName"
+    ]
+    assert len(sub_key_names) == 1
+    assert sub_key_names[0][":aria-invalid"] == "subKeyError ? 'true' : 'false'"
+    assert (
+        sub_key_names[0][":aria-describedby"]
+        == "subKeyError ? 'settings-sub-key-error' : null"
+    )
+
+    assert "settings-new-sub-key-value" in parser.by_id
+    sub_key_val = parser.by_id["settings-new-sub-key-value"][1]
+    assert sub_key_val["autocomplete"] == "off"
+    assert sub_key_val[":aria-invalid"] == "subKeyError ? 'true' : 'false'"
+    assert (
+        sub_key_val[":aria-describedby"]
+        == "subKeyError ? 'settings-sub-key-error' : null"
+    )
+
+    splash_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "splashPath.draft"
+    ]
+    assert len(splash_inputs) == 1
+    assert splash_inputs[0][":aria-invalid"] == "splashPath.error ? 'true' : 'false'"
+    assert (
+        splash_inputs[0][":aria-describedby"]
+        == "splashPath.error ? 'settings-splash-path-error' : null"
+    )
+
+    theme_hex_inputs = [
+        attrs
+        for tag, attrs, _ in parser.elements
+        if tag == "input" and attrs.get("x-model") == "customThemeDraft[mode][token]"
+    ]
+    assert len(theme_hex_inputs) == 1
+    assert (
+        theme_hex_inputs[0][":aria-invalid"]
+        == "themeTokenFlagged(mode, token) ? 'true' : 'false'"
+    )
+    assert (
+        theme_hex_inputs[0][":aria-describedby"]
+        == "themeTokenFlagged(mode, token) ? 'settings-custom-theme-validation-error' : null"
+    )
+
+    # Model Downloads: HuggingFace and ModelScope repo ID and token inputs.
+    for repo_id, token_id, error_expr, banner_id in (
+        (
+            "models-hf-repo-id",
+            "models-hf-token",
+            "hfError",
+            "models-hf-repo-id-error",
+        ),
+        (
+            "models-ms-repo-id",
+            "models-ms-token",
+            "msError",
+            "models-ms-repo-id-error",
+        ),
+    ):
+        repo_attrs = parser.by_id[repo_id][1]
+        assert repo_attrs[":aria-invalid"] == f"{error_expr} ? 'true' : 'false'"
+        assert repo_attrs[":aria-describedby"] == f"{error_expr} ? '{banner_id}' : null"
+        token_attrs = parser.by_id[token_id][1]
+        assert token_attrs["autocomplete"] == "off"
+        assert token_attrs[":aria-invalid"] == f"{error_expr} ? 'true' : 'false'"
+        assert (
+            token_attrs[":aria-describedby"] == f"{error_expr} ? '{banner_id}' : null"
+        )
+
+
 def test_shared_target_size_css_and_macro_contracts():
     log_action = re.search(r"\.log-action\s*\{([^}]*)\}", DASHBOARD, re.DOTALL)
     assert log_action is not None
@@ -1778,14 +2102,19 @@ def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
             controls = b["attrs"].get("aria-controls", "")
             assert controls and controls in parser.ids
 
-        # Navbar desktop & mobile theme buttons expose :aria-pressed
+        # Navbar desktop theme menu items expose role="menuitemradio" + :aria-checked;
+        # mobile theme buttons expose :aria-pressed.
         theme_btns = [
             b for b in parser.buttons if "setTheme(" in b["attrs"].get("@click", "")
         ]
         assert len(theme_btns) >= 6
         for b in theme_btns:
             assert b["attrs"].get("type") == "button"
-            assert ":aria-pressed" in b["attrs"]
+            if b["attrs"].get("role") == "menuitemradio":
+                assert ":aria-checked" in b["attrs"]
+                assert ":aria-pressed" not in b["attrs"]
+            else:
+                assert ":aria-pressed" in b["attrs"]
 
         # Navbar mobile nav buttons expose :aria-current
         mobile_nav_btns = [
@@ -1808,7 +2137,7 @@ def test_rendered_segmented_and_custom_controls_expose_aria_semantics(
                 parent is not None
             ), f"chat.html:{sw['line']} .composer-switch not inside <button>"
             assert parent.get("type") == "button"
-            assert parent.get("role") == "switch"
+            assert parent.get("role") in ("switch", "menuitemcheckbox")
             assert ":aria-checked" in parent
 
         # Response variants expose :aria-pressed inside a labeled group
@@ -1905,11 +2234,69 @@ def test_control_border_and_switch_tokens_meet_non_text_contrast():
     assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
     assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
 
-    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border-color: var(--border-control);" in THEME
+    assert "border-color: var(--border-control);" not in DASHBOARD
+    assert 'button[role="switch"].switch-off' in THEME
+    assert 'button[role="switch"].switch-off' not in DASHBOARD
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input\[type="range"\]\s*\{[^}]*background-color:\s*var\(--border-control\)\s*!important;',
+            THEME,
+            re.DOTALL,
+        )
+        is not None
+    )
+    assert 'input[type="range"]::-webkit-slider-thumb' in THEME
+    assert 'input[type="range"]::-moz-range-thumb' in THEME
+    assert 'input[type="range"]' not in DASHBOARD
+
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input(?:\[type="checkbox"\])?\s*\{[^}]*border-color:\s*var\(--border-faint\)',
+            LOGIN,
+            re.DOTALL,
+        )
+        is None
+    )
+
     assert "border: 1px solid var(--border-control);" in CHAT
     assert "background: var(--switch-off-track);" in CHAT
     assert "background: var(--switch-knob-on);" in CHAT
+    composer_switch = re.search(r"\.composer-switch\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert composer_switch is not None
+    assert "var(--switch-off-track)" in composer_switch.group(1)
+    assert "var(--switch-off-border)" in composer_switch.group(1)
+    reasoning_slider = re.search(r"\.reasoning-slider\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert reasoning_slider is not None
+    assert "var(--border-control)" in reasoning_slider.group(1)
+    reasoning_auto_fill = re.search(
+        r"\.reasoning-slider\.is-auto\s+\.reasoning-slider-fill\s*\{([^}]*)\}",
+        CHAT,
+        re.DOTALL,
+    )
+    assert reasoning_auto_fill is not None
+    assert "var(--border-control)" in reasoning_auto_fill.group(1)
+
     assert "switch-off" in UI_MACROS
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert models.count("switch-off") >= 5
+
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_block = THEME[forced_colors_idx:]
+    for expected in (
+        ":focus-visible",
+        "ButtonText",
+        "Highlight",
+        "HighlightText",
+        "Canvas",
+        'button[role="switch"]',
+        "::-webkit-slider-thumb",
+        "::-moz-range-thumb",
+    ):
+        assert expected in forced_colors_block
 
 
 def test_amber_and_red_status_fallbacks_meet_aa_contrast():
@@ -2119,6 +2506,241 @@ def test_no_orphaned_labels_in_remediated_templates():
     assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
 
 
+def test_scrollable_region_macro_enforces_accessible_name_and_supports_role_override():
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_scrollable_region"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.scrollable_region() %}<p>Body</p>{% endcall %}"
+        ).render()
+
+    rendered_region = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.scrollable_region(aria_label='Heatmap', cls='overflow-auto', style='max-height: 300px') %}"
+        "<span>Inner</span>{% endcall %}"
+    ).render()
+    assert 'tabindex="0"' in rendered_region
+    assert 'role="region"' in rendered_region
+    assert 'aria-label="Heatmap"' in rendered_region
+    assert 'class="overflow-auto"' in rendered_region
+    assert 'style="max-height: 300px"' in rendered_region
+    assert "<span>Inner</span>" in rendered_region
+
+    rendered_log = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.scrollable_region(aria_labelledby='log-title', role='log', id_attr='chat-log') %}"
+        "{% endcall %}"
+    ).render()
+    assert 'id="chat-log"' in rendered_log
+    assert 'tabindex="0"' in rendered_log
+    assert 'role="log"' in rendered_log
+    assert 'aria-labelledby="log-title"' in rendered_log
+
+
+def test_chat_and_usage_scrollable_regions_and_heatmap_a11y_contracts():
+    usage_html = (ROOT / "omlx_web/templates/dashboard/_usage.html").read_text(
+        encoding="utf-8"
+    )
+    usage_js = (ROOT / "omlx_web/static/js/usage.js").read_text(encoding="utf-8")
+    common_js = (ROOT / "omlx_web/static/js/common.js").read_text(encoding="utf-8")
+
+    # Shared JS helper exported on window.omlxCommon
+    assert "function makeScrollableRegion(" in common_js
+    assert "makeScrollableRegion," in common_js
+
+    # Chat: all 5 scrollable containers expose tabindex="0", semantic role, and localized labels
+    assert re.search(
+        r'id="messagesContainer"[^>]*tabindex="0"[^>]*role="log"[^>]*aria-label="\{\{\s*t\(\'chat\.messages_log_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert re.search(
+        r'class="thinking-content markdown-content thinking-markdown"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="\{\{\s*t\(\'chat\.thinking_region_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert (
+        'id="thinking-content-${id}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t(\'chat.thinking_region_label\'))}"'
+        in CHAT
+    )
+    assert (
+        'id="thinking-content-${streamThinkId}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t(\'chat.thinking_region_label\'))}"'
+        in CHAT
+    )
+    assert re.search(
+        r'class="chat-error-card-details"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label="\{\{\s*t\(\'chat\.error_card\.details_region_label\'\)\s*\}\}"',
+        CHAT,
+        re.DOTALL,
+    )
+    assert "window.omlxCommon?.makeScrollableRegion(pre," in CHAT
+    assert "this.wrapMarkdownTables(chunkEl);" in CHAT
+    assert "this.wrapMarkdownTables(container);" in CHAT
+
+    # Native Markdown table semantics preserved (no display: block on table)
+    table_rule = re.search(r"\.markdown-content table\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert table_rule is not None
+    assert "display: block" not in table_rule.group(1)
+    assert "overflow-x: auto" not in table_rule.group(1)
+    wrapper_rule = re.search(r"\.markdown-table-scroll\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert wrapper_rule is not None
+    assert "overflow-x: auto;" in wrapper_rule.group(1)
+
+    # Usage heatmap: shared scrollable_region macro, scale legend, non-color tiers, roving tabindex, Escape dismissal
+    assert "ui.scrollable_region(aria_label=t('usage.heatmap')" in usage_html
+    assert 'class="heat-legend"' in usage_html
+    assert 'id="usage-heatmap-readout"' in usage_html
+    assert 'role="grid"' in usage_html
+    assert 'role="gridcell"' in usage_html
+    assert (
+        ':tabindex="(rowIdx === activeRow && hour === activeCol) ? 0 : -1"'
+        in usage_html
+    )
+    assert ':tabindex="activeTrendHour === hour ? 0 : -1"' in usage_html
+    assert '@keydown="handleGridKeydown($event, rowIdx, hour)"' in usage_html
+    assert '@keydown="handleTrendKeydown($event, hour)"' in usage_html
+    assert "intensityTier(tokens)" in usage_js
+    assert "event.key === 'Escape'" in usage_js
+
+    for tier in range(5):
+        assert f".heat-cell--tier-{tier}" in DASHBOARD
+    assert '[data-theme="dark"] .heat-swatch' in DASHBOARD
+
+    rendered_dashboard = _render_template("dashboard.html")
+    assert (
+        'role="region" aria-label="Token Usage by Day and Hour"' in rendered_dashboard
+    )
+    assert 'aria-label="Token usage intensity scale"' in rendered_dashboard
+
+    en_data = json.loads((ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8"))
+    for key in (
+        "chat.thinking_region_label",
+        "chat.error_card.details_region_label",
+        "chat.code_block_region_label",
+        "chat.table_region_label",
+        "usage.heatmap_legend_label",
+        "usage.heatmap_tier_0",
+        "usage.heatmap_tier_1",
+        "usage.heatmap_tier_2",
+        "usage.heatmap_tier_3",
+        "usage.heatmap_tier_4",
+        "usage.heatmap_cell_label",
+        "usage.heatmap_hint",
+    ):
+        assert en_data.get(key), f"Missing i18n key {key} in en.json"
+
+
+def test_unified_menus_and_popovers_contract():
+    navbar = (ROOT / "omlx_web/templates/dashboard/_navbar.html").read_text(
+        encoding="utf-8"
+    )
+    bench_acc = (ROOT / "omlx_web/templates/dashboard/_bench_accuracy.html").read_text(
+        encoding="utf-8"
+    )
+    modal_ms = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    menu_js = (ROOT / "omlx_web/static/js/menu_tooltip.js").read_text(encoding="utf-8")
+
+    # Shared controller exports menu and popover helpers
+    assert "function omlxMenu(" in menu_js
+    assert "function omlxPopover(" in menu_js
+    assert "function handlePopoverKeydown(" in menu_js
+    assert "global.omlxMenu = omlxMenu;" in menu_js
+    assert "global.omlxPopover = omlxPopover;" in menu_js
+
+    # ui.dropdown_panel supports dynamic Alpine loop expressions and custom panel classes
+    assert "id_expr=" in UI_MACROS
+    assert "aria_labelledby_expr=" in UI_MACROS
+    assert "trigger_ref_expr=" in UI_MACROS
+    assert "panel_cls=" in UI_MACROS
+
+    # All migrated menus use ui.dropdown_panel
+    assert "ui.dropdown_panel(" in navbar
+    assert "ui.dropdown_panel(" in bench_acc
+    assert "ui.dropdown_panel(" in modal_ms
+    assert CHAT.count("ui.dropdown_panel(") >= 5
+
+    class _MenuAuditParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.invalid_menuitem_pressed: list[tuple[int, dict[str, str]]] = []
+            self.menus: list[dict[str, str]] = []
+            self.triggers_by_controls: dict[str, dict[str, str]] = {}
+            self.dialogs_by_id: dict[str, dict[str, str]] = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = {k: (v or "") for k, v in attrs}
+            role = attr_map.get("role", "")
+            if role == "menuitem" and (
+                "aria-pressed" in attr_map or ":aria-pressed" in attr_map
+            ):
+                self.invalid_menuitem_pressed.append((self.getpos()[0], attr_map))
+            if role == "menu":
+                self.menus.append(attr_map)
+            if role == "dialog" and attr_map.get("id"):
+                self.dialogs_by_id[attr_map["id"]] = attr_map
+            controls = attr_map.get("aria-controls") or attr_map.get(":aria-controls")
+            if controls and tag == "button":
+                self.triggers_by_controls[controls] = attr_map
+
+    for template_name in ("dashboard.html", "chat.html"):
+        parser = _MenuAuditParser()
+        parser.feed(_render_template(template_name))
+        assert not parser.invalid_menuitem_pressed, (
+            f"{template_name} pairs role='menuitem' with aria-pressed: "
+            f"{parser.invalid_menuitem_pressed}"
+        )
+        menus_by_id = {
+            (m.get("id") or m.get(":id")): m
+            for m in parser.menus
+            if m.get("id") or m.get(":id")
+        }
+
+        if template_name == "dashboard.html":
+            for menu_key in (
+                "dashboard-theme-menu",
+                "mms-add-kwarg-menu",
+                "'acc-download-menu-' + idx",
+            ):
+                trigger = parser.triggers_by_controls.get(menu_key)
+                assert trigger is not None, f"Missing trigger for {menu_key}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "menu"
+                assert ":aria-expanded" in trigger
+                menu = menus_by_id.get(menu_key)
+                assert menu is not None, f"Missing role='menu' panel for {menu_key}"
+                assert "handleMenuKeydown(" in menu.get("@keydown", "")
+        else:
+            for menu_key in (
+                "'chat-history-menu-' + chat.id",
+                "'user-msg-menu-' + index",
+                "'assistant-msg-menu-' + index",
+                "chat-attach-menu",
+                "chat-model-picker-menu",
+            ):
+                trigger = parser.triggers_by_controls.get(menu_key)
+                assert trigger is not None, f"Missing trigger for {menu_key}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "menu"
+                assert ":aria-expanded" in trigger
+                menu = menus_by_id.get(menu_key)
+                assert menu is not None, f"Missing role='menu' panel for {menu_key}"
+                assert "handleMenuKeydown(" in menu.get("@keydown", "")
+
+            for pop_id in ("chat-settings-popover", "chat-reasoning-popover"):
+                trigger = parser.triggers_by_controls.get(pop_id)
+                assert trigger is not None, f"Missing trigger for {pop_id}"
+                assert trigger.get("type") == "button"
+                assert trigger.get("aria-haspopup") == "dialog"
+                assert ":aria-expanded" in trigger
+                panel = parser.dialogs_by_id.get(pop_id)
+                assert panel is not None, f"Missing role='dialog' panel for {pop_id}"
+                assert panel.get("aria-label")
+
+
 def test_bench_completed_rows_avoid_nested_summary_buttons():
     rendered_bench = _render_template("dashboard/_bench.html")
     parser = _NestedInteractiveParser()
@@ -2154,22 +2776,23 @@ def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
     assert ":aria-expanded=\"(r._showCategories) ? 'true' : 'false'\"" in rendered_acc
     assert ":aria-expanded=\"(accShowText) ? 'true' : 'false'\"" in rendered_acc
     dl_trigger = re.search(
-        r'<button[^>]*@click="dlOpen = !dlOpen"[^>]*>',
+        r'<button[^>]*:aria-controls="\'acc-download-menu-\' \+ idx"[^>]*>',
         rendered_acc,
         re.DOTALL,
     )
     assert dl_trigger is not None
     assert 'type="button"' in dl_trigger.group(0)
-    assert ":aria-expanded=\"(dlOpen) ? 'true' : 'false'\"" in dl_trigger.group(0)
+    assert ":aria-expanded=\"open ? 'true' : 'false'\"" in dl_trigger.group(0)
     assert 'aria-haspopup="menu"' in dl_trigger.group(0)
     for fmt in ("json", "csv", "txt"):
         menu_btn = re.search(
-            rf'<button[^>]*@click="accDownloadResult\(r, \'{fmt}\'\); dlOpen = false"[^>]*>',
+            rf'<button[^>]*@click="accDownloadResult\(r, \'{fmt}\'\); closeMenu\(true\)"[^>]*>',
             rendered_acc,
             re.DOTALL,
         )
         assert menu_btn is not None
         assert 'type="button"' in menu_btn.group(0)
+        assert 'role="menuitem"' in menu_btn.group(0)
 
     rendered_cluster = _render_template("dashboard/_cluster.html")
     assert (
@@ -2217,3 +2840,58 @@ def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
     )
     assert setup_toggle is not None
     assert ":aria-pressed=\"showSetupKey ? 'true' : 'false'\"" in setup_toggle.group(0)
+
+
+def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+
+    mobile_api_switch = re.search(
+        r"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*\{\{\s*t\('settings\.models\.table\.visible'\)\s*\}\}\s*</button>",
+        models,
+        re.DOTALL,
+    )
+    assert mobile_api_switch is not None
+    assert (
+        ":aria-label=\"window.t('settings.models.table.visible') + ': ' + (!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'\""
+        in mobile_api_switch.group(0)
+    )
+
+    loaded_btn = re.search(
+        r"<button[^>]*unloadModel\(model\.name\)[^>]*>.*?</button>",
+        models,
+        re.DOTALL,
+    )
+    assert loaded_btn is not None
+    loaded_markup = loaded_btn.group(0)
+    assert '@click.stop="hover = false; unloadModel(model.name)"' in loaded_markup
+    assert '@focus="hover = true"' in loaded_markup
+    assert '@blur="hover = false"' in loaded_markup
+    assert "settings.models.table.status_loaded" in loaded_markup
+    assert "settings.models.table.status_unload" in loaded_markup
+    aria_label_match = re.search(r':aria-label="([^"]+)"', loaded_markup)
+    assert aria_label_match is not None
+    aria_label_expr = aria_label_match.group(1)
+    assert "settings.models.table.status_loaded" in aria_label_expr
+    assert "settings.models.table.status_unload" in aria_label_expr
+    assert "model.name" in aria_label_expr
+
+    badge_expressions = (
+        "window.t('settings.models.table.external_engine_tooltip').replace('{engine}', engine.label)",
+        "window.t('settings.models.table.helper_tooltip')",
+        "window.t('settings.models.table.hidden_tooltip')",
+        "profileTooltip(profile)",
+    )
+    for expr in badge_expressions:
+        badge = re.search(
+            rf'<span\b[^>]*@mouseenter="showTip\(\$event\.currentTarget, {re.escape(expr)}\)"[^>]*>',
+            models,
+            re.DOTALL,
+        )
+        assert badge is not None, f"Missing badge for tooltip expression: {expr}"
+        tag = badge.group(0)
+        assert 'tabindex="0"' in tag
+        assert f'@focus="showTip($event.currentTarget, {expr})"' in tag
+        assert '@blur="hideTip(true)"' in tag
+        assert f':title="{expr}"' in tag

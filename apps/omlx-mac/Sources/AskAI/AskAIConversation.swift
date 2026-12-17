@@ -10,22 +10,51 @@ import Observation
 @Observable
 final class AskAIConversation {
     struct Turn: Identifiable, Equatable {
-        let id = UUID()
+        let id: UUID
         let question: String
-        var images: [AskAIImage] = []
+        var images: [AskAIImage]
+        var files: [AskAIFile]
         /// Everything the model wrote, across tool rounds.
-        var answer = ""
-        var reasoning = ""
+        var answer: String
+        var reasoning: String
         var error: String?
-        var isStreaming = true
-        var wasStopped = false
+        var isStreaming: Bool
+        var wasStopped: Bool
         /// Tools used for this answer, in call order.
-        var activities: [AskAIToolActivity] = []
+        var activities: [AskAIToolActivity]
         /// Calls and results of finished tool rounds. They are resent with
         /// the turn, so follow-up questions keep what the tools returned.
-        var exchanges: [ChatMessage] = []
+        var exchanges: [ChatMessage]
         /// Where the text after the last tool round starts in `answer`.
-        var replyStart = 0
+        var replyStart: Int
+
+        init(
+            id: UUID = UUID(),
+            question: String,
+            images: [AskAIImage] = [],
+            files: [AskAIFile] = [],
+            answer: String = "",
+            reasoning: String = "",
+            error: String? = nil,
+            isStreaming: Bool = true,
+            wasStopped: Bool = false,
+            activities: [AskAIToolActivity] = [],
+            exchanges: [ChatMessage] = [],
+            replyStart: Int = 0
+        ) {
+            self.id = id
+            self.question = question
+            self.images = images
+            self.files = files
+            self.answer = answer
+            self.reasoning = reasoning
+            self.error = error
+            self.isStreaming = isStreaming
+            self.wasStopped = wasStopped
+            self.activities = activities
+            self.exchanges = exchanges
+            self.replyStart = replyStart
+        }
 
         /// The final answer, without text written before tool calls.
         var reply: String { String(answer.dropFirst(replyStart)) }
@@ -35,6 +64,8 @@ final class AskAIConversation {
     /// model answer with what it has.
     static let maxToolRounds = 4
 
+    private(set) var id = UUID()
+    private(set) var createdAt = Date()
     private(set) var turns: [Turn] = []
     private(set) var profile: AskAIProfile?
     /// Preset command that started the conversation, nil for the default profile.
@@ -43,13 +74,16 @@ final class AskAIConversation {
     /// Set when an automatic copy lands; the panel shows a short notice.
     private(set) var autoCopiedTurnID: UUID?
 
+    /// Notified when a turn is sent, finished, stopped, or regenerated so the
+    /// controller can persist the updated thread.
+    @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     /// The profile's prompt before its placeholders were filled, to tell an
     /// edited prompt from the same prompt at a later time.
     @ObservationIgnored private var promptTemplate = ""
 
-    var isStreaming: Bool { turns.last?.isStreaming == true }
+    var isStreaming: Bool { turns.contains(where: \.isStreaming) }
     var isEmpty: Bool { turns.isEmpty }
 
     var lastAnswer: String? {
@@ -58,6 +92,8 @@ final class AskAIConversation {
 
     func begin(profile: AskAIProfile, command: String?, context: PromptContext = PromptContext()) {
         reset()
+        id = UUID()
+        createdAt = Date()
         promptTemplate = profile.systemPrompt
         self.profile = Self.filled(profile, context: context)
         self.command = command
@@ -77,6 +113,15 @@ final class AskAIConversation {
         self.profile = next
     }
 
+    /// Switches the target model for the active conversation without resetting
+    /// the filled system prompt.
+    func updateModel(_ model: String) {
+        guard var current = self.profile, !model.isEmpty, current.model != model else { return }
+        current.model = model
+        self.profile = current
+        onChange?()
+    }
+
     private static func filled(_ profile: AskAIProfile, context: PromptContext) -> AskAIProfile {
         var context = context
         context.model = profile.model
@@ -87,16 +132,83 @@ final class AskAIConversation {
 
     func reset() {
         cancelStream()
+        id = UUID()
+        createdAt = Date()
         turns = []
         profile = nil
         command = nil
         autoCopiedTurnID = nil
     }
 
+    /// Creates a codable snapshot of this conversation for disk persistence.
+    func snapshot() -> AskAIHistoryThread? {
+        guard let profile, !turns.isEmpty else { return nil }
+        let savedTurns = turns.map { turn in
+            AskAIHistoryTurn(
+                id: turn.id,
+                question: turn.question,
+                images: turn.images.map { AskAIHistoryImage(id: $0.id, jpegData: $0.jpegData) },
+                files: turn.files,
+                answer: turn.answer,
+                reasoning: turn.reasoning,
+                error: turn.error,
+                wasStopped: turn.wasStopped,
+                activities: turn.activities.map {
+                    var copy = $0
+                    copy.isRunning = false
+                    return copy
+                },
+                exchanges: turn.exchanges,
+                replyStart: turn.replyStart
+            )
+        }
+        return AskAIHistoryThread(
+            id: id,
+            title: AskAIHistoryThread.derivedTitle(from: turns),
+            createdAt: createdAt,
+            updatedAt: max(createdAt, lastActivity),
+            profile: profile,
+            command: command,
+            turns: savedTurns
+        )
+    }
+
+    /// Restores a previously saved thread into the active conversation.
+    func restore(from thread: AskAIHistoryThread) {
+        cancelStream()
+        id = thread.id
+        createdAt = thread.createdAt
+        profile = thread.profile
+        command = thread.command
+        promptTemplate = thread.profile.systemPrompt
+        lastActivity = thread.updatedAt
+        autoCopiedTurnID = nil
+        turns = thread.turns.map { saved in
+            Turn(
+                id: saved.id,
+                question: saved.question,
+                images: saved.images.compactMap { AskAIImage(id: $0.id, jpegData: $0.jpegData) },
+                files: saved.files,
+                answer: saved.answer,
+                reasoning: saved.reasoning,
+                error: saved.error,
+                isStreaming: false,
+                wasStopped: saved.wasStopped,
+                activities: saved.activities,
+                exchanges: saved.exchanges,
+                replyStart: saved.replyStart
+            )
+        }
+    }
+
     /// Prior answered turns plus the new question, after the system prompt.
-    /// Earlier images are resent so follow-up questions can refer to them.
+    /// Earlier images and files are resent so follow-up questions can refer to them.
     static func messages(
-        profile: AskAIProfile, history: [Turn], question: String, images: [AskAIImage] = []
+        profile: AskAIProfile,
+        history: [Turn],
+        question: String,
+        images: [AskAIImage] = [],
+        files: [AskAIFile] = []
     ) -> [ChatMessage] {
         var out: [ChatMessage] = []
         let system = profile.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -105,59 +217,39 @@ final class AskAIConversation {
         }
         for turn in history where turn.error == nil && !turn.reply.isEmpty {
             out.append(ChatMessage(role: .user, content: turn.question,
-                                   imageURLs: turn.images.map(\.dataURL)))
+                                   imageURLs: turn.images.map(\.dataURL),
+                                   files: turn.files.map(\.chatAttachment)))
             out += turn.exchanges
             out.append(ChatMessage(role: .assistant, content: turn.reply))
         }
-        out.append(ChatMessage(role: .user, content: question, imageURLs: images.map(\.dataURL)))
+        out.append(ChatMessage(role: .user, content: question,
+                               imageURLs: images.map(\.dataURL),
+                               files: files.map(\.chatAttachment)))
         return out
     }
 
     /// Returns false when there is no profile or an answer is still streaming.
     /// Tools are offered only with a runner to run their calls.
     @discardableResult
-    func send(_ question: String, images: [AskAIImage] = [], gpuPowerLimitW: Int? = nil,
+    func send(_ question: String, images: [AskAIImage] = [], files: [AskAIFile] = [],
+              gpuPowerLimitW: Int? = nil,
               tools: [ChatTool] = [], using client: some ChatStreaming,
               runner: (any AskAIToolRunning)? = nil) -> Bool {
         guard let profile, !isStreaming else { return false }
-        let base = Self.messages(profile: profile, history: turns, question: question, images: images)
-        let turn = Turn(question: question, images: images)
+        let base = Self.messages(profile: profile, history: turns, question: question,
+                                 images: images, files: files)
+        let turn = Turn(question: question, images: images, files: files)
         turns.append(turn)
         autoCopiedTurnID = nil
         lastActivity = Date()
-
-        generation += 1
-        let gen = generation
-        let tools = runner == nil ? [] : tools
-        streamTask = Task { [weak self] in
-            var exchanges: [ChatMessage] = []
-            do {
-                for round in 0...Self.maxToolRounds {
-                    let body = ChatCompletionBody(
-                        model: profile.model,
-                        messages: base + exchanges,
-                        allowThinking: profile.allowThinking,
-                        gpuPowerLimitW: gpuPowerLimitW,
-                        tools: round < Self.maxToolRounds ? tools : []
-                    )
-                    guard let result = try await self?.streamRound(client.stream(body), turn: turn.id,
-                                                                   generation: gen),
-                          !result.calls.isEmpty, let runner else { break }
-                    guard let messages = await self?.runTools(result.calls, text: result.text,
-                                                              runner: runner, turn: turn.id, generation: gen)
-                    else { return }
-                    exchanges += messages
-                    self?.finishRound(exchanges, turn: turn.id, generation: gen)
-                }
-                self?.finish(turn.id, generation: gen, error: nil)
-            } catch {
-                self?.finish(turn.id, generation: gen, error: error)
-            }
-        }
+        startStreaming(turnID: turn.id, base: base, profile: profile,
+                       gpuPowerLimitW: gpuPowerLimitW, tools: tools,
+                       using: client, runner: runner)
+        onChange?()
         return true
     }
 
-    /// Removes a failed turn and resends its original question and images.
+    /// Removes a failed turn and resends its original question, images, and files.
     /// Returns false when there is no profile, a turn is streaming, or the
     /// target turn is missing or did not fail.
     @discardableResult
@@ -176,11 +268,87 @@ final class AskAIConversation {
         return send(
             failedTurn.question,
             images: failedTurn.images,
+            files: failedTurn.files,
             gpuPowerLimitW: gpuPowerLimitW,
             tools: tools,
             using: client,
             runner: runner
         )
+    }
+
+    /// Replaces a completed or stopped turn's answer with a fresh streamed reply
+    /// using the conversation's current profile/model and the turn's attachments.
+    @discardableResult
+    func regenerate(
+        _ turnID: UUID,
+        gpuPowerLimitW: Int? = nil,
+        tools: [ChatTool] = [],
+        using client: some ChatStreaming,
+        runner: (any AskAIToolRunning)? = nil
+    ) -> Bool {
+        guard let profile, !isStreaming,
+              let index = turns.firstIndex(where: { $0.id == turnID }),
+              !turns[index].isStreaming,
+              turns[index].error == nil
+        else { return false }
+        let target = turns[index]
+        let priorTurns = Array(turns[..<index])
+        let base = Self.messages(profile: profile, history: priorTurns, question: target.question,
+                                 images: target.images, files: target.files)
+        turns[index].answer = ""
+        turns[index].reasoning = ""
+        turns[index].error = nil
+        turns[index].isStreaming = true
+        turns[index].wasStopped = false
+        turns[index].activities = []
+        turns[index].exchanges = []
+        turns[index].replyStart = 0
+        autoCopiedTurnID = nil
+        lastActivity = Date()
+        startStreaming(turnID: target.id, base: base, profile: profile,
+                       gpuPowerLimitW: gpuPowerLimitW, tools: tools,
+                       using: client, runner: runner)
+        onChange?()
+        return true
+    }
+
+    private func startStreaming(
+        turnID: UUID,
+        base: [ChatMessage],
+        profile: AskAIProfile,
+        gpuPowerLimitW: Int?,
+        tools: [ChatTool],
+        using client: some ChatStreaming,
+        runner: (any AskAIToolRunning)?
+    ) {
+        generation += 1
+        let gen = generation
+        let tools = runner == nil ? [] : tools
+        streamTask = Task { [weak self] in
+            var exchanges: [ChatMessage] = []
+            do {
+                for round in 0...Self.maxToolRounds {
+                    let body = ChatCompletionBody(
+                        model: profile.model,
+                        messages: base + exchanges,
+                        allowThinking: profile.allowThinking,
+                        gpuPowerLimitW: gpuPowerLimitW,
+                        tools: round < Self.maxToolRounds ? tools : []
+                    )
+                    guard let result = try await self?.streamRound(client.stream(body), turn: turnID,
+                                                                   generation: gen),
+                          !result.calls.isEmpty, let runner else { break }
+                    guard let messages = await self?.runTools(result.calls, text: result.text,
+                                                              runner: runner, turn: turnID, generation: gen)
+                    else { return }
+                    exchanges += messages
+                    self?.finishRound(exchanges, turn: turnID, generation: gen)
+                }
+                self?.finish(turnID, generation: gen, error: nil)
+            } catch {
+                self?.finish(turnID, generation: gen, error: error)
+            }
+        }
     }
 
     /// Streams one completion into the turn. Returns the text it wrote and
@@ -270,12 +438,13 @@ final class AskAIConversation {
     }
 
     func stop() {
-        guard isStreaming, let index = turns.indices.last else { return }
+        guard let index = turns.lastIndex(where: \.isStreaming) else { return }
         cancelStream()
         turns[index].isStreaming = false
         turns[index].wasStopped = true
         Self.endActivities(&turns[index])
         lastActivity = Date()
+        onChange?()
     }
 
     private func cancelStream() {
@@ -299,6 +468,7 @@ final class AskAIConversation {
         lastActivity = Date()
         if let error {
             turns[index].error = Self.describe(error)
+            onChange?()
             return
         }
         if profile?.autoCopy == true {
@@ -308,6 +478,7 @@ final class AskAIConversation {
                 autoCopiedTurnID = id
             }
         }
+        onChange?()
     }
 
     private static func endActivities(_ turn: inout Turn) {

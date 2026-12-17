@@ -10,6 +10,7 @@
 // refresh. Drilling into a model sets `services.modelDetailID`, which
 // AppView swaps the screen content for.
 
+import AppKit
 import SwiftUI
 
 struct ModelsScreen: View {
@@ -28,6 +29,7 @@ struct ModelsScreen: View {
             ActiveModelsSection(
                 models: vm.activeModels,
                 actionError: { id in vm.actionError(for: id) },
+                onChat: { id in openChat(for: id) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
                 onRetry: { id in vm.retryAction(for: id, client: services.client) },
                 onDismissError: { id in vm.dismissActionError(for: id) }
@@ -40,6 +42,7 @@ struct ModelsScreen: View {
                 deletingID: vm.deletingID,
                 updates: vm,
                 onCheckUpdates: { Task { await vm.checkForUpdates(client: services.client) } },
+                onChat: { id in openChat(for: id) },
                 onLoad: { id in vm.load(id: id, client: services.client) },
                 onUnload: { id in vm.unload(id: id, client: services.client) },
                 onRetry: { id in vm.retryAction(for: id, client: services.client) },
@@ -97,6 +100,20 @@ struct ModelsScreen: View {
             }
         }
     }
+
+    private func openChat(for modelID: String) {
+        let config = services.config
+        let redirect = MenubarController.chatRedirectPath(forModelID: modelID)
+        Task { @MainActor in
+            guard let url = await MenubarController.webAdminURL(
+                host: config.host,
+                port: config.port,
+                apiKey: config.apiKey,
+                redirect: redirect
+            ) else { return }
+            NSWorkspace.shared.open(url)
+        }
+    }
 }
 
 // MARK: - Active section
@@ -104,6 +121,7 @@ struct ModelsScreen: View {
 private struct ActiveModelsSection: View {
     let models: [ModelDTO]
     let actionError: (String) -> ModelActionError?
+    let onChat: (String) -> Void
     let onUnload: (String) -> Void
     let onRetry: (String) -> Void
     let onDismissError: (String) -> Void
@@ -160,6 +178,18 @@ private struct ActiveModelsSection: View {
                                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
                                     .frame(minWidth: 60, alignment: .trailing)
+                                if m.isChatCapable {
+                                    Button {
+                                        onChat(m.id)
+                                    } label: {
+                                        Image(systemName: "message")
+                                            .font(.system(size: 12))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "models.chat.help",
+                                                 defaultValue: "Chat with model",
+                                                 comment: "Tooltip on the chat button that opens web chat for a model"))
+                                }
                                 Button {
                                     onUnload(m.id)
                                 } label: {
@@ -178,6 +208,20 @@ private struct ActiveModelsSection: View {
                                     onDismiss: { onDismissError(m.id) }
                                 )
                             }
+                        }
+                    }
+                    .contextMenu {
+                        if m.isChatCapable {
+                            Button(String(localized: "models.chat.menu",
+                                          defaultValue: "Chat",
+                                          comment: "Context menu item that opens web chat for a model")) {
+                                onChat(m.id)
+                            }
+                        }
+                        Button(String(localized: "models.active.unload.help",
+                                      defaultValue: "Unload model",
+                                      comment: "Tooltip on the eject button that unloads an active model")) {
+                            onUnload(m.id)
                         }
                     }
                 }
@@ -218,6 +262,7 @@ private struct LibrarySection: View {
     let deletingID: String?
     let updates: ModelsScreenVM
     let onCheckUpdates: () -> Void
+    let onChat: (String) -> Void
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
     let onRetry: (String) -> Void
@@ -290,6 +335,7 @@ private struct LibrarySection: View {
                         actionError: actionError(m.id),
                         deletingID: deletingID,
                         updates: updates,
+                        onChat: onChat,
                         onLoad: onLoad,
                         onUnload: onUnload,
                         onRetry: onRetry,
@@ -312,6 +358,7 @@ private struct LibraryRow: View {
     let actionError: ModelActionError?
     let deletingID: String?
     let updates: ModelsScreenVM
+    let onChat: (String) -> Void
     let onLoad: (String) -> Void
     let onUnload: (String) -> Void
     let onRetry: (String) -> Void
@@ -344,6 +391,9 @@ private struct LibraryRow: View {
         .onHover { isHovered = $0 }
         .accessibilityAction(named: Text(Self.settingsLabel)) { onOpenSettings(model.id) }
         .contextMenu {
+            if model.isChatCapable {
+                Button(Self.chatMenuLabel) { onChat(model.id) }
+            }
             Button(Self.copyIDLabel) { copy(model.id) }
             if let alias = model.displayAlias {
                 Button(Self.copyAliasLabel) { copy(alias) }
@@ -382,6 +432,16 @@ private struct LibraryRow: View {
                 }
                 .opacity(showsHoverActions ? 1 : 0)
                 .allowsHitTesting(showsHoverActions)
+                if model.isChatCapable {
+                    Button {
+                        onChat(model.id)
+                    } label: {
+                        Image(systemName: "message")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                    .help(Self.chatHelpLabel)
+                }
                 LoadToggle(
                     isLoaded: isLoaded,
                     isLoading: model.isLoading,
@@ -524,6 +584,18 @@ private struct LibraryRow: View {
         String(localized: "models.library.settings.help",
                defaultValue: "Settings",
                comment: "Tooltip on the chevron that opens a model's settings screen")
+    }
+
+    private static var chatMenuLabel: String {
+        String(localized: "models.chat.menu",
+               defaultValue: "Chat",
+               comment: "Context menu item that opens web chat for a model")
+    }
+
+    private static var chatHelpLabel: String {
+        String(localized: "models.chat.help",
+               defaultValue: "Chat with model",
+               comment: "Tooltip on the chat button that opens web chat for a model")
     }
 
     private static var removeLabel: String {

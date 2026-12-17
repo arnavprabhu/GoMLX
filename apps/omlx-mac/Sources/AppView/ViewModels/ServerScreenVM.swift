@@ -2,7 +2,7 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class ServerScreenVM {
+final class ServerScreenVM: SettingsResettable, SettingsBindable {
     var host: String = "127.0.0.1"
     var portText: String = "8000"
     var logLevel: String = "info"
@@ -26,10 +26,10 @@ final class ServerScreenVM {
     var saveLogsToDisk: Bool = true
     private(set) var hasPendingDefaults = false
     @ObservationIgnored
-    private var restoreBeforeReset: (() -> Void)?
+    var restoreBeforeReset: (@MainActor () -> Void)?
     var showResetNotice = false
     private(set) var isLoading = false
-    private(set) var isResetting = false
+    var isResetting = false
     var lastError: String?
     private(set) var isMovingBasePath: Bool = false
 
@@ -73,88 +73,72 @@ final class ServerScreenVM {
     private var hasLoaded = false
 
     func resetDefaults(client: OMLXClient) async {
-        guard !isLoading, !isResetting, !showResetNotice else { return }
-        isResetting = true
-        defer { isResetting = false }
-        let previous = (
-            host: host,
-            portText: portText,
-            logLevel: logLevel,
-            autoStartOnLaunch: autoStartOnLaunch,
-            sseKeepaliveMode: sseKeepaliveMode,
-            maxAudioUploadSizeText: maxAudioUploadSizeText,
-            serverAliasesText: serverAliasesText,
-            hfCacheEnabled: hfCacheEnabled,
-            usageHistoryEnabled: usageHistoryEnabled,
-            saveLogsToDisk: saveLogsToDisk,
-            samplingContextText: samplingContextText,
-            samplingMaxTokensText: samplingMaxTokensText,
-            samplingTemperatureText: samplingTemperatureText,
-            samplingTopPText: samplingTopPText,
-            samplingTopKText: samplingTopKText,
-            samplingRepetitionPenaltyText: samplingRepetitionPenaltyText,
-            hasPendingDefaults: hasPendingDefaults,
-            lastError: lastError
+        await performResetDefaults(
+            client: client,
+            snapshot: {
+                let previous = (
+                    host: host,
+                    portText: portText,
+                    logLevel: logLevel,
+                    autoStartOnLaunch: autoStartOnLaunch,
+                    sseKeepaliveMode: sseKeepaliveMode,
+                    maxAudioUploadSizeText: maxAudioUploadSizeText,
+                    serverAliasesText: serverAliasesText,
+                    hfCacheEnabled: hfCacheEnabled,
+                    usageHistoryEnabled: usageHistoryEnabled,
+                    saveLogsToDisk: saveLogsToDisk,
+                    samplingContextText: samplingContextText,
+                    samplingMaxTokensText: samplingMaxTokensText,
+                    samplingTemperatureText: samplingTemperatureText,
+                    samplingTopPText: samplingTopPText,
+                    samplingTopKText: samplingTopKText,
+                    samplingRepetitionPenaltyText: samplingRepetitionPenaltyText,
+                    hasPendingDefaults: hasPendingDefaults
+                )
+                return { [weak self] in
+                    guard let self else { return }
+                    self.host = previous.host
+                    self.portText = previous.portText
+                    self.logLevel = previous.logLevel
+                    self.autoStartOnLaunch = previous.autoStartOnLaunch
+                    self.sseKeepaliveMode = previous.sseKeepaliveMode
+                    self.maxAudioUploadSizeText = previous.maxAudioUploadSizeText
+                    self.serverAliasesText = previous.serverAliasesText
+                    self.hfCacheEnabled = previous.hfCacheEnabled
+                    self.usageHistoryEnabled = previous.usageHistoryEnabled
+                    self.saveLogsToDisk = previous.saveLogsToDisk
+                    self.samplingContextText = previous.samplingContextText
+                    self.samplingMaxTokensText = previous.samplingMaxTokensText
+                    self.samplingTemperatureText = previous.samplingTemperatureText
+                    self.samplingTopPText = previous.samplingTopPText
+                    self.samplingTopKText = previous.samplingTopKText
+                    self.samplingRepetitionPenaltyText = previous.samplingRepetitionPenaltyText
+                    self.hasPendingDefaults = previous.hasPendingDefaults
+                }
+            },
+            apply: { dto in
+                self.host = dto.server.host
+                self.portText = String(dto.server.port)
+                self.logLevel = canonicalize(level: dto.server.logLevel)
+                self.autoStartOnLaunch = dto.server.autoStartOnLaunch ?? true
+                self.sseKeepaliveMode = dto.server.sseKeepaliveMode ?? "chunk"
+                self.maxAudioUploadSizeText = dto.server.maxAudioUploadSize ?? "100MB"
+                self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
+                self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
+                self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
+                self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
+                if let s = dto.sampling {
+                    self.samplingContextText = String(s.maxContextWindow)
+                    self.samplingMaxTokensText = String(s.maxTokens)
+                    self.samplingTemperatureText = trimDouble(s.temperature)
+                    self.samplingTopPText = trimDouble(s.topP)
+                    self.samplingTopKText = String(s.topK)
+                    self.samplingRepetitionPenaltyText = trimDouble(s.repetitionPenalty)
+                }
+
+                self.hasPendingDefaults = true
+            }
         )
-        do {
-            let dto = try await client.getGlobalSettingsDefaults()
-            restoreBeforeReset = { [weak self] in
-                guard let self else { return }
-                self.host = previous.host
-                self.portText = previous.portText
-                self.logLevel = previous.logLevel
-                self.autoStartOnLaunch = previous.autoStartOnLaunch
-                self.sseKeepaliveMode = previous.sseKeepaliveMode
-                self.maxAudioUploadSizeText = previous.maxAudioUploadSizeText
-                self.serverAliasesText = previous.serverAliasesText
-                self.hfCacheEnabled = previous.hfCacheEnabled
-                self.usageHistoryEnabled = previous.usageHistoryEnabled
-                self.saveLogsToDisk = previous.saveLogsToDisk
-                self.samplingContextText = previous.samplingContextText
-                self.samplingMaxTokensText = previous.samplingMaxTokensText
-                self.samplingTemperatureText = previous.samplingTemperatureText
-                self.samplingTopPText = previous.samplingTopPText
-                self.samplingTopKText = previous.samplingTopKText
-                self.samplingRepetitionPenaltyText = previous.samplingRepetitionPenaltyText
-                self.hasPendingDefaults = previous.hasPendingDefaults
-                self.lastError = previous.lastError
-            }
-            self.host = dto.server.host
-            self.portText = String(dto.server.port)
-            self.logLevel = canonicalize(level: dto.server.logLevel)
-            self.autoStartOnLaunch = dto.server.autoStartOnLaunch ?? true
-            self.sseKeepaliveMode = dto.server.sseKeepaliveMode ?? "chunk"
-            self.maxAudioUploadSizeText = dto.server.maxAudioUploadSize ?? "100MB"
-            self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
-            self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
-            self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
-            self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
-            if let s = dto.sampling {
-                self.samplingContextText = String(s.maxContextWindow)
-                self.samplingMaxTokensText = String(s.maxTokens)
-                self.samplingTemperatureText = trimDouble(s.temperature)
-                self.samplingTopPText = trimDouble(s.topP)
-                self.samplingTopKText = String(s.topK)
-                self.samplingRepetitionPenaltyText = trimDouble(s.repetitionPenalty)
-            }
-
-            self.hasPendingDefaults = true
-
-            self.lastError = nil
-            self.showResetNotice = true
-        } catch {
-            self.lastError = error.omlxDescription
-        }
-    }
-
-    func cancelReset() {
-        restoreBeforeReset?()
-        confirmReset()
-    }
-
-    func confirmReset() {
-        restoreBeforeReset = nil
-        showResetNotice = false
     }
 
     func load(client: OMLXClient) async {
@@ -747,21 +731,7 @@ final class ServerScreenVM {
         }
     }
 
-    /// Build a `Binding` that calls `save` after the value changes. Used for
-    /// Popups that have no `onSubmit` hook.
-    func bind<T: Equatable>(
-        _ binding: Binding<T>,
-        save: @escaping () -> Void
-    ) -> Binding<T> {
-        Binding(
-            get: { binding.wrappedValue },
-            set: { newValue in
-                let changed = binding.wrappedValue != newValue
-                binding.wrappedValue = newValue
-                if changed && !self.hasPendingDefaults { save() }
-            }
-        )
-    }
+    var allowsImmediateAutoSave: Bool { !hasPendingDefaults }
 
     @discardableResult
     private func commit(_ patch: GlobalSettingsPatch) async -> Bool {

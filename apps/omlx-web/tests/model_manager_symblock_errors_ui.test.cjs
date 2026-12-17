@@ -116,7 +116,7 @@ test('templates wire interactive status, LoRA/virtual guards, inline errors, and
     const uiHtml = fs.readFileSync(path.join(WEB_DIR, 'templates/components/ui.html'), 'utf8');
 
     assert.match(modelsHtml, /@click\.stop="loadModel\(model\.name\)"/);
-    assert.match(modelsHtml, /@click\.stop="unloadModel\(model\.name\)"/);
+    assert.match(modelsHtml, /@click\.stop="hover = false; unloadModel\(model\.name\)"/);
     assert.match(modelsHtml, /model\.model_format !== 'lora'/);
     assert.match(modelsHtml, /!managerModelInfo\(model\.name\)\?\.virtual/);
     assert.match(modelsHtml, /ui\.icon_button\('settings-2', 'openModelSettingsFromManager\(model\.name\)'/);
@@ -238,4 +238,239 @@ test('updateModelSetting syncs both models list and selectedModel', async () => 
     await app.updateModelSetting('model-b', 'is_favorite', true);
     assert.equal(app.models[1].is_favorite, true);
     assert.equal(app.selectedModel.is_favorite, true);
+});
+
+test('sortedManagerModels preserves sort order across columns, favorite precedence, alias search, and edge cases', () => {
+    const { app } = loadDashboard();
+
+    // Edge cases: null/empty models, missing ids, and duplicate ids (first-match semantics).
+    app.models = null;
+    assert.equal(app.managerModelInfo('anything'), undefined);
+    assert.deepEqual(Array.from(app.unifiedManagerModels), []);
+
+    app.models = [
+        null,
+        { display_name: 'Missing ID' },
+        { id: 'dup-model', display_name: 'First Entry', loaded: true, is_favorite: false, model_type: 'vlm' },
+        { id: 'dup-model', display_name: 'Second Entry', loaded: false, is_favorite: true, model_type: 'llm' },
+    ];
+    assert.equal(app.managerModelInfo('dup-model').display_name, 'First Entry');
+    assert.equal(app.managerModelStatus('dup-model'), 'loaded');
+
+    app.hfModels = [
+        { name: 'zeta-vlm', display_name: 'Zeta VLM', model_type: 'vlm', model_format: 'mlx', size: 2000, location: 'local' },
+        { name: 'alpha-llm', display_name: 'Alpha LLM', model_type: 'llm', model_format: 'mlx', size: 9000, location: 'local' },
+        { name: 'mid-lora', display_name: 'Mid LoRA', model_type: 'llm', model_format: 'lora', size: 500, location: 'local' },
+        { name: 'fav-small', display_name: 'Fav Small', model_type: 'llm', model_format: 'mlx', size: 1000, location: 'hf_cache' },
+    ];
+    app.models = [
+        { id: 'zeta-vlm', loaded: false, is_loading: true, is_favorite: false, pinned: false, is_hidden: true, is_default: false, settings: { model_alias: 'vision-fast' } },
+        { id: 'alpha-llm', loaded: true, is_loading: false, is_favorite: false, pinned: true, is_hidden: false, is_default: true, settings: {} },
+        { id: 'fav-small', loaded: false, is_loading: false, is_favorite: true, pinned: false, is_hidden: false, is_default: false, settings: { model_alias: 'star-model' } },
+    ];
+
+    // Name asc: favorite first, then alphabetical.
+    app.managerSortBy = 'name';
+    app.managerSortOrder = 'asc';
+    app.managerSearch = '';
+    assert.deepEqual(
+        Array.from(app.sortedManagerModels, m => m.name),
+        ['fav-small', 'alpha-llm', 'mid-lora', 'zeta-vlm'],
+    );
+
+    // Name desc: favorite still first, non-favorites reverse alphabetical.
+    app.managerSortOrder = 'desc';
+    assert.deepEqual(
+        Array.from(app.sortedManagerModels, m => m.name),
+        ['fav-small', 'zeta-vlm', 'mid-lora', 'alpha-llm'],
+    );
+
+    // Size asc: favorite first, then size ascending.
+    app.managerSortBy = 'size';
+    app.managerSortOrder = 'asc';
+    assert.deepEqual(
+        Array.from(app.sortedManagerModels, m => m.name),
+        ['fav-small', 'mid-lora', 'zeta-vlm', 'alpha-llm'],
+    );
+
+    // Type asc: favorite first, then llm < lora < vlm.
+    app.managerSortBy = 'type';
+    app.managerSortOrder = 'asc';
+    assert.deepEqual(
+        Array.from(app.sortedManagerModels, m => m.name),
+        ['fav-small', 'alpha-llm', 'mid-lora', 'zeta-vlm'],
+    );
+
+    // Status desc: favorite first, then loaded (2) > loading (1) > unloaded (0) > none (-1).
+    app.managerSortBy = 'status';
+    app.managerSortOrder = 'desc';
+    assert.deepEqual(
+        Array.from(app.sortedManagerModels, m => m.name),
+        ['fav-small', 'alpha-llm', 'zeta-vlm', 'mid-lora'],
+    );
+
+    // is_hidden desc and is_default desc keep favorite first.
+    app.managerSortBy = 'is_hidden';
+    app.managerSortOrder = 'desc';
+    assert.equal(app.sortedManagerModels[0].name, 'fav-small');
+    assert.equal(app.sortedManagerModels[1].name, 'zeta-vlm');
+
+    app.managerSortBy = 'is_default';
+    app.managerSortOrder = 'desc';
+    assert.equal(app.sortedManagerModels[0].name, 'fav-small');
+    assert.equal(app.sortedManagerModels[1].name, 'alpha-llm');
+
+    // filterModelsByName falls back to managerModelInfo when item lacks settings.model_alias.
+    const rawList = [
+        { name: 'zeta-vlm', display_name: 'Zeta VLM' },
+        { name: 'alpha-llm', display_name: 'Alpha LLM' },
+    ];
+    assert.deepEqual(
+        Array.from(app.filterModelsByName(rawList, 'vision-fast'), m => m.name),
+        ['zeta-vlm'],
+    );
+});
+
+test('indexed managerModelInfo preserves reactive proxy identity across loadModels, updateModelSetting, loadModel, and unloadModel', async () => {
+    const context = {
+        localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        window: {
+            t: key => EN_STRINGS[key] || key,
+            location: { href: '/admin' },
+        },
+        alert: () => {},
+        console,
+    };
+    vm.createContext(context);
+    vm.runInContext(
+        fs.readFileSync(path.join(WEB_DIR, 'static/js/dashboard.js'), 'utf8'),
+        context,
+    );
+
+    const mutations = [];
+    const proxyCache = new WeakMap();
+    function wrapReactive(obj) {
+        if (!obj || typeof obj !== 'object') return obj;
+        if (proxyCache.has(obj)) return proxyCache.get(obj);
+        const proxy = new Proxy(obj, {
+            get(target, prop, receiver) {
+                const val = Reflect.get(target, prop, receiver);
+                return val && typeof val === 'object' ? wrapReactive(val) : val;
+            },
+            set(target, prop, value, receiver) {
+                if (target && typeof target.id === 'string') {
+                    mutations.push(`${target.id}.${String(prop)}=${String(value)}`);
+                }
+                return Reflect.set(target, prop, value, receiver);
+            },
+        });
+        proxyCache.set(obj, proxy);
+        return proxy;
+    }
+
+    const app = wrapReactive(context.dashboard());
+    let serverModels = [
+        { id: 'model-1', loaded: false, is_loading: false, is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+        { id: 'model-2', loaded: true, is_loading: false, is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+    ];
+
+    context.fetch = async (url) => {
+        if (url === '/admin/api/models') {
+            return { ok: true, status: 200, json: async () => ({ models: serverModels.map(m => ({ ...m })) }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+    };
+
+    await app.loadModels();
+    const info1 = app.managerModelInfo('model-1');
+    assert.strictEqual(info1, app.models[0], 'cached entry must be the reactive element proxy');
+
+    // In-place mutation via updateModelSetting must hit the reactive proxy and be immediately visible.
+    await app.updateModelSetting('model-1', 'is_favorite', true);
+    assert.equal(app.managerModelInfo('model-1').is_favorite, true);
+    assert.ok(mutations.includes('model-1.is_favorite=true'));
+
+    // loadModel sets is_loading=true on the reactive proxy, then loadModels refreshes the cache.
+    serverModels = [
+        { id: 'model-1', loaded: true, is_loading: false, is_favorite: true, pinned: false, is_hidden: false, is_default: false },
+        { id: 'model-2', loaded: true, is_loading: false, is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+    ];
+    await app.loadModel('model-1');
+    assert.ok(mutations.includes('model-1.is_loading=true'));
+    assert.equal(app.managerModelStatus('model-1'), 'loaded');
+
+    // unloadModel sets loaded=false on the reactive proxy, then loadModels refreshes the cache.
+    serverModels = [
+        { id: 'model-1', loaded: false, is_loading: false, is_favorite: true, pinned: false, is_hidden: false, is_default: false },
+        { id: 'model-2', loaded: true, is_loading: false, is_favorite: false, pinned: false, is_hidden: false, is_default: false },
+    ];
+    await app.unloadModel('model-1');
+    assert.ok(mutations.includes('model-1.loaded=false'));
+    assert.equal(app.managerModelStatus('model-1'), 'unloaded');
+});
+
+test('Models Manager render pass performs O(N) array element reads at N=100', () => {
+    const { app } = loadDashboard();
+    const N = 100;
+    const hfModels = [];
+    const rawModels = [];
+    for (let i = 0; i < N; i += 1) {
+        const name = `org/model-${String(N - i).padStart(4, '0')}`;
+        hfModels.push({
+            name,
+            display_name: `Model ${String(N - i).padStart(4, '0')}`,
+            model_type: i % 4 === 0 ? 'vlm' : 'llm',
+            model_format: 'mlx',
+            size: (i + 1) * 1024,
+            location: 'local',
+        });
+        rawModels.push({
+            id: name,
+            display_name: `Model ${String(N - i).padStart(4, '0')}`,
+            model_type: i % 4 === 0 ? 'vlm' : 'llm',
+            loaded: i % 3 === 0,
+            is_loading: i % 11 === 0,
+            is_favorite: i % 10 === 0,
+            pinned: i % 5 === 0,
+            is_hidden: false,
+            is_default: i === 0,
+            settings: i % 3 === 0 ? { model_alias: `alias-${i}` } : {},
+        });
+    }
+
+    let elementReads = 0;
+    const countingModels = new Proxy(rawModels, {
+        get(target, prop, receiver) {
+            if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                elementReads += 1;
+            }
+            return Reflect.get(target, prop, receiver);
+        },
+    });
+
+    app.hfModels = hfModels;
+    app.models = countingModels;
+    app.managerSortBy = 'status';
+    app.managerSortOrder = 'desc';
+    app.managerSearch = 'model';
+
+    const rows = app.sortedManagerModels;
+    assert.equal(rows.length, N);
+
+    // Simulate 31 template row bindings per row calling managerModelInfo and managerModelStatus.
+    for (const row of rows) {
+        for (let b = 0; b < 27; b += 1) {
+            app.managerModelInfo(row.name);
+        }
+        for (let s = 0; s < 4; s += 1) {
+            app.managerModelStatus(row.name);
+        }
+    }
+
+    // One O(N) pass to populate cachedModelsMap + one O(N) pass in unifiedManagerModels for non-disk entries.
+    // Linear scans would exceed 100,000 element reads at N=100.
+    assert.ok(
+        elementReads <= 2 * N + 10,
+        `expected O(N) array element reads (<= ${2 * N + 10}), got ${elementReads}`,
+    );
 });

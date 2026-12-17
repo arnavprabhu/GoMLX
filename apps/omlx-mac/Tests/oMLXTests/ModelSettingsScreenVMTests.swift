@@ -944,6 +944,166 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(vm.profileDirty)
     }
 
+    func testPerModelFieldsDebounceAutoSaveWithoutSettingProfileDirty() async throws {
+        PerModelSettingsURLProtocol.reset()
+        defer { PerModelSettingsURLProtocol.reset() }
+        let (client, session) = makePerModelClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .zero
+        await vm.load(modelID: "m", client: client)
+        XCTAssertNil(vm.lastError)
+        XCTAssertEqual(vm.alias, "old-alias")
+        XCTAssertEqual(vm.ttlSeconds, "60")
+        XCTAssertEqual(vm.embeddingAudioMaxSeconds, "30")
+
+        let aliasBinding = vm.bindPerModel(Binding(get: { vm.alias }, set: { vm.alias = $0 }), field: .alias)
+        let ttlBinding = vm.bindPerModel(Binding(get: { vm.ttlSeconds }, set: { vm.ttlSeconds = $0 }), field: .ttl)
+        let audioBinding = vm.bindPerModel(
+            Binding(get: { vm.embeddingAudioMaxSeconds }, set: { vm.embeddingAudioMaxSeconds = $0 }),
+            field: .embeddingAudioMaxSeconds
+        )
+
+        aliasBinding.wrappedValue = "new-alias"
+        ttlBinding.wrappedValue = "120"
+        audioBinding.wrappedValue = "45"
+        XCTAssertFalse(vm.profileDirty)
+
+        await vm.waitForPerModelAutoSave()
+
+        XCTAssertFalse(vm.profileDirty)
+        XCTAssertTrue(vm.perModelDirtyFields.isEmpty)
+        XCTAssertNil(vm.lastError)
+
+        let patches = try PerModelSettingsURLProtocol.recordedSettingsPatches()
+        XCTAssertEqual(patches.count, 3)
+        XCTAssertTrue(patches.contains { ($0["model_alias"] as? String) == "new-alias" })
+        XCTAssertTrue(patches.contains { ($0["ttl_seconds"] as? Int) == 120 })
+        XCTAssertTrue(patches.contains { ($0["embedding_audio_max_seconds"] as? Double) == 45 })
+    }
+
+    func testPerModelFlushOnBlurOrSubmitDeduplicatesAndSendsExplicitClears() async throws {
+        PerModelSettingsURLProtocol.reset()
+        defer { PerModelSettingsURLProtocol.reset() }
+        let (client, session) = makePerModelClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .seconds(60)
+        await vm.load(modelID: "m", client: client)
+
+        let aliasBinding = vm.bindPerModel(Binding(get: { vm.alias }, set: { vm.alias = $0 }), field: .alias)
+        let audioBinding = vm.bindPerModel(
+            Binding(get: { vm.embeddingAudioMaxSeconds }, set: { vm.embeddingAudioMaxSeconds = $0 }),
+            field: .embeddingAudioMaxSeconds
+        )
+
+        aliasBinding.wrappedValue = "fast-alias"
+        XCTAssertEqual(vm.perModelDirtyFields, [.alias])
+        XCTAssertFalse(vm.profileDirty)
+
+        // Pressing Return followed immediately by blur must only send one PUT.
+        vm.flushPerModelField(.alias, client: client)
+        vm.flushPerModelField(.alias, client: client)
+        await vm.waitForPerModelAutoSave()
+
+        let afterFirstFlush = try PerModelSettingsURLProtocol.recordedSettingsPatches()
+        XCTAssertEqual(afterFirstFlush.count, 1)
+        XCTAssertEqual(afterFirstFlush[0]["model_alias"] as? String, "fast-alias")
+        XCTAssertTrue(vm.perModelDirtyFields.isEmpty)
+
+        // Clearing alias and embeddingAudioMaxSeconds must send explicit JSON null clears.
+        aliasBinding.wrappedValue = ""
+        audioBinding.wrappedValue = ""
+        vm.flushPendingPerModelEdits(client: client)
+        await vm.waitForPerModelAutoSave()
+
+        let allPatches = try PerModelSettingsURLProtocol.recordedSettingsPatches()
+        XCTAssertEqual(allPatches.count, 3)
+        XCTAssertTrue(allPatches.dropFirst().contains { $0["model_alias"] is NSNull })
+        XCTAssertTrue(allPatches.dropFirst().contains { $0["embedding_audio_max_seconds"] is NSNull })
+        XCTAssertTrue(vm.perModelDirtyFields.isEmpty)
+        XCTAssertFalse(vm.profileDirty)
+    }
+
+    func testPreservingEditsLoadKeepsUnsavedPerModelTextFields() async throws {
+        PerModelSettingsURLProtocol.reset()
+        defer { PerModelSettingsURLProtocol.reset() }
+        let (client, session) = makePerModelClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .seconds(60)
+        await vm.load(modelID: "m", client: client)
+
+        let aliasBinding = vm.bindPerModel(Binding(get: { vm.alias }, set: { vm.alias = $0 }), field: .alias)
+        let ttlBinding = vm.bindPerModel(Binding(get: { vm.ttlSeconds }, set: { vm.ttlSeconds = $0 }), field: .ttl)
+        let audioBinding = vm.bindPerModel(
+            Binding(get: { vm.embeddingAudioMaxSeconds }, set: { vm.embeddingAudioMaxSeconds = $0 }),
+            field: .embeddingAudioMaxSeconds
+        )
+
+        aliasBinding.wrappedValue = "draft-alias"
+        ttlBinding.wrappedValue = "900"
+        audioBinding.wrappedValue = "75"
+        XCTAssertFalse(vm.profileDirty)
+        XCTAssertEqual(vm.perModelDirtyFields, [.alias, .ttl, .embeddingAudioMaxSeconds])
+
+        await vm.load(modelID: "m", client: client, preservingEdits: true)
+
+        XCTAssertEqual(vm.alias, "draft-alias")
+        XCTAssertEqual(vm.ttlSeconds, "900")
+        XCTAssertEqual(vm.embeddingAudioMaxSeconds, "75")
+
+        // Undoing alias back to its loaded baseline clears its dirty flag without writing.
+        aliasBinding.wrappedValue = "old-alias"
+        XCTAssertEqual(vm.perModelDirtyFields, [.ttl, .embeddingAudioMaxSeconds])
+
+        vm.flushPendingPerModelEdits(client: client)
+        await vm.waitForPerModelAutoSave()
+
+        let patches = try PerModelSettingsURLProtocol.recordedSettingsPatches()
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertTrue(patches.contains { ($0["ttl_seconds"] as? Int) == 900 })
+        XCTAssertTrue(patches.contains { ($0["embedding_audio_max_seconds"] as? Double) == 75 })
+        XCTAssertTrue(vm.perModelDirtyFields.isEmpty)
+    }
+
+    func testInvalidEmbeddingAudioMaxSecondsKeepsErrorAndDirtyState() async throws {
+        PerModelSettingsURLProtocol.reset()
+        defer { PerModelSettingsURLProtocol.reset() }
+        let (client, session) = makePerModelClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .seconds(60)
+        await vm.load(modelID: "m", client: client)
+
+        let audioBinding = vm.bindPerModel(
+            Binding(get: { vm.embeddingAudioMaxSeconds }, set: { vm.embeddingAudioMaxSeconds = $0 }),
+            field: .embeddingAudioMaxSeconds
+        )
+        audioBinding.wrappedValue = "-5"
+
+        vm.flushPerModelField(.embeddingAudioMaxSeconds, client: client)
+        await vm.waitForPerModelAutoSave()
+
+        XCTAssertEqual(vm.lastError, "Max audio length must be a positive number of seconds.")
+        XCTAssertTrue(vm.perModelDirtyFields.contains(.embeddingAudioMaxSeconds))
+        XCTAssertTrue(try PerModelSettingsURLProtocol.recordedSettingsPatches().isEmpty)
+
+        await vm.load(modelID: "m", client: client, preservingEdits: true)
+        XCTAssertEqual(vm.embeddingAudioMaxSeconds, "-5")
+    }
+
+    private func makePerModelClient() -> (OMLXClient, URLSession) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PerModelSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        return (OMLXClient(host: "127.0.0.1", port: 18163, session: session), session)
+    }
+
     private func makeModel(
         id: String,
         configModelType: String?,
@@ -1041,4 +1201,83 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
     }
 
     override func stopLoading() {}
+}
+
+private final class PerModelSettingsURLProtocol: URLProtocol, @unchecked Sendable {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var settingsPatchBodies: [Data] = []
+    }
+
+    private static let state = State()
+
+    static func reset() {
+        state.lock.withLock {
+            state.settingsPatchBodies.removeAll()
+        }
+    }
+
+    static func recordedSettingsPatches() throws -> [[String: Any]] {
+        let bodies = state.lock.withLock { state.settingsPatchBodies }
+        return try bodies.map { data in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        do {
+            let path = request.url?.path ?? ""
+            var status = 200
+            let body: Data
+            switch path {
+            case "/admin/api/models":
+                body = Data(#"{"models":[{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"settings":{"model_alias":"old-alias","ttl_seconds":60,"embedding_audio_max_seconds":30}}]}"#.utf8)
+            case "/admin/api/models/m/profiles":
+                body = Data(#"{"profiles":[]}"#.utf8)
+            case "/admin/api/profile-templates":
+                body = Data(#"{"templates":[]}"#.utf8)
+            case "/admin/api/global-settings":
+                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Fixtures/global-settings.json"))
+            case "/admin/api/models/m/settings":
+                let patchBody = readBodyData(from: request)
+                Self.state.lock.withLock {
+                    Self.state.settingsPatchBodies.append(patchBody)
+                }
+                body = Data(#"{"status":"ok"}"#.utf8)
+            default:
+                status = 404
+                body = Data()
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: status,
+                                           httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+
+    private func readBodyData(from request: URLRequest) -> Data {
+        if let httpBody = request.httpBody { return httpBody }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
 }

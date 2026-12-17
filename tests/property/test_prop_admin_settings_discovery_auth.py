@@ -330,10 +330,12 @@ def test_global_settings_mcp_hot_reload_transactional_invariants(
             requested_path = str(new_cfg)
             expected_target = str(new_cfg)
 
-        req_kwargs: dict[str, object] = {"mcp_config": requested_path}
         if failure_mode == "validation_error":
-            req_kwargs["prefill_priority"] = "bogus"
-        req = admin_routes.GlobalSettingsRequest(**req_kwargs)
+            req = admin_routes.GlobalSettingsRequest(
+                mcp_config=requested_path, prefill_priority="bogus"
+            )
+        else:
+            req = admin_routes.GlobalSettingsRequest(mcp_config=requested_path)
         http_req = Request(
             {
                 "type": "http",
