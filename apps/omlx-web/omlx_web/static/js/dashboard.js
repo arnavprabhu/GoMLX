@@ -352,6 +352,10 @@
             models: [],
             modelActionErrors: {},
             reloading: false,
+            managerModelsLoadState: 'loading',
+            managerModelsRefreshing: false,
+            managerModelsError: '',
+            _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
@@ -619,7 +623,6 @@
             hfDiskReserved: 0,
             queueRemoveMenuTaskId: null,
             hfModels: [],
-            hfModelsLoaded: false,
             hfError: '',
             hfSuccess: '',
             hfTokenInvalid: false,
@@ -1061,7 +1064,11 @@
                     this.stopLogRefresh();
                 }
                 if (value === 'models') {
-                    const loads = [this.loadModels(), this.loadHFModels(), this.loadHFTasks(), this.loadOQTasks()];
+                    const loads = [
+                        this.refreshManagerModels({ silent: this.unifiedManagerModels.length > 0 }),
+                        this.loadHFTasks(),
+                        this.loadOQTasks(),
+                    ];
                     this.startManagerStatusRefresh();
                     if (this.modelsTab === 'downloader' && !this.hfRecommendedLoaded) {
                         loads.push(this.loadRecommendedModels());
@@ -2215,8 +2222,45 @@
             },
 
             async loadModels() {
-                const res = await this._apiJson('/admin/api/models');
+                const res = await this._apiJson('/admin/api/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
                 if (res.ok) this.models = res.data.models || [];
+                return res;
+            },
+
+            async refreshManagerModels({ silent = false } = {}) {
+                if (this.managerModelsRefreshing) return;
+                const seq = (this._managerRefreshSeq || 0) + 1;
+                this._managerRefreshSeq = seq;
+                if (!silent) {
+                    this.managerModelsRefreshing = true;
+                    if (this.unifiedManagerModels.length === 0) {
+                        this.managerModelsLoadState = 'loading';
+                        this.managerModelsError = '';
+                    }
+                }
+                try {
+                    const [modelsRes, hfRes] = await Promise.all([
+                        this.loadModels(),
+                        this.loadHFModels(),
+                    ]);
+                    if (seq !== this._managerRefreshSeq) return;
+                    if (modelsRes?.redirected || hfRes?.redirected) return;
+                    const failedRes = (modelsRes && modelsRes.ok === false ? modelsRes : null)
+                        || (hfRes && hfRes.ok === false ? hfRes : null);
+                    if (failedRes) {
+                        this.managerModelsError = failedRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    if (!silent) this.managerModelsRefreshing = false;
+                }
             },
 
             async reloadModels() {
@@ -2226,7 +2270,7 @@
                     const res = await this._apiJson('/admin/api/reload', {
                         method: 'POST', fallbackErrorKey: 'js.error.reload_failed', alertError: true,
                     });
-                    if (res.ok) await Promise.all([this.loadModels(), this.loadHFModels()]);
+                    if (res.ok) await this.refreshManagerModels({ silent: true });
                 } finally {
                     this.reloading = false;
                 }
@@ -8446,7 +8490,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.loadModels();
+                        this.refreshManagerModels({ silent: true });
                     }
                 }, 5000);
             },
@@ -9114,8 +9158,7 @@
                 if (!hasActive) {
                     this[stopFn]();
                     if (this[tasksKey].some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     }
                 }
             },
@@ -9143,11 +9186,14 @@
             },
 
             async loadHFModels() {
-                const { ok, data } = await this._apiJson('/admin/api/hf/models');
-                if (ok) {
-                    this.hfModels = data.models || [];
-                    this.hfModelsLoaded = true;
+                const res = await this._apiJson('/admin/api/hf/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
+                if (res.ok) {
+                    this.hfModels = res.data.models || [];
                 }
+                return res;
             },
 
             // Folders the downloader writes, which an update check can compare.
@@ -9226,8 +9272,7 @@
                         method: 'DELETE',
                     });
                     if (response.ok) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     } else {
                         const data = await response.json();
                         this.hfError = data.detail || window.t('js.error.delete_model_failed');
@@ -9506,8 +9551,7 @@
                 if (!hasActive) {
                     this.stopOQRefresh();
                     if (this.oqTasks.some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                         await this.loadOQModels();
                     }
                 }
