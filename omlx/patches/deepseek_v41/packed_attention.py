@@ -63,11 +63,13 @@ inline float read_kv(W window, P pooled,
     }
 """
 
+_FUSED_MAX_BLOCKS = 32
 _FUSED = r"""
     const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
     const uint head = threadgroup_position_in_grid.x, query = threadgroup_position_in_grid.y;
-    const int H = meta[0], W = meta[1], C = meta[2], NW = meta[3], NC = meta[4];
-    threadgroup float scores[NB * CHUNK], maxima[NB], probabilities[NB * CHUNK];
+    const int H = meta[0], W = meta[1], C = meta[2], NW = meta[3], NC = meta[4], NB = meta[5];
+    constexpr int MAX_BLOCKS = __FUSED_MAX_BLOCKS__;
+    threadgroup float scores[MAX_BLOCKS * CHUNK], maxima[MAX_BLOCKS], probabilities[MAX_BLOCKS * CHUNK];
     float qv[D / 32];
     for (int v = 0; v < D / 32; ++v) qv[v] = float(q[(query * H + head) * D + lane * (D / 32) + v]);
     float maximum = -1e30f;
@@ -94,7 +96,7 @@ _FUSED = r"""
     const size_t out_base = ((size_t(query) * H + head) * NB + block) * (D + 2);
     for (int v = 0; v < D / 32; ++v) partial[out_base + lane * (D / 32) + v] = acc[v];
     if (lane == 0) { partial[out_base + D] = maximum; partial[out_base + D + 1] = denominator; }
-"""
+""".replace("__FUSED_MAX_BLOCKS__", str(_FUSED_MAX_BLOCKS))
 
 _SCORES = r"""
     const uint lane = thread_index_in_simdgroup;
@@ -352,14 +354,24 @@ def _fused_attention(q, window, pooled, wi, ci, sink, scale):
     count = window_slots + pooled_slots
     chunk = 32 if count <= 1024 else 64
     blocks = max(1, (count + chunk - 1) // chunk)
+    if blocks > _FUSED_MAX_BLOCKS:
+        raise ValueError("packed fused attention needs at most 2048 candidate slots.")
     meta = mx.array(
-        [heads, window_slots, pooled_slots, window.shape[1], pooled.shape[1]], mx.int32
+        [
+            heads,
+            window_slots,
+            pooled_slots,
+            window.shape[1],
+            pooled.shape[1],
+            blocks,
+        ],
+        mx.int32,
     )
     window, pooled, wi, ci, scale = _normalize_packed_inputs(window, pooled, wi, ci, scale)
     merge_meta = mx.array([heads, blocks], mx.int32)
     partial = _kernel("fused")(
         inputs=[q, window, pooled, wi, ci, meta, scale],
-        template=[("D", dim), ("NB", blocks), ("CHUNK", chunk)],
+        template=[("D", dim), ("CHUNK", chunk)],
         grid=(heads * blocks * 32, length, 1),
         threadgroup=(blocks * 32, 1, 1),
         output_shapes=[(1, length, heads, blocks, dim + 2)],
