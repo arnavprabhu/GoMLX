@@ -8100,11 +8100,11 @@
         this.resetStreamRenderState(stream);
         stream.abortController = new AbortController();
         this.autoScrollEnabled = true;
-              
+
         if (stream.targetMessageId) {
             context._apiVariantChainId = stream.targetMessageId;
         }
-        
+
         await this.hydrateMessagesAttachments(chatSession.messages);
         const requestBody = this.buildChatCompletionBody(chatSession.messages, context, depth);
         stream._toolRoundContent = '';

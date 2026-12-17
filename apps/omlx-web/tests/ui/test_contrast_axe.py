@@ -61,7 +61,7 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
         )
         page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
-            "() => !!document.querySelector('[x-data]')?._x_dataStack"
+            "() => !!document.querySelector('[x-data]')?._x_dataStack && !!document.querySelector('[data-cluster-wizard]')?._x_dataStack"
         )
         page.evaluate("""() => {
               document.documentElement.setAttribute('data-theme', 'dark');
@@ -74,11 +74,11 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
               };
               root.prefillLending = { peer_name: 'Mac Studio' };
               const clusterEl = document.querySelector('[data-cluster-wizard]');
-              if (clusterEl && clusterEl._x_dataStack) {
-                const c = clusterEl._x_dataStack[0];
-                c.devicesUnreachable = true;
-                c.devicesError = 'Connection refused by peer 192.168.1.42:8000';
-              }
+              const c = clusterEl._x_dataStack[0];
+              c.refreshDevices = async () => {};
+              c.devicesLoading = false;
+              c.devicesUnreachable = true;
+              c.devicesError = 'Connection refused by peer 192.168.1.42:8000';
             }""")
         page.wait_for_selector("[data-cluster-error]", state="visible", timeout=5000)
         assert page.locator("[data-cluster-error]").is_visible()
