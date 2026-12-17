@@ -3594,4 +3594,3 @@ async def test_check_and_enforce_resamples_metal_cap_off_event_loop(mock_engine_
     assert enforcer._effective_metal_cap_bytes == 64 * 1024**3
     assert ticks >= 5
     assert max_gap_ms < 25.0
-
