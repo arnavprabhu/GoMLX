@@ -1693,7 +1693,8 @@ class TestEnginePoolAsync:
                     task.cancel()
                     await asyncio.sleep(0)
                     assert not task.done()
-                    assert entry.is_loading and pool._lock.locked()
+                    assert entry.is_loading and not pool._lock.locked()
+                    assert pool._load_gate.locked()
                     engine.stop.assert_not_awaited()
                 release_loader.set()
                 with pytest.raises(asyncio.CancelledError):
@@ -1704,7 +1705,9 @@ class TestEnginePoolAsync:
             assert entry.engine is None and not entry.is_loading
             assert not entry.load_failed
             assert pool.current_model_memory == 0
+            assert pool.reserved_load_memory == 0
             assert not pool._lock.locked()
+            assert not pool._load_gate.locked()
         finally:
             release_loader.set()
             await asyncio.gather(task, return_exceptions=True)
@@ -6219,3 +6222,306 @@ def test_init_server_propagates_single_model_mode(tmp_path, monkeypatch):
         _server_state.global_settings = old_settings
         app.user_middleware[:] = old_user_mw
         app.middleware_stack = old_mw_stack
+
+
+class TestPoolLockReleaseAndMemoryReservations:
+    """Tests for releasing self._lock during model loads and teardowns."""
+
+    @staticmethod
+    def _mock_engine(*, active: bool = False) -> MagicMock:
+        engine = MagicMock(
+            spec=[
+                "start",
+                "stop",
+                "has_active_requests",
+                "specprefill_draft_path",
+                "specprefill_failed_draft",
+            ]
+        )
+        engine.start = AsyncMock()
+        engine.stop = AsyncMock()
+        engine.has_active_requests = MagicMock(return_value=active)
+        engine.specprefill_draft_path = None
+        engine.specprefill_failed_draft = None
+        return engine
+
+    @pytest.mark.asyncio
+    async def test_prefill_eviction_completes_while_another_model_loads(
+        self, small_mock_model_dir
+    ):
+        import time
+
+        gb = 1024**3
+        pool = _make_pool(ceiling=0)
+        pool.discover_models(str(small_mock_model_dir))
+        pool._entries["model-a"].estimated_size = 4 * gb
+        pool._entries["model-b"].estimated_size = 4 * gb
+        pool._entries["model-c"] = EngineEntry(
+            model_id="model-c",
+            model_path=pool._entries["model-a"].model_path,
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=4 * gb,
+        )
+
+        active_engine = self._mock_engine(active=True)
+        idle_engine = self._mock_engine(active=False)
+        pool._entries["model-a"].engine = active_engine
+        pool._entries["model-a"].in_use = 1
+        pool._entries["model-a"].last_access = time.time()
+        pool._entries["model-b"].engine = idle_engine
+        pool._entries["model-b"].last_access = time.time() - 60
+        pool._current_model_memory = 8 * gb
+
+        load_started = asyncio.Event()
+        release_load = asyncio.Event()
+
+        async def blocked_start():
+            load_started.set()
+            await release_load.wait()
+
+        loading_engine = self._mock_engine()
+        loading_engine.start = AsyncMock(side_effect=blocked_start)
+
+        req = PrefillEvictionRequest(
+            request_id="req-prefill-concurrent",
+            model_id="model-a",
+            current_bytes=8 * gb,
+            target_cap_bytes=10 * gb,
+            predicted_transient_bytes=2 * gb,
+            reason="adaptive_prefill_throttle",
+        )
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.mx.get_cache_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache"),
+        ):
+            load_task = asyncio.create_task(pool.get_engine("model-c"))
+            await asyncio.wait_for(load_started.wait(), timeout=2.0)
+
+            assert pool.reserved_load_memory == 4 * gb
+            assert not pool._lock.locked()
+            # Prefill eviction sees 8GB committed + 4GB reserved + 2GB predicted > 10GB
+            # and evicts idle model-b without waiting for model-c to finish loading.
+            evicted = await asyncio.wait_for(
+                pool._evict_idle_lru_for_prefill("model-a", req),
+                timeout=1.0,
+            )
+            assert evicted is True
+            assert pool._entries["model-b"].engine is None
+            assert not load_task.done()
+
+            release_load.set()
+            loaded = await asyncio.wait_for(load_task, timeout=2.0)
+            assert loaded is loading_engine
+            assert pool.reserved_load_memory == 0
+            assert pool.current_model_memory == 8 * gb
+
+    @pytest.mark.asyncio
+    async def test_maintenance_ops_complete_for_unrelated_models_during_load(
+        self, small_mock_model_dir
+    ):
+        import time
+
+        gb = 1024**3
+        pool = _make_pool(ceiling=0)
+        pool.discover_models(str(small_mock_model_dir))
+        base_path = pool._entries["model-a"].model_path
+        for mid in ("idle-manual", "idle-unpinned", "leased-pending", "ttl-expired"):
+            eng = self._mock_engine()
+            pool._entries[mid] = EngineEntry(
+                model_id=mid,
+                model_path=base_path,
+                model_type="llm",
+                engine_type="batched",
+                estimated_size=gb,
+                engine=eng,
+                last_access=time.time() - 600,
+            )
+        pool._entries["leased-pending"].in_use = 1
+        pool._entries["leased-pending"].pending_unload_reason = "manual"
+        pool._current_model_memory = 4 * gb
+
+        load_started = asyncio.Event()
+        release_load = asyncio.Event()
+
+        async def blocked_start():
+            load_started.set()
+            await release_load.wait()
+
+        loading_engine = self._mock_engine()
+        loading_engine.start = AsyncMock(side_effect=blocked_start)
+
+        settings_mgr = MagicMock()
+        settings_mgr.get_settings.return_value = MagicMock(ttl_seconds=60)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache"),
+        ):
+            load_task = asyncio.create_task(pool.get_engine("model-a"))
+            await asyncio.wait_for(load_started.wait(), timeout=2.0)
+
+            assert (
+                await asyncio.wait_for(pool.request_unload("idle-manual"), timeout=1.0)
+                is True
+            )
+            assert pool._entries["idle-manual"].engine is None
+
+            assert (
+                await asyncio.wait_for(
+                    pool.unload_if_idle_unpinned("idle-unpinned"), timeout=1.0
+                )
+                is True
+            )
+            assert pool._entries["idle-unpinned"].engine is None
+
+            await asyncio.wait_for(
+                pool._release_engine_lease("leased-pending"), timeout=1.0
+            )
+            assert pool._entries["leased-pending"].engine is None
+
+            expired = await asyncio.wait_for(
+                pool.check_ttl_expirations(settings_mgr), timeout=1.0
+            )
+            assert expired == ["ttl-expired"]
+            assert pool._entries["ttl-expired"].engine is None
+            assert not load_task.done()
+
+            release_load.set()
+            await asyncio.wait_for(load_task, timeout=2.0)
+            assert pool.reserved_load_memory == 0
+
+    @pytest.mark.asyncio
+    async def test_concurrent_get_engine_for_same_model_loads_once_and_reuses(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        load_started = asyncio.Event()
+        release_load = asyncio.Event()
+
+        async def blocked_start():
+            load_started.set()
+            await release_load.wait()
+
+        loading_engine = self._mock_engine()
+        loading_engine.start = AsyncMock(side_effect=blocked_start)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine) as cls,
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache"),
+        ):
+            task1 = asyncio.create_task(pool.get_engine("model-a", _lease=True))
+            await asyncio.wait_for(load_started.wait(), timeout=2.0)
+            task2 = asyncio.create_task(pool.get_engine("model-a", _lease=True))
+            await asyncio.sleep(0)
+            assert not task2.done()
+
+            release_load.set()
+            eng1, eng2 = await asyncio.wait_for(
+                asyncio.gather(task1, task2), timeout=2.0
+            )
+
+        assert eng1 is loading_engine
+        assert eng2 is loading_engine
+        assert cls.call_count == 1
+        assert loading_engine.start.await_count == 1
+        assert pool._entries["model-a"].in_use == 2
+        assert pool.reserved_load_memory == 0
+        assert not pool._lock.locked()
+        assert not pool._load_gate.locked()
+
+    @pytest.mark.asyncio
+    async def test_failed_load_releases_reserved_memory_and_wakes_waiters(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        load_started = asyncio.Event()
+        release_load = asyncio.Event()
+
+        async def failing_start():
+            load_started.set()
+            await release_load.wait()
+            raise RuntimeError("corrupt weights")
+
+        failing_engine = self._mock_engine()
+        failing_engine.start = AsyncMock(side_effect=failing_start)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=failing_engine),
+            patch.object(pool, "_schedule_failed_load_reclaim"),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache"),
+        ):
+            task1 = asyncio.create_task(pool.get_engine("model-a"))
+            await asyncio.wait_for(load_started.wait(), timeout=2.0)
+            assert pool.reserved_load_memory == pool._entries["model-a"].estimated_size
+
+            task2 = asyncio.create_task(pool.get_engine("model-a"))
+            await asyncio.sleep(0)
+            release_load.set()
+
+            results = await asyncio.wait_for(
+                asyncio.gather(task1, task2, return_exceptions=True), timeout=2.0
+            )
+
+        assert all(isinstance(r, ModelUnavailableError) for r in results)
+        assert pool.reserved_load_memory == 0
+        assert pool.current_model_memory == 0
+        assert pool._entries["model-a"].is_loading is False
+        assert not pool._lock.locked()
+        assert not pool._load_gate.locked()
+
+    @pytest.mark.asyncio
+    async def test_admission_counts_reserved_load_memory_for_concurrent_model(
+        self, small_mock_model_dir
+    ):
+        gb = 1024**3
+        pool = _make_pool(ceiling=6 * gb)
+        pool.discover_models(str(small_mock_model_dir))
+        pool._entries["model-a"].estimated_size = 4 * gb
+        pool._entries["model-b"].estimated_size = 4 * gb
+
+        load_started = asyncio.Event()
+        release_load = asyncio.Event()
+
+        async def blocked_start():
+            load_started.set()
+            await release_load.wait()
+
+        loading_engine = self._mock_engine()
+        loading_engine.start = AsyncMock(side_effect=blocked_start)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=loading_engine),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.synchronize"),
+            patch("omlx.engine_pool.mx.clear_cache"),
+        ):
+            task_a = asyncio.create_task(pool.get_engine("model-a"))
+            await asyncio.wait_for(load_started.wait(), timeout=2.0)
+
+            with pytest.raises(InsufficientMemoryError):
+                await asyncio.wait_for(pool.get_engine("model-b"), timeout=1.0)
+
+            release_load.set()
+            await asyncio.wait_for(task_a, timeout=2.0)
+            assert pool.reserved_load_memory == 0
+            assert pool.current_model_memory == 4 * gb

@@ -375,6 +375,33 @@
         let dashObserver = null;
         let dashRefitFrame = null;
         let dashRefitTimer = null;
+        // Cached id->model index stays outside Alpine state while storing reactive elements.
+        let cachedModelsRef = null;
+        let cachedModelsLen = -1;
+        let cachedModelsMap = new Map();
+        const getModelsById = (models) => {
+            if (!Array.isArray(models) || models.length === 0) {
+                if (cachedModelsRef !== models || cachedModelsLen !== 0) {
+                    cachedModelsRef = models;
+                    cachedModelsLen = 0;
+                    cachedModelsMap = new Map();
+                }
+                return cachedModelsMap;
+            }
+            if (models !== cachedModelsRef || models.length !== cachedModelsLen) {
+                const map = new Map();
+                for (let i = 0; i < models.length; i += 1) {
+                    const m = models[i];
+                    if (m && m.id && !map.has(m.id)) {
+                        map.set(m.id, m);
+                    }
+                }
+                cachedModelsRef = models;
+                cachedModelsLen = models.length;
+                cachedModelsMap = map;
+            }
+            return cachedModelsMap;
+        };
         return {
             // Theme
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
@@ -533,6 +560,10 @@
             models: [],
             modelActionErrors: {},
             reloading: false,
+            managerModelsLoadState: 'loading',
+            managerModelsRefreshing: false,
+            managerModelsError: '',
+            _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
             managerSortBy: localStorage.getItem('omlx_manager_sort_by') || MANAGER_SORT_DEFAULT.by,
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
@@ -770,6 +801,10 @@
             logDownloading: false,
             logExporting: false,
             _logRefreshTimer: null,
+            _logInFlight: false,
+            _logRequestSeq: 0,
+            _logEtag: null,
+            _logEtagKey: '',
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -796,7 +831,6 @@
             hfDiskReserved: 0,
             queueRemoveMenuTaskId: null,
             hfModels: [],
-            hfModelsLoaded: false,
             hfError: '',
             hfSuccess: '',
             hfTokenInvalid: false,
@@ -1209,13 +1243,17 @@
                 };
                 window.addEventListener('beforeunload', this._handleBeforeUnload);
 
-                // Pause stats polling when tab is hidden to reduce server load
+                // Pause polling when tab is hidden to reduce server load
                 document.addEventListener('visibilitychange', () => {
                     if (document.hidden) {
                         this.stopStatsRefresh();
+                        this.stopLogRefresh();
                     } else if (this.mainTab === 'status') {
                         this.loadStats();
                         this.startStatsRefresh();
+                    } else if (this.mainTab === 'logs') {
+                        this.loadLogs();
+                        this.startLogRefresh();
                     }
                 });
             },
@@ -1235,7 +1273,11 @@
                     this.stopLogRefresh();
                 }
                 if (value === 'models') {
-                    const loads = [this.loadModels(), this.loadHFModels(), this.loadHFTasks(), this.loadOQTasks()];
+                    const loads = [
+                        this.refreshManagerModels({ silent: this.unifiedManagerModels.length > 0 }),
+                        this.loadHFTasks(),
+                        this.loadOQTasks(),
+                    ];
                     this.startManagerStatusRefresh();
                     if (this.modelsTab === 'downloader' && !this.hfRecommendedLoaded) {
                         loads.push(this.loadRecommendedModels());
@@ -2060,6 +2102,10 @@
             },
 
             handleModelSettingsEscape() {
+                if (this.tip?.visible) {
+                    this.hideTip(true);
+                    return;
+                }
                 if (this.settingsApply.open) {
                     if (this.settingsApply.phase === 'loading') return;
                     this.closeSettingsApply();
@@ -2730,8 +2776,45 @@
             },
 
             async loadModels() {
-                const res = await this._apiJson('/admin/api/models');
+                const res = await this._apiJson('/admin/api/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
                 if (res.ok) this.models = res.data.models || [];
+                return res;
+            },
+
+            async refreshManagerModels({ silent = false } = {}) {
+                if (this.managerModelsRefreshing) return;
+                const seq = (this._managerRefreshSeq || 0) + 1;
+                this._managerRefreshSeq = seq;
+                if (!silent) {
+                    this.managerModelsRefreshing = true;
+                    if (this.unifiedManagerModels.length === 0) {
+                        this.managerModelsLoadState = 'loading';
+                        this.managerModelsError = '';
+                    }
+                }
+                try {
+                    const [modelsRes, hfRes] = await Promise.all([
+                        this.loadModels(),
+                        this.loadHFModels(),
+                    ]);
+                    if (seq !== this._managerRefreshSeq) return;
+                    if (modelsRes?.redirected || hfRes?.redirected) return;
+                    const failedRes = (modelsRes && modelsRes.ok === false ? modelsRes : null)
+                        || (hfRes && hfRes.ok === false ? hfRes : null);
+                    if (failedRes) {
+                        this.managerModelsError = failedRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    if (!silent) this.managerModelsRefreshing = false;
+                }
             },
 
             async reloadModels() {
@@ -2741,7 +2824,7 @@
                     const res = await this._apiJson('/admin/api/reload', {
                         method: 'POST', fallbackErrorKey: 'js.error.reload_failed', alertError: true,
                     });
-                    if (res.ok) await Promise.all([this.loadModels(), this.loadHFModels()]);
+                    if (res.ok) await this.refreshManagerModels({ silent: true });
                 } finally {
                     this.reloading = false;
                 }
@@ -5904,9 +5987,29 @@
             dashRemoveBlock(id) {
                 const el = this._dashBlockEl(id);
                 if (!dashGrid || !this.dashEditing || !el?.gridstackNode) return;
+                if (id === 'serving_stats') this.dashTilePickerOpen = false;
                 this._dashPark(el);
                 this.dashPlacedIds = this.dashPlacedIds.filter(placed => placed !== id);
                 dashGrid.compact();
+                this._dashAnnounce(
+                    window.t('status.layout.announce_removed')
+                        .replace('{block}', window.t(`status.layout.block.${id}`)),
+                );
+                if (typeof this.$nextTick === 'function') {
+                    this.$nextTick(() => {
+                        const trayBtn = document.querySelector(
+                            `.dash-tray-pill[data-block="${id}"] button.dash-tray-add`,
+                        );
+                        if (trayBtn && !trayBtn.disabled) {
+                            trayBtn.focus();
+                            return;
+                        }
+                        const fallback = this.$refs.dashGrid?.querySelector(
+                            '.dash-block:not(.dash-block-parked) .dash-block-actions button:not([disabled])',
+                        );
+                        fallback?.focus?.();
+                    });
+                }
             },
             _dashAfterLayoutChange() {
                 this.$nextTick(() => {
@@ -8240,12 +8343,7 @@
                 }
 
                 const blob = new Blob([content], { type: mime });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = filename;
-                a.click();
-                URL.revokeObjectURL(url);
+                window.omlxCommon.downloadBlob(blob, filename);
             },
 
             // Log viewer functions
@@ -8394,12 +8492,7 @@
                         response.headers.get('Content-Disposition'),
                         this.logFile || 'server.log'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to download log:', err);
                     this.logError = window.t('js.error.download_log_failed');
@@ -8428,12 +8521,7 @@
                         response.headers.get('Content-Disposition'),
                         'omlx-diagnostics.zip'
                     );
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = filename;
-                    a.click();
-                    URL.revokeObjectURL(url);
+                    window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
                     console.error('Failed to export diagnostics:', err);
                     this.logError = window.t('js.error.export_diagnostics_failed');
@@ -8477,6 +8565,8 @@
             changeLogFile() {
                 this.logSelectedKey = '';
                 this.logRows = [];
+                this._logEtag = null;
+                this._logEtagKey = '';
                 this.loadLogs();
             },
 
@@ -8511,11 +8601,24 @@
                 if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
-            async loadLogs() {
+            async loadLogs({ background = false } = {}) {
+                if (background && this._logInFlight) {
+                    return;
+                }
+
+                const reqSeq = ++this._logRequestSeq;
+                this._logInFlight = true;
                 this.logLoading = true;
                 this.logError = '';
 
                 try {
+                    const currentFile = this.logFile || 'server.log';
+                    const etagKey = `${currentFile}|${this.logLines}`;
+                    if (this._logEtagKey !== etagKey) {
+                        this._logEtag = null;
+                        this._logEtagKey = etagKey;
+                    }
+
                     const params = new URLSearchParams({
                         lines: this.logLines.toString(),
                     });
@@ -8523,10 +8626,35 @@
                         params.append('file', this.logFile);
                     }
 
-                    const response = await fetch(`/admin/api/logs?${params}`);
+                    const fetchOptions = this._logEtag
+                        ? { headers: { 'If-None-Match': this._logEtag } }
+                        : undefined;
+                    const response = fetchOptions
+                        ? await fetch(`/admin/api/logs?${params}`, fetchOptions)
+                        : await fetch(`/admin/api/logs?${params}`);
+
+                    if (reqSeq !== this._logRequestSeq) {
+                        return;
+                    }
+
+                    if (response.status === 304) {
+                        const nextEtag = response.headers?.get?.('ETag');
+                        if (nextEtag) {
+                            this._logEtag = nextEtag;
+                            this._logEtagKey = etagKey;
+                        }
+                        this.logLastUpdated = new Date().toLocaleTimeString();
+                        return;
+                    }
 
                     if (response.ok) {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
+                        const nextEtag = response.headers?.get?.('ETag');
+                        this._logEtag = nextEtag || null;
+                        this._logEtagKey = etagKey;
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
@@ -8542,13 +8670,21 @@
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json();
+                        if (reqSeq !== this._logRequestSeq) {
+                            return;
+                        }
                         this.logError = data.detail || window.t('js.error.load_logs_failed');
                     }
                 } catch (err) {
-                    console.error('Failed to load logs:', err);
-                    this.logError = window.t('js.error.load_logs_failed');
+                    if (reqSeq === this._logRequestSeq) {
+                        console.error('Failed to load logs:', err);
+                        this.logError = window.t('js.error.load_logs_failed');
+                    }
                 } finally {
-                    this.logLoading = false;
+                    if (reqSeq === this._logRequestSeq) {
+                        this._logInFlight = false;
+                        this.logLoading = false;
+                    }
                 }
             },
 
@@ -8558,7 +8694,10 @@
                 if (this.logRefreshInterval > 0) {
                     this.logAutoRefresh = true;
                     this._logRefreshTimer = setInterval(() => {
-                        this.loadLogs();
+                        if (typeof document !== 'undefined' && document.hidden) {
+                            return;
+                        }
+                        this.loadLogs({ background: true });
                     }, this.logRefreshInterval * 1000);
                 }
             },
@@ -8852,10 +8991,7 @@
             // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
             // (runtime state, settings, virtual models) into a single list.
             get unifiedManagerModels() {
-                const modelsById = new Map();
-                for (const m of this.models || []) {
-                    if (m && m.id) modelsById.set(m.id, m);
-                }
+                const modelsById = getModelsById(this.models);
                 const seen = new Set();
                 const merged = [];
                 for (const hf of this.hfModels || []) {
@@ -8907,7 +9043,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.loadModels();
+                        this.refreshManagerModels({ silent: true });
                     }
                 }, 5000);
             },
@@ -8920,7 +9056,7 @@
             },
 
             managerModelInfo(name) {
-                return this.models.find(m => m.id === name);
+                return getModelsById(this.models).get(name);
             },
 
             filterModelsByName(list, query) {
@@ -8928,64 +9064,73 @@
                 if (!q) return list;
                 return list.filter(m => {
                     const id = (m.id || m.name || '').toLowerCase();
+                    if (id.includes(q)) return true;
                     const display = (m.display_name || '').toLowerCase();
-                    const alias = (
-                        (m.settings && m.settings.model_alias)
-                        || (this.managerModelInfo(m.name) && this.managerModelInfo(m.name).settings
-                            && this.managerModelInfo(m.name).settings.model_alias)
-                        || ''
-                    ).toLowerCase();
-                    return id.includes(q) || display.includes(q) || alias.includes(q);
+                    if (display.includes(q)) return true;
+                    let rawAlias = m.settings && m.settings.model_alias;
+                    if (!rawAlias) {
+                        const info = this.managerModelInfo(m.name);
+                        rawAlias = info && info.settings && info.settings.model_alias;
+                    }
+                    const alias = (rawAlias || '').toLowerCase();
+                    return alias.includes(q);
                 });
             },
 
             get sortedManagerModels() {
                 const list = this.filterModelsByName(this.unifiedManagerModels, this.managerSearch);
-                return [...list].sort((a, b) => {
-                    // Favorites always sort first, regardless of the active column.
-                    const aFav = (a.is_favorite || this.managerModelInfo(a.name)?.is_favorite) ? 1 : 0;
-                    const bFav = (b.is_favorite || this.managerModelInfo(b.name)?.is_favorite) ? 1 : 0;
-                    if (aFav !== bFav) return bFav - aFav;
-
-                    let aVal, bVal;
-                    switch (this.managerSortBy) {
+                const sortBy = this.managerSortBy;
+                const dir = this.managerSortOrder === 'asc' ? 1 : -1;
+                const statusRank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
+                const knownSort = (
+                    sortBy === 'name'
+                    || sortBy === 'type'
+                    || sortBy === 'size'
+                    || sortBy === 'status'
+                    || sortBy === 'pinned'
+                    || sortBy === 'is_hidden'
+                    || sortBy === 'is_default'
+                );
+                const decorated = list.map(item => {
+                    const info = this.managerModelInfo(item.name);
+                    const fav = (item.is_favorite || info?.is_favorite) ? 1 : 0;
+                    let key = 0;
+                    switch (sortBy) {
                         case 'name':
-                            aVal = (a.display_name || a.name || '').toLowerCase();
-                            bVal = (b.display_name || b.name || '').toLowerCase();
+                            key = (item.display_name || item.name || '').toLowerCase();
                             break;
                         case 'type':
-                            aVal = (a.model_format === 'lora' ? 'lora' : (a.model_type || this.managerModelInfo(a.name)?.model_type || 'llm')).toLowerCase();
-                            bVal = (b.model_format === 'lora' ? 'lora' : (b.model_type || this.managerModelInfo(b.name)?.model_type || 'llm')).toLowerCase();
+                            key = (item.model_format === 'lora' ? 'lora' : (item.model_type || info?.model_type || 'llm')).toLowerCase();
                             break;
                         case 'size':
-                            aVal = a.size || a.estimated_size || 0;
-                            bVal = b.size || b.estimated_size || 0;
+                            key = item.size || item.estimated_size || 0;
                             break;
-                        case 'status': {
-                            const rank = s => (s === 'loaded' ? 2 : s === 'loading' ? 1 : s === 'unloaded' ? 0 : -1);
-                            aVal = rank(this.managerModelStatus(a.name));
-                            bVal = rank(this.managerModelStatus(b.name));
+                        case 'status':
+                            key = statusRank(this.managerModelStatus(item.name));
                             break;
-                        }
                         case 'pinned':
-                            aVal = a.pinned ? 1 : 0;
-                            bVal = b.pinned ? 1 : 0;
+                            key = item.pinned ? 1 : 0;
                             break;
                         case 'is_hidden':
-                            aVal = a.is_hidden ? 1 : 0;
-                            bVal = b.is_hidden ? 1 : 0;
+                            key = item.is_hidden ? 1 : 0;
                             break;
                         case 'is_default':
-                            aVal = a.is_default ? 1 : 0;
-                            bVal = b.is_default ? 1 : 0;
+                            key = item.is_default ? 1 : 0;
                             break;
                         default:
-                            return 0;
+                            break;
                     }
-                    if (aVal < bVal) return this.managerSortOrder === 'asc' ? -1 : 1;
-                    if (aVal > bVal) return this.managerSortOrder === 'asc' ? 1 : -1;
+                    return { item, fav, key };
+                });
+                decorated.sort((a, b) => {
+                    // Favorites always sort first, regardless of the active column.
+                    if (a.fav !== b.fav) return b.fav - a.fav;
+                    if (!knownSort) return 0;
+                    if (a.key < b.key) return -dir;
+                    if (a.key > b.key) return dir;
                     return 0;
                 });
+                return decorated.map(entry => entry.item);
             },
 
             toggleManagerSort(column) {
@@ -9354,16 +9499,10 @@
                         groups: window.OmlxCustomTheme.GROUPS,
                         version,
                     });
-                    const link = document.createElement('a');
                     const now = new Date();
                     const pad = value => String(value).padStart(2, '0');
                     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`;
-                    link.href = URL.createObjectURL(blob);
-                    link.download = `omlx-theme-${stamp}.png`;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    window.omlxCommon.downloadBlob(blob, `omlx-theme-${stamp}.png`, { revokeDelayMs: 1000 });
                 } catch (error) {
                     console.error('Failed to save the theme image:', error);
                     this.themeImageError = window.t('settings.theme.image_failed');
@@ -9581,8 +9720,7 @@
                 if (!hasActive) {
                     this[stopFn]();
                     if (this[tasksKey].some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     }
                 }
             },
@@ -9610,11 +9748,14 @@
             },
 
             async loadHFModels() {
-                const { ok, data } = await this._apiJson('/admin/api/hf/models');
-                if (ok) {
-                    this.hfModels = data.models || [];
-                    this.hfModelsLoaded = true;
+                const res = await this._apiJson('/admin/api/hf/models', {
+                    fallbackErrorKey: 'models.manager.load_error_fallback',
+                    formatError: true,
+                });
+                if (res.ok) {
+                    this.hfModels = res.data.models || [];
                 }
+                return res;
             },
 
             // Folders the downloader writes, which an update check can compare.
@@ -9693,8 +9834,7 @@
                         method: 'DELETE',
                     });
                     if (response.ok) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                     } else {
                         const data = await response.json();
                         this.hfError = data.detail || window.t('js.error.delete_model_failed');
@@ -9973,8 +10113,7 @@
                 if (!hasActive) {
                     this.stopOQRefresh();
                     if (this.oqTasks.some(t => t.status === 'completed')) {
-                        await this.loadHFModels();
-                        await this.loadModels();
+                        await this.refreshManagerModels({ silent: true });
                         await this.loadOQModels();
                     }
                 }

@@ -768,6 +768,61 @@ class TestTTSStreaming:
         assert response.status_code == 500
         assert "audio/wav" not in response.headers.get("content-type", "")
 
+    def test_segmented_streaming_records_audio_request_metrics(self, server_tts_client):
+        """Segmented streaming records completion metrics after yielding audio."""
+        client, _ = server_tts_client
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        mock_record.assert_called_once_with("qwen3-tts")
+
+    def test_native_streaming_records_audio_request_metrics(self, server_tts_client):
+        """Native streaming records completion metrics after yielding audio."""
+        client, mock_pool = server_tts_client
+        engine = mock_pool.get_engine.return_value
+        engine.supports_native_tts_streaming.return_value = True
+
+        async def stream_synthesize_pcm(text, **kwargs):
+            yield 24000, 1, 2, b"\x00\x00" * 120
+            yield 24000, 1, 2, b"\x01\x00" * 120
+
+        engine.stream_synthesize_pcm = stream_synthesize_pcm
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        mock_record.assert_called_once_with("qwen3-tts")
+
+    def test_native_streaming_fallback_records_audio_request_metrics_once(
+        self, server_tts_client
+    ):
+        """Native streaming fallback to segmented synthesis records metrics once."""
+        client, mock_pool = server_tts_client
+        engine = mock_pool.get_engine.return_value
+        engine.supports_native_tts_streaming.return_value = True
+        engine.synthesize = AsyncMock(
+            return_value=_make_wav_bytes(0.05, sample_rate=24000)
+        )
+
+        async def stream_synthesize_pcm(text, **kwargs):
+            raise NotImplementedError("streaming is not implemented")
+            yield  # pragma: no cover
+
+        engine.stream_synthesize_pcm = stream_synthesize_pcm
+        with patch("omlx.api.audio_routes._record_audio_request") as mock_record:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hello world.", "stream": True},
+            )
+        assert response.status_code == 200
+        engine.synthesize.assert_awaited_once()
+        mock_record.assert_called_once_with("qwen3-tts")
+
 
 # ---------------------------------------------------------------------------
 # LFM3-Audio / LFM3-Omni speech on the VLM engine
@@ -1557,6 +1612,58 @@ class TestTTSGenerationParams:
             assert captured["cfg_scale"] == 1.75
         else:
             assert captured == {"called": True}
+
+    @pytest.mark.asyncio
+    async def test_stream_synthesize_pcm_handles_bfloat16_audio(self):
+        """stream_synthesize_pcm casts mx.bfloat16 audio chunks before PCM conversion."""
+        import numpy as np
+
+        from omlx.engine.tts import TTSEngine
+
+        class FakeBFloat16StreamModel:
+            sample_rate = 24000
+
+            def generate(
+                self, *, text, verbose=False, stream=False, streaming_interval=0.4
+            ):
+                yield SimpleNamespace(audio=None, sample_rate=24000)
+                yield SimpleNamespace(
+                    audio=mx.array([0.0, 0.5, -0.5], dtype=mx.bfloat16),
+                    sample_rate=32000,
+                )
+
+        engine = TTSEngine("bf16-stream")
+        engine._model = FakeBFloat16StreamModel()
+        chunks = [chunk async for chunk in engine.stream_synthesize_pcm("Hello")]
+        assert len(chunks) == 1
+        sample_rate, channels, sample_width, pcm_bytes = chunks[0]
+        assert (sample_rate, channels, sample_width) == (32000, 1, 2)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+        assert samples.tolist() == [0, 16383, -16383]
+
+    @pytest.mark.asyncio
+    async def test_synthesize_prefers_result_sample_rate_and_skips_none_chunks(self):
+        """synthesize prefers result.sample_rate over model.sample_rate and skips None."""
+        from omlx.engine.tts import TTSEngine
+
+        class FakeSampleRateModel:
+            sample_rate = 24000
+
+            def generate(self, *, text, verbose=False):
+                yield SimpleNamespace(audio=None, sample_rate=16000)
+                yield SimpleNamespace(
+                    audio=mx.array([0.0, 0.5, -0.5], dtype=mx.bfloat16),
+                    sample_rate=44100,
+                )
+
+        engine = TTSEngine("sr-model")
+        engine._model = FakeSampleRateModel()
+        wav_bytes = await engine.synthesize("Hello")
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            assert wf.getframerate() == 44100
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getnframes() == 3
 
     @pytest.fixture
     def _run_synthesize(self):
