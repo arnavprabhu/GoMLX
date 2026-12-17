@@ -360,9 +360,10 @@ def test_catalogue_batches_remote_layouts_per_host_group_and_preserves_schema(
 ):
     import threading
 
-    from omlx.cluster import planner
+    from omlx.cluster import planner, routes
 
     local_dir = _write_complete_local_model(tmp_path / "local-model", layers=4)
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path])
     calls = []
     calls_lock = threading.Lock()
 
