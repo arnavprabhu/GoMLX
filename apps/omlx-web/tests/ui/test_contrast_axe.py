@@ -51,7 +51,15 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
     page = browser.new_page(viewport={"width": 1280, "height": 900})
     try:
         page.add_init_script("localStorage.setItem('omlx-chat-theme', 'dark');")
-        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="networkidle")
+        page.route(
+            "**/admin/api/cluster/**",
+            lambda route: route.fulfill(
+                status=503,
+                content_type="application/json",
+                body='{"detail":"Connection refused"}',
+            ),
+        )
+        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data]')?._x_dataStack"
         )
@@ -72,7 +80,7 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
                 c.devicesError = 'Connection refused by peer 192.168.1.42:8000';
               }
             }""")
-        page.wait_for_timeout(200)
+        page.wait_for_selector("[data-cluster-error]", state="visible", timeout=5000)
         assert page.locator("[data-cluster-error]").is_visible()
         _assert_no_contrast_violations(page, "main")
     finally:
@@ -89,7 +97,7 @@ def test_chat_highlighted_code_blocks_meet_contrast(
         page.add_init_script(
             f"localStorage.setItem('omlx-chat-theme', '{theme_mode}');"
         )
-        page.goto(f"{webui_server_url}/admin/chat", wait_until="networkidle")
+        page.goto(f"{webui_server_url}/admin/chat", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data=\"chatApp()\"]')?._x_dataStack"
         )
