@@ -759,6 +759,9 @@
 			knownRegions = (
 				en,
 				Base,
+				de,
+				it,
+				"zh-Hans",
 			);
 			mainGroup = 1BBBBBBBBBBBBBBBBBBBBBB1;
 			packageReferences = (
