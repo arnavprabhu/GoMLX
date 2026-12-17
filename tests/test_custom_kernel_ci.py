@@ -209,6 +209,48 @@ def _run_change_detector(
     return outputs["run"]
 
 
+def _install_fake_quant_matmul_fast(
+    monkeypatch: pytest.MonkeyPatch, *, nax_available: bool
+) -> None:
+    fake_fast = types.ModuleType("omlx.custom_kernels.quant_matmul.fast")
+    fake_fast.__dict__["sym_int_nax_available"] = lambda: nax_available
+    fake_qm = types.ModuleType("omlx.custom_kernels.quant_matmul")
+    fake_qm.__dict__["fast"] = fake_fast
+    monkeypatch.setitem(sys.modules, "omlx.custom_kernels.quant_matmul", fake_qm)
+    monkeypatch.setitem(sys.modules, "omlx.custom_kernels.quant_matmul.fast", fake_fast)
+
+
+def _write_property_junit(tmp_path: Path, statuses: dict[str, str]) -> Path:
+    cases: list[str] = []
+    for name, status in statuses.items():
+        if status == "passed":
+            cases.append(f'    <testcase classname="prop" name="{name}" />')
+        elif status == "skipped":
+            cases.append(
+                f'    <testcase classname="prop" name="{name}">'
+                '<skipped message="skip" /></testcase>'
+            )
+        elif status == "failed":
+            cases.append(
+                f'    <testcase classname="prop" name="{name}">'
+                '<failure message="fail" /></testcase>'
+            )
+        elif status == "error":
+            cases.append(
+                f'    <testcase classname="prop" name="{name}">'
+                '<error message="err" /></testcase>'
+            )
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<testsuites><testsuite name="pytest">\n'
+        + "\n".join(cases)
+        + "\n</testsuite></testsuites>\n"
+    )
+    path = tmp_path / "native-property-results.xml"
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
 class TestVerifyCustomKernelsScript:
     def test_verify_native_packages_passes_when_all_available(
         self, monkeypatch: pytest.MonkeyPatch
@@ -288,6 +330,111 @@ class TestVerifyCustomKernelsScript:
         with pytest.raises(SystemExit, match="mismatch"):
             verify.verify_sdpa_decode()
 
+    def test_verify_native_property_junit_passes_when_required_pass_and_nax_matches(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        verify = _load_verify_module()
+        t1, t2 = verify.REQUIRED_SYM_INT_PROPERTY_TESTS
+        nax = verify.NAX_PROPERTY_TEST
+
+        _install_fake_quant_matmul_fast(monkeypatch, nax_available=True)
+        junit = _write_property_junit(
+            tmp_path, {t1: "passed", t2: "passed", nax: "passed"}
+        )
+        assert verify.verify_native_property_junit(junit) == {
+            t1: "passed",
+            t2: "passed",
+            nax: "passed",
+        }
+
+        _install_fake_quant_matmul_fast(monkeypatch, nax_available=False)
+        junit_skip = _write_property_junit(
+            tmp_path, {t1: "passed", t2: "passed", nax: "skipped"}
+        )
+        verify.main(["--property-junit", str(junit_skip)])
+        out = capsys.readouterr().out
+        assert "hardware skip" in out
+        assert "sym_int_nax_available=False" in out
+
+    @pytest.mark.parametrize(
+        ("statuses_override", "nax_available", "expected_match"),
+        [
+            (
+                {
+                    "test_sym_fwht_involution_and_sym_block_linear_row_exactness": "skipped"
+                },
+                False,
+                "test_sym_fwht_involution_and_sym_block_linear_row_exactness=skipped",
+            ),
+            (
+                {"test_sym_switch_linear_rmsnorm_and_hessian_monotonicity": "skipped"},
+                False,
+                "test_sym_switch_linear_rmsnorm_and_hessian_monotonicity=skipped",
+            ),
+            (
+                {"test_sym_fwht_involution_and_sym_block_linear_row_exactness": None},
+                False,
+                "test_sym_fwht_involution_and_sym_block_linear_row_exactness=missing",
+            ),
+            (
+                {
+                    "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties": "skipped"
+                },
+                True,
+                "expected passed with M5 NAX available",
+            ),
+            (
+                {
+                    "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties": "failed"
+                },
+                False,
+                "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties=failed",
+            ),
+            (
+                {"test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties": None},
+                False,
+                "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties=missing",
+            ),
+        ],
+    )
+    def test_verify_native_property_junit_fails_on_skip_missing_or_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        statuses_override: dict[str, str | None],
+        nax_available: bool,
+        expected_match: str,
+    ) -> None:
+        verify = _load_verify_module()
+        statuses: dict[str, str] = {
+            verify.REQUIRED_SYM_INT_PROPERTY_TESTS[0]: "passed",
+            verify.REQUIRED_SYM_INT_PROPERTY_TESTS[1]: "passed",
+            verify.NAX_PROPERTY_TEST: "passed",
+        }
+        for key, value in statuses_override.items():
+            if value is None:
+                statuses.pop(key, None)
+            else:
+                statuses[key] = value
+        _install_fake_quant_matmul_fast(monkeypatch, nax_available=nax_available)
+        junit = _write_property_junit(tmp_path, statuses)
+        with pytest.raises(SystemExit, match=expected_match):
+            verify.verify_native_property_junit(junit)
+
+    def test_verify_native_property_junit_fails_on_missing_or_malformed_xml(
+        self, tmp_path: Path
+    ) -> None:
+        verify = _load_verify_module()
+        with pytest.raises(SystemExit, match="missing"):
+            verify.verify_native_property_junit(tmp_path / "absent.xml")
+        bad = tmp_path / "bad.xml"
+        bad.write_text("<testsuite><unclosed>", encoding="utf-8")
+        with pytest.raises(SystemExit, match="invalid native property JUnit XML"):
+            verify.verify_native_property_junit(bad)
+
 
 class TestCustomKernelsWorkflow:
     def test_workflows_parse_and_preserve_guardrails(self) -> None:
@@ -318,6 +465,7 @@ class TestCustomKernelsWorkflow:
             "omlx/oq.py",
             "omlx/sym_block_int.py",
             "omlx/_sym_streaming.py",
+            "omlx/_sym_vq.py",
             "omlx/oqh/runtime.py",
             "omlx/utils/fast_attention.py",
             "omlx/utils/nax_attention.py",
@@ -332,6 +480,7 @@ class TestCustomKernelsWorkflow:
             ".github/workflows/build-wheels.yml",
             "scripts/verify_custom_kernels.py",
             *EXPECTED_NATIVE_KERNEL_TESTS,
+            "tests/property/conftest.py",
         ],
     )
     def test_path_filter_runs_on_kernel_relevant_pr_changes(
@@ -423,3 +572,36 @@ class TestCustomKernelsWorkflow:
         )
         assert _run_change_detector(repo, event_name="schedule") == "true"
         assert _run_change_detector(repo, event_name="workflow_dispatch") == "true"
+
+    def test_custom_kernels_runs_and_verifies_native_property_tests(self) -> None:
+        ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        steps = ci["jobs"]["custom-kernels"]["steps"]
+        verify_idx = next(
+            i
+            for i, step in enumerate(steps)
+            if step.get("run", "").strip() == "python scripts/verify_custom_kernels.py"
+        )
+        prop_step = steps[verify_idx + 1]
+        gate_step = steps[verify_idx + 2]
+
+        profile_expr = prop_step.get("env", {}).get("HYPOTHESIS_PROFILE", "")
+        assert "schedule" in profile_expr
+        assert "workflow_dispatch" in profile_expr
+        assert "'deep'" in profile_expr and "'ci'" in profile_expr
+        assert (
+            "tests/property/test_prop_quantization_and_kernels.py" in prop_step["run"]
+        )
+        assert "--junitxml=custom-kernels-test-results.xml" in prop_step["run"]
+        property_runs = [
+            step
+            for step in steps
+            if "python -m pytest" in step.get("run", "")
+            and "tests/property/test_prop_quantization_and_kernels.py"
+            in step.get("run", "")
+        ]
+        assert property_runs == [prop_step]
+
+        assert (
+            "scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml"
+            in gate_step["run"]
+        )

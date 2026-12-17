@@ -308,7 +308,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/oqh/* | \
+              omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
               omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
               omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
               setup.py | pyproject.toml | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
@@ -316,7 +316,7 @@ jobs:
               tests/test_sym_block_int.py | tests/test_decode_fast_sdpa.py | \
               tests/test_qwen4_qsa_native_indexer.py | tests/test_qwen4_qsa_native_topk.py | tests/test_qwen4_qsa_sparse_gqa.py | \
               tests/test_dsa_indexer_scores_mma.py | tests/test_deepseek_v41_native_attention.py | \
-              tests/property/test_prop_quantization_and_kernels.py)
+              tests/property/test_prop_quantization_and_kernels.py | tests/property/conftest.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
@@ -362,6 +362,10 @@ jobs:
 
       - name: Run targeted native kernel tests
         if: steps.changes.outputs.run == 'true'
+        env:
+          HYPOTHESIS_PROFILE: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && 'deep' || 'ci' }}
         run: >-
           python -m pytest
           -m "not slow and not integration"
@@ -379,6 +383,12 @@ jobs:
           tests/test_dsa_indexer_scores_mma.py
           tests/test_deepseek_v41_native_attention.py
           tests/property/test_prop_quantization_and_kernels.py
+
+      - name: Verify native kernel property test execution
+        if: steps.changes.outputs.run == 'true'
+        run: >-
+          python scripts/verify_custom_kernels.py
+          --property-junit custom-kernels-test-results.xml
 
       - name: Upload custom-kernels test results
         if: always() && steps.changes.outputs.run == 'true'

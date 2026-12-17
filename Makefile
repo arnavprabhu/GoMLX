@@ -55,6 +55,7 @@ kernels: clean-kernels
 test-kernels:
 	$(PYTHON) scripts/verify_custom_kernels.py
 	$(PYTHON) -m pytest -m "not slow and not integration" -n 3 --dist loadgroup --no-loadscope-reorder \
+		--junitxml=custom-kernels-test-results.xml \
 		tests/test_custom_kernel_abi_probe.py \
 		tests/test_custom_kernel_import_warning.py \
 		tests/test_oqh.py \
@@ -67,6 +68,7 @@ test-kernels:
 		tests/test_dsa_indexer_scores_mma.py \
 		tests/test_deepseek_v41_native_attention.py \
 		tests/property/test_prop_quantization_and_kernels.py
+	$(PYTHON) scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml
 
 # Delete compiled custom kernels and their CMake build trees.
 clean-kernels:
