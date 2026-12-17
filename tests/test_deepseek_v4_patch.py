@@ -2614,3 +2614,52 @@ def test_switch_sorting_preserves_other_formats(
     expected = model(hidden, indices)
     mx.eval(expected)
     assert mx.allclose(actual, expected, rtol=1e-2, atol=1e-3).item()
+
+
+def test_mxfp4_block_builder_reuses_template_across_route_counts(monkeypatch):
+    import numpy as np
+
+    mx = pytest.importorskip("mlx.core")
+    from omlx.patches.deepseek_v4 import switch_layers
+
+    factory = switch_layers._mxfp4_block_builder
+    templates = []
+
+    def capture(num_experts, bm):
+        kernel = factory(num_experts, bm)
+
+        def call(**kwargs):
+            templates.append(dict(kwargs["template"]))
+            return kernel(**kwargs)
+
+        return call
+
+    monkeypatch.setattr(switch_layers, "_mxfp4_block_builder", capture)
+    rng = np.random.default_rng(19)
+    experts, bm = 8, 8
+    for routes in (17, 64, 192, 1024):
+        indices = np.sort(rng.integers(0, experts, routes).astype(np.int32))
+        meta, count = switch_layers._build_mxfp4_blocks(mx.array(indices), experts, bm)
+        mx.eval(meta, count)
+        total_blocks = int(count.item())
+        got = sorted(
+            tuple(int(value) for value in row) for row in np.array(meta)[:total_blocks]
+        )
+        expected = []
+        row = 0
+        for expert in range(experts):
+            while row < routes and indices[row] < expert:
+                row += 1
+            end = row
+            while end < routes and indices[end] == expert:
+                end += 1
+            for block_start in range(row, end, bm):
+                expected.append((block_start, expert, min(bm, end - block_start)))
+            row = end
+        assert got == sorted(expected)
+        assert total_blocks == len(expected)
+    assert templates
+    assert len({repr(template) for template in templates}) == 1
+    names = set(templates[0])
+    assert names == {"NUM_EXPERTS", "BM"}
+    assert not ({"M", "MAX_BLOCKS"} & names)

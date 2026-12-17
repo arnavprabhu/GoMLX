@@ -34,7 +34,8 @@ import itertools
 import json
 import logging
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -113,6 +114,39 @@ from .qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from .realtime_voice import RealtimeVoiceError, RealtimeVoiceSession
 
 logger = logging.getLogger(__name__)
+
+_vlm_gpu_offload = threading.local()
+
+_VisionInputsResult = tuple[
+    list[int],
+    mx.array | None,
+    dict[str, Any] | None,
+    str | None,
+    int,
+    list[tuple[int, str]],
+]
+
+
+@dataclass
+class _VisionInputsPreparation:
+    token_ids: list[int]
+    input_ids: Any
+    attention_mask: Any
+    pixel_values: Any
+    extra_model_inputs: dict[str, Any]
+    image_message_ranges: list[tuple[int, int]]
+    cumulative_hashes: list[str]
+    image_cache_key_start: int
+    image_cache_key_ranges: list[tuple[int, str]]
+    has_multimodal: bool
+    num_images: int
+    has_audio: bool
+    has_video: bool
+    video_hashes: list[str]
+    images: list[Any]
+    fast_cached_features: Any
+    model_type: str
+
 
 _VOICE_BACKENDS = {
     "lfm3_audio": LFM3VoiceBackend,
@@ -1840,6 +1874,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         self._vlm_mtp_drafter: Any | None = None
         self._diffusion_family: str | None = None
         self._diffusion_lock = asyncio.Lock()
+        self._vlm_cpu_lock = threading.Lock()
         self._diffusion_active_requests = 0
         self._diffusion_cancel_events: set[threading.Event] = set()
         self._speech_active = 0
@@ -2390,18 +2425,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             except Exception:
                 logger.debug("%s patch not applied", label, exc_info=True)
 
-        gdn_prefill_enabled = getattr(
-            self._model_settings,
-            "gdn_prefill_enabled",
-            getattr(self._model_settings, "gdn_chunked_prefill_enabled", True),
-        )
-        if gdn_prefill_enabled is not False:
-            try:
-                from ..patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
-
-                apply_qwen35_gdn_prefill_patch()
-            except Exception:
-                logger.debug("GDN prefill patch not applied", exc_info=True)
+        self._apply_gdn_prefill_patch()
 
         if (
             getattr(self._model_settings, "qwen35_q4_mlp_prefill_enabled", True)
@@ -3395,6 +3419,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     images=miss_images,
                     prompts=[marker * len(miss_idx)],
                 )
+                VLMBatchedEngine._materialize_mx_arrays(miss_inputs)
                 miss_pv = miss_inputs.get("pixel_values")
                 miss_grid = miss_inputs.get("image_grid_thw")
                 if miss_pv is None or miss_grid is None:
@@ -3404,25 +3429,33 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 ]
                 if any(g is None for g in miss_grids):
                     return None
-                miss_kw = {"image_grid_thw": mx.array(miss_grids)}
-                features_miss = self._compute_vision_features(miss_pv, miss_kw)
-                if features_miss is None:
-                    return None
-                mx.eval(features_miss)
-                split_miss = self._split_vision_features(
-                    features_miss, len(miss_idx), miss_kw
-                )
-                if split_miss is None or len(split_miss) != len(miss_idx):
+
+                def _encode_miss():
+                    miss_kw = {"image_grid_thw": mx.array(miss_grids)}
+                    features_miss = self._compute_vision_features(miss_pv, miss_kw)
+                    if features_miss is None:
+                        return None
+                    mx.eval(features_miss)
+                    split_miss = self._split_vision_features(
+                        features_miss, len(miss_idx), miss_kw
+                    )
+                    if split_miss is None or len(split_miss) != len(miss_idx):
+                        return None
+                    for k, i in enumerate(miss_idx):
+                        self._vision_cache.put(
+                            per_hashes[i],
+                            self._model_name,
+                            split_miss[k],
+                            grid=miss_grids[k],
+                        )
+                    return split_miss
+
+                split_miss = self._run_vlm_mlx_work(_encode_miss)
+                if split_miss is None:
                     return None
                 for k, i in enumerate(miss_idx):
                     feats[i] = split_miss[k]
                     grids[i] = miss_grids[k]
-                    self._vision_cache.put(
-                        per_hashes[i],
-                        self._model_name,
-                        split_miss[k],
-                        grid=miss_grids[k],
-                    )
 
             token_ids: List[int] = []
             if isinstance(prompt, TokenizedPrompt):
@@ -3445,26 +3478,30 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         token_ids.extend([it_id] * ((t * h * w) // merge_sq))
                         token_ids.append(ve_id)
 
-            combined = mx.concatenate(feats, axis=0)
-            pad_total = sum(1 for t in token_ids if t == it_id)
-            if pad_total != combined.shape[0]:
-                return None
+            def _build_cached_inputs():
+                combined = mx.concatenate(feats, axis=0)
+                pad_total = sum(1 for t in token_ids if t == it_id)
+                if pad_total != combined.shape[0]:
+                    return None
+                pixel_values = (
+                    miss_pv if miss_idx else mx.zeros((0, 1), dtype=mx.float32)
+                )
+                inputs = {
+                    "input_ids": mx.array([token_ids]),
+                    "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
+                    # Non-None empty tensor keeps the model's multimodal branch
+                    # taken; with cached_image_features the tower skips it anyway.
+                    "pixel_values": pixel_values,
+                    "image_grid_thw": mx.array(grids),
+                    "mm_token_type_ids": mx.array(
+                        [[1 if t == it_id else 0 for t in token_ids]]
+                    ),
+                    "cached_image_features": combined,
+                }
+                VLMBatchedEngine._materialize_mx_arrays(inputs)
+                return inputs
 
-            pixel_values = (
-                miss_pv if miss_idx else mx.zeros((0, 1), dtype=mx.float32)
-            )
-            return {
-                "input_ids": mx.array([token_ids]),
-                "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
-                # Non-None empty tensor keeps the model's multimodal branch
-                # taken; with cached_image_features the tower skips it anyway.
-                "pixel_values": pixel_values,
-                "image_grid_thw": mx.array(grids),
-                "mm_token_type_ids": mx.array(
-                    [[1 if t == it_id else 0 for t in token_ids]]
-                ),
-                "cached_image_features": combined,
-            }
+            return self._run_vlm_mlx_work(_build_cached_inputs)
         except Exception:
             logger.debug(
                 "Cached-input fast path failed; falling back to full preprocessing",
@@ -3561,6 +3598,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
             return result
 
         return None
+
+    @staticmethod
+    def _materialize_mx_arrays(mapping: dict[str, Any]) -> None:
+        arrays = [value for value in mapping.values() if isinstance(value, mx.array)]
+        if arrays:
+            mx.eval(*arrays)
 
     @staticmethod
     def _as_int_list(value: Any) -> Optional[List[int]]:
@@ -3742,6 +3785,37 @@ class VLMBatchedEngine(_BatchedEngineBase):
             - image_cache_key_start: Token index where media-aware keying begins
             - image_cache_key_ranges: Media boundaries with cumulative hashes
         """
+        with self._vlm_cpu_lock:
+            prepared = self._prepare_vision_inputs_cpu(
+                messages,
+                images,
+                audio=audio,
+                chat_template_kwargs=chat_template_kwargs,
+                tools=tools,
+                is_partial=is_partial,
+                add_generation_prompt=add_generation_prompt,
+                videos=videos,
+                video_hashes=video_hashes,
+            )
+        if not prepared.has_multimodal:
+            return prepared.token_ids, None, None, None, 0, []
+        finalized: _VisionInputsResult = self._run_vlm_mlx_work(
+            lambda: self._finalize_vision_inputs(prepared)
+        )
+        return finalized
+
+    def _prepare_vision_inputs_cpu(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        audio: list | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        tools: list[dict] | None = None,
+        is_partial: bool | None = None,
+        add_generation_prompt: bool | None = None,
+        videos: list[str] | None = None,
+        video_hashes: list[str] | None = None,
+    ) -> _VisionInputsPreparation:
         from mlx_vlm.prompt_utils import apply_chat_template, get_chat_template
         from mlx_vlm.utils import load_audio as _load_audio
         from mlx_vlm.utils import prepare_inputs
@@ -4063,6 +4137,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     prompts=prompts,
                 )
 
+        VLMBatchedEngine._materialize_mx_arrays(inputs)
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
         attention_mask = inputs.get("attention_mask")
@@ -4192,6 +4267,45 @@ class VLMBatchedEngine(_BatchedEngineBase):
         has_multimodal = (
             (pixel_values is not None and num_images > 0) or has_audio or has_video
         )
+        return _VisionInputsPreparation(
+            token_ids=token_ids,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=pixel_values,
+            extra_model_inputs=extra_model_inputs,
+            image_message_ranges=image_message_ranges,
+            cumulative_hashes=cumulative_hashes,
+            image_cache_key_start=image_cache_key_start,
+            image_cache_key_ranges=image_cache_key_ranges,
+            has_multimodal=has_multimodal,
+            num_images=num_images,
+            has_audio=has_audio,
+            has_video=has_video,
+            video_hashes=list(video_hashes or []),
+            images=images,
+            fast_cached_features=fast_cached_features,
+            model_type=model_type,
+        )
+
+    def _finalize_vision_inputs(
+        self, prepared: _VisionInputsPreparation
+    ) -> _VisionInputsResult:
+        token_ids = prepared.token_ids
+        input_ids = prepared.input_ids
+        pixel_values = prepared.pixel_values
+        attention_mask = prepared.attention_mask
+        extra_model_inputs = prepared.extra_model_inputs
+        cumulative_hashes = prepared.cumulative_hashes
+        image_cache_key_start = prepared.image_cache_key_start
+        image_cache_key_ranges = prepared.image_cache_key_ranges
+        num_images = prepared.num_images
+        has_audio = prepared.has_audio
+        has_video = prepared.has_video
+        video_hashes = prepared.video_hashes
+        images = prepared.images
+        fast_cached_features = prepared.fast_cached_features
+        model_type = prepared.model_type
+        has_multimodal = prepared.has_multimodal
 
         if has_multimodal:
             # Build call kwargs from extra_model_inputs (includes input_features
@@ -4559,31 +4673,55 @@ class VLMBatchedEngine(_BatchedEngineBase):
             stop_token_ids=extra_stop_ids or None,
         )
 
+    def _run_vlm_mlx_work(self, work: Callable[[], Any]) -> Any:
+        submitter = getattr(_vlm_gpu_offload, "submitter", None)
+        if submitter is None:
+            return work()
+        return submitter(work)
+
+    def _submit_vlm_mlx_work(self, work: Callable[[], Any]) -> Any:
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("VLM engine is not started")
+        return engine._mlx_executor.submit(work).result()
+
+    async def _run_vlm_cpu(self, fn: Callable[..., Any], *args: Any) -> Any:
+        def _task() -> Any:
+            previous = getattr(_vlm_gpu_offload, "submitter", None)
+            _vlm_gpu_offload.submitter = self._submit_vlm_mlx_work
+            try:
+                return fn(*args)
+            finally:
+                _vlm_gpu_offload.submitter = previous
+
+        return await asyncio.to_thread(_task)
+
     async def _prepare_vlm_chat_inputs(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict] | None,
         kwargs: dict[str, Any],
     ) -> tuple[Any, Any, Any, Any, int, list[tuple[int, str]]]:
-        loop = asyncio.get_running_loop()
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
-        result = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
+
+        def _prepare() -> Any:
+            result = self._process_chat_messages(messages, tools, kwargs)
+            with self._vlm_cpu_lock:
+                self._inject_specprefill_system_end(messages, result[0], kwargs)
+                self._populate_chat_prompt_metadata(
+                    messages,
+                    convert_tools_for_template(tools) if tools else None,
+                    ct_kwargs,
+                    partial,
+                    kwargs,
+                )
+            return result
+
+        result_tuple: tuple[Any, Any, Any, Any, int, list[tuple[int, str]]] = (
+            await self._run_vlm_cpu(_prepare)
         )
-        self._inject_specprefill_system_end(messages, result[0], kwargs)
-        self._populate_chat_prompt_metadata(
-            messages,
-            convert_tools_for_template(tools) if tools else None,
-            ct_kwargs,
-            partial,
-            kwargs,
-        )
-        return result
+        return result_tuple
 
     async def generate(
         self,
@@ -4955,12 +5093,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """
         if not self._loaded:
             await self.start()
-        num_tokens = await asyncio.to_thread(
-            self._compute_preflight_prompt_tokens,
-            messages,
-            tools,
-            kwargs,
-        )
+
+        def _preflight_tokens() -> int | None:
+            with self._vlm_cpu_lock:
+                return self._compute_preflight_prompt_tokens(messages, tools, kwargs)
+
+        num_tokens = await asyncio.to_thread(_preflight_tokens)
         if num_tokens is None:
             return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
@@ -5200,14 +5338,15 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # temporary files that live only until preprocessing is done.
         video_files: list[tuple[Path, str]] = []
         try:
-            video_processor = getattr(self._processor, "video_processor", None)
-            for uri in videos:
-                video_files.append(write_video_data_uri(uri))
-                # Rejects undecodable or degenerate clips with a 400 before
-                # mlx-vlm samples them.
-                native_video_token_count(
-                    probe_video(video_files[-1][0]), video_processor
-                )
+            with self._vlm_cpu_lock:
+                video_processor = getattr(self._processor, "video_processor", None)
+                for uri in videos:
+                    video_files.append(write_video_data_uri(uri))
+                    # Rejects undecodable or degenerate clips with a 400 before
+                    # mlx-vlm samples them.
+                    native_video_token_count(
+                        probe_video(video_files[-1][0]), video_processor
+                    )
             video_kwargs = (
                 {
                     "videos": [str(path) for path, _ in video_files],
@@ -5239,8 +5378,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         if images or videos:
             # Free Metal intermediates from vision encoding.
-            mx.synchronize()
-            mx.clear_cache()
+            def _sync_and_clear() -> None:
+                mx.synchronize()
+                mx.clear_cache()
+
+            self._run_vlm_mlx_work(_sync_and_clear)
 
         return (
             token_ids,
@@ -5762,9 +5904,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             "is_partial": is_partial,
             "add_generation_prompt": add_generation_prompt,
         }
-        loop = asyncio.get_running_loop()
-        token_ids, *_ = await loop.run_in_executor(
-            self._engine._mlx_executor,
+        token_ids, *_ = await self._run_vlm_cpu(
             self._process_chat_messages,
             messages,
             tools,
