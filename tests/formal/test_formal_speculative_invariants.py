@@ -773,12 +773,211 @@ def test_inv_spec_10_specprefill_target_kickoff_and_tracker_conservation():
 
 
 # ---------------------------------------------------------------------------
-# 5. Deferred Ragged Rollbacks & Mixed-Batch Tail Alignment (INV-SPEC-11 .. 12)
+# 6. DFlash Sentinel Padding, Pruned Masking, Sparse Verify & _bound_pending
+#    (INV-SPEC-11 .. INV-SPEC-14)
 # ---------------------------------------------------------------------------
 
 
-def test_inv_spec_11_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
-    """INV-SPEC-11: BatchQSAKVCache.trim_right accumulates tails, subtracts common tail, gates realignment at _MAX_TAIL, and preserves index_offset == kv._idx."""
+def test_inv_spec_11_dflash_padded_selection_uniqueness():
+    """INV-SPEC-11: DraftVocabulary._make pads to _LOGIT_WIDTH_STEP with -1 sentinels without aliasing token 0."""
+    step = 16384
+    rows = z3.Int("rows")
+    vocab = z3.Int("vocab")
+    valid_id = z3.Int("valid_id")
+
+    pad = (step - (rows % step)) % step
+    total = rows + pad
+
+    base_premises = [
+        rows >= 1,
+        vocab >= rows,
+        valid_id >= 0,
+        valid_id < vocab,
+    ]
+
+    def build_violation(use_negative_sentinel: bool):
+        pad_id = z3.IntVal(-1) if use_negative_sentinel else z3.IntVal(0)
+        return z3.Or(
+            pad < 0,
+            pad >= step,
+            total % step != 0,
+            total < rows,
+            # Padded slots must never alias real token 0 or any valid non-negative token ID.
+            z3.And(pad > 0, pad_id == 0),
+            z3.And(pad > 0, pad_id == valid_id),
+            z3.And(pad > 0, pad_id >= 0),
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-11",
+        premises=base_premises,
+        violation=build_violation(use_negative_sentinel=True),
+        mutated_violation=build_violation(use_negative_sentinel=False),
+    )
+
+
+def test_inv_spec_12_dflash_select_fused_valid_vocab_masking():
+    """INV-SPEC-12: select_fused masks pruned logits in token-ID space so invalid IDs never leak and valid columns are never dropped."""
+    vocab = z3.Int("vocab")
+    width = z3.Int("width")
+    col = z3.Int("col")
+    tok_id = z3.Int("tok_id")
+    valid_vocab_size = z3.Int("valid_vocab_size")
+
+    base_premises = [
+        vocab >= 2,
+        width >= 1,
+        col >= 0,
+        col < width,
+        tok_id >= -1,
+        tok_id < vocab,
+        valid_vocab_size >= 1,
+        valid_vocab_size <= vocab,
+    ]
+
+    def build_violation(mask_by_token_id: bool):
+        eligible = (
+            z3.And(tok_id >= 0, tok_id < valid_vocab_size)
+            if mask_by_token_id
+            else (col < valid_vocab_size)
+        )
+        return z3.Or(
+            # Eligible columns must never carry negative sentinels or token IDs >= valid_vocab_size.
+            z3.And(eligible, tok_id < 0),
+            z3.And(eligible, tok_id >= valid_vocab_size),
+            # Valid pruned columns with 0 <= tok_id < valid_vocab_size must never be dropped.
+            z3.And(tok_id >= 0, tok_id < valid_vocab_size, z3.Not(eligible)),
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-12",
+        premises=base_premises,
+        violation=build_violation(mask_by_token_id=True),
+        mutated_violation=build_violation(mask_by_token_id=False),
+    )
+
+
+def test_inv_spec_13_sparse_verify_detailed_balance():
+    """INV-SPEC-13: _verify_on_support ignores negative sentinels and aggregates duplicate IDs so exp(q_at) == q_sup."""
+    d = z3.Int("d")
+    id0 = z3.Int("id0")
+    id1 = z3.Int("id1")
+    p = z3.Real("p")
+    q0 = z3.Real("q0")
+    q1 = z3.Real("q1")
+
+    base_premises = [
+        d >= 0,
+        id0 >= -1,
+        id1 >= -1,
+        p > 0,
+        p <= 1,
+        q0 >= 0,
+        q1 >= 0,
+        q0 + q1 <= 1,
+    ]
+
+    def build_violation(use_logsumexp: bool):
+        hit0 = z3.And(id0 >= 0, id0 == d)
+        hit1 = z3.And(id1 >= 0, id1 == d)
+        q_sup = z3.If(hit0, q0, z3.RealVal(0)) + z3.If(hit1, q1, z3.RealVal(0))
+        if use_logsumexp:
+            # logsumexp in log-space equals sum in probability space.
+            q_at_prob = q_sup
+        else:
+            # Summing log-probabilities multiplies probabilities (e.g. q0 * 0 == 0 when a duplicate slot has -inf).
+            q_at_prob = z3.If(
+                z3.And(hit0, hit1),
+                q0 * q1,
+                z3.If(hit0, q0, z3.If(hit1, q1, z3.RealVal(0))),
+            )
+
+        # Detailed balance: accepted mass min(q_at_prob, p) + residual max(p - q_sup, 0) == p.
+        accepted_mass = z3_min(q_at_prob, p)
+        residual_mass = z3_max(z3.RealVal(0), p - q_sup)
+
+        return z3.Or(
+            q_at_prob != q_sup,
+            q_at_prob < 0,
+            q_sup < 0,
+            z3.And(q_sup > 0, accepted_mass + residual_mass != p),
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-13",
+        premises=base_premises,
+        violation=build_violation(use_logsumexp=True),
+        mutated_violation=build_violation(use_logsumexp=False),
+    )
+
+
+def test_inv_spec_14_dflash_bound_pending_conservation():
+    """INV-SPEC-14: DFlashDrafter._bound_pending enforces restored + pending <= ring_slots and conserves total fed tokens."""
+    ring_slots = z3.Int("ring_slots")
+    fed = z3.Int("fed")
+    restored_len = z3.Int("restored_len")
+    pending_len = z3.Int("pending_len")
+
+    base_premises = [
+        ring_slots >= 1,
+        fed >= 0,
+        restored_len >= 0,
+        pending_len >= 0,
+    ]
+
+    def build_violation(include_restored_in_drop: bool):
+        drop0 = (
+            pending_len + restored_len - ring_slots
+            if include_restored_in_drop
+            else pending_len - ring_slots
+        )
+        older = z3_max(0, z3_min(drop0, restored_len))
+        restored_next = restored_len - older
+        drop1 = z3_max(0, drop0 - older)
+        pending_next = pending_len - drop1
+        fed_next = fed + older + drop1
+
+        total_before = fed + restored_len + pending_len
+        total_after = fed_next + restored_next + pending_next
+
+        return z3.Or(
+            restored_next < 0,
+            pending_next < 0,
+            fed_next < fed,
+            restored_next + pending_next > ring_slots,
+            total_after != total_before,
+            # No over-dropping when total buffered <= ring_slots.
+            z3.And(
+                restored_len + pending_len <= ring_slots,
+                z3.Or(
+                    restored_next != restored_len,
+                    pending_next != pending_len,
+                    fed_next != fed,
+                ),
+            ),
+            # Exact trim to ring_slots when overflowing, dropping restored before pending.
+            z3.And(
+                restored_len + pending_len > ring_slots,
+                restored_next + pending_next != ring_slots,
+            ),
+            z3.And(drop1 > 0, restored_next > 0),
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-14",
+        premises=base_premises,
+        violation=build_violation(include_restored_in_drop=True),
+        mutated_violation=build_violation(include_restored_in_drop=False),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Deferred Ragged Rollbacks & Mixed-Batch Tail Alignment (INV-SPEC-15 .. 12)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_spec_15_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
+    """INV-SPEC-15: BatchQSAKVCache.trim_right accumulates tails, subtracts common tail, gates realignment at _MAX_TAIL, and preserves index_offset == kv._idx."""
     max_tail = 8
     kv_idx = z3.Int("kv_idx")
     index_offset = z3.Int("index_offset")
@@ -828,15 +1027,15 @@ def test_inv_spec_11_batch_qsa_kv_cache_trim_right_tail_and_width_invariants():
         )
 
     assert_proven_invariant(
-        name="INV-SPEC-11",
+        name="INV-SPEC-15",
         premises=base_premises,
         violation=build_violation(subtract_common=True, gate_max_tail=True),
         mutated_violation=build_violation(subtract_common=False, gate_max_tail=False),
     )
 
 
-def test_inv_spec_12_unbounded_tail_mixed_batch_row_end_agreement():
-    """INV-SPEC-12: UNBOUNDED_TAIL preserves mixed-batch row-end agreement between ragged-trim and plain BatchKVCache layers past _MAX_TAIL."""
+def test_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
+    """INV-SPEC-16: UNBOUNDED_TAIL preserves mixed-batch row-end agreement between ragged-trim and plain BatchKVCache layers past _MAX_TAIL."""
     max_tail = 8
     plain_idx = z3.Int("plain_idx")
     plain_t0, plain_t1 = z3.Ints("plain_t0 plain_t1")
@@ -893,7 +1092,7 @@ def test_inv_spec_12_unbounded_tail_mixed_batch_row_end_agreement():
         )
 
     assert_proven_invariant(
-        name="INV-SPEC-12",
+        name="INV-SPEC-16",
         premises=base_premises,
         violation=build_violation(unbounded_tail=True),
         mutated_violation=build_violation(unbounded_tail=False),
