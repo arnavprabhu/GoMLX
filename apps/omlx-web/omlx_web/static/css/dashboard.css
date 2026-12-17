@@ -837,7 +837,42 @@
         .log-grid__module { display: none; }
     }
 
-    /* === Usage: hourly strip above the heatmap === */
+    /* === Usage: hourly strip, legend, non-color tier cues, and heatmap cells === */
+    .heat-legend {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 1rem;
+        margin-bottom: 0.625rem;
+        font-size: 0.75rem;
+        color: var(--text-secondary);
+    }
+    .heat-legend__item {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+    }
+    .heat-legend__range {
+        color: var(--text-tertiary);
+        font-variant-numeric: tabular-nums;
+    }
+    .heat-readout {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 1.75rem;
+        padding: 0.25rem 0.625rem;
+        margin-bottom: 0.625rem;
+        border-radius: 0.5rem;
+        border: 1px solid var(--border-faint);
+        background-color: var(--bg-secondary);
+        font-size: 0.75rem;
+        color: var(--text-primary);
+        font-variant-numeric: tabular-nums;
+    }
+    .heat-readout--idle {
+        color: var(--text-tertiary);
+    }
     .heat-strip {
         display: grid;
         grid-template-columns: 90px repeat(24, minmax(0, 1fr));
@@ -848,7 +883,81 @@
     .heat-strip__bar {
         display: block;
         border-radius: 2px 2px 0 0;
-        background-color: rgb(var(--palette-green-600));
+        background-color: var(--success-bg-600, rgb(var(--palette-green-600)));
+        cursor: pointer;
+    }
+    .heat-strip__bar--empty {
+        background-color: rgb(var(--palette-mid-gray) / 0.25);
+    }
+    .heat-strip__bar:focus-visible,
+    .heat-cell:focus-visible {
+        position: relative;
+        z-index: 2;
+        outline-offset: 1px;
+    }
+    .heat-swatch,
+    .heat-cell {
+        --heat-pattern-ink: rgb(var(--palette-black) / 0.26);
+        --heat-border-ink: rgb(var(--palette-black) / 0.38);
+        --heat-peak-border: rgb(var(--palette-black) / 0.72);
+        box-sizing: border-box;
+        border-radius: 2px;
+    }
+    [data-theme="dark"] .heat-swatch,
+    [data-theme="dark"] .heat-cell {
+        --heat-pattern-ink: rgb(var(--palette-white) / 0.3);
+        --heat-border-ink: rgb(var(--palette-white) / 0.42);
+        --heat-peak-border: rgb(var(--palette-white) / 0.85);
+    }
+    .heat-swatch {
+        display: inline-block;
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+    }
+    .heat-cell {
+        display: block;
+        height: 14px;
+        cursor: pointer;
+    }
+    .heat-cell--tier-0 {
+        border: 1px dashed var(--border-control, rgb(var(--palette-mid-gray) / 0.45));
+    }
+    .heat-cell--tier-1 {
+        border: 1px solid var(--heat-border-ink);
+        background-image: radial-gradient(var(--heat-pattern-ink) 1px, transparent 1px);
+        background-size: 5px 5px;
+    }
+    .heat-cell--tier-2 {
+        border: 1px solid var(--heat-border-ink);
+        background-image: repeating-linear-gradient(
+            45deg,
+            transparent,
+            transparent 2px,
+            var(--heat-pattern-ink) 2px,
+            var(--heat-pattern-ink) 3.5px
+        );
+    }
+    .heat-cell--tier-3 {
+        border: 1.5px solid var(--heat-border-ink);
+        background-image:
+            repeating-linear-gradient(
+                45deg,
+                transparent,
+                transparent 2px,
+                var(--heat-pattern-ink) 2px,
+                var(--heat-pattern-ink) 3.5px
+            ),
+            repeating-linear-gradient(
+                -45deg,
+                transparent,
+                transparent 2px,
+                var(--heat-pattern-ink) 2px,
+                var(--heat-pattern-ink) 3.5px
+            );
+    }
+    .heat-cell--tier-4 {
+        border: 2px solid var(--heat-peak-border);
     }
 
     /* === Custom theme editor === */

@@ -2612,5 +2612,17 @@
   "models.recommend.memory_meter_aria": "模型内存占用",
   "models.recommend.mac_memory_meter_aria": "Mac 可用内存",
   "chat.status.prompt_profile_saved": "已保存提示词配置 {name}",
-  "chat.status.prompt_profile_deleted": "已删除提示词配置 {name}"
+  "chat.status.prompt_profile_deleted": "已删除提示词配置 {name}",
+  "chat.thinking_region_label": "思考过程",
+  "chat.error_card.details_region_label": "错误详情",
+  "chat.code_block_region_label": "代码块",
+  "chat.table_region_label": "数据表",
+  "usage.heatmap_legend_label": "Token 用量强度图例",
+  "usage.heatmap_tier_0": "无",
+  "usage.heatmap_tier_1": "低",
+  "usage.heatmap_tier_2": "中",
+  "usage.heatmap_tier_3": "高",
+  "usage.heatmap_tier_4": "峰值",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} 个 Token · {tier}",
+  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。"
 }

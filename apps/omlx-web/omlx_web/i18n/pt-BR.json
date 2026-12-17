@@ -1498,5 +1498,16 @@
   "status.layout.announce_removed": "{block} removido do painel",
   "status.layout.announce_moved": "{block} movido {direction}",
   "status.layout.announce_resized": "Largura de {block} definida para {width} de {columns} colunas",
-  "status.layout.announce_tile_moved": "{tile} movido para a posição {position} de {total}"
+  "status.layout.announce_tile_moved": "{tile} movido para a posição {position} de {total}",
+  "chat.thinking_region_label": "Processo de raciocínio",
+  "chat.error_card.details_region_label": "Detalhes do erro",
+  "chat.code_block_region_label": "Bloco de código",
+  "chat.table_region_label": "Tabela de dados",
+  "usage.heatmap_legend_label": "Escala de intensidade de uso de tokens",
+  "usage.heatmap_tier_0": "Nenhum",
+  "usage.heatmap_tier_1": "Baixo",
+  "usage.heatmap_tier_2": "Médio",
+  "usage.heatmap_tier_3": "Alto",
+  "usage.heatmap_tier_4": "Pico",
+  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes."
 }

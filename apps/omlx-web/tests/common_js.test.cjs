@@ -266,6 +266,30 @@ test('copyFallback copies text via temporary textarea and cleans up DOM', () => 
     assert.equal(document.body.children.length, 0);
 });
 
+test('makeScrollableRegion applies tabindex, role, and trimmed aria-label idempotently', () => {
+    const { common } = loadCommon();
+    const attrs = {};
+    const el = {
+        setAttribute(k, v) { attrs[k] = String(v); },
+        getAttribute(k) { return attrs[k] ?? null; },
+    };
+
+    const returned = common.makeScrollableRegion(el, '  Code block  ');
+    assert.equal(returned, el);
+    assert.equal(attrs.tabindex, '0');
+    assert.equal(attrs.role, 'region');
+    assert.equal(attrs['aria-label'], 'Code block');
+
+    // Supports custom role such as log and ignores empty labels
+    common.makeScrollableRegion(el, 'Chat messages', 'log');
+    assert.equal(attrs.role, 'log');
+    assert.equal(attrs['aria-label'], 'Chat messages');
+
+    // Safe no-op on null or non-element inputs
+    assert.equal(common.makeScrollableRegion(null, 'Ignored'), null);
+    assert.equal(common.makeScrollableRegion({}, 'Ignored'), null);
+});
+
 test('downloadBlob clicks anchor and revokes object URL immediately by default', () => {
     const created = [];
     const revoked = [];

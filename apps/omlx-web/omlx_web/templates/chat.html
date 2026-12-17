@@ -579,13 +579,21 @@
         color: var(--syntax-section);
     }
 
+    .markdown-table-scroll {
+        overflow-x: auto;
+        max-width: 100%;
+        margin: 1em 0;
+    }
+
     .markdown-content table {
         border-collapse: collapse;
         margin: 1em 0;
         font-size: 0.875em;
-        display: block;
-        overflow-x: auto;
-        max-width: 100%;
+        min-width: 100%;
+    }
+
+    .markdown-content .markdown-table-scroll > table {
+        margin: 0;
     }
 
     .markdown-content th,
@@ -1683,7 +1691,7 @@
             {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
-                 role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
+                 tabindex="0" role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
                 <div class="text-center max-w-lg w-full px-4">
@@ -1811,6 +1819,9 @@
             </svg>
         </button>
         <div class="thinking-content markdown-content thinking-markdown"
+            tabindex="0"
+            role="region"
+            aria-label="{{ t('chat.thinking_region_label') }}"
             :class="{ collapsed: !{{ open_expr }} }"
             {% if incremental %}x-ref="streamingThinkingOutput"
             aria-live="off"
@@ -2239,7 +2250,7 @@
                                     </div>
                                 </div>
                                 <p class="chat-error-card-message" data-chat-error-message x-text="msg._error?.message || ''"></p>
-                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
+                                <pre x-show="detailsOpen && msg._error?.raw" class="chat-error-card-details" tabindex="0" role="region" aria-label="{{ t('chat.error_card.details_region_label') }}" data-chat-error-details x-text="msg._error?.raw || ''"></pre>
                                 <div class="chat-error-card-actions">
                                     <button type="button"
                                         class="chat-error-btn-retry"
@@ -9392,7 +9403,7 @@
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
                         </button>
-                        <div class="thinking-content collapsed" id="thinking-content-${id}"${styleAttr}>
+                        <div class="thinking-content collapsed" id="thinking-content-${id}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t('chat.thinking_region_label'))}"${styleAttr}>
                             ${bodyHtml}
                         </div>
                     </div>
@@ -9462,6 +9473,7 @@
         chunkEl.innerHTML = html;
         stableRoot.appendChild(chunkEl);
         this.addCodeCopyButtons(chunkEl);
+        this.wrapMarkdownTables(chunkEl);
         this.renderMathInRoot(chunkEl);
         return chunkEl;
     },
@@ -9479,7 +9491,7 @@
                                 <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
                         </button>
-                        <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" style="white-space: pre-wrap;">${this.escapeHtml(thinkingContent)}</div>
+                        <div class="thinking-content collapsed" id="thinking-content-${streamThinkId}" tabindex="0" role="region" aria-label="${this.escapeHtml(window.t('chat.thinking_region_label'))}" style="white-space: pre-wrap;">${this.escapeHtml(thinkingContent)}</div>
                     </div>
                 `;
     },
@@ -9969,8 +9981,12 @@
         if (!container) return;
 
         const codeBlocks = container.querySelectorAll('pre code');
+        const codeRegionLabel = window.t('chat.code_block_region_label') || 'Code block';
         codeBlocks.forEach(codeBlock => {
             const pre = codeBlock.parentElement;
+            if (!pre) return;
+
+            window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
 
             // Wrap in container if not already
             if (!pre.parentElement.classList.contains('code-block-wrapper')) {
@@ -10048,6 +10064,34 @@
         });
     },
 
+    wrapMarkdownTables(root = null) {
+        const container = root || document.getElementById('messagesContainer');
+        if (!container) return;
+
+        const isScoped = Boolean(
+            root && (
+                root.classList?.contains('streaming-stable-chunk')
+                || root.classList?.contains('markdown-content')
+                || root.closest?.('.markdown-content')
+            )
+        );
+        const tables = container.querySelectorAll(isScoped ? 'table' : '.markdown-content table');
+        const tableRegionLabel = window.t('chat.table_region_label') || 'Data table';
+        tables.forEach(table => {
+            const parent = table.parentElement;
+            if (!parent) return;
+            if (parent.classList?.contains('markdown-table-scroll')) {
+                window.omlxCommon?.makeScrollableRegion(parent, tableRegionLabel, 'region');
+                return;
+            }
+            const wrapper = document.createElement('div');
+            wrapper.className = 'markdown-table-scroll';
+            window.omlxCommon?.makeScrollableRegion(wrapper, tableRegionLabel, 'region');
+            parent.insertBefore(wrapper, table);
+            wrapper.appendChild(table);
+        });
+    },
+
     renderMathInRoot(root, retries = 0) {
         if (!root) return;
         if (typeof renderMathInElement === 'undefined') {
@@ -10093,6 +10137,7 @@
             const container = document.getElementById('messagesContainer');
             if (!container) return;
             this.addCodeCopyButtons(container);
+            this.wrapMarkdownTables(container);
             this.renderPendingMath(container);
             this.computeTimelineDots();
             this.computeTimelineActive();

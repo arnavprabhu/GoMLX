@@ -2831,5 +2831,17 @@
   "models.recommend.memory_meter_aria": "Model memory usage",
   "models.recommend.mac_memory_meter_aria": "Usable Mac memory",
   "chat.status.prompt_profile_saved": "Saved prompt profile {name}",
-  "chat.status.prompt_profile_deleted": "Deleted prompt profile {name}"
+  "chat.status.prompt_profile_deleted": "Deleted prompt profile {name}",
+  "chat.thinking_region_label": "Thinking process",
+  "chat.error_card.details_region_label": "Error details",
+  "chat.code_block_region_label": "Code block",
+  "chat.table_region_label": "Data table",
+  "usage.heatmap_legend_label": "Token usage intensity scale",
+  "usage.heatmap_tier_0": "None",
+  "usage.heatmap_tier_1": "Low",
+  "usage.heatmap_tier_2": "Medium",
+  "usage.heatmap_tier_3": "High",
+  "usage.heatmap_tier_4": "Peak",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokens · {tier}",
+  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details."
 }

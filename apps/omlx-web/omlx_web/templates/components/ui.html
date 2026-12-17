@@ -511,3 +511,12 @@
     {% if text_expr %}<span x-text="{{ text_expr }}"></span>{% else %}<span>{{ label_text }}</span>{% endif %}
 </label>
 {%- endmacro %}
+
+{#- Keyboard-focusable scrollable region with required accessible name.
+    Fails fast if `aria_label`, `aria_labelledby`, and `aria_label_expr` are all omitted. -#}
+{% macro scrollable_region(aria_label='', aria_labelledby='', aria_label_expr='', role='region', tag='div', id_attr='', cls='', style='', attrs='') -%}
+{%- if not (aria_label | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) -%}
+    {{ missing_aria_label_on_scrollable_region() }}
+{%- endif -%}
+<{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
+{%- endmacro %}

@@ -97,6 +97,19 @@
         applyDom();
     }
 
+    function makeScrollableRegion(el, label, role = 'region') {
+        if (!el || typeof el.setAttribute !== 'function') return null;
+        el.setAttribute('tabindex', '0');
+        if (role) {
+            el.setAttribute('role', role);
+        }
+        const text = typeof label === 'string' ? label.trim() : '';
+        if (text) {
+            el.setAttribute('aria-label', text);
+        }
+        return el;
+    }
+
     function downloadBlob(blob, filename, { revokeDelayMs = 0 } = {}) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -126,5 +139,6 @@
         downloadBlob,
         setTheme,
         applyTheme,
+        makeScrollableRegion,
     };
 })();

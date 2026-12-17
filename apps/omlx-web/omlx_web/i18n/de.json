@@ -2439,5 +2439,17 @@
   "models.recommend.memory_meter_aria": "Speichernutzung des Modells",
   "models.recommend.mac_memory_meter_aria": "Nutzbarer Mac-Speicher",
   "chat.status.prompt_profile_saved": "Prompt-Profil {name} gespeichert",
-  "chat.status.prompt_profile_deleted": "Prompt-Profil {name} gelöscht"
+  "chat.status.prompt_profile_deleted": "Prompt-Profil {name} gelöscht",
+  "chat.thinking_region_label": "Denkprozess",
+  "chat.error_card.details_region_label": "Fehlerdetails",
+  "chat.code_block_region_label": "Codeblock",
+  "chat.table_region_label": "Datentabelle",
+  "usage.heatmap_legend_label": "Skala der Token-Nutzungsintensität",
+  "usage.heatmap_tier_0": "Keine",
+  "usage.heatmap_tier_1": "Niedrig",
+  "usage.heatmap_tier_2": "Mittel",
+  "usage.heatmap_tier_3": "Hoch",
+  "usage.heatmap_tier_4": "Spitze",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} Token · {tier}",
+  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus."
 }

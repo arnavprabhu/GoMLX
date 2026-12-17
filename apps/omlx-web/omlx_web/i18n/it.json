@@ -2586,5 +2586,17 @@
   "models.recommend.memory_meter_aria": "Utilizzo memoria del modello",
   "models.recommend.mac_memory_meter_aria": "Memoria utilizzabile del Mac",
   "chat.status.prompt_profile_saved": "Profilo prompt {name} salvato",
-  "chat.status.prompt_profile_deleted": "Profilo prompt {name} eliminato"
+  "chat.status.prompt_profile_deleted": "Profilo prompt {name} eliminato",
+  "chat.thinking_region_label": "Processo di ragionamento",
+  "chat.error_card.details_region_label": "Dettagli errore",
+  "chat.code_block_region_label": "Blocco di codice",
+  "chat.table_region_label": "Tabella dati",
+  "usage.heatmap_legend_label": "Scala di intensità utilizzo token",
+  "usage.heatmap_tier_0": "Nessuno",
+  "usage.heatmap_tier_1": "Basso",
+  "usage.heatmap_tier_2": "Medio",
+  "usage.heatmap_tier_3": "Alto",
+  "usage.heatmap_tier_4": "Picco",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} token · {tier}",
+  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli."
 }

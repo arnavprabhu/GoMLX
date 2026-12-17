@@ -1643,5 +1643,17 @@
   "status.layout.announce_removed": "{block}이(가) 대시보드에서 제거되었습니다",
   "status.layout.announce_moved": "{block}이(가) {direction}으로 이동했습니다",
   "status.layout.announce_resized": "{block} 너비가 {columns}열 중 {width}열로 설정되었습니다",
-  "status.layout.announce_tile_moved": "{tile}이(가) {total}개 중 {position}번째 위치로 이동했습니다"
+  "status.layout.announce_tile_moved": "{tile}이(가) {total}개 중 {position}번째 위치로 이동했습니다",
+  "chat.thinking_region_label": "사고 과정",
+  "chat.error_card.details_region_label": "오류 상세 정보",
+  "chat.code_block_region_label": "코드 블록",
+  "chat.table_region_label": "데이터 표",
+  "usage.heatmap_legend_label": "토큰 사용량 강도 척도",
+  "usage.heatmap_tier_0": "없음",
+  "usage.heatmap_tier_1": "낮음",
+  "usage.heatmap_tier_2": "보통",
+  "usage.heatmap_tier_3": "높음",
+  "usage.heatmap_tier_4": "최대",
+  "usage.heatmap_cell_label": "{date} {hour} · {tokens} 토큰 · {tier}",
+  "usage.heatmap_hint": "화살표 키로 시간과 날짜를 확인하고 Escape 키로 세부 정보를 숨깁니다."
 }
