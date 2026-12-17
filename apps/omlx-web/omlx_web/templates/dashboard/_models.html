@@ -298,7 +298,7 @@
                                                             :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
                                                             :class="model.is_default
                                                                 ? 'bg-black border-black'
-                                                                : 'bg-white border-neutral-300 hover:border-neutral-400'"
+                                                                : 'switch-off hover:border-neutral-400'"
                                                             class="w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all duration-200 focus:ring-2 focus:ring-offset-2 focus:ring-black"
                                                         >
                                                             <span x-show="model.is_default" class="w-2 h-2 bg-white rounded-full"></span>
@@ -320,7 +320,7 @@
                                                                 role="switch"
                                                                 :aria-checked="managerModelInfo(model.name)?.is_favorite ? 'true' : 'false'"
                                                                 :aria-label="(managerModelInfo(model.name)?.is_favorite ? window.t('settings.models.table.favorite_on_tooltip') : window.t('settings.models.table.favorite_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-500 bg-amber-50 border-amber-200' : 'text-neutral-400 bg-neutral-50 border-neutral-200 hover:text-neutral-700'"
+                                                                :class="managerModelInfo(model.name)?.is_favorite ? 'text-amber-500 bg-amber-50 border-amber-200' : 'switch-off'"
                                                                 class="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border transition-all">
                                                                 <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" :fill="managerModelInfo(model.name)?.is_favorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
                                                             </button>
@@ -332,7 +332,7 @@
                                                                 role="switch"
                                                                 :aria-checked="model.pinned ? 'true' : 'false'"
                                                                 :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.pin') }}
                                                             </button>
@@ -344,7 +344,7 @@
                                                                 role="switch"
                                                                 :aria-checked="!model.is_hidden ? 'true' : 'false'"
                                                                 :aria-label="(!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.visible') }}
                                                             </button>
@@ -356,7 +356,7 @@
                                                                 role="switch"
                                                                 :aria-checked="model.is_default ? 'true' : 'false'"
                                                                 :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200'"
+                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
                                                                 class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
                                                                 {{ t('settings.models.table.default') }}
                                                             </button>

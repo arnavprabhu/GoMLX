@@ -218,6 +218,7 @@ def test_chat_structured_error_card_retry_and_toasts():
 
     rendered = _render_template("chat.html", {"api_key": "test-key"})
     completion_calls = {"count": 0}
+    save_chat_should_fail = {"fail": False}
 
     def route_request(route):
         if _serve_static(route):
@@ -233,6 +234,12 @@ def test_chat_structured_error_card_retry_and_toasts():
             route.fulfill(status=200, json={"status": "ok"})
         elif path == "/admin/api/global-settings":
             route.fulfill(status=200, json={})
+        elif (
+            path.startswith("/admin/api/chats/")
+            and route.request.method == "PUT"
+            and save_chat_should_fail["fail"]
+        ):
+            route.fulfill(status=500, json={"detail": "Disk full"})
         elif path == "/v1/chat/completions":
             completion_calls["count"] += 1
             if completion_calls["count"] == 1:

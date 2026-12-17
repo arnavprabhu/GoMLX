@@ -177,27 +177,20 @@ class _InteractiveControlParser(HTMLParser):
 
 
 def test_interactive_controls_never_suppress_keyboard_focus_outline():
-    # The chat composer textarea is the one deliberate exception: it is
-    # borderless inside .input-container, whose :focus-within border is the
-    # focus indicator, so its own outline stays suppressed on purpose.
     composer_wrapper = re.search(
         r"\.input-container:focus-within\s*\{([^}]*)\}", CHAT, re.DOTALL
     )
     assert composer_wrapper is not None
     assert "border-color:" in composer_wrapper.group(1)
-    composer_focus = re.search(
-        r"\.input-container textarea:focus\s*\{([^}]*)\}", CHAT, re.DOTALL
+    assert "outline: none !important" not in CHAT
+    assert (
+        re.search(
+            r'\.reasoning-slider input\[type="range"\]:focus\s*\{[^}]*outline:\s*none',
+            CHAT,
+            re.DOTALL,
+        )
+        is None
     )
-    assert composer_focus is not None
-    assert "outline: none !important;" in composer_focus.group(1)
-    # The reasoning slider likewise trades the outline for its thumb ring.
-    range_focus = re.search(
-        r'\.reasoning-slider input\[type="range"\]:focus\s*\{([^}]*)\}',
-        CHAT,
-        re.DOTALL,
-    )
-    assert range_focus is not None
-    assert "outline: none !important;" in range_focus.group(1)
 
     violations = []
     for page in PAGES:
@@ -231,8 +224,6 @@ def test_interactive_controls_never_suppress_keyboard_focus_outline():
             if "outline-none" in tokens and not any(
                 token.startswith(FOCUS_FALLBACK_PREFIXES) for token in tokens
             ):
-                if tag == "textarea" and attrs.get("x-ref") == "messageInput":
-                    continue
                 violations.append(
                     f"{page.relative_to(ROOT)}:{line_no}: <{tag}> bare outline-none"
                 )
@@ -1905,11 +1896,69 @@ def test_control_border_and_switch_tokens_meet_non_text_contrast():
     assert _contrast_ratio(dark_knob_on, dark_switch_on) >= 3.0
     assert _contrast_ratio(dark_knob_on, dark_accent) >= 3.0
 
-    assert "border-color: var(--border-control);" in DASHBOARD
+    assert "border-color: var(--border-control);" in THEME
+    assert "border-color: var(--border-control);" not in DASHBOARD
+    assert 'button[role="switch"].switch-off' in THEME
+    assert 'button[role="switch"].switch-off' not in DASHBOARD
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input\[type="range"\]\s*\{[^}]*background-color:\s*var\(--border-control\)\s*!important;',
+            THEME,
+            re.DOTALL,
+        )
+        is not None
+    )
+    assert 'input[type="range"]::-webkit-slider-thumb' in THEME
+    assert 'input[type="range"]::-moz-range-thumb' in THEME
+    assert 'input[type="range"]' not in DASHBOARD
+
+    assert (
+        re.search(
+            r'\[data-theme="dark"\]\s+input(?:\[type="checkbox"\])?\s*\{[^}]*border-color:\s*var\(--border-faint\)',
+            LOGIN,
+            re.DOTALL,
+        )
+        is None
+    )
+
     assert "border: 1px solid var(--border-control);" in CHAT
     assert "background: var(--switch-off-track);" in CHAT
     assert "background: var(--switch-knob-on);" in CHAT
+    composer_switch = re.search(r"\.composer-switch\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert composer_switch is not None
+    assert "var(--switch-off-track)" in composer_switch.group(1)
+    assert "var(--switch-off-border)" in composer_switch.group(1)
+    reasoning_slider = re.search(r"\.reasoning-slider\s*\{([^}]*)\}", CHAT, re.DOTALL)
+    assert reasoning_slider is not None
+    assert "var(--border-control)" in reasoning_slider.group(1)
+    reasoning_auto_fill = re.search(
+        r"\.reasoning-slider\.is-auto\s+\.reasoning-slider-fill\s*\{([^}]*)\}",
+        CHAT,
+        re.DOTALL,
+    )
+    assert reasoning_auto_fill is not None
+    assert "var(--border-control)" in reasoning_auto_fill.group(1)
+
     assert "switch-off" in UI_MACROS
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert models.count("switch-off") >= 5
+
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_block = THEME[forced_colors_idx:]
+    for expected in (
+        ":focus-visible",
+        "ButtonText",
+        "Highlight",
+        "HighlightText",
+        "Canvas",
+        'button[role="switch"]',
+        "::-webkit-slider-thumb",
+        "::-moz-range-thumb",
+    ):
+        assert expected in forced_colors_block
 
 
 def test_amber_and_red_status_fallbacks_meet_aa_contrast():
