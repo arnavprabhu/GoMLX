@@ -271,10 +271,27 @@
     --border-normal: rgb(var(--palette-slate-300));
     --border-control: rgb(var(--palette-neutral-500));
     --code-bg: rgb(var(--palette-neutral-100));
+    --syntax-built-in: #b34700;
+    --syntax-keyword: #b91c1c;
+    --syntax-name: #166534;
+    --syntax-comment: #57606a;
+    --syntax-section: #005cc5;
     --link-color: rgb(var(--palette-blue-600));
     --btn-primary: rgb(var(--palette-neutral-900));
     --btn-primary-hover: rgb(var(--palette-neutral-800));
     --btn-primary-text: rgb(var(--palette-white));
+    --solid-warning-bg: rgb(var(--palette-amber-700));
+    --solid-warning-hover: rgb(var(--palette-amber-800));
+    --solid-warning-fg: rgb(var(--palette-white));
+    --solid-success-bg: rgb(var(--palette-emerald-700));
+    --solid-success-hover: rgb(var(--palette-emerald-800));
+    --solid-success-border: rgb(var(--palette-emerald-700));
+    --solid-success-fg: rgb(var(--palette-white));
+    --solid-danger-bg: rgb(var(--palette-red-600));
+    --solid-danger-hover: rgb(var(--palette-red-700));
+    --solid-danger-fg: rgb(var(--palette-white));
+    --solid-neutral-bg: rgb(var(--palette-zinc-600));
+    --solid-neutral-fg: rgb(var(--palette-white));
     --text-danger: rgb(var(--palette-red-700));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
     --timeline-accent: rgb(var(--palette-blue-600));
@@ -332,10 +349,27 @@
     --border-normal: rgb(var(--palette-zinc-600));
     --border-control: rgb(var(--palette-zinc-450));
     --code-bg: rgb(var(--palette-zinc-800));
+    --syntax-built-in: #ffa657;
+    --syntax-keyword: #ff7b72;
+    --syntax-name: #7ee787;
+    --syntax-comment: #8b949e;
+    --syntax-section: #58a6ff;
     --link-color: rgb(var(--palette-blue-400));
     --btn-primary: rgb(var(--palette-neutral-200));
     --btn-primary-hover: rgb(var(--palette-zinc-300));
     --btn-primary-text: rgb(var(--palette-zinc-900));
+    --solid-warning-bg: rgb(var(--palette-amber-700));
+    --solid-warning-hover: rgb(var(--palette-amber-800));
+    --solid-warning-fg: rgb(var(--palette-white));
+    --solid-success-bg: rgb(var(--palette-emerald-700));
+    --solid-success-hover: rgb(var(--palette-emerald-800));
+    --solid-success-border: rgb(var(--palette-emerald-700));
+    --solid-success-fg: rgb(var(--palette-white));
+    --solid-danger-bg: rgb(var(--palette-red-600));
+    --solid-danger-hover: rgb(var(--palette-red-700));
+    --solid-danger-fg: rgb(var(--palette-white));
+    --solid-neutral-bg: rgb(var(--palette-zinc-600));
+    --solid-neutral-fg: rgb(var(--palette-white));
     --text-danger: rgb(var(--palette-red-400));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.2);
     --timeline-accent: rgb(var(--palette-blue-400));
@@ -393,6 +427,7 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     outline: 2px solid var(--focus-ring-color) !important;
     outline-offset: 2px;
     scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
+    scroll-margin-bottom: calc(var(--dashboard-sticky-bottom-height, 0px) + 1rem);
 }
 
 /* === Shared form controls === */
