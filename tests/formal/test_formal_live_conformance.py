@@ -7616,3 +7616,78 @@ def test_live_inv_a27_pinned_remote_code_verification_soundness(tmp_path, monkey
     )
     tok = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
     assert type(tok).__name__ == "LiveTok"
+
+
+def test_live_inv_sch_16_qwen35_ane_causal_prefill_floor_alignment():
+    """INV-SCH-16 live: Scheduler._detect_qwen35_prefill_floor aligns to 2 * sequence_length when causal pipeline is active."""
+    s = z3.Solver()
+    seq_len = z3.Int("seq_len")
+    s.add(seq_len >= 128, seq_len <= 4096, seq_len % 128 == 0)
+    m = assert_sat_counterexample(s, "INV-SCH-16-live-synth")
+    seq_val = eval_int(m, seq_len)
+
+    pipeline = SimpleNamespace(active=True, sequence_length=seq_val)
+    direct = SimpleNamespace(_omlx_ane_causal_pipeline_config=pipeline)
+    vlm_wrapped = SimpleNamespace(_vlm_model=direct)
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = direct
+    assert sched._detect_qwen35_ane_causal_prefill_floor() == 2 * seq_val
+    assert sched._detect_qwen35_prefill_floor() == 2 * seq_val
+
+    sched.model = vlm_wrapped
+    assert sched._detect_qwen35_ane_causal_prefill_floor() == 2 * seq_val
+    assert sched._detect_qwen35_prefill_floor() == 2 * seq_val
+
+    pipeline.active = False
+    assert sched._detect_qwen35_ane_causal_prefill_floor() == 0
+
+
+def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
+    """INV-ANE-01 live: kAneAsyncSlots=4 header constant matches _run_causal_staggered_pair slot usage."""
+    import ast
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    header_text = (
+        repo_root
+        / "omlx"
+        / "custom_kernels"
+        / "quant_matmul"
+        / "csrc"
+        / "ane"
+        / "ane_hybrid.h"
+    ).read_text(encoding="utf-8")
+    match = re.search(r"kAneAsyncSlots\s*=\s*(\d+)", header_text)
+    assert match is not None, "kAneAsyncSlots definition missing in ane_hybrid.h"
+    k_slots = int(match.group(1))
+    assert k_slots == 4
+
+    prefill_path = repo_root / "omlx" / "patches" / "qwen35_ane_prefill.py"
+    tree = ast.parse(prefill_path.read_text(encoding="utf-8"))
+    funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert "run_qwen35_causal_pipeline_layers" in funcs
+    assert "_run_causal_staggered_pair" in funcs
+    stagger_fn = funcs["_run_causal_staggered_pair"]
+
+    slot_values: set[int] = set()
+    for node in ast.walk(stagger_fn):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "slot" and isinstance(kw.value, ast.Constant):
+                    assert isinstance(kw.value.value, int)
+                    assert 0 <= kw.value.value < k_slots
+                    slot_values.add(kw.value.value)
+    assert slot_values == {0, 1, 2, 3}
+
+    from omlx.patches import qwen35_ane_prefill
+
+    assert callable(qwen35_ane_prefill.run_qwen35_causal_pipeline_layers)
+    assert callable(qwen35_ane_prefill._run_causal_staggered_pair)
+    # Rejects token counts that are not an exact multiple of 2 * sequence_length.
+    bad_hidden = SimpleNamespace(shape=(1, 128, 16))
+    with pytest.raises(ValueError, match="exact multiple"):
+        qwen35_ane_prefill.run_qwen35_causal_pipeline_layers(
+            [], bad_hidden, [], sequence_length=128
+        )
