@@ -1582,3 +1582,150 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_draft_vocabulary_sentinel_padding_no_token_zero_alias():
+    latin_len = 8192
+    cjk_len = 24512
+    tail_len = 64
+    scripts = ["latin"] * latin_len + ["cjk"] * cjk_len + [None] * tail_len
+    first_added = latin_len + cjk_len
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=4)
+    vocab = vocabulary.DraftVocabulary(
+        head, *vocabulary.plan_segments(scripts, first_added)
+    )
+    sel = vocab.select([[0, 100]])
+    assert sel is not None
+    assert sel.rows == latin_len + tail_len == 8256
+    assert sel.pad == 8128
+    assert (sel.rows + sel.pad) == vocabulary._LOGIT_WIDTH_STEP
+    ids = sel.ids.tolist()
+    assert len(ids) == 16384
+    assert ids.count(0) == 1
+    assert ids[0] == 0
+    assert all(tok == -1 for tok in ids[sel.rows :])
+    assert len(set(ids[: sel.rows])) == sel.rows
+    # Repeated pruned selection reuses the same cached Selection instance.
+    assert vocab.select([[1, 200]]) is sel
+
+
+def test_select_fused_valid_vocab_size_masks_pruned_ids_without_truncating(monkeypatch):
+    vocab_size = 32768
+    rank = 32
+    selector = SimpleNamespace(
+        top_k=16,
+        hidden_projection=lambda h: mx.zeros(
+            (h.shape[0], h.shape[1], rank), dtype=mx.float32
+        ),
+        predecessor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+        successor_codebook=SimpleNamespace(
+            weight=mx.zeros((vocab_size, rank), dtype=mx.float32)
+        ),
+    )
+    if not mx.metal.is_available():
+
+        def _argmax_stub(*, inputs, **_kw):
+            cand, unary = inputs[0], inputs[1].astype(mx.float32)
+            valid = mx.logical_and(cand >= 0, mx.isfinite(unary))
+            scores = mx.where(valid, unary, -float("inf"))
+            pick = mx.argmax(scores, axis=-1)
+            toks = mx.take_along_axis(cand, pick[..., None], axis=-1).squeeze(-1)
+            return toks.astype(mx.int32), mx.full(
+                cand.shape, -float("inf"), dtype=mx.float32
+            )
+
+        monkeypatch.setattr(selection, "select_kernel", lambda: _argmax_stub)
+        monkeypatch.setattr(
+            selection,
+            "top_k_indices",
+            lambda values, k: mx.argsort(-values, axis=-1)[..., :k].astype(mx.uint32),
+        )
+
+    states = mx.zeros((1, 2, 16), dtype=mx.float32)
+    anchors = mx.array([0], dtype=mx.int32)
+
+    # 1. valid_vocab_size=32720 must mask out tail token 32760 even though its column < 32720.
+    ids_oob = np.concatenate(
+        [
+            np.arange(0, 8192, dtype=np.int32),
+            np.arange(32704, vocab_size, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows_oob = vocabulary.Selection(
+        operands=[], ids=mx.array(ids_oob), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits_oob = mx.full((1, 2, len(ids_oob)), -10.0, dtype=mx.float32)
+    col_32760 = int(np.flatnonzero(ids_oob == 32760)[0])
+    logits_oob[:, :, col_32760] = 50.0
+    logits_oob[:, :, 42] = 12.0
+    ((tokens_oob, _),) = selection.select_fused(
+        selector,
+        states,
+        logits_oob,
+        anchors,
+        [None],
+        valid_vocab_size=32720,
+        rows=rows_oob,
+    )
+    assert tokens_oob.reshape(-1).tolist() == [42, 42]
+
+    # 2. valid_vocab_size=8200 must not truncate 56 valid columns placed at indices 8200..8255.
+    ids_late = np.concatenate(
+        [
+            np.arange(8200, 8256, dtype=np.int32),
+            np.arange(0, 8200, dtype=np.int32),
+            np.full((8128,), -1, dtype=np.int32),
+        ]
+    )
+    rows_late = vocabulary.Selection(
+        operands=[], ids=mx.array(ids_late), rows=8256, pad=8128, vocab=vocab_size
+    )
+    logits_late = mx.full((1, 2, len(ids_late)), -10.0, dtype=mx.float32)
+    # Token 8199 sits at column 8255 (> 8200), which slicing [:8200] would drop.
+    logits_late[:, :, 8255] = 45.0
+    ((tokens_late, _),) = selection.select_fused(
+        selector,
+        states,
+        logits_late,
+        anchors,
+        [None],
+        valid_vocab_size=8200,
+        rows=rows_late,
+    )
+    assert tokens_late.reshape(-1).tolist() == [8199, 8199]
+
+
+def test_sparse_draft_q_and_verify_on_support_detailed_balance():
+    import math
+
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    vocab = 64
+    q_ids = mx.array([[0, 0, -1, 1]], dtype=mx.int32)
+    q_lp = mx.array([[-1.2, -float("inf"), -0.3, -0.3584]], dtype=mx.float32)
+    sparse = bg.SparseDraftQ(q_ids, q_lp, vocab)
+
+    dense = sparse[0]
+    assert math.isclose(float(dense[0].item()), -1.2, abs_tol=1e-5)
+    assert float(dense[vocab - 1].item()) == -float("inf")
+
+    # Duplicate finite entries combine in probability space: exp(q_at) == q_sup.
+    q_ids_dup = mx.array([[0, 0, -1, 1]], dtype=mx.int32)
+    q_lp_dup = mx.array([[-1.5, -2.5, 0.0, -0.5]], dtype=mx.float32)
+    sparse_dup = bg.SparseDraftQ(q_ids_dup, q_lp_dup, vocab)
+    expected_q0 = math.log(math.exp(-1.5) + math.exp(-2.5))
+    assert math.isclose(float(sparse_dup[0][0].item()), expected_q0, abs_tol=1e-5)
+
+    # Exact acceptance ratio exp(-10.0 - (-1.2)) ~= 0.000151 (not 1.0).
+    ids = mx.array([[0, 1], [0, 1]], dtype=mx.int32)
+    logp = mx.array([[-10.0, -0.0000454], [-0.5, -0.9327]], dtype=mx.float32)
+    drafts = mx.array([0], dtype=mx.int32)
+    mx.random.seed(7)
+    accepted = sum(
+        int(bg._verify_on_support(ids, logp, drafts, sparse)[0].item())
+        for _ in range(300)
+    )
+    assert accepted <= 3

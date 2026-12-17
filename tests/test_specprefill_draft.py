@@ -356,9 +356,11 @@ def test_boundary_matches_prefill_progress(cached, n, step, block, expected):
 
 
 def test_sliceable_cache_types_track_the_scheduler():
+    from omlx.cache.type_registry import KNOWN_SLICEABLE_CACHE_TYPES
     from omlx.scheduler import _KNOWN_SLICEABLE_CACHE_TYPES
 
-    assert draft_workflow._SLICEABLE_CACHE_TYPES == _KNOWN_SLICEABLE_CACHE_TYPES
+    assert draft_workflow.KNOWN_SLICEABLE_CACHE_TYPES is KNOWN_SLICEABLE_CACHE_TYPES
+    assert _KNOWN_SLICEABLE_CACHE_TYPES == KNOWN_SLICEABLE_CACHE_TYPES
 
 
 class _ReconstructingCache(_DraftCache):
