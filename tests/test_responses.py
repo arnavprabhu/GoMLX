@@ -891,7 +891,9 @@ class TestConvertResponsesTools:
     def test_namespace_without_usable_members_contributes_nothing(self):
         tools = [
             ResponsesTool(type="namespace", name="empty__"),
-            ResponsesTool(type="namespace", name="junk__", tools=["not-a-tool"]),
+            ResponsesTool.model_construct(
+                type="namespace", name="junk__", tools=["not-a-tool"]
+            ),
             ResponsesTool(type="function", name="fn_a"),
         ]
         result = convert_responses_tools(tools)
@@ -1193,6 +1195,130 @@ class TestResponseStore:
         )
         with pytest.raises(ResponseStateCorruptError):
             store.resolve_chain_messages("resp_2")
+
+    @pytest.mark.asyncio
+    async def test_aput_and_adelete_do_not_block_event_loop(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+        import threading
+        import time
+
+        state_dir = tmp_path / "response-state"
+        store = ResponseStore(max_size=10, state_dir=state_dir)
+        main_tid = threading.get_ident()
+        worker_tids: list[int] = []
+        orig_persist = store._persist_record
+        orig_remove = store._remove_persisted_record
+
+        def slow_persist(record):
+            worker_tids.append(threading.get_ident())
+            time.sleep(0.05)
+            orig_persist(record)
+
+        def slow_remove(response_id):
+            worker_tids.append(threading.get_ident())
+            time.sleep(0.05)
+            orig_remove(response_id)
+
+        monkeypatch.setattr(store, "_persist_record", slow_persist)
+        monkeypatch.setattr(store, "_remove_persisted_record", slow_remove)
+
+        try:
+            ticks = 0
+            stop = False
+
+            async def heartbeat():
+                nonlocal ticks
+                while not stop:
+                    await asyncio.sleep(0.005)
+                    ticks += 1
+
+            hb_task = asyncio.create_task(heartbeat())
+            await store.aput("resp_1", {"id": "resp_1", "created_at": 1, "output": []})
+            ticks_after_put = ticks
+            assert await store.adelete("resp_1") is True
+            ticks_after_delete = ticks - ticks_after_put
+            stop = True
+            await hb_task
+
+            assert ticks_after_put >= 3
+            assert ticks_after_delete >= 3
+            assert len(worker_tids) == 2
+            assert all(tid != main_tid for tid in worker_tids)
+            assert not (state_dir / "resp_1.json").exists()
+        finally:
+            await store.aclose()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_aput_eviction_and_adelete_match_disk(self, tmp_path):
+        import asyncio
+
+        state_dir = tmp_path / "response-state"
+        store = ResponseStore(max_size=5, state_dir=state_dir)
+        try:
+            tasks = []
+            for i in range(25):
+                rid = f"resp_{i:02d}"
+                tasks.append(
+                    store.aput(
+                        rid,
+                        {"id": rid, "created_at": i, "output": [], "seq": i},
+                    )
+                )
+                if i % 3 == 0:
+                    tasks.append(store.adelete(rid))
+            # Re-create one deleted ID and delete a surviving ID concurrently.
+            tasks.append(
+                store.aput(
+                    "resp_00",
+                    {"id": "resp_00", "created_at": 100, "output": [], "seq": 100},
+                )
+            )
+            tasks.append(store.adelete("resp_24"))
+
+            await asyncio.gather(*tasks)
+
+            assert list(state_dir.glob("*.tmp")) == []
+            disk_ids = {p.stem for p in state_dir.glob("*.json")}
+            memory_ids = set(store._store.keys())
+            assert disk_ids == memory_ids
+            assert len(memory_ids) <= 5
+            assert "resp_24" not in memory_ids
+
+            reloaded = ResponseStore(max_size=5, state_dir=state_dir)
+            assert set(reloaded._store.keys()) == memory_ids
+            for rid in memory_ids:
+                assert reloaded.get_record(rid) == store.get_record(rid)
+        finally:
+            await store.aclose()
+
+    @pytest.mark.asyncio
+    async def test_in_memory_mode_skips_executor_and_aclose_drains_threads(
+        self, tmp_path
+    ):
+        import threading
+
+        mem_store = ResponseStore(max_size=5)
+        await mem_store.aput("resp_1", {"id": "resp_1"})
+        assert await mem_store.adelete("resp_1") is True
+        assert await mem_store.adelete("resp_missing") is False
+        assert mem_store._io_executor is None
+        mem_store.close()
+        await mem_store.aclose()
+
+        disk_store = ResponseStore(max_size=5, state_dir=tmp_path / "state")
+        assert disk_store._io_executor is None
+        await disk_store.aput("resp_1", {"id": "resp_1"})
+        assert disk_store._io_executor is not None
+        await disk_store.aclose()
+        assert disk_store._io_executor is None
+        alive = [
+            t
+            for t in threading.enumerate()
+            if t.name.startswith("omlx-response-store") and t.is_alive()
+        ]
+        assert alive == []
 
 
 # =============================================================================
@@ -2239,6 +2365,81 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         assert reloaded.get_record("resp_1") == stored
 
     @pytest.mark.asyncio
+    async def test_store_response_state_async_and_lifespan_shutdown_closes_store(
+        self, tmp_path, monkeypatch
+    ):
+        import threading
+
+        from omlx import server
+
+        state_dir = tmp_path / "response-state"
+        store = ResponseStore(max_size=10, state_dir=state_dir)
+        monkeypatch.setattr(server._server_state, "responses_store", store)
+        monkeypatch.setattr(server._server_state, "engine_pool", None)
+        monkeypatch.setattr(server._server_state, "global_settings", None)
+        monkeypatch.setattr(server._server_state, "gpu_power_limiter", None)
+        monkeypatch.setattr(server._server_state, "process_memory_enforcer", None)
+        monkeypatch.setattr(server._server_state, "hf_downloader", None)
+        monkeypatch.setattr(server._server_state, "ms_downloader", None)
+        monkeypatch.setattr(server._server_state, "mcp_manager", None)
+
+        public = {
+            "id": "resp_async_1",
+            "created_at": 1,
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Async done"}],
+                }
+            ],
+        }
+        input_messages = [{"role": "user", "content": "Async start"}]
+
+        async with server.lifespan(server.app):
+            await server._store_response_state_async(
+                public, input_messages=input_messages
+            )
+            input_messages[0]["content"] = "Mutated"
+            public["output"][0]["content"][0]["text"] = "Mutated"
+            assert store._io_executor is not None
+
+        assert store._io_executor is None
+        alive = [
+            t
+            for t in threading.enumerate()
+            if t.name.startswith("omlx-response-store") and t.is_alive()
+        ]
+        assert alive == []
+        reloaded = ResponseStore(max_size=10, state_dir=state_dir)
+        stored = reloaded.get_record("resp_async_1")
+        assert stored is not None
+        assert stored["input_messages"] == [{"role": "user", "content": "Async start"}]
+        assert (
+            stored["public_response"]["output"][0]["content"][0]["text"] == "Async done"
+        )
+
+    @pytest.mark.asyncio
+    async def test_lifespan_shutdown_handles_mocked_responses_store(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from omlx import server
+
+        mock_state = MagicMock()
+        mock_state.engine_pool = None
+        mock_state.global_settings = None
+        mock_state.distributed_inference_enabled = False
+        mock_state.gpu_power_limiter = None
+        mock_state.process_memory_enforcer = None
+        mock_state.hf_downloader = None
+        mock_state.ms_downloader = None
+        mock_state.mcp_manager = None
+        monkeypatch.setattr(server, "_server_state", mock_state)
+
+        async with server.lifespan(server.app):
+            pass
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("store_flag", [True, False])
     async def test_chained_create_response_prep_converts_input_once(
         self, monkeypatch, store_flag
@@ -2533,3 +2734,193 @@ class TestResponsesDeepCopyIsolationAndRegressions:
 
         # Verify the caller's own request objects were not mutated either.
         assert [item.model_dump() for item in req.input] == expected_input
+
+
+class TestResponsesStrictBoundaries:
+    """Regression tests for strict Pydantic ingress and converter guards."""
+
+    def test_namespace_tool_members_validated_at_ingress(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            ResponsesRequest.model_validate(
+                {
+                    "model": "test",
+                    "input": "hi",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "fs",
+                            "tools": [{"type": "function", "name": 123}],
+                        }
+                    ],
+                }
+            )
+
+        valid = ResponsesRequest.model_validate(
+            {
+                "model": "test",
+                "input": "hi",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "extra_ns_field": True,
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "read",
+                                "parameters": {"type": "object"},
+                                "future_field": "ok",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert valid.tools is not None
+        assert valid.tools[0].tools is not None
+        assert valid.tools[0].tools[0].name == "read"
+
+    def test_convert_responses_tools_wraps_member_validation_error(self):
+        from omlx.exceptions import InvalidRequestError
+
+        tool = ResponsesTool.model_construct(
+            type="namespace",
+            name="fs",
+            tools=[{"type": "function", "name": 123}],
+        )
+        with pytest.raises(InvalidRequestError) as exc_info:
+            convert_responses_tools([tool])
+        assert exc_info.value.field == "tools"
+
+    @pytest.mark.parametrize(
+        "item_payload",
+        [
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{"type": "input_text", "text": 123}],
+            },
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": 123}],
+            },
+        ],
+    )
+    def test_input_item_rejects_non_string_text_at_ingress(self, item_payload):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            ResponsesRequest.model_validate({"model": "test", "input": [item_payload]})
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            InputItem.model_construct(
+                type="function_call_output",
+                call_id="call_1",
+                output=[{"type": "input_text", "text": 123}],
+            ),
+            InputItem.model_construct(
+                type="reasoning",
+                summary=[{"type": "summary_text", "text": 123}],
+            ),
+        ],
+    )
+    def test_convert_responses_input_rejects_non_string_text_directly(self, item):
+        from omlx.exceptions import InvalidRequestError
+
+        with pytest.raises(InvalidRequestError) as exc_info:
+            convert_responses_input_to_messages([item])
+        assert exc_info.value.field == "input"
+
+    def test_system_message_with_input_image_consolidates_cleanly(self):
+        items = [
+            InputItem(
+                type="message",
+                role="system",
+                content=[
+                    {"type": "input_text", "text": "Be concise."},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"},
+                ],
+            ),
+            InputItem(type="message", role="user", content="Hi"),
+        ]
+        messages = convert_responses_input_to_messages(
+            items,
+            preserve_images=True,
+            consolidate_system_messages=True,
+        )
+        assert messages == [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hi"},
+        ]
+
+    def test_http_endpoints_reject_malformed_payloads_before_engine_load(
+        self, monkeypatch
+    ):
+        from fastapi.testclient import TestClient
+
+        from omlx import server
+
+        engine_called = False
+
+        async def fail_if_called(*args, **kwargs):
+            nonlocal engine_called
+            engine_called = True
+            raise AssertionError("get_engine_for_model must not be called")
+
+        monkeypatch.setattr(server, "get_engine_for_model", fail_if_called)
+        client = TestClient(server.app, raise_server_exceptions=False)
+
+        chat_resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": "not-a-dict",
+                },
+            },
+        )
+        assert chat_resp.status_code == 422
+
+        responses_payloads = [
+            {
+                "model": "test-model",
+                "input": "hi",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "tools": [{"type": "function", "name": 123}],
+                    }
+                ],
+            },
+            {
+                "model": "test-model",
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [{"type": "input_text", "text": 123}],
+                    }
+                ],
+            },
+            {
+                "model": "test-model",
+                "input": [
+                    {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": 123}],
+                    }
+                ],
+            },
+        ]
+        for payload in responses_payloads:
+            resp = client.post("/v1/responses", json=payload)
+            assert resp.status_code == 422
+
+        assert engine_called is False

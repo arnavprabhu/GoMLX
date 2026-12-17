@@ -1398,6 +1398,77 @@ class TestQuantOptionDefaults:
         assert res_explicit["task"]["hadamard"] is True
         assert [call["hadamard"] for call in calls] == [False, True]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_kwargs, expected_msg",
+        [
+            ({"imatrix_num_samples": 0}, "imatrix_num_samples"),
+            ({"imatrix_num_samples": 4097}, "imatrix_num_samples"),
+            ({"imatrix_seq_length": 63}, "imatrix_seq_length"),
+            ({"imatrix_seq_length": 8193}, "imatrix_seq_length"),
+        ],
+    )
+    async def test_hadamard_enforces_imatrix_bounds(
+        self, fp_model_dir, monkeypatch, bad_kwargs, expected_msg
+    ):
+        source = fp_model_dir / "Llama-3B"
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+        with pytest.raises(ValueError, match=expected_msg):
+            await manager.start_quantization(
+                str(source), 4, enhanced=False, hadamard=True, **bad_kwargs
+            )
+
+        client = TestOQPathConfinement._make_client()
+        resp = client.post(
+            "/admin/api/oq/start",
+            json={
+                "model_path": str(source),
+                "oq_level": 4,
+                "enhanced": False,
+                "hadamard": True,
+                **bad_kwargs,
+            },
+        )
+        assert resp.status_code == 400
+        assert expected_msg in resp.json()["detail"]
+        assert manager.get_tasks() == []
+
+    def test_estimate_oq_forwards_group_size(self, fp_model_dir, monkeypatch):
+        from omlx.admin.oq_manager import QUANT_DEFAULTS
+
+        source = fp_model_dir / "Llama-3B"
+        seen_group_sizes: list[int] = []
+
+        def _fake_estimate(model_path, oq_level, group_size=64, **kwargs):
+            seen_group_sizes.append(group_size)
+            return {
+                "group_size": group_size,
+                "output_size_bytes": 1024,
+                "memory_streaming_bytes": 1024,
+            }
+
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        monkeypatch.setattr("omlx.oq.estimate_bpw_and_size", _fake_estimate)
+        client = TestOQPathConfinement._make_client()
+
+        resp_default = client.get(
+            "/admin/api/oq/estimate",
+            params={"model_path": str(source), "oq_level": 4},
+        )
+        assert resp_default.status_code == 200
+        assert resp_default.json()["group_size"] == QUANT_DEFAULTS.group_size
+
+        resp_override = client.get(
+            "/admin/api/oq/estimate",
+            params={"model_path": str(source), "oq_level": 4, "group_size": 128},
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["group_size"] == 128
+        assert seen_group_sizes == [QUANT_DEFAULTS.group_size, 128]
+
 
 class TestSymPresetManifest:
     """Backend SymBlock preset manifest stays derived from sym_block_int.py."""
@@ -1435,6 +1506,24 @@ class TestSymPresetManifest:
                 "hessian_refine": False,
                 "include_quantized": is_dense_only,
             }
+
+    def test_manifest_defaults_track_quant_defaults(self, monkeypatch):
+        from omlx.admin.oq_manager import QuantOptionDefaults
+
+        custom_defaults = QuantOptionDefaults(
+            sym_hadamard=False,
+            sym_mse_clip=False,
+            sym_hessian_refine=True,
+        )
+        monkeypatch.setattr(admin_routes, "QUANT_DEFAULTS", custom_defaults)
+
+        manifest = admin_routes._build_sym_preset_manifest()
+        assert manifest
+        for entry in manifest:
+            defaults = entry["defaults"]
+            assert defaults["hadamard"] is False
+            assert defaults["mse_clip"] is False
+            assert defaults["hessian_refine"] is True
 
     @pytest.mark.asyncio
     async def test_list_oq_models_includes_sym_presets(self, fp_model_dir, monkeypatch):
@@ -1609,3 +1698,193 @@ class TestOQPathConfinement:
         )
         assert resp.status_code == 200
         assert resp.json()["model_path"] == str(snapshot.resolve())
+
+    def test_start_oq_route_confines_imatrix_cache_path(self, tmp_path, monkeypatch):
+        from omlx.oq import _imatrix_metadata_path
+
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        valid_model = self._write_model(model_dir / "Llama-3B")
+
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_canary = outside_dir / "canary.npz"
+        outside_canary.write_bytes(b"")
+        outside_meta = outside_dir / "outside.json"
+        outside_meta.write_text("{}")
+
+        symlink_npz = model_dir / "escape.npz"
+        symlink_npz.symlink_to(outside_canary)
+        symlink_dir = model_dir / "escape_dir"
+        symlink_dir.symlink_to(outside_dir)
+        symlink_non_npz = model_dir / "config_link.npz"
+        symlink_non_npz.symlink_to(valid_model / "config.json")
+
+        sidecar_target = model_dir / "sidecar_escape.npz"
+        _imatrix_metadata_path(sidecar_target).symlink_to(outside_meta)
+
+        dir_named_npz = model_dir / "dir.npz"
+        dir_named_npz.mkdir()
+
+        traversal = str(model_dir / "Llama-3B" / ".." / ".." / "outside" / "canary.npz")
+
+        manager = OQManager(model_dirs=[str(model_dir)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+        monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+        settings_manager = ModelSettingsManager(tmp_path)
+        pool = SimpleNamespace(_entries={})
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes, "_get_settings_manager", lambda: settings_manager
+        )
+        client = self._make_client()
+
+        base_payload = {
+            "model_path": str(valid_model),
+            "oq_level": 4.0,
+            "dtype": "bfloat16",
+            "enhanced": True,
+            "imatrix_reuse_cache": True,
+            "imatrix_num_samples": 1,
+            "imatrix_seq_length": 64,
+            "allow_low_memory": True,
+        }
+
+        for bad_path in (
+            str(outside_canary),
+            traversal,
+            str(symlink_npz),
+            str(symlink_dir / "nested" / "cache.npz"),
+            str(sidecar_target),
+            str(model_dir / "cache.json"),
+            str(model_dir / "cache"),
+            str(model_dir / ".npz"),
+            str(symlink_non_npz),
+            str(dir_named_npz),
+            f"{model_dir / 'cache.npz'}/",
+            "   ",
+        ):
+            resp = client.post(
+                "/admin/api/oq/start",
+                json={**base_payload, "imatrix_cache_path": bad_path},
+            )
+            assert resp.status_code == 400, bad_path
+
+        resp_non_enhanced = client.post(
+            "/admin/api/oq/start",
+            json={
+                "model_path": str(valid_model),
+                "oq_level": 4.0,
+                "enhanced": False,
+                "imatrix_cache_path": str(outside_canary),
+            },
+        )
+        assert resp_non_enhanced.status_code == 400
+        assert manager.get_tasks() == []
+
+        valid_cache = model_dir / "custom_caches" / "nested" / "llama.npz"
+        resp_ok = client.post(
+            "/admin/api/oq/start",
+            json={**base_payload, "imatrix_cache_path": str(valid_cache)},
+        )
+        assert resp_ok.status_code == 200
+        assert resp_ok.json()["task"]["imatrix_cache_path"] == str(
+            valid_cache.resolve()
+        )
+
+    @pytest.mark.asyncio
+    async def test_oq_manager_confines_imatrix_cache_path(self, tmp_path, monkeypatch):
+        from omlx.oq import _imatrix_metadata_path
+
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        valid_model = self._write_model(model_dir / "Llama-3B")
+
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_canary = outside_dir / "canary.npz"
+        outside_meta = outside_dir / "outside.json"
+
+        symlink_npz = model_dir / "escape.npz"
+        symlink_npz.symlink_to(outside_canary)
+
+        sidecar_target = model_dir / "sidecar_escape.npz"
+        _imatrix_metadata_path(sidecar_target).symlink_to(outside_meta)
+
+        dir_named_npz = model_dir / "dir.npz"
+        dir_named_npz.mkdir()
+
+        traversal = str(model_dir / "Llama-3B" / ".." / ".." / "outside" / "canary.npz")
+
+        manager = OQManager(model_dirs=[str(model_dir)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+
+        for bad_path, match in (
+            (str(outside_canary), "configured model directories"),
+            (traversal, "configured model directories"),
+            (str(symlink_npz), "configured model directories"),
+            (str(sidecar_target), "configured model directories"),
+            (str(model_dir / "cache.txt"), r"\.npz"),
+            (str(dir_named_npz), "directory"),
+            ("   ", "must not be empty"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                await manager.start_quantization(
+                    str(valid_model),
+                    4,
+                    enhanced=True,
+                    imatrix_cache_path=bad_path,
+                    imatrix_num_samples=1,
+                    imatrix_seq_length=64,
+                    allow_low_memory=True,
+                )
+
+        with pytest.raises(ValueError, match="configured model directories"):
+            await manager.start_quantization(
+                str(valid_model),
+                4,
+                enhanced=False,
+                imatrix_cache_path=str(outside_canary),
+                allow_low_memory=True,
+            )
+
+        assert manager.get_tasks() == []
+
+        default_task = await manager.start_quantization(
+            str(valid_model),
+            4,
+            enhanced=True,
+            imatrix_cache_path="",
+            imatrix_num_samples=1,
+            imatrix_seq_length=64,
+            allow_low_memory=True,
+        )
+        await manager._active_tasks[default_task.task_id]
+        assert ".oqe_imatrix" in default_task.imatrix_cache_path
+        assert default_task.imatrix_cache_path.endswith("-s1-l64.npz")
+        assert (
+            Path(default_task.imatrix_cache_path)
+            .resolve()
+            .is_relative_to(model_dir.resolve())
+        )
+
+        custom_cache = model_dir / "custom_caches" / "nested" / "llama.npz"
+        custom_task = await manager.start_quantization(
+            str(valid_model),
+            3,
+            enhanced=True,
+            imatrix_cache_path=str(custom_cache),
+            imatrix_num_samples=1,
+            imatrix_seq_length=64,
+            allow_low_memory=True,
+        )
+        await manager._active_tasks[custom_task.task_id]
+        assert custom_task.imatrix_cache_path == str(custom_cache.resolve())
