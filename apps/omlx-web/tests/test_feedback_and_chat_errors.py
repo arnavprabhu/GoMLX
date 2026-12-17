@@ -39,7 +39,8 @@ def _serve_static(route):
         if asset.exists():
             route.fulfill(
                 body=asset.read_bytes(),
-                content_type=mimetypes.guess_type(asset)[0] or "application/octet-stream",
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
             )
             return True
     return False
@@ -82,7 +83,10 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
             if stats_should_fail["fail"]:
                 route.fulfill(status=500, json={"detail": "Backend down"})
             else:
-                route.fulfill(status=200, json={"uptime_seconds": 120, "active_models": {"models": []}})
+                route.fulfill(
+                    status=200,
+                    json={"uptime_seconds": 120, "active_models": {"models": []}},
+                )
         elif path.startswith("/admin/api/"):
             route.fulfill(status=200, json={})
         else:
@@ -165,7 +169,9 @@ def test_global_toast_stack_confirm_dialog_and_stale_metrics():
         playwright.expect(focus_toast).to_have_count(0, timeout=2000)
 
         # 2. Stale metrics banner on loadStats failure + recovery on Retry click
-        page.evaluate("""() => Alpine.$data(document.querySelector('[x-data="dashboard()"]')).loadStats(false)""")
+        page.evaluate(
+            """() => Alpine.$data(document.querySelector('[x-data="dashboard()"]')).loadStats(false)"""
+        )
         banner = page.locator("[data-stale-metrics-banner]")
         playwright.expect(banner).to_be_visible()
         stats_should_fail["fail"] = False
@@ -225,9 +231,14 @@ def test_chat_structured_error_card_retry_and_toasts():
             return
         path = urlparse(route.request.url).path
         if path == "/v1/models":
-            route.fulfill(status=200, json={"data": [{"id": "Qwen2.5-72B-Instruct-4bit"}]})
+            route.fulfill(
+                status=200, json={"data": [{"id": "Qwen2.5-72B-Instruct-4bit"}]}
+            )
         elif path == "/admin/api/models":
-            route.fulfill(status=200, json={"models": [{"id": "Qwen2.5-72B-Instruct-4bit", "type": "llm"}]})
+            route.fulfill(
+                status=200,
+                json={"models": [{"id": "Qwen2.5-72B-Instruct-4bit", "type": "llm"}]},
+            )
         elif path == "/admin/api/cluster/deployments":
             route.fulfill(status=200, json={"deployments": []})
         elif path == "/health":
@@ -246,17 +257,19 @@ def test_chat_structured_error_card_retry_and_toasts():
                 route.fulfill(
                     status=400,
                     content_type="application/json",
-                    body=json.dumps({
-                        "error": {
-                            "message": "Context length exceeded (32768 tokens max). Reduce prompt length or clear history and try again."
+                    body=json.dumps(
+                        {
+                            "error": {
+                                "message": "Context length exceeded (32768 tokens max). Reduce prompt length or clear history and try again."
+                            }
                         }
-                    }),
+                    ),
                 )
             else:
                 sse = (
                     'data: {"choices":[{"delta":{"content":"Recovered response after retry."},"finish_reason":null}]}\n\n'
                     'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
-                    'data: [DONE]\n\n'
+                    "data: [DONE]\n\n"
                 )
                 route.fulfill(status=200, content_type="text/event-stream", body=sse)
         elif path == "/admin/api/chats/fail-save" and route.request.method == "PUT":
@@ -274,7 +287,9 @@ def test_chat_structured_error_card_retry_and_toasts():
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.route("**/*", route_request)
         page.goto("http://omlx.test/admin/chat")
-        page.wait_for_function("() => !!document.querySelector('[x-data=\"chatApp()\"]')")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
+        )
 
         # Send a message -> triggers 400 JSON error -> renders structured error card
         page.evaluate("""() => {
@@ -346,7 +361,10 @@ def test_chat_structured_error_card_retry_and_toasts():
             });
         }""")
         playwright.expect(
-            page.locator('[data-omlx-toast="warning"]', has_text="Image paste is not supported by the selected model.")
+            page.locator(
+                '[data-omlx-toast="warning"]',
+                has_text="Image paste is not supported by the selected model.",
+            )
         ).to_be_visible()
 
         # Server save failure in persistChatToServer triggers error toast

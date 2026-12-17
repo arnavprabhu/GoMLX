@@ -124,6 +124,7 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
 enum WelcomeStep: Equatable, Sendable {
     case intro
     case setup
+    case starterModel
     case complete
 }
 
@@ -148,6 +149,17 @@ final class WelcomeViewModel {
     var isStarting: Bool = false
     var startCompleted: Bool = false
 
+    // Starter model step state
+    var starterRecommendations: HFRecommendationsResponse?
+    var starterModels: [RecommendationItemDTO] = []
+    var isLoadingStarterModels: Bool = false
+    var starterError: String?
+    var activeDownloadRepoID: String?
+    var activeDownloadTask: HFTaskDTO?
+    var isStartingDownload: Bool = false
+    var downloadedStarterModelID: String?
+    var downloadedStarterModelName: String?
+
     @ObservationIgnored var onFinish: ((AppConfig, ServerProcess?) -> Void)?
     @ObservationIgnored var onOpenAppView: (() -> Void)?
     @ObservationIgnored var onOpenDashboard: (() -> Void)?
@@ -155,6 +167,8 @@ final class WelcomeViewModel {
 
     @ObservationIgnored private weak var services: AppServices?
     @ObservationIgnored private weak var server: ServerProcess?
+    @ObservationIgnored private var starterPollTask: Task<Void, Never>?
+    @ObservationIgnored private var lastFailedDownloadItem: RecommendationItemDTO?
 
     init(services: AppServices, server: ServerProcess?) {
         self.services = services
@@ -194,8 +208,179 @@ final class WelcomeViewModel {
         lastError = nil
     }
 
+    func backToSetup() {
+        guard !isStarting && !isDownloadingStarterModel else { return }
+        step = .setup
+        starterError = nil
+    }
+
+    var isDownloadingStarterModel: Bool {
+        if isStartingDownload { return true }
+        return activeDownloadTask?.isActive ?? false
+    }
+
+    func skipStarterModel() {
+        starterPollTask?.cancel()
+        starterPollTask = nil
+        starterError = nil
+        step = .complete
+    }
+
     func requestClose() {
+        starterPollTask?.cancel()
+        starterPollTask = nil
         onClose?()
+    }
+
+    // MARK: Starter models
+
+    /// Selects up to `limit` unique chat-capable starter models from the
+    /// hardware recommendations response, ordered best -> faster -> bigger -> precise.
+    static func selectStarterModels(
+        from response: HFRecommendationsResponse,
+        limit: Int = 3
+    ) -> [RecommendationItemDTO] {
+        guard limit > 0 else { return [] }
+        let candidates = response.sections.best
+            + response.sections.faster
+            + response.sections.bigger
+            + response.sections.precise
+        var seen = Set<String>()
+        var selected: [RecommendationItemDTO] = []
+        for item in candidates {
+            let type = item.modelType.lowercased()
+            guard type.isEmpty || type == "llm" || type == "vlm" else { continue }
+            guard seen.insert(item.repoId).inserted else { continue }
+            selected.append(item)
+            if selected.count == limit { break }
+        }
+        return selected
+    }
+
+    /// Evaluates how comfortably a recommended starter model fits in usable memory.
+    static func starterFitStatus(
+        for item: RecommendationItemDTO,
+        usableBytes: Int64
+    ) -> MemoryFitStatus {
+        guard usableBytes > 0, item.residentBytes > 0 else { return .unknown }
+        let ratio = Double(item.residentBytes) / Double(usableBytes)
+        return MemoryFitEvaluator.classify(ratio: ratio)
+    }
+
+    func loadStarterModels() async {
+        guard let services else { return }
+        isLoadingStarterModels = true
+        starterError = nil
+        lastFailedDownloadItem = nil
+        defer { isLoadingStarterModels = false }
+        do {
+            let response = try await services.client.getHFRecommendations()
+            starterRecommendations = response
+            starterModels = Self.selectStarterModels(from: response, limit: 3)
+        } catch {
+            starterError = String(
+                localized: "welcome.starter.error.load",
+                defaultValue: "Could not load starter model recommendations: \(error.omlxDescription)",
+                comment: "Inline error banner when fetching starter model recommendations fails"
+            )
+        }
+    }
+
+    func downloadStarterModel(_ item: RecommendationItemDTO) async {
+        guard let services, !isDownloadingStarterModel else { return }
+        isStartingDownload = true
+        starterError = nil
+        lastFailedDownloadItem = nil
+        activeDownloadRepoID = item.repoId
+        do {
+            let response = try await services.client.startHFDownload(repoId: item.repoId, files: nil)
+            activeDownloadTask = response.task
+            isStartingDownload = false
+            startPollingStarterDownload(repoId: item.repoId, displayName: item.name, taskId: response.task?.taskId)
+        } catch {
+            isStartingDownload = false
+            activeDownloadRepoID = nil
+            activeDownloadTask = nil
+            lastFailedDownloadItem = item
+            starterError = String(
+                localized: "welcome.starter.error.download",
+                defaultValue: "Could not start download for \(item.name): \(error.omlxDescription)",
+                comment: "Inline error banner when starting a starter model download fails"
+            )
+        }
+    }
+
+    func retryStarterAction() {
+        if let failedItem = lastFailedDownloadItem {
+            Task { await downloadStarterModel(failedItem) }
+        } else {
+            Task { await loadStarterModels() }
+        }
+    }
+
+    private func startPollingStarterDownload(repoId: String, displayName: String, taskId: String?) {
+        starterPollTask?.cancel()
+        starterPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let services = self.services else { return }
+                if let tasks = try? await services.client.listHFTasks().tasks {
+                    let matched = tasks.first { task in
+                        if let taskId, !taskId.isEmpty {
+                            return task.taskId == taskId
+                        }
+                        return task.repoId == repoId
+                    }
+                    if let matched {
+                        self.activeDownloadTask = matched
+                        switch matched.statusEnum {
+                        case .completed:
+                            let resolvedID = await self.resolveDownloadedModelID(repoId: repoId)
+                            self.downloadedStarterModelID = resolvedID
+                            self.downloadedStarterModelName = displayName
+                            self.activeDownloadRepoID = nil
+                            self.starterPollTask = nil
+                            if self.step == .starterModel {
+                                self.step = .complete
+                            }
+                            return
+                        case .failed:
+                            let reason = matched.error.isEmpty
+                                ? String(localized: "welcome.starter.error.unknown",
+                                         defaultValue: "Download failed.",
+                                         comment: "Fallback error when a starter model download fails without details")
+                                : matched.error
+                            self.starterError = reason
+                            self.activeDownloadRepoID = nil
+                            self.lastFailedDownloadItem = self.starterModels.first { $0.repoId == repoId }
+                            self.starterPollTask = nil
+                            return
+                        case .cancelled:
+                            self.activeDownloadRepoID = nil
+                            self.activeDownloadTask = nil
+                            self.starterPollTask = nil
+                            return
+                        case .pending, .downloading, .paused, .none:
+                            break
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
+    private func resolveDownloadedModelID(repoId: String) async -> String {
+        guard let services else { return repoId }
+        let suffix = repoId.split(separator: "/").last.map(String.init)
+        if let models = try? await services.client.listModels().models {
+            if let exact = models.first(where: { $0.id == repoId }) {
+                return exact.id
+            }
+            if let suffix, let bySuffix = models.first(where: { $0.id == suffix || $0.id.hasSuffix("/\(suffix)") }) {
+                return bySuffix.id
+            }
+        }
+        return repoId
     }
 
     // MARK: Validation
@@ -437,8 +622,9 @@ final class WelcomeViewModel {
         }
 
         startCompleted = true
-        step = .complete
+        step = .starterModel
         onFinish?(config, proc)
+        Task { await loadStarterModels() }
         return true
     }
 
@@ -448,6 +634,29 @@ final class WelcomeViewModel {
 
     func openServerLogs() {
         MenubarController.openLogFile(server?.serverLogURL ?? ServerProcess.defaultLogURL())
+    }
+
+    /// Opens web chat with the downloaded starter model pre-selected.
+    /// Uses `MenubarController.webAdminURL` to mint a one-time auto-login code.
+    @discardableResult
+    func openChat(modelID: String? = nil) -> Bool {
+        guard let services else { return false }
+        let host = services.config.host
+        let port = services.config.port
+        let apiKey = services.config.apiKey
+        let targetModel = modelID ?? downloadedStarterModelID
+        let redirect = MenubarController.chatRedirectPath(forModelID: targetModel)
+        guard MenubarController.webAdminURL(host: host, port: port, redirect: redirect) != nil else {
+            return false
+        }
+        Task { @MainActor in
+            guard let url = await MenubarController.webAdminURL(
+                host: host, port: port, apiKey: apiKey, redirect: redirect
+            ) else { return }
+            NSWorkspace.shared.open(url)
+        }
+        onOpenDashboard?()
+        return true
     }
 
     /// Opens the admin dashboard after the setup step has started the server.
@@ -541,6 +750,8 @@ struct WelcomeView: View {
                         WelcomeIntroBody()
                     case .setup:
                         WelcomeSetupBody(vm: vm)
+                    case .starterModel:
+                        WelcomeStarterModelBody(vm: vm)
                     case .complete:
                         WelcomeCompleteBody(vm: vm)
                     }
@@ -831,6 +1042,310 @@ private struct WelcomeSetupBody: View {
     }
 }
 
+private struct WelcomeStarterModelBody: View {
+    let vm: WelcomeViewModel
+    @Environment(\.omlxTheme) private var theme
+
+    private var hardwareSubtitle: String {
+        if let rec = vm.starterRecommendations {
+            let usable = formatBytes(rec.memory.scenarios.now.usableBytes)
+            return String(
+                localized: "welcome.starter.subtitle_matched",
+                defaultValue: "Matched to your \(rec.device.chip) (\(usable) usable memory)",
+                comment: "Subtitle on the starter model wizard step showing detected Apple Silicon chip and usable memory"
+            )
+        }
+        return String(
+            localized: "welcome.starter.subtitle_default",
+            defaultValue: "Download a memory-matched model to start chatting right away, or skip for now.",
+            comment: "Fallback subtitle on the starter model wizard step before hardware recommendations load"
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            WelcomeStepBreadcrumb(current: .starterModel)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(String(localized: "welcome.starter.title",
+                            defaultValue: "Choose a Starter Model",
+                            comment: "Heading on the Welcome starter model page"))
+                    .font(.omlxDisplay(22, weight: .semibold))
+                    .foregroundStyle(WelcomeStyle.text)
+                Text(hardwareSubtitle)
+                    .font(.omlxText(DesignTokens.FontSize.body))
+                    .foregroundStyle(WelcomeStyle.muted)
+            }
+
+            if let error = vm.starterError {
+                StarterErrorBanner(
+                    message: error,
+                    onRetry: { vm.retryStarterAction() },
+                    onSkip: { vm.skipStarterModel() }
+                )
+            }
+
+            if vm.isLoadingStarterModels && vm.starterModels.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text(String(localized: "welcome.starter.loading",
+                                defaultValue: "Finding models that fit your Mac...",
+                                comment: "Loading label while fetching hardware-matched starter models"))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(WelcomeStyle.muted)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if vm.starterModels.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundStyle(WelcomeStyle.faint)
+                    Text(String(localized: "welcome.starter.empty",
+                                defaultValue: "No starter models are available right now. You can skip this step and download models later.",
+                                comment: "Empty state when no starter model recommendations could be shown"))
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(WelcomeStyle.muted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 10) {
+                    let usableBytes = vm.starterRecommendations?.memory.scenarios.now.usableBytes ?? 0
+                    ForEach(Array(vm.starterModels.enumerated()), id: \.element.id) { idx, item in
+                        StarterModelCard(
+                            item: item,
+                            isPrimarySuggestion: idx == 0,
+                            fitStatus: WelcomeViewModel.starterFitStatus(for: item, usableBytes: usableBytes),
+                            activeTask: vm.activeDownloadRepoID == item.repoId ? vm.activeDownloadTask : nil,
+                            isStartingThisDownload: vm.isStartingDownload && vm.activeDownloadRepoID == item.repoId,
+                            isDownloaded: vm.downloadedStarterModelName == item.name || vm.downloadedStarterModelID == item.repoId,
+                            disableDownload: vm.isDownloadingStarterModel,
+                            onDownload: {
+                                Task { await vm.downloadStarterModel(item) }
+                            }
+                        )
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 36)
+        .padding(.top, 24)
+        .padding(.bottom, 16)
+    }
+}
+
+private struct WelcomeStepBreadcrumb: View {
+    let current: WelcomeStep
+
+    private var steps: [(WelcomeStep, String)] {
+        [
+            (.intro, String(localized: "welcome.step.intro", defaultValue: "Intro", comment: "Breadcrumb step label for Intro")),
+            (.setup, String(localized: "welcome.step.setup", defaultValue: "Setup", comment: "Breadcrumb step label for Setup")),
+            (.starterModel, String(localized: "welcome.step.starter_model", defaultValue: "Starter Model", comment: "Breadcrumb step label for Starter Model")),
+            (.complete, String(localized: "welcome.step.complete", defaultValue: "Complete", comment: "Breadcrumb step label for Complete")),
+        ]
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { idx, entry in
+                if idx > 0 {
+                    Text("/")
+                        .foregroundStyle(WelcomeStyle.faint)
+                }
+                Text(entry.1)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: entry.0 == current ? .semibold : .regular))
+                    .foregroundStyle(entry.0 == current ? WelcomeStyle.text : WelcomeStyle.muted)
+            }
+        }
+    }
+}
+
+private struct StarterErrorBanner: View {
+    let message: String
+    let onRetry: () -> Void
+    let onSkip: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(theme.redDot)
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.omlxText(DesignTokens.FontSize.callout))
+                    .foregroundStyle(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Button(String(localized: "common.retry",
+                              defaultValue: "Retry",
+                              comment: "Button label to retry a failed operation"),
+                       action: onRetry)
+                    .buttonStyle(.omlx(.normal, size: .small))
+                Button(String(localized: "welcome.starter.skip",
+                              defaultValue: "Skip for now",
+                              comment: "Button label to skip downloading a starter model during onboarding"),
+                       action: onSkip)
+                    .buttonStyle(.omlx(.plain, size: .small))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(theme.redDot.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.redDot.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+}
+
+private struct StarterModelCard: View {
+    let item: RecommendationItemDTO
+    let isPrimarySuggestion: Bool
+    let fitStatus: MemoryFitStatus
+    let activeTask: HFTaskDTO?
+    let isStartingThisDownload: Bool
+    let isDownloaded: Bool
+    let disableDownload: Bool
+    let onDownload: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var isDownloading: Bool {
+        isStartingThisDownload || (activeTask?.isActive ?? false)
+    }
+
+    private var progressFraction: Double {
+        guard let raw = activeTask?.progress else { return 0 }
+        if raw > 1.0 {
+            return min(max(raw / 100.0, 0), 1)
+        }
+        return min(max(raw, 0), 1)
+    }
+
+    private var progressPercent: Int {
+        Int((progressFraction * 100).rounded())
+    }
+
+    private var metadataLine: String {
+        let sizeBytes = item.downloadBytes > 0 ? item.downloadBytes : item.residentBytes
+        let contextLabel: String
+        if item.maxContext >= 1024 {
+            contextLabel = "\(item.maxContext / 1024)K context"
+        } else if item.maxContext > 0 {
+            contextLabel = "\(item.maxContext) context"
+        } else {
+            contextLabel = item.displayQuantLabel
+        }
+        return "\(formatBytes(sizeBytes)) · \(contextLabel)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(item.name)
+                            .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                            .foregroundStyle(WelcomeStyle.text)
+                            .lineLimit(1)
+                        fitPill
+                    }
+                    Text(metadataLine)
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(WelcomeStyle.muted)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 10)
+                if isDownloading {
+                    Text(String(localized: "welcome.starter.downloading_pct",
+                                defaultValue: "Downloading... \(progressPercent)%",
+                                comment: "Inline download progress percentage on a starter model card"))
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
+                        .foregroundStyle(theme.greenDot)
+                        .monospacedDigit()
+                } else if isDownloaded {
+                    Label(String(localized: "welcome.starter.ready",
+                                 defaultValue: "Ready",
+                                 comment: "Badge shown on a starter model card after its download completes"),
+                          systemImage: "checkmark.circle.fill")
+                        .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                        .foregroundStyle(theme.greenDot)
+                } else {
+                    Button(String(localized: "welcome.starter.download",
+                                  defaultValue: "Download",
+                                  comment: "Button label to download a starter model during onboarding"),
+                           action: onDownload)
+                        .buttonStyle(.omlx(isPrimarySuggestion ? .primary : .normal, size: .small))
+                        .disabled(disableDownload)
+                }
+            }
+
+            if isDownloading {
+                ProgressView(value: progressFraction)
+                    .progressViewStyle(.linear)
+                    .tint(theme.greenDot)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(WelcomeStyle.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(WelcomeStyle.panelBorder.opacity(0.65), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private var fitPill: some View {
+        switch fitStatus {
+        case .safe:
+            Text(String(localized: "welcome.starter.fit.fits",
+                        defaultValue: "Fits",
+                        comment: "Memory fit badge indicating a starter model fits comfortably in memory"))
+                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                .foregroundStyle(theme.greenDot)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.greenDot.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case .warning:
+            Text(String(localized: "welcome.starter.fit.tight",
+                        defaultValue: "Tight fit",
+                        comment: "Memory fit badge indicating a starter model is a tight fit in memory"))
+                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                .foregroundStyle(theme.amberDot)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.amberDot.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case .danger:
+            Text(String(localized: "welcome.starter.fit.tight",
+                        defaultValue: "Tight fit",
+                        comment: "Memory fit badge indicating a starter model is a tight fit in memory"))
+                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                .foregroundStyle(theme.redDot)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.redDot.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case .unknown:
+            EmptyView()
+        }
+    }
+}
+
 private struct WelcomeCompleteBody: View {
     let vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
@@ -852,7 +1367,11 @@ private struct WelcomeCompleteBody: View {
                             comment: "Heading on the Welcome completion page"))
                     .font(.omlxDisplay(30, weight: .semibold))
                     .foregroundStyle(WelcomeStyle.text)
-                Text(String(localized: "welcome.complete.description",
+                Text(vm.downloadedStarterModelName.map { modelName in
+                    String(localized: "welcome.complete.description_with_model",
+                           defaultValue: "\(DistributionConfig.productName()) is running locally at http://127.0.0.1:\(vm.portText). \(modelName) is ready — start chatting now, or open the dashboard and native app.",
+                           comment: "Description on the Welcome completion page when a starter model was downloaded")
+                } ?? String(localized: "welcome.complete.description",
                             defaultValue: "\(DistributionConfig.productName()) is running locally at http://127.0.0.1:\(vm.portText). Open \(DistributionConfig.productName()) to download your first model, manage settings, and connect your coding tools.",
                             comment: "Description on the Welcome completion page"))
                     .font(.omlxText(14))
@@ -966,6 +1485,17 @@ private struct WelcomeFooter: View {
                 }
                 .buttonStyle(.omlx(.plain))
                 .disabled(vm.isStarting)
+            } else if vm.step == .starterModel {
+                Button {
+                    vm.backToSetup()
+                } label: {
+                    Label(String(localized: "common.back",
+                                 defaultValue: "Back",
+                                 comment: "Back button label"),
+                          systemImage: "chevron.left")
+                }
+                .buttonStyle(.omlx(.plain))
+                .disabled(vm.isDownloadingStarterModel)
             } else {
                 Spacer()
                     .frame(width: 90)
@@ -1043,6 +1573,27 @@ private struct WelcomeFooter: View {
             }
             .disabled(vm.isStarting)
 
+        case .starterModel:
+            HStack(spacing: 10) {
+                Button(String(localized: "welcome.starter.skip",
+                              defaultValue: "Skip for now",
+                              comment: "Button label to skip downloading a starter model during onboarding")) {
+                    vm.skipStarterModel()
+                }
+                .buttonStyle(.omlx(.plain))
+
+                WelcomeCTA(
+                    title: String(localized: "welcome.button.start_chat",
+                                  defaultValue: "Start Chat",
+                                  comment: "Primary footer button that opens web chat with the starter model selected"),
+                    systemImage: "arrow.right",
+                    width: 132
+                ) {
+                    _ = vm.openChat()
+                }
+                .disabled(vm.downloadedStarterModelID == nil)
+            }
+
         case .complete:
             HStack(spacing: 10) {
                 Button(String(localized: "welcome.button.open_dashboard",
@@ -1052,14 +1603,33 @@ private struct WelcomeFooter: View {
                 }
                 .buttonStyle(.omlx(.normal))
 
-                WelcomeCTA(
-                    title: String(localized: "welcome.button.open_app",
+                if vm.downloadedStarterModelID != nil {
+                    Button(String(localized: "welcome.button.open_app",
                                   defaultValue: "Open \(DistributionConfig.productName())",
-                                  comment: "Primary footer button that opens the native oMLX window"),
-                    systemImage: "arrow.right",
-                    width: 148
-                ) {
-                    vm.openApp()
+                                  comment: "Footer button that opens the native oMLX window")) {
+                        vm.openApp()
+                    }
+                    .buttonStyle(.omlx(.normal))
+
+                    WelcomeCTA(
+                        title: String(localized: "welcome.button.start_chat",
+                                      defaultValue: "Start Chat",
+                                      comment: "Primary footer button that opens web chat with the starter model selected"),
+                        systemImage: "arrow.right",
+                        width: 132
+                    ) {
+                        _ = vm.openChat()
+                    }
+                } else {
+                    WelcomeCTA(
+                        title: String(localized: "welcome.button.open_app",
+                                      defaultValue: "Open \(DistributionConfig.productName())",
+                                      comment: "Primary footer button that opens the native oMLX window"),
+                        systemImage: "arrow.right",
+                        width: 148
+                    ) {
+                        vm.openApp()
+                    }
                 }
             }
         }

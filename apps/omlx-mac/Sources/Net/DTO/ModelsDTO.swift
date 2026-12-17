@@ -208,6 +208,15 @@ extension ModelDTO {
 
     var isInHFCache: Bool { sourceType == "hf_cache" }
     var isGGUF: Bool { modelFormat == "gguf" }
+
+    /// Chat-capable models only (LLM and VLM); excludes virtual, LoRA,
+    /// embedding, reranker, and audio-only entries.
+    var isChatCapable: Bool {
+        guard virtual != true else { return false }
+        if modelFormat?.lowercased() == "lora" { return false }
+        let type = (modelType ?? "").lowercased()
+        return type.isEmpty || type == "llm" || type == "vlm"
+    }
 }
 
 /// One entry of `external_engines` in GET /admin/api/models.

@@ -1701,6 +1701,21 @@ extension MenubarController {
         let code: String
     }
 
+    /// Builds a relative `/admin/chat` redirect path with an optional pre-selected
+    /// model query parameter.
+    static func chatRedirectPath(forModelID modelID: String?) -> String {
+        guard let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "/admin/chat"
+        }
+        var comps = URLComponents()
+        comps.path = "/admin/chat"
+        comps.queryItems = [URLQueryItem(name: "model", value: trimmed)]
+        comps.percentEncodedQuery = comps.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
+        return comps.string ?? "/admin/chat"
+    }
+
     /// Builds the browser URL for the web admin dashboard using a short-lived
     /// one-time auto-login code rather than the long-lived main API key.
     ///
