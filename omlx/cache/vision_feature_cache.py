@@ -117,6 +117,11 @@ class VisionFeatureSSDCache:
         self._writer_shutdown = threading.Event()
         self._pending_write_keys: set = set()
         self._pending_lock = threading.Lock()
+        # Striped per-key locks serialize unlocked eviction unlinks against
+        # _writer_loop() commits. Lock order: _file_op_locks[i] -> _ssd_lock -> _pending_lock.
+        self._file_op_locks: tuple[threading.Lock, ...] = tuple(
+            threading.Lock() for _ in range(64)
+        )
 
         # Stats
         self._stats: Dict[str, int] = {
@@ -376,7 +381,10 @@ class VisionFeatureSSDCache:
                 self._ssd_index[key] = entry
                 self._ssd_total_size += estimated_size
                 # Evict old entries if over limit
-                self._evict_ssd_if_needed()
+                evicted = self._evict_ssd_if_needed()
+
+            for evicted_key, oldest in evicted:
+                self._unlink_ssd_file_guarded(evicted_key, oldest.file_path)
 
             # Enqueue write
             try:
@@ -397,24 +405,42 @@ class VisionFeatureSSDCache:
             with self._pending_lock:
                 self._pending_write_keys.discard(key)
 
-    def _evict_ssd_if_needed(self) -> None:
-        """Evict oldest SSD entries until total size is under limit.
+    def _file_op_lock_for_key(self, key: str) -> threading.Lock:
+        """Return the striped file-operation lock for ``key``."""
+        return self._file_op_locks[hash(key) & 63]
 
-        Caller must hold _ssd_lock.
-        """
-        while self._ssd_total_size > self._max_size_bytes and self._ssd_index:
-            _, oldest = self._ssd_index.popitem(last=False)
-            self._ssd_total_size -= oldest.file_size
-            # Delete file in background (non-blocking)
+    def _unlink_ssd_file_guarded(self, key: str, file_path: Path) -> None:
+        """Unlink an evicted vision cache file unless ``key`` was re-added."""
+        with self._file_op_lock_for_key(key):
+            with self._ssd_lock:
+                if key in self._ssd_index:
+                    return
+            with self._pending_lock:
+                if key in self._pending_write_keys:
+                    return
             try:
-                if oldest.file_path.exists():
-                    oldest.file_path.unlink()
+                if file_path.exists():
+                    file_path.unlink()
             except Exception as e:
                 logger.warning(
                     "Failed to remove evicted vision cache file %s: %s",
-                    oldest.file_path,
+                    file_path,
                     e,
                 )
+
+    def _evict_ssd_if_needed(self) -> list[tuple[str, VisionFeatureSSDEntry]]:
+        """Evict oldest SSD entries until total size is under limit.
+
+        Caller must hold _ssd_lock. Returns evicted ``(key, entry)`` pairs
+        without performing disk I/O so the caller can unlink after releasing
+        ``_ssd_lock``.
+        """
+        evicted: list[tuple[str, VisionFeatureSSDEntry]] = []
+        while self._ssd_total_size > self._max_size_bytes and self._ssd_index:
+            evicted_key, oldest = self._ssd_index.popitem(last=False)
+            self._ssd_total_size -= oldest.file_size
+            evicted.append((evicted_key, oldest))
+        return evicted
 
     def _load_from_ssd(self, key: str) -> Optional[Any]:
         """Load cached features from SSD.
@@ -580,16 +606,18 @@ class VisionFeatureSSDCache:
                     str(temp_path), tensors_raw, metadata
                 )
 
-                # Atomic rename
-                os.rename(str(temp_path), str(file_path))
-                _fsync_parent_dir(file_path)
+                # Atomic rename + index size update serialized per key against
+                # unlocked eviction unlinks.
+                with self._file_op_lock_for_key(key):
+                    os.rename(str(temp_path), str(file_path))
 
-                # Update index with actual file size
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        old_size = self._ssd_index[key].file_size
-                        self._ssd_index[key].file_size = actual_size
-                        self._ssd_total_size += actual_size - old_size
+                    # Update index with actual file size
+                    with self._ssd_lock:
+                        if key in self._ssd_index:
+                            old_size = self._ssd_index[key].file_size
+                            self._ssd_index[key].file_size = actual_size
+                            self._ssd_total_size += actual_size - old_size
+                _fsync_parent_dir(file_path)
 
             except Exception as e:
                 if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):

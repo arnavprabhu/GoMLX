@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 
 from ..server_metrics import classify_route_group, get_server_metrics
 from ..settings import get_settings
+from .stream_lifecycle import anthropic_error_body
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +51,7 @@ def _too_large_response(scope, limit: int) -> JSONResponse:
     path = scope.get("path", "")
     get_server_metrics().record_http_error(413, classify_route_group(path))
     if path.startswith("/v1/messages"):
-        content = {
-            "type": "error",
-            "error": {
-                "message": message,
-                "type": "request_too_large",
-            },
-        }
+        content = anthropic_error_body(message, 413)
     else:
         content = {
             "error": {

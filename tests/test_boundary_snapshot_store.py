@@ -299,6 +299,34 @@ class TestBoundarySnapshotSSDStore:
         # Session directory still exists (recreated).
         assert self.store._snapshot_dir.exists()
 
+    def test_failed_promotion_copy_keeps_only_the_staged_file(self, monkeypatch):
+        self.store.save("req", 1024, [], _mock_extract_cache_states)
+
+        def no_links(source, target):
+            raise OSError("Hard links unavailable")
+
+        def partial_copy(source, target):
+            target.write_bytes(b"partial")
+            raise OSError("Disk full")
+
+        monkeypatch.setattr("os.link", no_links)
+        monkeypatch.setattr("shutil.copyfile", partial_copy)
+        assert self.store.take_staged_file("req", 1024, keep=True) is None
+        assert list(self.base_dir.rglob("*.safetensors")) == [
+            self.store._file_path("req", 1024)
+        ]
+
+    def test_take_staged_file_keep_preserves_registry_for_later_promotions(self):
+        self.store.save("req-keep", 1024, [], _mock_extract_cache_states)
+        first = self.store.take_staged_file("req-keep", 1024, keep=True)
+        assert first is not None and first.is_file()
+        assert self.store.has("req-keep", 1024)
+        second = self.store.take_staged_file("req-keep", 1024, keep=False)
+        assert second is not None and second.is_file()
+        assert not self.store.has("req-keep", 1024)
+        first.unlink(missing_ok=True)
+        second.unlink(missing_ok=True)
+
     def test_take_staged_file_leaves_request_dir_for_queued_writes(self):
         """Promoting one boundary must not remove the directory a queued write stages into."""
         from unittest.mock import patch

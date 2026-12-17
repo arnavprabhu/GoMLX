@@ -3,10 +3,16 @@
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import json
 import logging
+import sys
+from collections.abc import Sequence
 from contextvars import ContextVar
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import mlx.core as mx
@@ -20,17 +26,9 @@ from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
 from ..patches.inkling2.loopcd import apply_loopcd
-from ..patches.inkling2.model import TextArgs
-from ..patches.kimi_k31 import apply_kimi_k31_patch
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
-from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
-
-try:
-    import mlx_vlm.utils as mlx_vlm_utils
-except ImportError:
-    # mlx-vlm: absent from a CUDA cluster worker's venv (#4739).
-    mlx_vlm_utils = None
+from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +41,7 @@ _RUNTIME_TEXT_PREFIX = "language_model.model."
 _MATERIALIZE_EVAL_CHUNK = 8
 
 _MLX_LM_LOAD_CONFIG_PATCHED = False
+_MLX_VLM_MODEL_FILE_TRUST_PATCHED = False
 _vlm_trust_remote_code = ContextVar("omlx_vlm_trust_remote_code", default=False)
 
 _REMOTE_CODE_METADATA_PATTERNS = [
@@ -74,6 +73,15 @@ def ensure_model_code_trusted(
 
 
 def _patch_mlx_vlm_model_file_trust() -> None:
+    global _MLX_VLM_MODEL_FILE_TRUST_PATCHED
+    if _MLX_VLM_MODEL_FILE_TRUST_PATCHED:
+        return
+    try:
+        import mlx_vlm.utils as mlx_vlm_utils
+    except ImportError:
+        # mlx-vlm: absent from a CUDA cluster worker's venv (#4739).
+        return
+
     get_model_and_args = mlx_vlm_utils.get_model_and_args
     load_model = mlx_vlm_utils.load_model
 
@@ -97,10 +105,62 @@ def _patch_mlx_vlm_model_file_trust() -> None:
 
     mlx_vlm_utils.get_model_and_args = checked_get_model_and_args
     mlx_vlm_utils.load_model = load_model_with_trust
+    _MLX_VLM_MODEL_FILE_TRUST_PATCHED = True
+    if _mlx_vlm_trust_import_hook is not None:
+        _mlx_vlm_trust_import_hook.drop()
 
 
-if mlx_vlm_utils is not None:
+class _MlxVlmTrustImportHook(importlib.abc.MetaPathFinder):
+    def __init__(self) -> None:
+        self._in_flight = False
+
+    def drop(self) -> None:
+        if self in sys.meta_path:
+            sys.meta_path.remove(self)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != "mlx_vlm.utils" or self._in_flight:
+            return None
+        self._in_flight = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._in_flight = False
+        if spec is None or spec.loader is None:
+            return None
+        orig_loader = spec.loader
+        finder = self
+
+        class _HookedLoader(importlib.abc.Loader):
+            def create_module(self, s: ModuleSpec) -> ModuleType | None:
+                return orig_loader.create_module(s)
+
+            def exec_module(self, module: ModuleType) -> None:
+                try:
+                    orig_loader.exec_module(module)
+                finally:
+                    finder.drop()
+                _patch_mlx_vlm_model_file_trust()
+
+            def __getattr__(self, attr: str) -> object:
+                return getattr(orig_loader, attr)
+
+        spec.loader = _HookedLoader()
+        return spec
+
+
+_mlx_vlm_trust_import_hook: _MlxVlmTrustImportHook | None = None
+
+if "mlx_vlm.utils" in sys.modules:
     _patch_mlx_vlm_model_file_trust()
+else:
+    _mlx_vlm_trust_import_hook = _MlxVlmTrustImportHook()
+    sys.meta_path.insert(0, _mlx_vlm_trust_import_hook)
 
 
 def preflight_text_remote_code(
@@ -121,6 +181,7 @@ def preflight_text_remote_code(
     if trust_remote_code:
         return
 
+    apply_trusted_remote_code_patch()
     from mlx_lm import utils as lm_utils
 
     metadata_path = lm_utils._download(
@@ -158,6 +219,7 @@ def preflight_text_remote_code(
 
 def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwargs):
     """Forward the configured trust setting to the model and tokenizer loaders."""
+    apply_trusted_remote_code_patch()
     kwargs["tokenizer_config"] = {
         **(kwargs.get("tokenizer_config") or {}),
         "trust_remote_code": trust_remote_code,
@@ -516,6 +578,8 @@ def normalize_inkling2_mlx_vlm_quant(cfg: dict) -> dict:
     quant = cfg.get("quantization")
     if not isinstance(quant, dict) or not is_mlx_vlm_quantization(quant):
         return cfg
+    from ..patches.inkling2.model import TextArgs
+
     text = TextArgs.from_dict(cfg.get("text_config") or {})
     cfg["quantization"] = mlx_vlm_quantization(quant, text)
     return cfg
@@ -533,6 +597,8 @@ def normalize_inkling2_expert_quant(cfg: dict) -> dict:
     quant = cfg.get("quantization")
     if not isinstance(quant, dict):
         return cfg
+    from ..patches.inkling2.model import TextArgs
+
     layers = TextArgs.from_dict(cfg.get("text_config") or {}).num_hidden_layers
     for idx in range(layers):
         for which in ("w13", "w2"):
@@ -740,8 +806,13 @@ def maybe_apply_pre_load_patches(
     # lazy graphs until a long-lived BatchGenerator hits the Metal resource limit.
     apply_arrays_cache_metadata_patch()
 
+    if for_vlm:
+        _patch_mlx_vlm_model_file_trust()
+
     # Model-independent: honors yarn rope entries on every Qwen3.5-family
     # attention, whatever model loaded first.
+    from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
+
     apply_qwen35_yarn_patch()
     set_context_window(model_name, getattr(model_settings, "max_context_window", None))
 
@@ -935,6 +1006,8 @@ def maybe_apply_pre_load_patches(
             logger.info("GLM-5.3 mlx-lm registration applied for %s", model_name)
 
     if model_type == "kimi_k31":
+        from ..patches.kimi_k31 import apply_kimi_k31_patch
+
         if apply_kimi_k31_patch():
             logger.info("Kimi K3.1 mlx-lm registration applied for %s", model_name)
 
@@ -1361,6 +1434,7 @@ def _has_mtp_heads(config: dict) -> bool:
 _MTP_WEIGHT_PREFIXES = (
     "mtp.",
     "language_model.mtp.",
+    "language_model.model.mtp.",
     "model.mtp.",
     "model.language_model.mtp.",
     "model.dfly_layers.",

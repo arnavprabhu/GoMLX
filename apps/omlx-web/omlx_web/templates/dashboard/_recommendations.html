@@ -44,9 +44,13 @@
             <span>{{ t('models.recommend.downloading') }}</span>
             <span x-text="Math.round(recTask({{ item }}.repo_id)?.progress || 0) + '%'"></span>
         </div>
-        <div class="h-1.5 rounded-full bg-neutral-100 overflow-hidden">
-            <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + (recTask({{ item }}.repo_id)?.progress || 0) + '%'"></div>
-        </div>
+        {{ ui.progress_bar(
+            'recTask(' ~ item ~ '.repo_id)?.progress || 0',
+            aria_label=t('models.recommend.downloading'),
+            valuenow_expr='Math.round(recTask(' ~ item ~ '.repo_id)?.progress || 0)',
+            track_cls='h-1.5 rounded-full bg-neutral-100 overflow-hidden',
+            fill_cls='h-full bg-neutral-900 transition-all'
+        ) }}
     </div>
 </template>
 <template x-if="recState({{ item }}.repo_id) === 'idle'">
@@ -75,9 +79,15 @@
             <span x-text="recGB({{ item }}.resident_bytes)"></span>
             <span x-text="'~' + recContext({{ item }}.max_context)"></span>
         </div>
-        <div class="h-1.5 rounded-full bg-neutral-100 overflow-hidden">
-            <div class="h-full" :class="recMemoryBarClass({{ item }})" :style="'width: ' + recMemoryShare({{ item }}) + '%'"></div>
-        </div>
+        {{ ui.meter_bar(
+            'recMemoryShare(' ~ item ~ ')',
+            aria_label=t('models.recommend.memory_meter_aria'),
+            width_expr='recMemoryShare(' ~ item ~ ')',
+            valuetext_expr="recGB(" ~ item ~ ".resident_bytes) + ' (' + recMemoryShare(" ~ item ~ ") + '%)'",
+            track_cls='h-1.5 rounded-full bg-neutral-100 overflow-hidden',
+            fill_cls='h-full',
+            fill_class_expr='recMemoryBarClass(' ~ item ~ ')'
+        ) }}
     </div>
     <div class="w-32 flex justify-end shrink-0">{{ download_action(item, True) }}</div>
 </div>
@@ -125,12 +135,17 @@
                         <div class="text-2xl font-bold tracking-tight text-neutral-900" x-text="recGB(recommendations.memory.scenarios.now.usable_bytes)"></div>
                     </div>
                 </div>
-                <div class="mt-5 h-3 rounded-full overflow-hidden flex bg-neutral-100">
+                {% call ui.meter_bar(
+                    'Math.min(100, Math.round(recommendations.memory.scenarios.now.usable_bytes / Math.max(1, recommendations.memory.total_bytes) * 100))',
+                    aria_label=t('models.recommend.mac_memory_meter_aria'),
+                    valuetext_expr="recGB(recommendations.memory.scenarios.now.usable_bytes) + ' / ' + recGB(recommendations.memory.total_bytes)",
+                    track_cls='mt-5 h-3 rounded-full overflow-hidden flex bg-neutral-100'
+                ) %}
                     <template x-for="segment in recMemorySegments()" :key="segment.key">
                         <div class="h-full" :class="segment.cls" :style="'width: ' + segment.percent + '%'"
                              :title="window.t(segment.label) + ' ' + recGB(segment.bytes)"></div>
                     </template>
-                </div>
+                {% endcall %}
                 <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-neutral-500">
                     <template x-for="segment in recMemorySegments()" :key="segment.key">
                         <span class="inline-flex items-center gap-1.5">
@@ -178,9 +193,15 @@
                                     <span x-text="window.t('models.recommend.memory_use').replace('{size}', recGB(item.resident_bytes)).replace('{usable}', recGB(recommendations.memory.scenarios.now.usable_bytes))"></span>
                                     <span x-text="window.t('models.recommend.chat_tokens').replace('{tokens}', recContext(item.max_context))"></span>
                                 </div>
-                                <div class="h-1.5 rounded-full bg-neutral-100 overflow-hidden">
-                                    <div class="h-full" :class="recMemoryBarClass(item)" :style="'width: ' + recMemoryShare(item) + '%'"></div>
-                                </div>
+                                {{ ui.meter_bar(
+                                    'recMemoryShare(item)',
+                                    aria_label=t('models.recommend.memory_meter_aria'),
+                                    width_expr='recMemoryShare(item)',
+                                    valuetext_expr="window.t('models.recommend.memory_use').replace('{size}', recGB(item.resident_bytes)).replace('{usable}', recGB(recommendations.memory.scenarios.now.usable_bytes))",
+                                    track_cls='h-1.5 rounded-full bg-neutral-100 overflow-hidden',
+                                    fill_cls='h-full',
+                                    fill_class_expr='recMemoryBarClass(item)'
+                                ) }}
                                 <p x-show="item.table_on_ssd" class="mt-2 text-xs text-amber-700"
                                    x-text="window.t('models.recommend.table_on_ssd').replace('{size}', recGB(item.table_bytes))"></p>
                             </div>
