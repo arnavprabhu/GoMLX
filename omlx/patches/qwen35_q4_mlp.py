@@ -164,8 +164,8 @@ def _is_supported_affine_linear_shape(
     if not _qmm_supports_group_size(int(group_size)):
         return False
     if nax_available() and (group_size == 128 or not _native_qmm_has_nax()):
-        # Stock MLX uses NAX on M5. The custom tile has a NAX kernel only for
-        # gs64, and only when the extension was built with an SDK that has it.
+        # Stock MLX uses NAX on M5. Measured on M5 Pro, the custom gs128 NAX
+        # tiles tie or trail stock (bits 5/6/8 up to 1.13x slower at M=128).
         return False
     bits = getattr(linear, "bits", None)
     if bits not in _SUPPORTED_QMM_BITS or getattr(linear, "mode", None) != "affine":
