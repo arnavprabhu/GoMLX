@@ -137,6 +137,7 @@ from ..settings import (
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
+from ..utils.formatting import format_bytes
 from ..utils.hardware import (
     compute_owner_hash,
     get_apple_gpu_generation,
@@ -2078,8 +2079,6 @@ async def _apply_cache_settings_runtime(
         old_hot = pool._scheduler_config.hot_cache_max_size
         pool._scheduler_config.hot_cache_max_size = hot_bytes
         if hot_bytes != old_hot:
-            from ..utils.formatting import format_bytes
-
             old_str = "Off" if old_hot == 0 else format_bytes(old_hot)
             new_str = "Off" if hot_bytes == 0 else format_bytes(hot_bytes)
             logger.info(f"Hot cache max size changed: {old_str} -> {new_str}")
@@ -2375,16 +2374,7 @@ def format_size(size_bytes: int) -> str:
     Returns:
         Human-readable string (e.g., "1.5 GB").
     """
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
-    elif size_bytes < 1024**4:
-        return f"{size_bytes / 1024**3:.2f} GB"
-    else:
-        return f"{size_bytes / 1024**4:.2f} TB"
+    return format_bytes(size_bytes, max_unit="TB", unit_decimals={"KB": 1, "MB": 1})
 
 
 def get_ssd_disk_info(cache_dir: str) -> dict:
