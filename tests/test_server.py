@@ -852,8 +852,13 @@ class TestExceptionHandlers:
         )
         assert response.status_code == 400
         body = response.json()
-        assert body["error"]["param"] == param
-        assert ("type" in body) == path.startswith("/v1/messages")
+        if path.startswith("/v1/messages"):
+            assert body["type"] == "error"
+            assert body["error"]["type"] == "invalid_request_error"
+            assert set(body["error"].keys()) == {"type", "message"}
+        else:
+            assert "type" not in body
+            assert body["error"]["param"] == param
 
     def test_anthropic_method_not_allowed(self, client):
         response = client.get("/v1/messages")
@@ -872,15 +877,40 @@ class TestExceptionHandlers:
         assert body["error"]["param"] == "prompt"
 
     @pytest.mark.parametrize(
-        ("exc", "status", "code"),
+        ("exc", "status", "expected_type"),
         [
-            (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
-            (srv.DistributedInferenceError("rank 1 is down"), 503, None),
-            (RuntimeError("boom"), 500, None),
-            (srv._ToolCallGenerationError({"message": "m", "code": "bad"}), 500, "bad"),
+            (
+                srv.SchedulerQueueFullError(current_depth=32, max_depth=32),
+                503,
+                "overloaded_error",
+            ),
+            (
+                srv.DistributedInferenceError("rank 1 is down"),
+                503,
+                "overloaded_error",
+            ),
+            (RuntimeError("boom"), 500, "api_error"),
+            (
+                srv._ToolCallGenerationError({"message": "m", "code": "bad"}),
+                500,
+                "api_error",
+            ),
+            (
+                HTTPException(status_code=403, detail="forbidden"),
+                403,
+                "permission_error",
+            ),
+            (
+                HTTPException(status_code=413, detail="too big"),
+                413,
+                "request_too_large",
+            ),
+            (HTTPException(status_code=529, detail="busy"), 529, "overloaded_error"),
         ],
     )
-    def test_anthropic_server_errors(self, client, monkeypatch, exc, status, code):
+    def test_anthropic_server_errors(
+        self, client, monkeypatch, exc, status, expected_type
+    ):
         monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(side_effect=exc))
         response = client.post(
             "/v1/messages",
@@ -893,8 +923,8 @@ class TestExceptionHandlers:
         assert response.status_code == status
         body = response.json()
         assert body["type"] == "error"
-        assert body["error"]["type"] == "api_error"
-        assert body["error"]["code"] == code
+        assert body["error"]["type"] == expected_type
+        assert set(body["error"].keys()) == {"type", "message"}
 
     def test_non_api_validation_error_with_value_error_ctx_returns_422(self):
         """A ValueError-raising validator on a non-/v1/ route must 422, not 500.
