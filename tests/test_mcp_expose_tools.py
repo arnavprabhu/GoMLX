@@ -285,6 +285,84 @@ class TestMcpHotReloadAndAdminRoutes:
         assert server._server_state.mcp_manager is None
         assert gs.mcp.config_path is None
 
+    def test_put_global_settings_mcp_reload_is_transactional(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import omlx.mcp as mcp_pkg
+        from omlx.admin import routes as admin_routes
+
+        old_cfg = tmp_path / "old.json"
+        new_cfg = tmp_path / "new.json"
+        old_cfg.write_text(
+            json.dumps({"mcpServers": {"old": {"command": "echo"}}}),
+            encoding="utf-8",
+        )
+        new_cfg.write_text(
+            json.dumps({"mcpServers": {"new": {"command": "echo"}}}),
+            encoding="utf-8",
+        )
+
+        old_mgr = MagicMock()
+        old_mgr.start = AsyncMock()
+        old_mgr.stop = AsyncMock()
+        old_mgr.get_all_tools.return_value = []
+        created_managers: list[MagicMock] = []
+
+        def fake_manager_factory(config):
+            mgr = MagicMock()
+            mgr.config = config
+            mgr.start = AsyncMock()
+            mgr.stop = AsyncMock()
+            mgr.get_all_tools.return_value = []
+            created_managers.append(mgr)
+            return mgr
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.mcp.config_path = str(old_cfg)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", fake_manager_factory)
+        monkeypatch.setattr(server._server_state, "mcp_manager", old_mgr)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", str(old_cfg))
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        bad_setting = client.put(
+            "/admin/api/global-settings",
+            json={"mcp_config": str(new_cfg), "prefill_priority": "bogus"},
+        )
+        assert bad_setting.status_code == 400
+        assert gs.mcp.config_path == str(old_cfg)
+        assert server._server_state.mcp_manager is old_mgr
+        old_mgr.stop.assert_not_awaited()
+        assert created_managers == []
+
+        async def fail_save(_settings):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", fail_save)
+        save_failure = client.put(
+            "/admin/api/global-settings",
+            json={
+                "mcp_config": str(new_cfg),
+                "sse_keepalive_mode": "comment",
+            },
+        )
+        assert save_failure.status_code == 500
+        assert gs.mcp.config_path == str(old_cfg)
+        assert server._server_state.mcp_manager is old_mgr
+        old_mgr.stop.assert_not_awaited()
+        assert created_managers == []
+
     def test_admin_mcp_status_reload_reconnect_and_refresh_tools(
         self, tmp_path, monkeypatch
     ):

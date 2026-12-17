@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6053,27 +6054,36 @@ async def update_global_settings(
 
     previous_mcp_config = global_settings.mcp.config_path
     mcp_config_updated = False
+    should_reload_mcp = False
+    normalized_mcp_config = previous_mcp_config
     if request.mcp_config is not None:
         normalized_mcp_config = request.mcp_config.strip() or None
         should_reload_mcp = normalized_mcp_config != previous_mcp_config or (
             normalized_mcp_config is not None and _server_state.mcp_manager is None
         )
-        if should_reload_mcp:
-            from ..server import reload_mcp
-
+        if should_reload_mcp and normalized_mcp_config is not None:
             try:
-                await reload_mcp(normalized_mcp_config)
-            except (FileNotFoundError, ValueError, OSError, ImportError) as exc:
+                from omlx.mcp import load_mcp_config
+
+                load_mcp_config(normalized_mcp_config)
+            except ImportError as exc:
+                _server_state.mcp_last_error = (
+                    "MCP SDK not installed. Install with: pip install mcp"
+                )
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid MCP config: {exc}"
+                ) from exc
+            except (FileNotFoundError, ValueError, OSError) as exc:
+                _server_state.mcp_last_error = str(exc)
                 raise HTTPException(
                     status_code=400, detail=f"Invalid MCP config: {exc}"
                 ) from exc
             except Exception as exc:
+                _server_state.mcp_last_error = str(exc)
                 raise HTTPException(
-                    status_code=400, detail=f"Failed to load MCP config: {exc}"
+                    status_code=400, detail=f"Invalid MCP config: {exc}"
                 ) from exc
-            global_settings.mcp.config_path = normalized_mcp_config
-            mcp_config_updated = True
-            runtime_applied.append("mcp_config")
+        mcp_config_updated = should_reload_mcp
 
     if request.single_model_mode is not None:
         global_settings.model.single_model_mode = request.single_model_mode
@@ -6667,6 +6677,9 @@ async def update_global_settings(
         if mcp_config_updated:
             global_settings.mcp.config_path = previous_mcp_config
 
+    if mcp_config_updated:
+        global_settings.mcp.config_path = normalized_mcp_config
+
     errors = global_settings.validate()
     if errors:
         _rollback_pending()
@@ -6676,6 +6689,27 @@ async def update_global_settings(
     except Exception as e:
         _rollback_pending()
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
+
+    if mcp_config_updated:
+        from ..server import reload_mcp
+
+        try:
+            await reload_mcp(normalized_mcp_config)
+        except (FileNotFoundError, ValueError, OSError, ImportError) as exc:
+            global_settings.mcp.config_path = previous_mcp_config
+            with suppress(Exception):
+                await _save_global_settings_async(global_settings)
+            raise HTTPException(
+                status_code=400, detail=f"Invalid MCP config: {exc}"
+            ) from exc
+        except Exception as exc:
+            global_settings.mcp.config_path = previous_mcp_config
+            with suppress(Exception):
+                await _save_global_settings_async(global_settings)
+            raise HTTPException(
+                status_code=400, detail=f"Failed to load MCP config: {exc}"
+            ) from exc
+        runtime_applied.append("mcp_config")
 
     if api_key_changed and new_secret_key is not None:
         init_auth(new_secret_key)
