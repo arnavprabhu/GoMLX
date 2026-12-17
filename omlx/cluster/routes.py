@@ -177,6 +177,32 @@ def _configured_model_dirs() -> list[Path]:
     return []
 
 
+def _resolve_local_model_path(
+    raw_path: str | Path, *, label: str = "Model path"
+) -> Path:
+    return resolve_confined_model_path(raw_path, _configured_model_dirs(), label=label)
+
+
+def _confine_local_path_map(
+    path_map: dict[str, str], hosts: Sequence[Any]
+) -> dict[str, str]:
+    if not path_map:
+        return {}
+    hosts_by_node = {host.node_id.strip(): host.ssh for host in hosts}
+    confined: dict[str, str] = {}
+    for node_id, raw_path in path_map.items():
+        ssh_target = hosts_by_node.get(node_id)
+        if ssh_target and _local_ssh_target(ssh_target):
+            confined[node_id] = str(
+                _resolve_local_model_path(
+                    raw_path, label=f"path_map path for {node_id!r}"
+                )
+            )
+        else:
+            confined[node_id] = raw_path
+    return confined
+
+
 def _saved_model_settings(model_path: str) -> Any:
     """The coordinator's saved settings for this model, if any."""
 
@@ -521,12 +547,7 @@ def _model_and_nodes(request: ClusterPlanRequest):
 
     if model_path is not None:
         source = (request.model_source or "").strip()
-        if source and source not in {
-            LOCAL_NODE,
-            "127.0.0.1",
-            "localhost",
-            "::1",
-        }:
+        if source and not _local_ssh_target(source):
             model = remote_model_layout(
                 validate_ssh_target(source),
                 model_path,
@@ -535,10 +556,14 @@ def _model_and_nodes(request: ClusterPlanRequest):
                 ),
             )
         else:
+            try:
+                confined_path = _resolve_local_model_path(model_path)
+            except ValueError as exc:
+                raise PlanningError(str(exc)) from exc
             # A coordinator may retain only its previous pipeline stage.  Such
             # a directory is not a smaller complete model and must never be
             # used to build the next plan.
-            model = inspect_safetensors_layout(model_path)
+            model = inspect_safetensors_layout(str(confined_path))
     else:
         model = synthetic_model_layout(
             total_weight_bytes=request.model_size_bytes,
@@ -828,16 +853,28 @@ def _staging_for(
     if not request.model_path:
         return None
     source_host = (request.model_source or "127.0.0.1").strip()
-    source = Path(request.model_path).expanduser()
-    if _local_ssh_target(source_host) and not source.is_dir():
-        return {
-            "error": f"The coordinator cannot read the selected model: {source}",
-            "ready": False,
-        }
+    if _local_ssh_target(source_host):
+        try:
+            source = _resolve_local_model_path(request.model_path)
+        except ValueError as exc:
+            return {"error": str(exc), "ready": False}
+        if not source.is_dir():
+            return {
+                "error": f"The coordinator cannot read the selected model: {source}",
+                "ready": False,
+            }
+        effective_model_path = str(source)
+    else:
+        effective_model_path = request.model_path
     hosts_by_node = {host.node_id: host.ssh for host in request.hosts}
     try:
+        confined_path_map = (
+            _confine_local_path_map(request.path_map, request.hosts)
+            if request.path_map
+            else None
+        )
         return stage_manifest(
-            request.model_path,
+            effective_model_path,
             choice.plan.assignments,
             hosts_by_node,
             source_host=(
@@ -848,7 +885,7 @@ def _staging_for(
             source_python_executable=(
                 request.model_source_python or DEFAULT_REMOTE_PYTHON
             ),
-            **({"path_map": request.path_map} if request.path_map else {}),
+            **({"path_map": confined_path_map} if confined_path_map else {}),
         )
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         return {"error": str(exc), "ready": False}
@@ -1075,8 +1112,11 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
 
     _validate_cluster_hosts(request.hosts)
     try:
-        path_map = validate_model_path_map(
-            request.path_map, tuple(node.node_id for node in request.nodes)
+        path_map = _confine_local_path_map(
+            validate_model_path_map(
+                request.path_map, tuple(node.node_id for node in request.nodes)
+            ),
+            request.hosts,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1589,6 +1629,7 @@ def _run_staging_job(
             else validate_ssh_target(source_host)
         )
         if _local_ssh_target(source_host):
+            model_path = _resolve_local_model_path(deployment.model)
             inventory = model_staging_inventory(model_path)
             shards = index_shards(model_path)
             sidecar_sizes = {
@@ -1622,14 +1663,21 @@ def _run_staging_job(
             # resolving the portable model path in the remote Mac's home.
             explicit_destination = deployment.path_map.get(host.node_id)
             if _local_ssh_target(host.ssh):
-                destination_dir = explicit_destination or str(model_path)
-                destination_path = Path(destination_dir)
+                destination_path = _resolve_local_model_path(
+                    explicit_destination or model_path,
+                    label=(
+                        f"path_map path for {host.node_id!r}"
+                        if explicit_destination
+                        else "Model path"
+                    ),
+                )
+                destination_dir = str(destination_path)
                 present = (
-                {
-                    path.name: path.stat().st_size
-                    for path in destination_path.iterdir()
-                    if path.is_file()
-                }
+                    {
+                        path.name: path.stat().st_size
+                        for path in destination_path.iterdir()
+                        if path.is_file()
+                    }
                     if destination_path.is_dir()
                     else {}
                 )
@@ -1774,13 +1822,16 @@ async def cluster_stage(request: ClusterStageRequest):
                 status_code=409,
                 detail="The staging request no longer matches the approved plan.",
             )
-        model_path = Path(deployment.model).expanduser()
         source_host = (request.activation.model_source or "127.0.0.1").strip()
-        if _local_ssh_target(source_host) and not model_path.is_dir():
-            raise HTTPException(
-                status_code=400,
-                detail="The coordinator does not have the selected model to stage.",
-            )
+        if _local_ssh_target(source_host):
+            model_path = _resolve_local_model_path(deployment.model)
+            if not model_path.is_dir():
+                raise HTTPException(
+                    status_code=400,
+                    detail="The coordinator does not have the selected model to stage.",
+                )
+        else:
+            model_path = Path(deployment.model).expanduser()
         job_id = secrets.token_hex(12)
         job = {
             "job_id": job_id,
@@ -1987,7 +2038,12 @@ def _create_deployment(
     model_path = (
         Path(request.model_path)
         if source and not _local_ssh_target(source)
-        else Path(request.model_path).expanduser().resolve()
+        else _resolve_local_model_path(request.model_path)
+    )
+    node_ids = [node.node_id.strip() for node in request.nodes]
+    path_map = _confine_local_path_map(
+        validate_model_path_map(request.path_map, tuple(node_ids)),
+        request.hosts,
     )
     requested_microbatch = execution_profile(
         request.execution_profile,
@@ -2004,7 +2060,7 @@ def _create_deployment(
         pipeline_microbatch_size=requested_microbatch,
         tensor_parallel_size=request.tensor_parallel_size,
         target_context_tokens=request.target_context_tokens,
-        path_map=request.path_map,
+        path_map=path_map or None,
         mtp=request.mtp,
         tensor_split=request.tensor_split,
     )
@@ -2021,7 +2077,6 @@ def _create_deployment(
         plan = _create_cluster_plan(plan_request)
     if len(request.hosts) != len(request.nodes):
         raise ValueError("host count must match node budget count")
-    node_ids = [node.node_id.strip() for node in request.nodes]
     host_ids = [host.node_id.strip() for host in request.hosts]
     if host_ids != node_ids:
         raise ValueError("rank-ordered host IDs must match node budget IDs")
@@ -2041,7 +2096,7 @@ def _create_deployment(
         performance_profiles=_request_performance_profiles(request.nodes),
         tensor_parallel_size=request.tensor_parallel_size,
         target_context_tokens=request.target_context_tokens,
-        path_map=validate_model_path_map(request.path_map, tuple(host_ids)),
+        path_map=path_map,
     )
     return deployment, plan.to_dict()
 

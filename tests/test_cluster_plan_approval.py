@@ -48,6 +48,11 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _configure_test_model_dirs(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path])
+
+
 def test_soft_weight_target_is_clamped_to_current_safe_budget():
     """A role change after dragging a slider must replan, not reject."""
 
