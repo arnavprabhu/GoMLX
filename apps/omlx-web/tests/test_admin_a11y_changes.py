@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+from playwright_helpers import launch_chromium
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -208,7 +209,7 @@ def keyboard_page():
     )
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -390,7 +391,7 @@ def test_dashboard_tooltips_focus_hover_and_escape(keyboard_page):
         }];
         app.setSettingsTab('models');
     }""")
-    gguf_badge = page.locator("#panel-settings span.badge", has_text="GGUF").first
+    gguf_badge = page.locator("#panel-models span.badge", has_text="GGUF").first
     expect(gguf_badge).to_have_attribute("tabindex", "0")
     gguf_badge.focus()
     expect(floating_tip).to_be_visible()
@@ -488,7 +489,7 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         for configured in (False, True):
             login_html = _render_template("login.html", api_key_configured=configured)
@@ -978,7 +979,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -988,7 +989,7 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
 
         brand = page.locator('a[href="/admin/dashboard"]', has_text=locale["chat.brand"])
-        version = page.locator('a[href*="github.com/jundot/omlx"]')
+        version = page.locator('a[aria-describedby="chat-version-tooltip"]')
         brand_box = _assert_min_target_size(brand)
         version_box = _assert_min_target_size(version)
         assert (
@@ -997,7 +998,9 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
         )
 
         clear_search = page.locator('button[\\@click="chatSearchQuery = \'\'"]')
-        stop_streaming = page.locator('button[\\@click\\.stop="stopChatStreaming(chat.id)"]').first
+        stop_streaming = page.locator(
+            'button[\\@click="stopChatStreaming(chat.id)"]'
+        ).first
         playwright.expect(clear_search).to_be_visible()
         playwright.expect(stop_streaming).to_be_visible()
         _assert_min_target_size(clear_search)
@@ -1061,7 +1064,7 @@ def chat_page():
             route.fulfill(body=rendered, content_type="text/html")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.set_default_timeout(5000)
         errors = []
@@ -1165,7 +1168,7 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
     playwright = pytest.importorskip("playwright.sync_api")
 
     with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
+        browser = launch_chromium(driver)
 
         # 1. Setup screen validation and focus recovery
         setup_html = _render_template("login.html", api_key_configured=False)
