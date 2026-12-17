@@ -1195,12 +1195,18 @@ class _StreamState:
     """Accumulates one Splash response stream into oMLX outputs."""
 
     def __init__(self) -> None:
-        self.text = ""
+        self._text_parts: list[str] = []
         self.in_think = False
-        self.calls: dict[int, dict[str, str]] = {}
+        self._call_ids: dict[int, str] = {}
+        self._call_name_parts: dict[int, list[str]] = {}
+        self._call_arg_parts: dict[int, list[str]] = {}
         self.usage: dict[str, Any] = {}
         self.finish_reason = "stop"
         self.first_token_at: float | None = None
+
+    @property
+    def text(self) -> str:
+        return "".join(self._text_parts)
 
     def add_choice(self, choice: dict[str, Any]) -> tuple[str, bool]:
         """Apply one streamed choice; returns (new text, produced output)."""
@@ -1214,31 +1220,37 @@ class _StreamState:
             piece += ("</think>" if self.in_think else "") + delta["content"]
             self.in_think = False
         for call in delta.get("tool_calls") or []:
-            slot = self.calls.setdefault(
-                call.get("index", 0),
-                {"id": call.get("id") or "", "name": "", "arguments": ""},
-            )
+            idx = call.get("index", 0)
+            self._call_ids.setdefault(idx, call.get("id") or "")
+            name_parts = self._call_name_parts.setdefault(idx, [])
+            arg_parts = self._call_arg_parts.setdefault(idx, [])
             function = call.get("function") or {}
-            slot["name"] += function.get("name") or ""
-            slot["arguments"] += function.get("arguments") or ""
-        self.text += piece
+            name = function.get("name")
+            if name:
+                name_parts.append(name)
+            arguments = function.get("arguments")
+            if arguments:
+                arg_parts.append(arguments)
+        if piece:
+            self._text_parts.append(piece)
         return piece, bool(piece or delta.get("tool_calls"))
 
     def close_think(self) -> str:
         closing = "</think>" if self.in_think else ""
         self.in_think = False
-        self.text += closing
+        if closing:
+            self._text_parts.append(closing)
         return closing
 
     def tool_calls(self) -> list[dict[str, str]] | None:
         # oMLX's parser format: flat {"id", "name", "arguments"} dicts.
         calls = [
             {
-                "id": slot["id"],
-                "name": slot["name"],
-                "arguments": slot["arguments"] or "{}",
+                "id": self._call_ids[idx],
+                "name": "".join(self._call_name_parts[idx]),
+                "arguments": "".join(self._call_arg_parts[idx]) or "{}",
             }
-            for _, slot in sorted(self.calls.items())
+            for idx in sorted(self._call_ids)
         ]
         return calls or None
 
@@ -1791,7 +1803,7 @@ class SplashEngine(BaseEngine):
                         now = time.perf_counter()
                         state.first_token_at = state.first_token_at or now
                         yield GenerationOutput(
-                            text=state.text,
+                            text="",
                             new_text=piece,
                             finished=False,
                             prompt_tokens=live.prompt_tokens,

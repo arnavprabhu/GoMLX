@@ -423,6 +423,20 @@ class ChatCompletionRequest(BaseModel):
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
     logit_bias: dict[str, object] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_null_max_tokens(cls, value: object) -> object:
+        if (
+            isinstance(value, dict)
+            and "max_tokens" in value
+            and value["max_tokens"] is None
+            and "max_completion_tokens" in value
+        ):
+            normalized = dict(value)
+            normalized.pop("max_tokens")
+            return normalized
+        return value
+
     @field_validator("chat_template_kwargs")
     @classmethod
     def check_chat_template_kwargs(
