@@ -45,6 +45,7 @@
 .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-600))); }
 .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-700))); }
 .text-red-800 { color: var(--danger-fg-800, rgb(var(--palette-red-800))); }
+.text-red-900 { color: var(--danger-fg-900, rgb(var(--palette-red-900))); }
 .hover\:bg-red-50:hover { background-color: var(--danger-bg-50, var(--danger-soft)); }
 .hover\:bg-red-100:hover { background-color: var(--danger-bg-100, rgb(var(--palette-red-100))); }
 .hover\:bg-red-600:hover { background-color: var(--danger-bg-600, rgb(var(--palette-red-600))); }
@@ -66,6 +67,8 @@
 /* Stock dark steps that differ from the light palette. */
 [data-theme="dark"] .text-green-600 { color: var(--success-fg-600, rgb(var(--palette-green-400))); }
 [data-theme="dark"] .text-green-700 { color: var(--success-fg-700, rgb(var(--palette-green-400))); }
+[data-theme="dark"] .text-green-800 { color: var(--success-fg-800, rgb(var(--palette-green-300))); }
+[data-theme="dark"] .text-green-900 { color: var(--success-fg-900, rgb(var(--palette-green-200))); }
 [data-theme="dark"] .text-amber-500 { color: var(--warning-fg-500, rgb(var(--palette-amber-400))); }
 [data-theme="dark"] .text-amber-700 { color: var(--warning-fg-700, rgb(var(--palette-amber-400))); }
 [data-theme="dark"] .text-amber-800 { color: var(--warning-fg-800, rgb(var(--palette-amber-300))); }
@@ -74,4 +77,8 @@
 [data-theme="dark"] .text-red-500 { color: var(--danger-fg-500, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-600 { color: var(--danger-fg-600, rgb(var(--palette-red-400))); }
 [data-theme="dark"] .text-red-700 { color: var(--danger-fg-700, rgb(var(--palette-red-300))); }
+[data-theme="dark"] .text-red-800 { color: var(--danger-fg-800, rgb(var(--palette-red-300))); }
+[data-theme="dark"] .text-red-900 { color: var(--danger-fg-900, rgb(var(--palette-red-200))); }
 [data-theme="dark"] .text-blue-700 { color: var(--info-fg-700, rgb(var(--palette-blue-300))); }
+[data-theme="dark"] .text-blue-800 { color: var(--info-fg-800, rgb(var(--palette-blue-300))); }
+[data-theme="dark"] .text-blue-900 { color: var(--info-fg-900, rgb(var(--palette-blue-200))); }

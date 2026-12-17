@@ -81,17 +81,17 @@ def test_wheel_listener_is_registered_only_during_scroll_setup():
     assert "addEventListener('wheel'" not in scroll
 
 
-def test_chat_history_is_sorted_before_it_is_trimmed():
+def test_chat_history_is_sorted_before_persisting_without_size_cap():
     save = _section(
         _template(),
         "    saveCurrentChat(",
         "    startRenamingChat(chat)",
     )
 
+    assert "MAX_CHAT_HISTORY_SIZE" not in _template()
     assert save.index("this.sortChatHistory()") < save.index(
-        "this.chatHistory.slice(0, MAX_CHAT_HISTORY_SIZE)"
+        "this.persistChatToServer(chatData, messagesToSave)"
     )
-    assert "this.saveChatHistory()" in save
 
 
 def test_chat_navigation_preserves_the_previous_chat_timestamp():
@@ -495,8 +495,14 @@ def test_chat_settings_are_unified_in_right_drawer():
     popover = _section(
         html, "<!-- Sampling / profile settings -->", "<!-- Model picker -->"
     )
-    assert "@click=\"open = false; rightSidebarTab = 'profile'; openRightDrawer()\"" in popover
-    assert "@click=\"open = false; rightSidebarTab = 'chat'; openRightDrawer()\"" in popover
+    assert (
+        "@click=\"closePopover(false); rightSidebarTab = 'profile'; openRightDrawer()\""
+        in popover
+    )
+    assert (
+        "@click=\"closePopover(false); rightSidebarTab = 'chat'; openRightDrawer()\""
+        in popover
+    )
 
     # Every locale distinguishes the right panel toggle tooltip from sidebar Settings.
     for locale_path in I18N_DIR.glob("*.json"):
@@ -509,13 +515,13 @@ def test_per_chat_menu_exports_markdown_above_rename_and_delete():
     html = _template()
     menu = _section(
         html,
-        'x-show="chatMenuId === chat.id"',
+        '"chatMenuId === chat.id"',
         "<!-- Sidebar Footer -->",
     )
 
-    export_action = "chatMenuId = null; exportChatAsMarkdown(chat)"
-    rename_action = "chatMenuId = null; startRenamingChat(chat)"
-    delete_action = "chatMenuId = null; deleteChat(chat.id)"
+    export_action = "closeChatMenu(false); exportChatAsMarkdown(chat)"
+    rename_action = "closeChatMenu(false); startRenamingChat(chat)"
+    delete_action = "closeChatMenu(false); deleteChat(chat.id)"
 
     assert export_action in menu
     assert "t('chat.export_markdown')" in menu
