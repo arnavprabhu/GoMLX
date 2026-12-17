@@ -1361,6 +1361,7 @@ def _has_mtp_heads(config: dict) -> bool:
 _MTP_WEIGHT_PREFIXES = (
     "mtp.",
     "language_model.mtp.",
+    "language_model.model.mtp.",
     "model.mtp.",
     "model.language_model.mtp.",
     "model.dfly_layers.",

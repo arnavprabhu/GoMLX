@@ -691,6 +691,111 @@ class MtpParkAndDepthStateMachine(RuleBasedStateMachine):
 TestMtpParkAndDepthStateMachine = MtpParkAndDepthStateMachine.TestCase
 
 
+@given(
+    init_len=st.integers(min_value=1, max_value=32),
+    steps=st.integers(min_value=2, max_value=8),
+    extra_cap=st.integers(min_value=1, max_value=300),
+    trim_frac=st.integers(min_value=0, max_value=8),
+)
+def test_rotating_kv_cache_prefill_in_place_verify_write_invariants(
+    init_len: int,
+    steps: int,
+    extra_cap: int,
+    trim_frac: int,
+) -> None:
+    import mlx.core as mx
+    from mlx_lm.models.cache import RotatingKVCache
+
+    from omlx.patches.mlx_lm_mtp import cache_rollback
+
+    cache_rollback.apply()
+    max_size = init_len + steps + extra_cap
+    cache = RotatingKVCache(max_size=max_size)
+    ref = RotatingKVCache(max_size=max_size)
+
+    seed_k = mx.arange(init_len * 2, dtype=mx.float32).reshape(1, 1, init_len, 2)
+    seed_v = seed_k + 10.0
+    cache.update_and_fetch(seed_k, seed_v)
+    ref.update_and_fetch(seed_k, seed_v)
+    init_cap = int(cache.keys.shape[2])
+
+    blk_k = mx.arange(steps * 2, dtype=mx.float32).reshape(1, 1, steps, 2) + 100.0
+    blk_v = blk_k + 10.0
+    cache_rollback.set_undo_armed(True)
+    try:
+        got_k, got_v = cache.update_and_fetch(blk_k, blk_v)
+    finally:
+        cache_rollback.set_undo_armed(False)
+    exp_k, exp_v = ref.update_and_fetch(blk_k, blk_v)
+
+    assert cache.__dict__["_mtp_undo"] is None
+    assert cache.offset == init_len + steps
+    assert cache._idx == cache.offset
+    cap = int(cache.keys.shape[2])
+    assert cache.offset <= cap <= max_size
+    if cap > init_cap and cap != max_size:
+        assert (cap - init_cap) % RotatingKVCache.step == 0
+    assert mx.array_equal(got_k, exp_k).item()
+    assert mx.array_equal(got_v, exp_v).item()
+
+    n_trim = min(trim_frac, steps)
+    assert cache.trim(n_trim) == n_trim
+    assert ref.trim(n_trim) == n_trim
+    assert cache.offset == init_len + steps - n_trim
+    assert cache._idx == cache.offset
+
+
+@given(
+    depth=st.integers(min_value=2, max_value=4),
+    accept_pairs=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=4),
+            st.integers(min_value=0, max_value=4),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_unbounded_tail_mixed_batch_row_end_agreement_invariants(
+    depth: int,
+    accept_pairs: list[tuple[int, int]],
+) -> None:
+    import mlx.core as mx
+    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.speculative import cache_state
+
+    from omlx.patches import qwen35_deferred_realign as deferred
+    from omlx.patches.mlx_lm_mtp import fused_batch
+    from omlx.turboquant_kv import quantized_cache_class
+
+    deferred.apply_qwen35_deferred_realign_patch()
+    aff_rows = []
+    for n in (24, 18):
+        row = quantized_cache_class("affine8")(bits=8)
+        k = mx.ones((1, 2, n, 64))
+        row.update_and_fetch(k, k)
+        aff_rows.append(row)
+    aff = type(aff_rows[0]).merge(aff_rows)
+    plain = BatchKVCache([0, 6])
+    seed = mx.ones((2, 2, 24, 64))
+    plain.update_and_fetch(seed, seed)
+    plain.__dict__[deferred.MARK] = True
+    caches = [aff, plain]
+
+    for a0, a1 in accept_pairs:
+        acc = [min(a0, depth), min(a1, depth)]
+        blk = mx.ones((2, 2, depth + 1, 64))
+        aff.update_and_fetch(blk, blk)
+        plain.update_and_fetch(blk, blk)
+        with fused_batch._ragged_trim_rows(caches, acc, depth):
+            assert plain.__dict__.get(deferred.UNBOUNDED_TAIL) is True
+            cache_state._trim_append_caches(caches, [v + 1 for v in acc], depth + 1)
+        assert deferred.UNBOUNDED_TAIL not in plain.__dict__
+        assert fused_batch._mixed_rows_agree(caches) is True
+        assert fused_batch._align_mixed_rows_if_needed(caches) is False
+        assert fused_batch._mixed_row_ends(aff) == fused_batch._mixed_row_ends(plain)
+
+
 # ---------------------------------------------------------------------------
 # Family 7.2: DFlash Tree Verification, Compaction & Depth Control
 # ---------------------------------------------------------------------------
