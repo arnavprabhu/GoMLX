@@ -53,7 +53,7 @@ final class ServerLifecycleErrorTests: XCTestCase {
 
     func testHeroStartFailureSurfacesErrorAndClearsStaleErrorOnRetry() throws {
         let basePath = try makeTempBasePath()
-        let (services, _) = makeServices(port: 0, basePath: basePath)
+        let (services, proc) = makeServices(port: 0, basePath: basePath)
         services.serverActionError = "Stale failure"
 
         ServerHeroCard.performStart(services: services)
@@ -67,11 +67,12 @@ final class ServerLifecycleErrorTests: XCTestCase {
         noServerServices.serverActionError = "Stale failure"
         ServerHeroCard.performStart(services: noServerServices)
         XCTAssertNil(noServerServices.serverActionError)
+        withExtendedLifetime(proc) {}
     }
 
     func testHeroRestartWithoutViewModelSurfacesErrorAndClearsStaleError() async throws {
         let basePath = try makeTempBasePath()
-        let (services, _) = makeServices(port: 0, basePath: basePath)
+        let (services, proc) = makeServices(port: 0, basePath: basePath)
 
         await ServerHeroCard.performRestart(services: services)
 
@@ -84,6 +85,7 @@ final class ServerLifecycleErrorTests: XCTestCase {
         noServerServices.serverActionError = "Stale restart failure"
         await ServerHeroCard.performRestart(services: noServerServices)
         XCTAssertNil(noServerServices.serverActionError)
+        withExtendedLifetime(proc) {}
     }
 
     func testServerActionErrorClearsAutomaticallyWhenServerBecomesRunning() throws {
