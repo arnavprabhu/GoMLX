@@ -6296,6 +6296,122 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
     assert errors == ()
 
 
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+def test_qwen_closed_multi_function_envelope_keeps_all_calls(finish_reason):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "g",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"b": {"type": "object"}},
+                },
+            },
+        },
+    ]
+    text = (
+        "<tool_call>\n"
+        "<function=f><parameter=a>one</parameter></function>\n"
+        '<function=g><parameter=b>{"k": 1,}</parameter></function>\n'
+        "</tool_call>"
+    )
+    _, calls, errors = parse_qwen_tool_calls(
+        text, MagicMock(spec=[]), tools, finish_reason
+    )
+    assert calls is not None
+    decoded = [(c.function.name, json.loads(c.function.arguments)) for c in calls]
+    assert decoded == [("f", {"a": "one"}), ("g", {"b": {"k": 1}})]
+    assert errors == ()
+
+
+def test_qwen_closed_multi_function_literal_tool_call_in_sibling_param():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    text = (
+        "<tool_call>"
+        "<function=f><parameter=a>one</parameter></function>"
+        "<function=f><parameter=a>literal <tool_call> example</parameter></function>"
+        "</tool_call>"
+    )
+    _, calls, errors = parse_qwen_tool_calls(text, MagicMock(spec=[]), tools, "length")
+    assert calls is not None
+    decoded = [(c.function.name, json.loads(c.function.arguments)) for c in calls]
+    assert decoded == [
+        ("f", {"a": "one"}),
+        ("f", {"a": "literal <tool_call> example"}),
+    ]
+    assert errors == ()
+
+
+def test_qwen_closed_envelope_unclosed_sibling_function_is_malformed():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    text = (
+        "<tool_call>"
+        "<function=f><parameter=a>one</parameter></function>"
+        "<function=f><parameter=a>unclosed</parameter>"
+        "</tool_call>"
+    )
+    _, calls, errors = parse_qwen_tool_calls(text, MagicMock(spec=[]), tools, "stop")
+    assert calls is None
+    assert errors == ("malformed",)
+
+
+def test_qwen_missing_outer_close_with_prose_before_next_tool_call():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    text = (
+        "<tool_call><function=f><parameter=a>one</parameter></function>"
+        " intervening prose "
+        "<tool_call><function=f><parameter=a>two</parameter></function>"
+        "</tool_call>"
+    )
+    _, calls, errors = parse_qwen_tool_calls(text, MagicMock(spec=[]), tools, "stop")
+    assert calls is None
+    assert errors == ("incomplete",)
+
+
 @pytest.mark.parametrize(
     "think_start, name_or_path, expected",
     [
