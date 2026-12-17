@@ -20,8 +20,10 @@ import ast
 import bisect
 import json
 import logging
+import math
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -29,8 +31,14 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..exceptions import InvalidRequestError
 from ..utils.tokenizer import is_mimo_tool_template
-from .openai_models import FunctionCall, ResponseFormat, ToolCall
+from .openai_models import (
+    FunctionCall,
+    ResponseFormat,
+    ToolCall,
+    _reject_nonfinite_json_constant,
+)
 from .thinking import extract_thinking, leading_thinking_only
 
 logger = logging.getLogger(__name__)
@@ -126,12 +134,14 @@ def _serialize_tool_call_arguments(arguments: Any) -> str:
     # `_build_tool_call` drops that one call with a warning, which is what the
     # issue asks for (jundot's review on #2593).
     if isinstance(arguments, dict):
-        return json.dumps(arguments, ensure_ascii=False)
+        return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
     # mlx-vlm / mlx-lm gemma4 parser returns a JSON-object string per the
     # OpenAI spec. Accept it when it parses back to a dict.
     if isinstance(arguments, str):
         try:
-            parsed = json.loads(arguments)
+            parsed = json.loads(
+                arguments, parse_constant=_reject_nonfinite_json_constant
+            )
         except (json.JSONDecodeError, ValueError):
             # Deep-nest errors are deliberately NOT caught here. Catching them
             # sends a value we failed to decode into the "{}" coercion below,
@@ -143,7 +153,7 @@ def _serialize_tool_call_arguments(arguments: Any) -> str:
             # data. (DiscoStew6082 caught this branch on #2593.)
             parsed = None
         if isinstance(parsed, dict):
-            return json.dumps(parsed, ensure_ascii=False)
+            return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
     logger.warning(
         "Tool parser returned non-dict arguments (type=%s, repr=%.200r); "
         "coercing to empty object to keep downstream template safe.",
@@ -312,7 +322,9 @@ def _repair_json_value(val: str) -> Optional[Any]:
     while stack:
         out.append(stack.pop())
     try:
-        return json.loads("".join(out), strict=False)
+        return json.loads(
+            "".join(out), strict=False, parse_constant=_reject_nonfinite_json_constant
+        )
     except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         return None
 
@@ -382,7 +394,7 @@ def _coerce_param_value(
             if lowered in ("true", "false"):
                 return lowered == "true"
         try:
-            decoded = json.loads(val)
+            decoded = json.loads(val, parse_constant=_reject_nonfinite_json_constant)
         except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
             return val
         if isinstance(raw_type, list):
@@ -419,12 +431,15 @@ def _coerce_param_value(
     elif ptype.startswith(("num", "float")):
         try:
             num = float(val.strip())
-            return int(num) if num == int(num) else num
+            if math.isfinite(num):
+                return int(num) if num == int(num) else num
         except (ValueError, OverflowError):
             pass
     is_container = _is_container_type(ptype)
     try:
-        decoded = json.loads(val, strict=False)
+        decoded = json.loads(
+            val, strict=False, parse_constant=_reject_nonfinite_json_constant
+        )
     except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         pass
     else:
@@ -475,7 +490,9 @@ def _coerce_param_value(
 # Shared decoder for locating payload boundaries. ``strict=False`` matches the
 # tolerance already used when parsing tool-call JSON elsewhere in this module,
 # so boundary detection never rejects a payload the parser would have accepted.
-_TOOL_CALL_JSON_DECODER = json.JSONDecoder(strict=False)
+_TOOL_CALL_JSON_DECODER = json.JSONDecoder(
+    strict=False, parse_constant=_reject_nonfinite_json_constant
+)
 
 # Deeply nested model output breaks the decoders in a version-dependent way:
 # `json.loads` raises RecursionError on some Python versions and a plain
@@ -1835,7 +1852,7 @@ def _gemma4_transcode_to_json(args_str: str) -> dict:
                 out.append(low)  # normalize case (models emit True/False)
             else:
                 try:
-                    json.loads(value)  # already a valid scalar (number, ...)
+                    json.loads(value, parse_constant=_reject_nonfinite_json_constant)
                     out.append(value)
                 except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
                     out.append(json.dumps(value))
@@ -1866,7 +1883,7 @@ def _gemma4_transcode_to_json(args_str: str) -> dict:
             else:
                 raise ValueError("malformed args structure")
 
-    result = json.loads("".join(out))
+    result = json.loads("".join(out), parse_constant=_reject_nonfinite_json_constant)
     if not isinstance(result, dict):
         raise ValueError("Gemma 4 args did not parse to an object")
     return result
@@ -1905,8 +1922,10 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
 
     # 4. Try json.loads — works when all values are already valid JSON primitives
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, *_DEEP_NEST_ERRORS):
+        parsed = json.loads(text, parse_constant=_reject_nonfinite_json_constant)
+        if isinstance(parsed, dict):
+            return parsed
+    except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         pass
 
     # 5. Quote bare string values that are not numbers, booleans, or null
@@ -1916,7 +1935,7 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
         if value.lower() in ("true", "false", "null"):
             return f": {value}{suffix}"
         try:
-            json.loads(value)
+            json.loads(value, parse_constant=_reject_nonfinite_json_constant)
             return f": {value}{suffix}"
         except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
             return f": {json.dumps(value)}{suffix}"
@@ -1928,8 +1947,10 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
         r"(:\s*)([^\",\[\]{}\s][^,}]*?)(\s*[,}])", _quote_bare, text
     )
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, *_DEEP_NEST_ERRORS):
+        parsed = json.loads(text, parse_constant=_reject_nonfinite_json_constant)
+        if isinstance(parsed, dict):
+            return parsed
+    except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
         pass
 
     # 6. Last resort: key-anchored value capture. Bare values that
@@ -1946,7 +1967,12 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
     key_pat = regex.compile(r'"([A-Za-z_]\w*)"\s*:')
     key_matches = list(key_pat.finditer(inner))
     if not key_matches:
-        return json.loads(text)  # re-raise original-style error
+        parsed = json.loads(
+            text, parse_constant=_reject_nonfinite_json_constant
+        )  # re-raise original-style error
+        if not isinstance(parsed, dict):
+            raise ValueError("Gemma 4 args did not parse to an object")
+        return parsed
     result: dict = {}
     for i, km in enumerate(key_matches):
         value_start = km.end()
@@ -1957,7 +1983,9 @@ def _gemma4_args_to_json_legacy(args_str: str) -> dict:
         if i + 1 < len(key_matches):
             raw_value = raw_value.rstrip().rstrip(",").rstrip()
         try:
-            result[km.group(1)] = json.loads(raw_value)
+            result[km.group(1)] = json.loads(
+                raw_value, parse_constant=_reject_nonfinite_json_constant
+            )
         except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS):
             result[km.group(1)] = raw_value
     return result
@@ -4316,6 +4344,39 @@ def _extract_json_span(text: str) -> Optional[Tuple[Any, str]]:
     return None
 
 
+def _normalize_response_format(
+    response_format: ResponseFormat | Mapping[str, Any],
+) -> Mapping[str, Any]:
+    if isinstance(response_format, ResponseFormat):
+        rf_dict: dict[str, Any] = {"type": response_format.type, "json_schema": None}
+        if response_format.json_schema:
+            rf_dict["json_schema"] = {
+                "name": response_format.json_schema.name,
+                "description": response_format.json_schema.description,
+                "schema": response_format.json_schema.schema_,
+                "strict": response_format.json_schema.strict,
+            }
+        return rf_dict
+    if not isinstance(response_format, Mapping):
+        raise InvalidRequestError(
+            "response_format must be an object",
+            field="response_format",
+        )
+    return response_format
+
+
+def _extract_json_schema_spec(rf_dict: Mapping[str, Any]) -> Mapping[str, Any]:
+    json_schema_spec = rf_dict.get("json_schema")
+    if json_schema_spec is None:
+        return {}
+    if not isinstance(json_schema_spec, Mapping):
+        raise InvalidRequestError(
+            "response_format.json_schema must be an object",
+            field="response_format",
+        )
+    return json_schema_spec
+
+
 def parse_json_output(
     text: str, response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None
 ) -> Tuple[str, Optional[Dict[str, Any]], bool, Optional[str]]:
@@ -4340,18 +4401,7 @@ def parse_json_output(
     if response_format is None:
         return text, None, True, None
 
-    # Normalize response_format to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -4373,7 +4423,7 @@ def parse_json_output(
 
     # json_schema - validate against schema
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
 
         if schema:
@@ -4409,18 +4459,7 @@ def build_json_system_prompt(
     if response_format is None:
         return None
 
-    # Normalize to dict
-    if isinstance(response_format, ResponseFormat):
-        rf_dict = {"type": response_format.type, "json_schema": None}
-        if response_format.json_schema:
-            rf_dict["json_schema"] = {
-                "name": response_format.json_schema.name,
-                "description": response_format.json_schema.description,
-                "schema": response_format.json_schema.schema_,
-                "strict": response_format.json_schema.strict,
-            }
-    else:
-        rf_dict = response_format
+    rf_dict = _normalize_response_format(response_format)
 
     format_type = rf_dict.get("type", "text")
 
@@ -4440,7 +4479,7 @@ def build_json_system_prompt(
         )
 
     if format_type == "json_schema":
-        json_schema_spec = rf_dict.get("json_schema") or {}
+        json_schema_spec = _extract_json_schema_spec(rf_dict)
         schema = json_schema_spec.get("schema", {})
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
