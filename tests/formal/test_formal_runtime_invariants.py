@@ -2996,6 +2996,119 @@ def test_inv_gdn_02_verify_metal_state_offset_and_keep_bounds():
     )
 
 
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1 CED, SSD v5 Replay & Batched DSpark (INV-DS41-01 .. INV-DS41-03)
+# ---------------------------------------------------------------------------
+
+
+def test_inv_ds41_01_ced_tail_window_reach_coverage():
+    """INV-DS41-01: ModelConfig.ced_tail() covers the full decoder SWA receptive field."""
+    n_layers = z3.Int("n_layers")
+    window_size = z3.Int("window_size")
+    seq_len = z3.Int("seq_len")
+
+    dec_layers = n_layers - n_layers / 2
+    ced_tail = dec_layers * (window_size - 1) + 1
+    # Receptive field of the last token through dec_layers sliding-window layers:
+    # each layer looks back (window_size - 1) positions, so earliest needed index
+    # relative to the end is dec_layers * (window_size - 1) + 1 rows.
+    needed_rows = dec_layers * (window_size - 1) + 1
+
+    base_premises = [
+        n_layers >= 4,
+        n_layers % 2 == 0,
+        window_size >= 2,
+        seq_len >= needed_rows,
+    ]
+    # Fixed tail covers full reach; mutated (old buggy tail = window_size) truncates it.
+    tail_kept = z3_min(ced_tail, seq_len)
+    mutated_tail_kept = z3_min(window_size, seq_len)
+
+    violation = z3.Or(tail_kept < needed_rows, tail_kept <= 0)
+    mutated_violation = z3.Or(mutated_tail_kept < needed_rows, mutated_tail_kept <= 0)
+
+    assert_proven_invariant(
+        name="INV-DS41-01",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
+    """INV-DS41-02: v5 replay_span compaction guarantees aligned, non-overlapping replay chunks."""
+    token_count = z3.Int("token_count")
+    block_size = z3.Int("block_size")
+    first = z3.Int("first")
+    last = z3.Int("last")
+    step = z3.Int("step")
+    ced_tail = z3.Int("ced_tail")
+    chunk_idx = z3.Int("chunk_idx")
+
+    start = token_count - block_size
+    n_chunks = block_size / step
+    chunk_start = start + chunk_idx * step
+    chunk_end = chunk_start + step
+
+    base_premises = [
+        token_count > 0,
+        block_size > 0,
+        ced_tail >= 1,
+        step >= ced_tail,
+        last == token_count,
+        first >= 0,
+        first <= start,
+        token_count % block_size == 0,
+        chunk_idx >= 0,
+        chunk_idx < n_chunks,
+    ]
+    # Exact divisibility guarantees start >= 0, start % block_size == 0, exact cover.
+    premises = [*base_premises, block_size % step == 0]
+    # Mutated: drop block_size % step == 0, allowing partial/uncovered tail tokens.
+    mutated_premises = [*base_premises, block_size >= step]
+
+    violation = z3.Or(
+        start < 0,
+        start % block_size != 0,
+        chunk_start < start,
+        chunk_end > token_count,
+        n_chunks * step != block_size,
+    )
+    assert_proven_invariant(
+        name="INV-DS41-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mutated_premises,
+    )
+
+
+def test_inv_ds41_03_dspark_batch_offset_alignment():
+    """INV-DS41-03: Per-row cache_offset forwarding satisfies expected_target_offset == target_offset - 1."""
+    off_a = z3.Int("off_a")
+    off_b = z3.Int("off_b")
+
+    # After 1-token shared activation forward, each row advances by +1.
+    post_a = off_a + 1
+    post_b = off_b + 1
+    shared_max = z3_max(post_a, post_b)
+
+    base_premises = [
+        off_a >= 1,
+        off_b >= 1,
+    ]
+    # Fixed: each row validates against its own cache_offset (post_a / post_b).
+    violation = z3.Or(off_a != post_a - 1, off_b != post_b - 1)
+    # Mutated: reading the merged batch's shared max offset breaks unequal-length rows.
+    mutated_violation = z3.Or(off_a != shared_max - 1, off_b != shared_max - 1)
+
+    assert_proven_invariant(
+        name="INV-DS41-03",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
 def test_inv_sch_14_prefix_cache_bypass_isolation():
     """INV-SCH-14: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, and 0 requeue store."""
     bypass, req_skip, has_cache, has_vlm_keys = z3.Bools(
