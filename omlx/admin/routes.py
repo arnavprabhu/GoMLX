@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import hashlib
 import importlib
 import inspect
 import json
@@ -33,8 +34,8 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
     BaseModel,
@@ -159,11 +160,15 @@ from ..websearch import (
 )
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
-from ._path_confinement import resolve_confined_model_path
+from ._path_confinement import (
+    resolve_confined_imatrix_cache_path,
+    resolve_confined_model_path,
+)
 from .auth import (
     AUTO_LOGIN_CODE_TTL_SECONDS,
     REMEMBER_ME_MAX_AGE,
     SESSION_MAX_AGE,
+    AdminDep,
     _bearer_token,
     check_api_key,
     clear_session_cookie,
@@ -174,12 +179,15 @@ from .auth import (
     get_session_remember,
     init_auth,
     is_local_origin,
-    require_admin,
     set_session_cookie,
     validate_api_key,
     verify_api_key,
+    verify_same_origin_request,
     verify_session,
     web_ui_enabled,
+)
+from .auth import (
+    require_admin as require_admin,
 )
 from .benchmark import (
     OMLX_AI_API_URL,
@@ -190,7 +198,7 @@ from .benchmark import (
 )
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
-from .oq_manager import QUANT_DEFAULTS, default_hadamard_for_format
+from .oq_manager import QUANT_DEFAULTS, QuantOptions, default_hadamard_for_format
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -1072,32 +1080,11 @@ class MSRetryRequest(BaseModel):
     ms_token: str = ""
 
 
-class OQStartRequest(BaseModel):
+class OQStartRequest(QuantOptions):
     """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    quant_format: str = QUANT_DEFAULTS.quant_format
-    oq_level: float = QUANT_DEFAULTS.oq_level
-    group_size: int = QUANT_DEFAULTS.group_size
-    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
-    text_only: bool = QUANT_DEFAULTS.text_only
-    dtype: str = QUANT_DEFAULTS.dtype
-    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
-    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
-    enhanced: bool = QUANT_DEFAULTS.enhanced
-    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
-    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
-    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
-    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
-    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
-    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
-    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
     hadamard: bool | None = None
-    sym_preset: str = QUANT_DEFAULTS.sym_preset
-    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
-    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
-    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
-    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
     allow_low_memory: bool = False
 
 
@@ -2177,6 +2164,8 @@ _hf_downloader = None
 _ms_downloader = None
 _oq_manager = None
 _hf_uploader = None
+_chat_store = None
+_chat_store_lock = threading.Lock()
 
 # One save at a time: _save_data writes through a pid-named temp file.
 _settings_save_lock = asyncio.Lock()
@@ -2261,6 +2250,47 @@ def set_hf_uploader(uploader):
     """
     global _hf_uploader
     _hf_uploader = uploader
+
+
+def set_chat_store(store):
+    """Set or reset the ChatStore instance used by admin chat routes."""
+    global _chat_store
+    with _chat_store_lock:
+        _chat_store = store
+
+
+def _get_chat_store():
+    """Return the lazily initialized ChatStore backed by the server base path."""
+    global _chat_store
+    with _chat_store_lock:
+        if _chat_store is None:
+            from ..chat_store import ChatStore
+            from ..settings import resolve_default_base_path
+
+            global_settings = _get_global_settings() if _get_global_settings else None
+            base_path = (
+                global_settings.base_path
+                if global_settings is not None
+                and getattr(global_settings, "base_path", None)
+                else resolve_default_base_path()
+            )
+            _chat_store = ChatStore(base_path)
+        return _chat_store
+
+
+def _chat_attachment_limits() -> tuple[int, int, int]:
+    """Return ``(max_image_bytes, max_document_bytes, max_documents_per_message)``."""
+    global_settings = _get_global_settings() if _get_global_settings else None
+    if global_settings is not None:
+        max_image_bytes = global_settings.server.max_image_upload_bytes()
+        max_doc_bytes = (
+            int(global_settings.integrations.markitdown_max_file_size_mb) * 1024 * 1024
+        )
+        max_docs_per_msg = int(
+            global_settings.integrations.markitdown_max_files_per_request
+        )
+        return max_image_bytes, max_doc_bytes, max_docs_per_msg
+    return 50 * 1024 * 1024, 25 * 1024 * 1024, 5
 
 
 # =============================================================================
@@ -2499,8 +2529,10 @@ async def login(request: LoginRequest, response: Response, http_request: Request
 
     Raises:
         HTTPException: 400 if no API key configured, 401 if invalid,
-            429 while the client is locked out.
+            403 if cross-origin, 429 while the client is locked out.
     """
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     server_api_key = global_settings.auth.api_key if global_settings else None
 
@@ -2555,6 +2587,8 @@ async def setup_api_key(
     """
     from ..server import _server_state
 
+    verify_same_origin_request(http_request)
+
     global_settings = _get_global_settings()
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2602,6 +2636,7 @@ async def setup_api_key(
 @router.post("/api/setup-keyless-local")
 async def setup_keyless_local(http_request: Request):
     """Enable loopback-only keyless access during initial setup."""
+    verify_same_origin_request(http_request)
     global_settings = _get_global_settings() if _get_global_settings else None
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
@@ -2634,7 +2669,7 @@ async def setup_keyless_local(http_request: Request):
 
 
 @router.post("/api/auth/api-key")
-async def reveal_api_key(is_admin: bool = Depends(require_admin)):
+async def reveal_api_key(is_admin: AdminDep):
     """Return the main API key for an explicit copy or reveal action."""
     global_settings = _get_global_settings()
     if global_settings is None:
@@ -2654,6 +2689,7 @@ async def logout(response: Response, http_request: Request):
     Returns:
         JSON response with success status.
     """
+    verify_same_origin_request(http_request)
     clear_session_cookie(response, http_request)
     return {"success": True}
 
@@ -2749,9 +2785,7 @@ async def auto_login(
 
 
 @router.post("/api/sub-keys")
-async def create_sub_key(
-    request: CreateSubKeyRequest, is_admin: bool = Depends(require_admin)
-):
+async def create_sub_key(request: CreateSubKeyRequest, is_admin: AdminDep):
     """Create a new sub API key.
 
     Sub keys can only be used for API authentication, not admin login.
@@ -2805,9 +2839,7 @@ async def create_sub_key(
 
 
 @router.delete("/api/sub-keys")
-async def delete_sub_key(
-    request: DeleteSubKeyRequest, is_admin: bool = Depends(require_admin)
-):
+async def delete_sub_key(request: DeleteSubKeyRequest, is_admin: AdminDep):
     """Delete a sub API key.
 
     Args:
@@ -2917,7 +2949,7 @@ def _grammar_parser_options() -> list[dict] | None:
 
 
 @router.get("/api/grammar/parsers")
-async def list_grammar_parsers(is_admin: bool = Depends(require_admin)):
+async def list_grammar_parsers(is_admin: AdminDep):
     return _grammar_parser_options() or []
 
 
@@ -3078,7 +3110,7 @@ def _save_profile_template(
 
 
 @router.get("/api/models")
-async def list_models(is_admin: bool = Depends(require_admin)):
+async def list_models(is_admin: AdminDep):
     """
     List all models with their settings.
 
@@ -3278,7 +3310,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
 
 
 @router.get("/api/models/{model_id}/lora-adapters")
-async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_admin)):
+async def list_lora_adapters(model_id: str, is_admin: AdminDep):
     """LoRA adapters in the model folders, each with why it does not fit this model."""
     entry = _require_model(model_id)
     config = _model_config(entry)
@@ -3322,45 +3354,63 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
     return {"adapters": await asyncio.to_thread(_rows)}
 
 
-@router.post("/api/models/{model_id}/unload")
+def _resolve_model_id(engine_pool, model_id: str) -> str:
+    resolver = getattr(engine_pool, "resolve_model_id", None)
+    if not callable(resolver):
+        return model_id
+    settings_manager = _get_settings_manager() if _get_settings_manager else None
+    resolved = resolver(model_id, settings_manager)
+    return resolved if isinstance(resolved, str) else model_id
+
+
+@router.post("/api/models/{model_id:path}/unload")
 async def unload_model(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Manually unload a model from memory."""
     engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {resolved_id}")
     if entry.is_loading:
-        raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+        raise HTTPException(
+            status_code=409, detail=f"Model still loading: {resolved_id}"
+        )
 
-    unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
+    unloaded = await engine_pool.request_unload(
+        resolved_id, reason="manual admin unload"
+    )
     if not unloaded:
-        logger.info("Queued manual unload for active model: %s", model_id)
+        logger.info("Queued manual unload for active model: %s", resolved_id)
         return JSONResponse(
             status_code=202,
             content={
                 "status": "unloading",
-                "model_id": model_id,
-                "message": f"Aborting active requests before unloading {model_id}",
+                "model_id": resolved_id,
+                "message": f"Aborting active requests before unloading {resolved_id}",
             },
         )
 
-    logger.info("Manually unloaded model: %s", model_id)
-    return {"status": "ok", "model_id": model_id, "message": f"Unloaded {model_id}"}
+    logger.info("Manually unloaded model: %s", resolved_id)
+    return {
+        "status": "ok",
+        "model_id": resolved_id,
+        "message": f"Unloaded {resolved_id}",
+    }
 
 
 @router.post("/api/models/{model_id}/requests/{request_id}/abort")
 async def abort_model_request(
     model_id: str,
     request_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Stop one waiting, prefilling or generating request; the model stays loaded."""
     engine_pool = _get_engine_pool()
@@ -3401,7 +3451,7 @@ class LoadModelRequest(BaseModel):
 
 @router.post("/api/models/unload-all")
 async def unload_all_models(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Unload all currently loaded models from memory."""
     assert _get_engine_pool is not None
@@ -3452,18 +3502,20 @@ async def unload_all_models(
     }
 
 
-@router.post("/api/models/{model_id}/load")
+@router.post("/api/models/{model_id:path}/load")
 async def load_model(
     model_id: str,
     request: LoadModelRequest | None = None,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Manually load a model into memory."""
     engine_pool = _get_engine_pool()
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
-    entry = engine_pool.get_entry(model_id)
+    resolved_id = _resolve_model_id(engine_pool, model_id)
+    entry = engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
@@ -3481,12 +3533,12 @@ async def load_model(
     ):
         return {
             "status": "ok",
-            "model_id": model_id,
-            "message": f"Already loaded: {model_id}",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
         }
     if entry.is_loading:
         raise HTTPException(
-            status_code=409, detail=f"Model is already loading: {model_id}"
+            status_code=409, detail=f"Model is already loading: {resolved_id}"
         )
 
     runtime_settings: ModelSettings | None = None
@@ -3503,7 +3555,7 @@ async def load_model(
             )
         settings_manager = _get_settings_manager() if _get_settings_manager else None
         base_settings = (
-            settings_manager.get_settings(model_id)
+            settings_manager.get_settings(resolved_id)
             if settings_manager is not None
             else ModelSettings()
         )
@@ -3529,9 +3581,9 @@ async def load_model(
 
     try:
         if runtime_settings is not None:
-            await engine_pool.get_engine(model_id, runtime_settings=runtime_settings)
+            await engine_pool.get_engine(resolved_id, runtime_settings=runtime_settings)
         else:
-            await engine_pool.get_engine(model_id)
+            await engine_pool.get_engine(resolved_id)
     except ModelNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except (ModelTooLargeError, InsufficientMemoryError) as e:
@@ -3545,7 +3597,7 @@ async def load_model(
         raise HTTPException(status_code=500, detail=str(e))
 
     if has_overrides and request is not None:
-        loaded_entry = engine_pool.get_entry(model_id) or entry
+        loaded_entry = engine_pool.get_entry(resolved_id) or entry
         if request.ttl_seconds is not None:
             loaded_entry.runtime_ttl_seconds = request.ttl_seconds
         if request.is_pinned is not None:
@@ -3553,8 +3605,8 @@ async def load_model(
         if request.max_context_window is not None:
             loaded_entry.runtime_max_context_window = request.max_context_window
 
-    logger.info(f"Manually loaded model: {model_id}")
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    logger.info(f"Manually loaded model: {resolved_id}")
+    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 @router.get("/api/models/{model_id}/moe-offload-fit")
@@ -3563,7 +3615,8 @@ async def get_moe_offload_fit(
     mtp_enabled: bool | None = None,
     qwen4_ple_ssd_offload: bool | None = None,
     deepseek_v41_engram_ssd_offload: bool | None = None,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Largest expert-offload residency that leaves prompt room on this machine.
 
@@ -3596,7 +3649,7 @@ async def get_moe_offload_fit(
 @router.post("/api/models/{model_id}/import-mtplx")
 async def import_mtplx(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Import an MTPLX side-car MTP head into the model's checkpoint index."""
     from ..oq import import_mtplx_sidecar
@@ -3620,7 +3673,7 @@ async def import_mtplx(
 
 
 @router.post("/api/reload")
-async def reload_models(is_admin: bool = Depends(require_admin)):
+async def reload_models(is_admin: AdminDep):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
     success, message = await _reload_models()
     if success:
@@ -3866,7 +3919,7 @@ def _check_vlm_mtp_exclusions(request, sent, current_settings) -> None:
 async def update_model_settings(
     model_id: str,
     request: ModelSettingsRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Update settings for a specific model."""
     engine_pool = _get_engine_pool()
@@ -4421,7 +4474,7 @@ def _validate_model_settings(entry, settings):
 @router.get("/api/models/{model_id}/profiles")
 async def list_model_profiles(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     mgr = _require_settings_manager()
     _require_model(model_id)
@@ -4432,7 +4485,7 @@ async def list_model_profiles(
 async def create_model_profile(
     model_id: str,
     request: CreateProfileRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from ..model_profiles import InvalidProfileNameError
 
@@ -4487,7 +4540,7 @@ async def update_model_profile(
     model_id: str,
     name: str,
     request: UpdateProfileRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from ..model_profiles import InvalidProfileNameError
 
@@ -4546,7 +4599,7 @@ async def update_model_profile(
 async def delete_model_profile(
     model_id: str,
     name: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     mgr = _require_settings_manager()
     _require_model(model_id)
@@ -4559,7 +4612,7 @@ async def delete_model_profile(
 async def apply_model_profile(
     model_id: str,
     name: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     mgr = _require_settings_manager()
     entry = _require_model(model_id)
@@ -4597,7 +4650,7 @@ async def apply_model_profile(
 async def apply_model_template(
     model_id: str,
     name: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     mgr = _require_settings_manager()
     entry = _require_model(model_id)
@@ -4910,7 +4963,7 @@ def _candidate_summary(row: dict) -> dict:
 @router.post("/api/models/{model_id}/settings/reset")
 async def reset_model_settings(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Return every setting of a model to the value it starts with."""
     entry = _require_model(model_id)
@@ -4921,7 +4974,7 @@ async def reset_model_settings(
 async def apply_settings_recipe(
     model_id: str,
     request: ApplyRecipeRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Decode a pasted recipe and apply it, dropping features this install lacks."""
     entry = _require_model(model_id)
@@ -4935,7 +4988,7 @@ async def apply_settings_recipe(
 @router.get("/api/models/{model_id}/settings/optimal")
 async def list_optimal_candidates(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Best omlx.ai benchmarks for this chip and model, by PP and by TG.
 
@@ -4994,7 +5047,7 @@ async def list_optimal_candidates(
 async def apply_optimal_settings(
     model_id: str,
     request: ApplyOptimalRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Apply the settings snapshot of one omlx.ai benchmark result."""
     entry = _require_model(model_id)
@@ -5013,7 +5066,7 @@ async def apply_optimal_settings(
 
 
 @router.get("/api/profile-fields")
-async def get_profile_fields(is_admin: bool = Depends(require_admin)):
+async def get_profile_fields(is_admin: AdminDep):
     from ..model_profiles import (
         MODEL_SPECIFIC_PROFILE_FIELDS,
         UNIVERSAL_PROFILE_FIELDS,
@@ -5026,7 +5079,7 @@ async def get_profile_fields(is_admin: bool = Depends(require_admin)):
 
 
 @router.get("/api/profile-templates")
-async def list_templates(is_admin: bool = Depends(require_admin)):
+async def list_templates(is_admin: AdminDep):
     mgr = _require_settings_manager()
     return {"templates": mgr.list_templates()}
 
@@ -5034,7 +5087,7 @@ async def list_templates(is_admin: bool = Depends(require_admin)):
 @router.post("/api/profile-templates")
 async def create_template(
     request: CreateTemplateRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from ..model_profiles import InvalidProfileNameError
 
@@ -5057,7 +5110,7 @@ async def create_template(
 async def update_template(
     name: str,
     request: UpdateTemplateRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from ..model_profiles import InvalidProfileNameError
 
@@ -5082,7 +5135,7 @@ async def update_template(
 @router.delete("/api/profile-templates/{name}")
 async def delete_template(
     name: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     mgr = _require_settings_manager()
     if not mgr.delete_template(name):
@@ -5096,7 +5149,7 @@ async def delete_template(
 
 
 @router.post("/api/presets/refresh")
-async def refresh_presets(is_admin: bool = Depends(require_admin)):
+async def refresh_presets(is_admin: AdminDep):
     """Fetch the latest preset bundle from omlx.ai and return it.
 
     The client uses this instead of fetching omlx.ai directly so we do not
@@ -5125,7 +5178,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
 @router.get("/api/models/{model_id}/generation_config")
 async def get_generation_config(
     model_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """
     Read model config files and return recommended defaults.
@@ -5202,7 +5255,7 @@ async def get_generation_config(
 
 
 @router.get("/api/server-info")
-async def get_server_info(is_admin: bool = Depends(require_admin)):
+async def get_server_info(is_admin: AdminDep):
     """Return server connectivity metadata for the dashboard.
 
     Provides the configured host, port, and the list of user-facing
@@ -5257,7 +5310,7 @@ def _schedule_self_terminate(delay: float = 0.5) -> None:
 
 
 @router.post("/api/server/restart")
-async def restart_server(is_admin: bool = Depends(require_admin)):
+async def restart_server(is_admin: AdminDep):
     """Trigger a server restart via the menubar supervisor.
 
     The handler does not perform the restart itself — it returns 202 and
@@ -5296,7 +5349,7 @@ async def restart_server(is_admin: bool = Depends(require_admin)):
 
 
 @router.get("/api/global-settings")
-async def get_global_settings(is_admin: bool = Depends(require_admin)):
+async def get_global_settings(is_admin: AdminDep):
     """
     Get current global server settings.
 
@@ -5322,7 +5375,7 @@ async def get_global_settings(is_admin: bool = Depends(require_admin)):
 
 
 @router.get("/api/global-settings/defaults")
-async def get_global_settings_defaults(is_admin: bool = Depends(require_admin)):
+async def get_global_settings_defaults(is_admin: AdminDep):
     """Return factory defaults without reading overrides or changing saved settings."""
     from ..settings import GlobalSettings
 
@@ -5400,13 +5453,13 @@ def _require_global_settings():
 
 
 @router.get("/api/transformers-runtime")
-async def get_transformers_runtime(is_admin: bool = Depends(require_admin)):
+async def get_transformers_runtime(is_admin: AdminDep):
     """Status of the PyTorch runtime the Transformers engine runs on."""
     return _transformers_status(_require_global_settings())
 
 
 @router.post("/api/transformers-runtime/download")
-async def download_transformers_runtime(is_admin: bool = Depends(require_admin)):
+async def download_transformers_runtime(is_admin: AdminDep):
     """Start downloading the PyTorch runtime; poll the status for progress."""
     global_settings = _require_global_settings()
     torch_runtime(global_settings.base_path).start_install()
@@ -5414,7 +5467,7 @@ async def download_transformers_runtime(is_admin: bool = Depends(require_admin))
 
 
 @router.delete("/api/transformers-runtime")
-async def remove_transformers_runtime(is_admin: bool = Depends(require_admin)):
+async def remove_transformers_runtime(is_admin: AdminDep):
     """Delete the PyTorch runtime, and turn the engine off when no PyTorch is
     left to run it."""
     global_settings = _require_global_settings()
@@ -5444,7 +5497,7 @@ class LatestTransformersRequest(BaseModel):
 
 
 @router.get("/api/transformers-runtime/latest/pypi")
-async def get_latest_transformers_on_pypi(is_admin: bool = Depends(require_admin)):
+async def get_latest_transformers_on_pypi(is_admin: AdminDep):
     """The latest stable transformers on PyPI."""
     latest = latest_transformers(_require_global_settings().base_path)
     try:
@@ -5456,7 +5509,8 @@ async def get_latest_transformers_on_pypi(is_admin: bool = Depends(require_admin
 @router.post("/api/transformers-runtime/latest/download")
 async def download_latest_transformers(
     request: LatestTransformersRequest | None = None,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Start downloading the latest transformers, or ``version``, with the
     dependencies the bundle does not satisfy; poll the status for progress."""
@@ -5472,7 +5526,7 @@ async def download_latest_transformers(
 
 
 @router.delete("/api/transformers-runtime/latest")
-async def remove_latest_transformers(is_admin: bool = Depends(require_admin)):
+async def remove_latest_transformers(is_admin: AdminDep):
     """Delete the downloaded transformers the server is not using, and turn
     the option off when none is left."""
     global_settings = _require_global_settings()
@@ -5956,7 +6010,7 @@ async def update_global_settings(
     request: GlobalSettingsRequest,
     response: Response,
     http_request: Request,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Update global server settings."""
     global_settings = _get_global_settings()
@@ -6752,7 +6806,7 @@ class ClaudeDesktopRestoreRequest(BaseModel):
 
 @router.get("/api/claude-desktop/status")
 async def claude_desktop_status(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Return whether the oMLX Claude Desktop gateway profile is applied."""
     from ..integrations.claude_desktop import PROFILE_ID, is_configured
@@ -6766,7 +6820,7 @@ async def claude_desktop_status(
 @router.post("/api/claude-desktop/configure")
 async def claude_desktop_configure(
     request: ClaudeDesktopConfigureRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """(Re-)apply the oMLX Claude Desktop gateway profile (macOS only).
 
@@ -6800,7 +6854,7 @@ async def claude_desktop_configure(
 @router.post("/api/claude-desktop/restore")
 async def claude_desktop_restore(
     request: ClaudeDesktopRestoreRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Restore the pre-oMLX Claude Desktop configuration (macOS only)."""
     from ..integrations import claude_desktop as desktop
@@ -6844,7 +6898,7 @@ class WebSearchTestRequest(BaseModel):
 @router.post("/api/web-search/test")
 async def test_web_search(
     request: WebSearchTestRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """
     Run one real search with the pending (unsaved) web search settings.
@@ -6867,12 +6921,30 @@ async def test_web_search(
 # =============================================================================
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True if an If-None-Match header matches the given ETag."""
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
+
+
 @router.get("/api/logs")
 async def get_logs(
+    request: Request,
+    response: Response,
     lines: int = 100,
     file: str | None = None,
     q: str | None = None,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """
     Get server logs.
@@ -6923,14 +6995,48 @@ async def get_logs(
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid file name") from None
         log_file = log_dir / safe_name
-        if not log_file.exists():
-            raise HTTPException(status_code=404, detail=f"Log file not found: {file}")
+        try:
+            st = await asyncio.to_thread(log_file.stat)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=404, detail=f"Log file not found: {file}"
+            ) from None
+        file_exists = True
     else:
         # Default to current log file
         log_file = log_dir / "server.log"
+        try:
+            st = await asyncio.to_thread(log_file.stat)
+            file_exists = True
+        except FileNotFoundError:
+            st = None
+            file_exists = False
+
+    etag_payload = json.dumps(
+        [
+            log_file.name,
+            st.st_ino if st is not None else 0,
+            st.st_size if st is not None else 0,
+            st.st_mtime_ns if st is not None else 0,
+            lines,
+            q or "",
+            available_files,
+        ],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    etag = f'"{hashlib.sha256(etag_payload).hexdigest()[:32]}"'
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "no-cache",
+            },
+        )
 
     # Read log content
-    if log_file.exists():
+    if file_exists:
         content, total_lines = await asyncio.to_thread(tail_log_file, log_file, lines)
     else:
         content = ""
@@ -6938,6 +7044,9 @@ async def get_logs(
 
     if q:
         content = filter_log_lines(content, q)
+
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
 
     return {
         "logs": content,
@@ -6951,7 +7060,8 @@ async def get_logs(
 async def download_log(
     file: str | None = None,
     redact: bool = True,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Download a server log file as an attachment, optionally redacted."""
     from ..diagnostics import (
@@ -7001,7 +7111,8 @@ async def download_log(
 async def export_diagnostic_bundle(
     lines: int = 2000,
     include_logs: bool = True,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Stream a redacted diagnostic .zip archive with system, kernel, settings, and logs."""
     import io
@@ -7603,7 +7714,8 @@ def get_usage_history(
     range: Literal["today", "yesterday", "7d", "30d", "90d", "month"] = "today",
     model: str = "",
     include_details: bool = False,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Local hourly serving history. Sync route keeps SQLite off the event loop."""
     from ..server_metrics import get_server_metrics
@@ -7622,7 +7734,8 @@ def get_usage_history(
 async def get_server_stats(
     model: str = "",
     scope: str = "session",
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Get server serving stats for the Status dashboard.
 
@@ -7673,7 +7786,7 @@ async def get_server_stats(
 
 
 @router.get("/api/activity")
-async def get_server_activity(is_admin: bool = Depends(require_admin)):
+async def get_server_activity(is_admin: AdminDep):
     """Return lightweight current model and request activity for live displays."""
     return {"active_models": _build_active_models_data()}
 
@@ -8020,7 +8133,7 @@ def _build_active_models_data() -> dict:
 
 
 @router.post("/api/stats/clear")
-async def clear_server_stats(is_admin: bool = Depends(require_admin)):
+async def clear_server_stats(is_admin: AdminDep):
     """Clear session server metrics."""
     from ..server_metrics import get_server_metrics
 
@@ -8029,7 +8142,7 @@ async def clear_server_stats(is_admin: bool = Depends(require_admin)):
 
 
 @router.post("/api/stats/clear-alltime")
-async def clear_alltime_stats(is_admin: bool = Depends(require_admin)):
+async def clear_alltime_stats(is_admin: AdminDep):
     """Clear all-time server metrics and delete persisted stats file."""
     from ..server_metrics import get_server_metrics
 
@@ -8152,7 +8265,7 @@ def _clear_local_cluster_cache_roots(cluster_roots: tuple[Path, ...]) -> int:
 
 
 @router.post("/api/ssd-cache/clear")
-async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
+async def clear_ssd_cache(is_admin: AdminDep):
     """Clear all SSD cache files for all loaded models."""
     total_deleted = 0
     distributed_ranks = 0
@@ -8243,7 +8356,7 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
 
 
 @router.post("/api/hot-cache/clear")
-async def clear_hot_cache(is_admin: bool = Depends(require_admin)):
+async def clear_hot_cache(is_admin: AdminDep):
     """Clear the in-memory hot cache and release the buffers it held.
 
     Dropping hot cache entries releases Python references, but MLX may keep
@@ -8420,7 +8533,7 @@ def _probe_chat_template_kwargs(
 @router.post("/api/cache/probe")
 async def probe_cache(
     request: CacheProbeRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Probe cache state for a chat message list.
 
@@ -8711,14 +8824,14 @@ def _register_downloader_queue_routes(
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    async def _start(http_request: Request, is_admin: bool = Depends(require_admin)):
+    async def _start(http_request: Request, is_admin: AdminDep):
         req = await _parse(http_request, start_model)
         extra = {"files": req.files} if pass_files else {}
         return await _dl_start(
             _dl(), not_init, getattr(req, id_field), getattr(req, token_field), **extra
         )
 
-    async def _tasks(is_admin: bool = Depends(require_admin)):
+    async def _tasks(is_admin: AdminDep):
         dl = _require_downloader(_dl(), not_init)
         return {
             "tasks": dl.get_tasks(),
@@ -8728,13 +8841,13 @@ def _register_downloader_queue_routes(
             "disk_reserved_bytes": dl.reserved_bytes(),
         }
 
-    async def _cancel(task_id: str, is_admin: bool = Depends(require_admin)):
+    async def _cancel(task_id: str, is_admin: AdminDep):
         return await _dl_cancel(_dl(), not_init, task_id)
 
     async def _retry(
         task_id: str,
         http_request: Request,
-        is_admin: bool = Depends(require_admin),
+        is_admin: AdminDep,
     ):
         req = await _parse(http_request, retry_model, optional=True)
         return await _dl_retry(_dl(), not_init, task_id, getattr(req, token_field))
@@ -8742,7 +8855,8 @@ def _register_downloader_queue_routes(
     async def _remove(
         task_id: str,
         delete_files: bool = False,
-        is_admin: bool = Depends(require_admin),
+        *,
+        is_admin: AdminDep,
     ):
         return _dl_remove(_dl(), not_init, task_id, delete_files=delete_files)
 
@@ -8779,7 +8893,8 @@ def _hf_model_format(model_format: str | None, mlx_only: bool) -> str:
 async def get_recommended_models(
     mlx_only: bool = True,
     model_format: str | None = None,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Get recommended models filtered by system memory."""
     _require_downloader(_hf_downloader, "Downloader not initialized")
@@ -8805,7 +8920,7 @@ def _free_disk_bytes(path: str | Path) -> int:
 
 @router.get("/api/hf/recommendations")
 async def get_model_recommendations(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """oQ models that fit this Mac, grouped for the downloader's Recommended tab."""
     _require_downloader(_hf_downloader, "Downloader not initialized")
@@ -8835,7 +8950,8 @@ async def search_hf_models(
     max_size: Optional[int] = None,
     sort_by_size: bool = False,
     sort_ascending: bool = False,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Search HuggingFace models by query with filtering and sorting."""
     if not q.strip():
@@ -8864,7 +8980,8 @@ async def search_hf_models(
 async def get_hf_model_info(
     request: Request,
     repo_id: str = "",
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Get detailed model information from HuggingFace."""
     if not repo_id.strip():
@@ -8918,7 +9035,7 @@ async def get_hf_model_info(
 @router.post("/api/hf/updates")
 async def check_hf_updates(
     request: HFUpdateCheckRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Report downloaded models whose files changed on HuggingFace."""
     if _hf_downloader is None:
@@ -8928,7 +9045,7 @@ async def check_hf_updates(
 
 
 @router.get("/api/hf/models")
-async def list_hf_models(is_admin: bool = Depends(require_admin)):
+async def list_hf_models(is_admin: AdminDep):
     """List models in the discovery directories with disk size info."""
     global_settings = _get_global_settings()
     if global_settings is None:
@@ -9147,7 +9264,7 @@ def _is_compatible_hf_cache_snapshot(hf_resolved) -> bool:
 @router.delete("/api/hf/models/{model_name}")
 async def delete_hf_model(
     model_name: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Delete a model or HF cache entry from disk and refresh the model pool."""
     global_settings = _get_global_settings()
@@ -9421,7 +9538,7 @@ _MS_NOT_INIT = "ModelScope downloader not initialized"
 
 
 @router.get("/api/ms/status")
-async def ms_status(is_admin: bool = Depends(require_admin)):
+async def ms_status(is_admin: AdminDep):
     """Check if ModelScope downloader is available."""
     return {"available": _ms_downloader is not None}
 
@@ -9429,7 +9546,8 @@ async def ms_status(is_admin: bool = Depends(require_admin)):
 @router.get("/api/ms/recommended")
 async def get_ms_recommended_models(
     mlx_only: bool = True,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Get recommended models from ModelScope filtered by system memory."""
     _require_downloader(_ms_downloader, _MS_NOT_INIT)
@@ -9450,7 +9568,8 @@ async def search_ms_models(
     sort: str = "trending",
     limit: int = 100,
     mlx_only: bool = True,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Search ModelScope models by query."""
     if not q.strip():
@@ -9468,7 +9587,8 @@ async def search_ms_models(
 @router.get("/api/ms/model-info")
 async def get_ms_model_info(
     model_id: str = "",
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Get detailed model information from ModelScope."""
     if not model_id.strip():
@@ -9604,7 +9724,7 @@ def _require_bench_run(get_run, bench_id: str, label: str = "Benchmark"):
 @router.post("/api/bench/accuracy/queue/add")
 async def add_to_accuracy_queue(
     request: Request,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Add a model to the accuracy benchmark queue and start if idle."""
     from .accuracy_benchmark import (
@@ -9641,7 +9761,7 @@ async def add_to_accuracy_queue(
 
 @router.get("/api/bench/accuracy/queue/status")
 async def get_accuracy_queue_status(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Get accuracy benchmark queue status."""
     from .accuracy_benchmark import get_queue_status
@@ -9652,7 +9772,7 @@ async def get_accuracy_queue_status(
 @router.delete("/api/bench/accuracy/queue/{idx}")
 async def remove_from_accuracy_queue(
     idx: int,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Remove an item from the accuracy benchmark queue."""
     from .accuracy_benchmark import get_queue_status, remove_from_queue
@@ -9665,7 +9785,7 @@ async def remove_from_accuracy_queue(
 
 @router.get("/api/bench/accuracy/results")
 async def get_accumulated_accuracy_results(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Get all accumulated accuracy benchmark results."""
     from .accuracy_benchmark import get_accumulated_results, get_queue_status
@@ -9681,7 +9801,7 @@ async def get_accumulated_accuracy_results(
 
 @router.post("/api/bench/accuracy/results/reset")
 async def reset_accuracy_results(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Clear all accumulated accuracy benchmark results."""
     from .accuracy_benchmark import reset_accumulated_results
@@ -9692,7 +9812,7 @@ async def reset_accuracy_results(
 
 @router.post("/api/bench/accuracy/cancel")
 async def cancel_accuracy_queue(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Cancel the current run and clear the queue."""
     from .accuracy_benchmark import cancel_queue
@@ -9752,7 +9872,7 @@ def _sse_benchmark_stream(get_run, bench_id: str, not_found_label: str):
 @router.get("/api/bench/accuracy/{bench_id}/stream")
 async def stream_accuracy_benchmark(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Stream accuracy benchmark progress via Server-Sent Events."""
     from .accuracy_benchmark import get_run
@@ -9768,7 +9888,7 @@ async def stream_accuracy_benchmark(
 @router.post("/api/bench/ane-tune/start")
 async def start_ane_tuning(
     request: Request,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Tune the model’s ANE/GPU split without changing persisted settings."""
     from .ane_tuning import (
@@ -9809,7 +9929,7 @@ async def start_ane_tuning(
 @router.get("/api/bench/ane-tune/{tuning_id}/results")
 async def get_ane_tuning_results(
     tuning_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from .ane_tuning import get_run, run_snapshot
 
@@ -9819,7 +9939,7 @@ async def get_ane_tuning_results(
 @router.post("/api/bench/ane-tune/{tuning_id}/cancel")
 async def cancel_ane_tuning(
     tuning_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     from .ane_tuning import get_run
 
@@ -9841,7 +9961,7 @@ async def cancel_ane_tuning(
 
 
 @router.get("/api/bench/context/active")
-async def get_active_context_benchmark(is_admin: bool = Depends(require_admin)):
+async def get_active_context_benchmark(is_admin: AdminDep):
     """Return the currently-running context benchmark, if any."""
     from .context_benchmark import get_active_run
 
@@ -9859,7 +9979,7 @@ async def get_active_context_benchmark(is_admin: bool = Depends(require_admin)):
 @router.post("/api/bench/context/start")
 async def start_context_benchmark(
     request: Request,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Start a context window benchmark run."""
     from .context_benchmark import (
@@ -9922,7 +10042,7 @@ async def start_context_benchmark(
 @router.get("/api/bench/context/{bench_id}/stream")
 async def stream_context_benchmark(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Stream context benchmark progress via Server-Sent Events."""
     from .context_benchmark import get_run
@@ -9933,7 +10053,7 @@ async def stream_context_benchmark(
 @router.post("/api/bench/context/{bench_id}/cancel")
 async def cancel_context_benchmark(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Cancel a running context benchmark."""
     from .context_benchmark import get_run
@@ -9952,7 +10072,7 @@ async def cancel_context_benchmark(
 @router.get("/api/bench/context/{bench_id}/results")
 async def get_context_benchmark_results(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Get status and result of a context benchmark (REST poll surface)."""
     from .context_benchmark import get_run
@@ -9975,7 +10095,7 @@ async def get_context_benchmark_results(
 
 
 @router.get("/api/bench/active")
-async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
+async def get_active_benchmark(is_admin: AdminDep):
     """Return the currently-running throughput benchmark and the queue.
 
     Symmetric to `/api/bench/accuracy/queue/status` — lets a fresh page
@@ -10012,7 +10132,7 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
 @router.post("/api/bench/start")
 async def start_benchmark(
     request: Request,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Start a benchmark run, or queue it behind the running one.
 
@@ -10082,7 +10202,7 @@ async def start_benchmark(
 @router.delete("/api/bench/queue/{queue_id}")
 async def remove_from_benchmark_queue(
     queue_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Remove a request from the throughput benchmark queue by its id."""
     from .benchmark import get_queue, remove_from_queue
@@ -10097,7 +10217,7 @@ async def remove_from_benchmark_queue(
 @router.get("/api/bench/{bench_id}/stream")
 async def stream_benchmark(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Stream benchmark progress via Server-Sent Events."""
     from .benchmark import get_run
@@ -10108,7 +10228,7 @@ async def stream_benchmark(
 @router.post("/api/bench/{bench_id}/cancel")
 async def cancel_benchmark(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Cancel a running benchmark and clear the queue behind it."""
     from .benchmark import clear_queue, get_active_run, get_run
@@ -10136,7 +10256,7 @@ async def cancel_benchmark(
 @router.get("/api/bench/{bench_id}/results")
 async def get_benchmark_results(
     bench_id: str,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Get results from a completed benchmark."""
     from .benchmark import get_run
@@ -10166,7 +10286,7 @@ def _local_device_info() -> dict:
 
 @router.get("/api/device-info")
 async def get_device_info(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
 
@@ -10205,7 +10325,7 @@ def _read_update_channel() -> str:
 
 @router.get("/api/update-check")
 async def check_update(
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Check GitHub Releases for newer oMLX version (cached 24h)."""
     global _update_cache, _update_cache_time
@@ -10325,10 +10445,10 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
                 "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
                 "supports_experts": not is_dense_only,
                 "defaults": {
-                    "hadamard": True,
-                    "mse_clip": True,
+                    "hadamard": QUANT_DEFAULTS.sym_hadamard,
+                    "mse_clip": QUANT_DEFAULTS.sym_mse_clip,
                     "quantize_experts": is_moe_preset,
-                    "hessian_refine": False,
+                    "hessian_refine": QUANT_DEFAULTS.sym_hessian_refine,
                     "include_quantized": is_dense_only,
                 },
             }
@@ -10337,11 +10457,9 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
 
 
 @router.get("/api/oq/models")
-async def list_oq_models(is_admin: bool = Depends(require_admin)):
+async def list_oq_models(is_admin: AdminDep):
     """List non-quantized models available for oQ quantization."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    source_models, all_models = await _oq_manager.list_quantizable_models()
+    source_models, all_models = await _require_oq().list_quantizable_models()
     return {
         "models": source_models,
         "all_models": all_models,
@@ -10350,7 +10468,7 @@ async def list_oq_models(is_admin: bool = Depends(require_admin)):
 
 
 @router.get("/api/oq/presets")
-async def list_oq_presets(is_admin: bool = Depends(require_admin)):
+async def list_oq_presets(is_admin: AdminDep):
     """Return canonical GoMLX symmetric block-integer quantization preset metadata."""
     from ..sym_block_int import PRESET_METADATA, PRESETS
 
@@ -10380,6 +10498,7 @@ def _get_configured_model_dirs() -> list[Path]:
 async def estimate_oq(
     model_path: str,
     oq_level: float = QUANT_DEFAULTS.oq_level,
+    group_size: int = QUANT_DEFAULTS.group_size,
     quant_format: str = QUANT_DEFAULTS.quant_format,
     sym_preset: str = QUANT_DEFAULTS.sym_preset,
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
@@ -10390,7 +10509,8 @@ async def estimate_oq(
     text_only: bool = QUANT_DEFAULTS.text_only,
     dtype: str = QUANT_DEFAULTS.dtype,
     mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path,
-    is_admin: bool = Depends(require_admin),
+    *,
+    is_admin: AdminDep,
 ):
     """Estimate effective bpw and output size for a model at given oQ or GoMLX preset."""
     from ..quant_preflight import build_hardware_fit, format_size
@@ -10456,6 +10576,7 @@ async def estimate_oq(
             estimate_bpw_and_size,
             str(resolved_model),
             oq_level,
+            group_size=group_size,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
@@ -10478,12 +10599,10 @@ async def estimate_oq(
 @router.post("/api/oq/start")
 async def start_oq_quantization(
     request: OQStartRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Start an oQ or GoMLX SymBlock quantization task."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-
+    oq_manager = _require_oq()
     hadamard = (
         default_hadamard_for_format(request.quant_format)
         if request.hadamard is None
@@ -10491,23 +10610,12 @@ async def start_oq_quantization(
     )
 
     if request.quant_format == "gomlx_sym":
-        from ..sym_block_int import PRESETS
-
-        if request.sym_preset not in PRESETS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid GoMLX preset. Must be one of {sorted(PRESETS)}",
-            )
         try:
-            task = await _oq_manager.start_sym_quantization(
+            task = await oq_manager.start_sym_quantization(
                 model_path=request.model_path,
-                preset=request.sym_preset,
                 hadamard=hadamard,
-                mse_clip=request.sym_mse_clip,
-                quantize_experts=request.sym_quantize_experts,
-                hessian_refine=request.sym_hessian_refine,
-                include_quantized=request.sym_include_quantized,
                 allow_low_memory=request.allow_low_memory,
+                **request.sym_kwargs(),
             )
             return {"success": True, "task": task.to_dict()}
         except ValueError as e:
@@ -10519,44 +10627,30 @@ async def start_oq_quantization(
             detail="Invalid quant_format. Must be 'oq' or 'gomlx_sym'",
         )
 
-    from ..oq import OQ_LEVELS
-
-    if request.oq_level not in OQ_LEVELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid oQ level. Must be one of {sorted(OQ_LEVELS)}",
-        )
-    if request.dtype not in ("bfloat16", "float16"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid dtype. Must be 'bfloat16' or 'float16'",
-        )
-    if request.enhanced:
-        if not 1 <= request.imatrix_num_samples <= 4096:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_num_samples. Must be between 1 and 4096.",
-            )
-        if not 64 <= request.imatrix_seq_length <= 8192:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
-            )
     try:
         source = resolve_confined_model_path(
-            request.model_path, _oq_manager._model_dirs, label="Model path"
+            request.model_path, oq_manager._model_dirs, label="Model path"
         )
         if request.sensitivity_model_path:
             resolve_confined_model_path(
                 request.sensitivity_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Sensitivity model path",
             )
         if request.mtp_assistant_model_path:
             resolve_confined_model_path(
                 request.mtp_assistant_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Assistant model path",
+            )
+        resolved_imatrix_cache_path = ""
+        if request.imatrix_cache_path:
+            resolved_imatrix_cache_path = str(
+                resolve_confined_imatrix_cache_path(
+                    request.imatrix_cache_path,
+                    oq_manager._model_dirs,
+                    label="Imatrix cache path",
+                )
             )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10570,33 +10664,31 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
-    settings_manager = _get_settings_manager()
-    trust_remote_code = any(
-        settings_manager.get_settings(model_id).trust_remote_code
-        for model_id, entry in _get_engine_pool()._entries.items()
-        if Path(entry.model_path).resolve() == source
-    )
+    trust_remote_code = False
+    if callable(_get_settings_manager) and callable(_get_engine_pool):
+        try:
+            settings_manager = _get_settings_manager()
+            engine_pool = _get_engine_pool()
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+        else:
+            entries = getattr(engine_pool, "_entries", None) or {}
+            if settings_manager is not None and entries:
+                trust_remote_code = any(
+                    settings_manager.get_settings(model_id).trust_remote_code
+                    for model_id, entry in entries.items()
+                    if Path(entry.model_path).resolve() == source
+                )
+    oq_kwargs = request.oq_kwargs()
+    oq_kwargs["imatrix_cache_path"] = resolved_imatrix_cache_path
     try:
-        task = await _oq_manager.start_quantization(
+        task = await oq_manager.start_quantization(
             model_path=request.model_path,
-            oq_level=request.oq_level,
-            group_size=request.group_size,
-            sensitivity_model_path=request.sensitivity_model_path,
-            text_only=request.text_only,
-            dtype=request.dtype,
-            preserve_mtp=request.preserve_mtp,
-            auto_proxy_sensitivity=request.auto_proxy_sensitivity,
-            enhanced=request.enhanced,
-            imatrix_cache_path=request.imatrix_cache_path,
-            imatrix_reuse_cache=request.imatrix_reuse_cache,
-            imatrix_strict=request.imatrix_strict,
-            imatrix_num_samples=request.imatrix_num_samples,
-            imatrix_seq_length=request.imatrix_seq_length,
-            mtp_assistant_model_path=request.mtp_assistant_model_path,
-            preserve_ngram_table=request.preserve_ngram_table,
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
             allow_low_memory=request.allow_low_memory,
+            **oq_kwargs,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
@@ -10616,13 +10708,13 @@ def _require_uploader():
 
 
 @router.get("/api/oq/tasks")
-async def list_oq_tasks(is_admin: bool = Depends(require_admin)):
+async def list_oq_tasks(is_admin: AdminDep):
     """List all quantization tasks."""
     return {"tasks": _require_oq().get_tasks()}
 
 
 @router.post("/api/oq/cancel/{task_id}")
-async def cancel_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
+async def cancel_oq_task(task_id: str, is_admin: AdminDep):
     """Cancel an active quantization task."""
     if not await _require_oq().cancel_quantization(task_id):
         raise HTTPException(status_code=404, detail="Task not found or not cancellable")
@@ -10630,7 +10722,7 @@ async def cancel_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
 
 
 @router.delete("/api/oq/task/{task_id}")
-async def remove_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
+async def remove_oq_task(task_id: str, is_admin: AdminDep):
     """Remove a completed/failed/cancelled task."""
     if not _require_oq().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
@@ -10645,7 +10737,7 @@ async def remove_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
 @router.post("/api/upload/validate-token")
 async def validate_upload_token(
     request: HFValidateTokenRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Validate a HuggingFace token and return user info."""
     try:
@@ -10655,7 +10747,7 @@ async def validate_upload_token(
 
 
 @router.get("/api/upload/oq-models")
-async def list_upload_oq_models(is_admin: bool = Depends(require_admin)):
+async def list_upload_oq_models(is_admin: AdminDep):
     """List local oQ models available for upload."""
     uploader = _require_uploader()
     oq_models = await uploader.list_oq_models()
@@ -10666,7 +10758,7 @@ async def list_upload_oq_models(is_admin: bool = Depends(require_admin)):
 @router.post("/api/upload/start")
 async def start_upload(
     request: HFUploadRequest,
-    is_admin: bool = Depends(require_admin),
+    is_admin: AdminDep,
 ):
     """Start an upload task to HuggingFace Hub."""
     try:
@@ -10685,13 +10777,13 @@ async def start_upload(
 
 
 @router.get("/api/upload/tasks")
-async def list_upload_tasks(is_admin: bool = Depends(require_admin)):
+async def list_upload_tasks(is_admin: AdminDep):
     """List all upload tasks."""
     return {"tasks": _require_uploader().get_tasks()}
 
 
 @router.post("/api/upload/cancel/{task_id}")
-async def cancel_upload_task(task_id: str, is_admin: bool = Depends(require_admin)):
+async def cancel_upload_task(task_id: str, is_admin: AdminDep):
     """Cancel an active or pending upload task."""
     if not await _require_uploader().cancel_upload(task_id):
         raise HTTPException(status_code=404, detail="Task not found or not cancellable")
@@ -10699,8 +10791,311 @@ async def cancel_upload_task(task_id: str, is_admin: bool = Depends(require_admi
 
 
 @router.delete("/api/upload/task/{task_id}")
-async def remove_upload_task(task_id: str, is_admin: bool = Depends(require_admin)):
+async def remove_upload_task(task_id: str, is_admin: AdminDep):
     """Remove a completed/failed/cancelled upload task."""
     if not _require_uploader().remove_task(task_id):
         raise HTTPException(status_code=404, detail="Task not found or still active")
     return {"success": True}
+
+
+# =============================================================================
+# Chat History and Attachment Persistence Endpoints
+# =============================================================================
+
+
+class ChatPayloadRequest(BaseModel):
+    """Full chat payload for create/update."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: str | None = None
+    title: str = ""
+    manual_title: bool = Field(default=False, alias="manualTitle")
+    pinned: bool = False
+    model: str | None = None
+    system_prompt: str = Field(default="", alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] = Field(
+        default_factory=dict, alias="modelSettingsByModel"
+    )
+    context_tokens: int = Field(default=0, alias="contextTokens")
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatPatchRequest(BaseModel):
+    """Partial metadata update for an existing chat."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    title: str | None = None
+    manual_title: bool | None = Field(default=None, alias="manualTitle")
+    pinned: bool | None = None
+    model: str | None = None
+    system_prompt: str | None = Field(default=None, alias="systemPrompt")
+    active_profile: str | None = Field(default=None, alias="activeProfile")
+    model_settings: dict[str, Any] | None = Field(default=None, alias="modelSettings")
+    speculative_engine: str | None = Field(default=None, alias="speculativeEngine")
+    speculative_draft_model: str | None = Field(
+        default=None, alias="speculativeDraftModel"
+    )
+    model_settings_by_model: dict[str, Any] | None = Field(
+        default=None, alias="modelSettingsByModel"
+    )
+    context_tokens: int | None = Field(default=None, alias="contextTokens")
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ChatImportRequest(BaseModel):
+    """Batch chat import or localStorage migration request."""
+
+    chats: list[dict[str, Any]]
+    only_missing: bool = False
+    skip_ids: list[str] = Field(default_factory=list)
+
+
+class ChatAttachmentUploadRequest(BaseModel):
+    """Attachment upload request carrying a base64 data URL."""
+
+    data: str
+    filename: str = ""
+    mime_type: str = ""
+    kind: Literal["image", "document", "tool_image"] = "image"
+
+
+@router.get("/api/chats")
+def list_chats(is_admin: AdminDep):
+    """List persisted chat metadata without message arrays. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"chats": _get_chat_store().list_chats()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/export")
+def export_chats(
+    is_admin: AdminDep,
+    include_attachments: bool = True,
+):
+    """Export all persisted chats with intact attachment payloads."""
+    try:
+        chats = _get_chat_store().export_chats(include_attachments=include_attachments)
+        return JSONResponse(
+            content=chats,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-chats.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/import")
+def import_chats(
+    payload: ChatImportRequest,
+    is_admin: AdminDep,
+):
+    """Import chats or migrate localStorage history without duplicating existing entries."""
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        store = _get_chat_store()
+        imported = store.import_chats(
+            payload.chats,
+            only_missing=payload.only_missing,
+            skip_ids=set(payload.skip_ids) if payload.skip_ids else None,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+        return {"imported": imported, "chats": store.list_chats()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/chats/attachments")
+def upload_chat_attachment(
+    payload: ChatAttachmentUploadRequest,
+    is_admin: AdminDep,
+):
+    """Upload a chat image, document, or tool image into content-addressed disk storage."""
+    from ..chat_store import normalize_mime_type, parse_data_url
+
+    parsed = parse_data_url(payload.data)
+    if parsed is None:
+        raise HTTPException(
+            status_code=400, detail="Attachment data must be a valid base64 data URL"
+        )
+    parsed_mime, raw = parsed
+    try:
+        if payload.mime_type:
+            declared_mime = normalize_mime_type(payload.mime_type)
+            if (
+                parsed_mime != "application/octet-stream"
+                and declared_mime != parsed_mime
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Attachment MIME type does not match data URL",
+                )
+            mime_type = declared_mime
+        else:
+            mime_type = parsed_mime
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    max_image_bytes, max_doc_bytes, _ = _chat_attachment_limits()
+    limit = max_doc_bytes if payload.kind == "document" else max_image_bytes
+    if len(raw) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Attachment exceeds maximum allowed size ({limit} bytes)",
+        )
+    try:
+        return _get_chat_store().save_attachment(
+            raw,
+            mime_type=mime_type,
+            filename=payload.filename,
+            kind=payload.kind,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/attachments/{attachment_id}")
+def get_chat_attachment(
+    attachment_id: str,
+    is_admin: AdminDep,
+):
+    """Serve a stored chat attachment with XSS-safe headers and strict path confinement."""
+    from ..chat_store import (
+        INLINE_SAFE_IMAGE_MIME_TYPES,
+        UNSAFE_ACTIVE_MIME_TYPES,
+        is_valid_attachment_id,
+    )
+
+    if not is_valid_attachment_id(attachment_id):
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    try:
+        loaded = _get_chat_store().get_attachment(attachment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    meta, path = loaded
+    raw_mime = (
+        str(meta.get("mime_type") or "application/octet-stream")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    filename = str(meta.get("filename") or attachment_id)
+
+    is_safe_inline = raw_mime in INLINE_SAFE_IMAGE_MIME_TYPES and meta.get("kind") in (
+        "image",
+        "tool_image",
+    )
+    if is_safe_inline:
+        media_type = raw_mime
+        disposition = "inline"
+    else:
+        media_type = (
+            "application/octet-stream"
+            if raw_mime in UNSAFE_ACTIVE_MIME_TYPES or not raw_mime
+            else raw_mime
+        )
+        disposition = f'attachment; filename="{filename}"'
+
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": disposition,
+        "Cache-Control": "private, max-age=31536000, immutable",
+    }
+    return FileResponse(path=path, media_type=media_type, headers=headers)
+
+
+@router.delete("/api/chats")
+def clear_all_chats(is_admin: AdminDep):
+    """Delete all persisted chats and remove all stored attachment blobs."""
+    try:
+        deleted_attachments = _get_chat_store().clear_all_chats()
+        return {"success": True, "deleted_attachments": deleted_attachments}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str, is_admin: AdminDep):
+    """Return a single persisted chat including its full messages array."""
+    try:
+        chat = _get_chat_store().get_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return chat
+
+
+@router.put("/api/chats/{chat_id}")
+def upsert_chat(
+    chat_id: str,
+    payload: ChatPayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create or update a persisted chat and reconcile its attachment references."""
+    data = payload.model_dump(by_alias=True)
+    data["id"] = chat_id
+    max_image_bytes, max_doc_bytes, max_docs_per_msg = _chat_attachment_limits()
+    try:
+        return _get_chat_store().upsert_chat(
+            data,
+            max_image_bytes=max_image_bytes,
+            max_document_bytes=max_doc_bytes,
+            max_documents_per_message=max_docs_per_msg,
+        )
+    except ValueError as exc:
+        status = 413 if "exceeds limit" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.patch("/api/chats/{chat_id}")
+def patch_chat(
+    chat_id: str,
+    payload: ChatPatchRequest,
+    is_admin: AdminDep,
+):
+    """Update metadata on an existing persisted chat without rewriting messages."""
+    updates = payload.model_dump(by_alias=True, exclude_unset=True)
+    try:
+        updated = _get_chat_store().patch_chat(chat_id, updates)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return updated
+
+
+@router.delete("/api/chats/{chat_id}")
+def delete_chat(chat_id: str, is_admin: AdminDep):
+    """Delete a persisted chat and garbage-collect unreferenced attachment blobs."""
+    try:
+        deleted, deleted_attachments = _get_chat_store().delete_chat(chat_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return {"success": True, "deleted_attachments": deleted_attachments}

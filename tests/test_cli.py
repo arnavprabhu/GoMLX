@@ -13,9 +13,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -140,19 +142,255 @@ class TestLifecycleCommand:
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def test_app_bundle_stop_without_running_app_is_success(self, monkeypatch, capsys):
-        """`omlx stop` must not launch the macOS app just to stop it."""
-        from omlx import cli
+    @pytest.fixture
+    def sock_path(self):
+        with tempfile.TemporaryDirectory(prefix="omlx-", dir="/tmp") as tmpdir:
+            yield Path(tmpdir) / "c.sock"
+
+    @staticmethod
+    def _start_unix_control_server(sock_path, responder):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock_path))
+        server.listen(8)
+        server.settimeout(0.05)
+        stop_event = threading.Event()
+        received = []
+
+        def serve():
+            try:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = server.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2.0)
+                        buf = b""
+                        while b"\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if not buf:
+                            continue
+                        req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                        cmd = req["command"]
+                        received.append(cmd)
+                        reply = responder(cmd, len(received))
+                        if reply is None:
+                            continue
+                        try:
+                            conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                        except OSError:
+                            continue
+            finally:
+                server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop_event.set()
+            thread.join(timeout=2.0)
+
+        return received, close
+
+    @staticmethod
+    def _patch_app_bundle(monkeypatch, sock_path):
         import omlx.utils.install as install
+        from omlx import cli
 
         monkeypatch.setattr(install, "is_app_bundle", lambda: True)
         monkeypatch.setattr(install, "is_homebrew", lambda: False)
-        monkeypatch.setattr(cli, "_send_app_control", MagicMock(side_effect=OSError))
-        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
+        monkeypatch.setattr(cli, "_app_control_socket_path", lambda: sock_path)
+        open_app = MagicMock()
+        monkeypatch.setattr(cli, "_open_macos_app", open_app)
+        return cli, open_app
+
+    def test_app_bundle_stop_without_running_app_is_success(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` must not launch the macOS app just to stop it."""
+        cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
 
         assert cli.lifecycle_command(self._args("stop")) == 0
-        assert capsys.readouterr().out.strip() == "oMLX stopped"
-        cli._open_macos_app.assert_not_called()
+        assert capsys.readouterr().out.strip() == "GoMLX stopped"
+        open_app.assert_not_called()
+
+    def test_app_bundle_stop_waits_for_slow_shutdown_reply(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` waits past the 2s connect timeout when --timeout allows."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            assert cmd == "stop"
+            release.wait(0.2)
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, open_app = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
+            assert capsys.readouterr().out.strip() == "GoMLX stopped"
+            assert received == ["stop"]
+            open_app.assert_not_called()
+        finally:
+            close()
+
+    def test_app_bundle_stop_timeout_returns_error(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx stop` returns exit code 1 when the control socket times out."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "stopped", "state": "stopped"}
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("stop", timeout=0.3)) == 1
+            out = capsys.readouterr().out
+            assert "Failed to control GoMLX app" in out
+            assert "GoMLX stopped" not in out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_stop_post_connect_error_returns_error(
+        self, monkeypatch, capsys
+    ):
+        """Post-connect OSError on `omlx stop` must fail instead of exiting 0."""
+        import omlx.utils.install as install
+        from omlx import cli
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(
+            cli,
+            "_send_app_control",
+            MagicMock(side_effect=ConnectionResetError("peer reset")),
+        )
+
+        assert cli.lifecycle_command(self._args("stop")) == 1
+        assert "Failed to control GoMLX app" in capsys.readouterr().out
+
+    def test_app_bundle_restart_slow_handler_sends_single_request(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx restart` sends one restart request even when shutdown takes >2s."""
+
+        release = threading.Event()
+
+        def responder(cmd, _count):
+            if cmd == "restart":
+                release.wait(0.2)
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {"ok": True, "status": "ok", "state": "running", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            monkeypatch.setattr(cli, "_APP_CONTROL_CONNECT_TIMEOUT", 0.02)
+            assert cli.lifecycle_command(self._args("restart", timeout=6.0)) == 0
+            assert received.count("restart") == 1
+            assert "restarted on port 8000" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_does_not_retry_after_read_timeout(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`_send_app_control_with_launch` must not retry after writing a command."""
+
+        release = threading.Event()
+
+        def responder(_cmd, _count):
+            release.wait()
+            return {"ok": True, "status": "starting", "state": "starting", "port": 8000}
+
+        received, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("restart", timeout=0.3)) == 1
+            assert received == ["restart"]
+            assert "Failed to control GoMLX app" in capsys.readouterr().out
+        finally:
+            release.set()
+            close()
+
+    def test_app_bundle_start_exits_quickly_on_failed_state_with_message(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` exits 1 within 1s and prints the server failure reason."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "failed",
+                "port": 8000,
+                "message": "Port 8000 in use",
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            started = time.monotonic()
+            rc = cli.lifecycle_command(self._args("start", timeout=10.0))
+            elapsed = time.monotonic() - started
+            assert rc == 1
+            assert elapsed < 1.0
+            assert "Port 8000 in use" in capsys.readouterr().out
+        finally:
+            close()
+
+    def test_app_bundle_start_rejects_unresponsive_as_healthy(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """`omlx start` treats `unresponsive` as unhealthy and exits 1 at timeout."""
+
+        def responder(cmd, _count):
+            if cmd == "start":
+                return {
+                    "ok": True,
+                    "status": "starting",
+                    "state": "starting",
+                    "port": 8000,
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "state": "unresponsive",
+                "port": 8000,
+            }
+
+        _, close = self._start_unix_control_server(sock_path, responder)
+        try:
+            cli, _ = self._patch_app_bundle(monkeypatch, sock_path)
+            assert cli.lifecycle_command(self._args("start", timeout=0.6)) == 1
+            assert "unresponsive" in capsys.readouterr().out
+        finally:
+            close()
 
     def test_app_bundle_start_sends_command_and_waits(self, monkeypatch):
         """`omlx start` asks the app to start and waits for a running state."""
@@ -167,8 +405,13 @@ class TestLifecycleCommand:
         monkeypatch.setattr(cli, "_wait_app_control_state", wait)
 
         assert cli.lifecycle_command(self._args("start")) == 0
-        send.assert_called_once_with("start", timeout=1.0)
-        wait.assert_called_once_with({"running", "unresponsive"}, 1.0)
+        send.assert_called_once()
+        assert send.call_args.args == ("start",)
+        assert send.call_args.kwargs["timeout"] == 1.0
+        assert "deadline" in send.call_args.kwargs
+        wait.assert_called_once()
+        assert wait.call_args.args == ({"running"}, 1.0)
+        assert wait.call_args.kwargs["deadline"] == send.call_args.kwargs["deadline"]
 
     def test_homebrew_start_delegates_to_brew_services(self, monkeypatch):
         """Homebrew installs use the Homebrew service supervisor."""
@@ -3535,6 +3778,33 @@ class TestCLIModelCommandsEndToEnd:
         assert unload_command(args) == 0
         assert "Aborting active requests" in capsys.readouterr().out
 
+    def test_raise_for_http_error_distinguishes_unconfigured_server_from_invalid_key(
+        self,
+    ):
+        from omlx.cli_models import CLIError, _raise_for_http_error
+
+        unconfigured_resp = MagicMock()
+        unconfigured_resp.status_code = 401
+        unconfigured_resp.json.return_value = {
+            "detail": "No server API key is configured"
+        }
+        with pytest.raises(CLIError) as exc_unconfigured:
+            _raise_for_http_error(unconfigured_resp)
+        msg_unconfigured = str(exc_unconfigured.value)
+        assert "No server API key is configured" in msg_unconfigured
+        assert "Remove --api-key / unset OMLX_API_KEY" in msg_unconfigured
+        assert "Pass --api-key or set OMLX_API_KEY." not in msg_unconfigured
+
+        invalid_key_resp = MagicMock()
+        invalid_key_resp.status_code = 401
+        invalid_key_resp.json.return_value = {"detail": "Invalid API key"}
+        with pytest.raises(CLIError) as exc_invalid:
+            _raise_for_http_error(invalid_key_resp)
+        msg_invalid = str(exc_invalid.value)
+        assert "Invalid API key" in msg_invalid
+        assert "Check the value passed to --api-key or OMLX_API_KEY" in msg_invalid
+        assert "omit it if the server has no API key configured" in msg_invalid
+
     def test_load_overrides_payload_and_validation(self, mock_server, capsys):
         from omlx.cli_models import load_command
 
@@ -5050,3 +5320,289 @@ class TestCLIQuantizeAndHelpOverhaul:
         assert expected_err in captured.err
         if isinstance(exc, KeyboardInterrupt):
             assert str(out_dir) in captured.err
+
+
+class TestCli401GuidanceAndKeylessLoopback:
+    """Tests for actionable HTTP 401 guidance and keyless loopback CLI commands."""
+
+    @staticmethod
+    def _fake_401_response(detail: str):
+        resp = MagicMock()
+        resp.status_code = 401
+        resp.reason = "Unauthorized"
+        resp.json.return_value = {"detail": detail}
+        resp.text = json.dumps({"detail": detail})
+        return resp
+
+    def test_raise_for_http_error_distinguishes_401_causes(self):
+        from omlx.cli_models import CLIError, _raise_for_http_error
+
+        with pytest.raises(CLIError) as missing_exc:
+            _raise_for_http_error(
+                self._fake_401_response("Admin authentication required"),
+                has_api_key=False,
+            )
+        assert "Pass --api-key or set OMLX_API_KEY." in missing_exc.value.message
+
+        with pytest.raises(CLIError) as invalid_exc:
+            _raise_for_http_error(
+                self._fake_401_response("Invalid API key"),
+                has_api_key=True,
+            )
+        assert "Check the value passed to --api-key or OMLX_API_KEY" in (
+            invalid_exc.value.message
+        )
+        assert "omit it if the server has no API key configured" in (
+            invalid_exc.value.message
+        )
+
+        with pytest.raises(CLIError) as unconfigured_exc:
+            _raise_for_http_error(
+                self._fake_401_response(
+                    "Admin authentication required: no API key is configured on the server "
+                    "(keyless access is only allowed over direct loopback)"
+                ),
+                has_api_key=False,
+            )
+        assert "Configure an API key on the server" in unconfigured_exc.value.message
+        assert "connect directly over loopback" in unconfigured_exc.value.message
+
+    def test_all_six_cli_model_commands_succeed_keyless_on_unconfigured_loopback(
+        self, monkeypatch
+    ):
+        import asyncio
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import urlsplit
+
+        from starlette.requests import Request
+
+        import omlx.admin.auth as admin_auth
+        from omlx.cli_models import (
+            load_command,
+            ls_command,
+            ps_command,
+            pull_command,
+            rm_command,
+            unload_command,
+        )
+
+        gs = SimpleNamespace(
+            auth=SimpleNamespace(api_key=None, skip_api_key_verification=False),
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+        )
+        monkeypatch.setattr(admin_auth, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_auth, "_web_ui_enabled", False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send_json(self, code: int, payload: dict):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_admin(self) -> bool:
+                srv_port = int(getattr(self.server, "server_port", 8000))
+                path = urlsplit(self.path).path
+                req = Request(
+                    {
+                        "type": "http",
+                        "http_version": "1.1",
+                        "method": self.command,
+                        "scheme": "http",
+                        "path": path,
+                        "raw_path": path.encode(),
+                        "query_string": b"",
+                        "root_path": "",
+                        "headers": [
+                            (key.lower().encode("latin-1"), value.encode("latin-1"))
+                            for key, value in self.headers.items()
+                        ],
+                        "client": self.client_address,
+                        "server": ("127.0.0.1", srv_port),
+                    }
+                )
+                try:
+                    return asyncio.run(admin_auth.require_admin(req))
+                except Exception as exc:
+                    status = getattr(exc, "status_code", 401)
+                    detail = getattr(exc, "detail", "Admin authentication required")
+                    self._send_json(status, {"detail": detail})
+                    return False
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == "/health":
+                    self._send_json(200, {"status": "ok"})
+                    return
+                if not self._check_admin():
+                    return
+                if path == "/admin/api/models":
+                    self._send_json(
+                        200,
+                        {
+                            "models": [
+                                {
+                                    "id": "demo-model",
+                                    "loaded": False,
+                                    "estimated_size": 1024,
+                                }
+                            ]
+                        },
+                    )
+                elif path == "/admin/api/activity":
+                    self._send_json(200, {"active_models": {"models": []}})
+                elif path == "/admin/api/hf/tasks":
+                    self._send_json(
+                        200,
+                        {
+                            "tasks": [
+                                {
+                                    "task_id": "t1",
+                                    "status": "completed",
+                                    "total_size": 100,
+                                    "downloaded_size": 100,
+                                }
+                            ]
+                        },
+                    )
+                else:
+                    self._send_json(404, {"detail": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if not self._check_admin():
+                    return
+                path = urlsplit(self.path).path
+                if path == "/admin/api/hf/download":
+                    self._send_json(
+                        200,
+                        {
+                            "task": {
+                                "task_id": "t1",
+                                "status": "completed",
+                                "total_size": 100,
+                                "downloaded_size": 100,
+                            }
+                        },
+                    )
+                elif path.endswith("/load"):
+                    self._send_json(200, {"message": "Loaded demo-model"})
+                elif path.endswith("/unload"):
+                    self._send_json(200, {"message": "Unloaded demo-model"})
+                else:
+                    self._send_json(404, {"detail": "not found"})
+
+            def do_DELETE(self):
+                if not self._check_admin():
+                    return
+                self._send_json(200, {"message": "Removed demo-model"})
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch("omlx.cli_models.GlobalSettings.load", return_value=gs):
+                assert (
+                    ls_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    ps_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    pull_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            repo_id="org/demo-model",
+                            source="hf",
+                            token="",
+                        ),
+                        poll_interval=0.01,
+                    )
+                    == 0
+                )
+                assert (
+                    load_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    unload_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                        )
+                    )
+                    == 0
+                )
+                assert (
+                    rm_command(
+                        SimpleNamespace(
+                            host="127.0.0.1",
+                            port=port,
+                            api_key=None,
+                            model_id="demo-model",
+                            yes=True,
+                        )
+                    )
+                    == 0
+                )
+
+                # Once an API key is configured, keyless CLI calls immediately fail with 401.
+                gs.auth.api_key = "configured-key-1234"
+                assert (
+                    ls_command(
+                        SimpleNamespace(
+                            host="127.0.0.1", port=port, api_key=None, json=False
+                        )
+                    )
+                    == 0
+                )
+                # Note: resolve_connection reads gs.auth.api_key when present locally;
+                # simulate a separate client with no local settings key.
+                empty_gs = SimpleNamespace(
+                    auth=SimpleNamespace(api_key=None, skip_api_key_verification=False),
+                    server=SimpleNamespace(host="127.0.0.1", port=port),
+                )
+                with patch(
+                    "omlx.cli_models.GlobalSettings.load", return_value=empty_gs
+                ):
+                    assert (
+                        ls_command(
+                            SimpleNamespace(
+                                host="127.0.0.1", port=port, api_key=None, json=False
+                            )
+                        )
+                        == 1
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
