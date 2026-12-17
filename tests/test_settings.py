@@ -2483,6 +2483,31 @@ class TestGlobalSettings:
             assert "auth" in result
             assert "mcp" in result
 
+    def test_all_section_fields_roundtrip_save_to_dict_and_load(self, tmp_path):
+        """save, to_dict, and _load_from_file cover every section field except base_path."""
+        from dataclasses import fields
+
+        expected_sections = {
+            f.name for f in fields(GlobalSettings) if f.name != "base_path"
+        }
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.port = 9123
+        settings.idle_timeout.idle_timeout_seconds = 123
+
+        settings.save()
+        as_dict = settings.to_dict()
+        assert set(as_dict.keys()) == expected_sections | {"version", "base_path"}
+
+        saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+        assert set(saved.keys()) == expected_sections | {"version"}
+        assert "base_path" not in saved
+
+        loaded = GlobalSettings(base_path=tmp_path)
+        loaded._load_from_file(tmp_path / "settings.json")
+        assert loaded.to_dict() == as_dict
+        assert loaded.server.port == 9123
+        assert loaded.idle_timeout.idle_timeout_seconds == 123
+
     def test_to_scheduler_config(self):
         """Test conversion to SchedulerConfig."""
         settings = GlobalSettings()

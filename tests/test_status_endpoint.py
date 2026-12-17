@@ -565,6 +565,33 @@ class TestStatusReliabilityMetrics:
             "client_disconnect": 2,
             "stream_error": 1,
             "prefill_rejected": 1,
+            "by_route": {
+                "chat": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "completions": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "messages": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "responses": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+                "other": {
+                    "client_disconnect": 2,
+                    "stream_error": 1,
+                    "prefill_rejected": 1,
+                },
+            },
         }
 
     def test_scheduler_preflight_rejections_appear_in_status(self, client):
@@ -808,6 +835,33 @@ class TestStatusReliabilityMetrics:
             "client_disconnect": 0,
             "stream_error": 2,
             "prefill_rejected": 2,
+            "by_route": {
+                "chat": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 1,
+                },
+                "completions": {
+                    "client_disconnect": 0,
+                    "stream_error": 1,
+                    "prefill_rejected": 0,
+                },
+                "messages": {
+                    "client_disconnect": 0,
+                    "stream_error": 1,
+                    "prefill_rejected": 0,
+                },
+                "responses": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 1,
+                },
+                "other": {
+                    "client_disconnect": 0,
+                    "stream_error": 0,
+                    "prefill_rejected": 0,
+                },
+            },
         }
         assert rel["tool_failures"] == {
             "total": 3,
@@ -819,3 +873,338 @@ class TestStatusReliabilityMetrics:
                 "other": 0,
             },
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "route"),
+        [
+            ("/v1/chat/completions", "chat"),
+            ("/v1/completions", "completions"),
+            ("/v1/messages", "messages"),
+            ("/v1/responses", "responses"),
+        ],
+    )
+    async def test_immediate_sse_aclose_records_once_by_route(
+        self, client, path: str, route: str
+    ):
+        import asyncio
+
+        from starlette.requests import Request
+
+        import omlx.server as srv
+
+        async def _receive():
+            return {"type": "http.request"}
+
+        req = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+            },
+            receive=_receive,
+        )
+
+        async def _slow_gen():
+            await asyncio.sleep(60)
+            yield "data: late\n\n"
+
+        stream = srv._with_sse_keepalive(
+            _slow_gen(),
+            http_request=req,
+            interval=60.0,
+            disconnect_poll=60.0,
+            keepalive_chunk=": keepalive\n\n",
+        )
+        first = await stream.__anext__()
+        assert first == ": keepalive\n\n"
+        await srv._aclose_async_iterator(stream)
+
+        aborts = client.get("/api/status").json()["reliability"]["stream_aborts"]
+        assert aborts["total"] == 1
+        assert aborts["client_disconnect"] == 1
+        assert aborts["by_route"][route]["client_disconnect"] == 1
+
+    @pytest.mark.asyncio
+    async def test_immediate_cancellation_across_wrappers_records_once(self, client):
+        import asyncio
+
+        from starlette.requests import Request
+
+        import omlx.server as srv
+
+        def _make_req(path: str) -> Request:
+            async def _receive():
+                return {"type": "http.request"}
+
+            return Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": path,
+                    "headers": [],
+                    "query_string": b"",
+                    "scheme": "http",
+                    "server": ("testserver", 80),
+                },
+                receive=_receive,
+            )
+
+        # 1. CancelledError in _with_sse_keepalive before 60s poll
+        sse_started = asyncio.Event()
+
+        async def _slow_sse():
+            sse_started.set()
+            await asyncio.sleep(60)
+            yield "data: never\n\n"
+
+        async def _consume_sse():
+            async for _ in srv._with_sse_keepalive(
+                _slow_sse(),
+                http_request=_make_req("/v1/messages"),
+                interval=60.0,
+                disconnect_poll=60.0,
+                keepalive_chunk=None,
+            ):
+                pass
+
+        t1 = asyncio.create_task(_consume_sse())
+        await sse_started.wait()
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # 2. CancelledError in _run_with_disconnect_guard before 60s poll
+        guard_started = asyncio.Event()
+
+        async def _slow_coro():
+            guard_started.set()
+            await asyncio.sleep(60)
+            return "never"
+
+        t2 = asyncio.create_task(
+            srv._run_with_disconnect_guard(
+                _make_req("/v1/responses"), _slow_coro(), poll_interval=60.0
+            )
+        )
+        await guard_started.wait()
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+
+        # 3. Immediate aclose() in _with_json_keepalive right after initial space
+        async def _slow_json():
+            await asyncio.sleep(60)
+            return '{"ok": true}'
+
+        json_stream = srv._with_json_keepalive(
+            _make_req("/v1/chat/completions"),
+            _slow_json(),
+            interval=60.0,
+            disconnect_poll=60.0,
+        )
+        assert await json_stream.__anext__() == " "
+        await srv._aclose_async_iterator(json_stream)
+
+        aborts = client.get("/api/status").json()["reliability"]["stream_aborts"]
+        assert aborts["total"] == 3
+        assert aborts["client_disconnect"] == 3
+        assert aborts["by_route"]["messages"]["client_disconnect"] == 1
+        assert aborts["by_route"]["responses"]["client_disconnect"] == 1
+        assert aborts["by_route"]["chat"]["client_disconnect"] == 1
+
+    @pytest.mark.asyncio
+    async def test_signal_disconnect_and_teardown_deduplicate_to_one(self, client):
+        import asyncio
+
+        from starlette.requests import Request
+
+        import omlx.server as srv
+
+        aborted: list[str] = []
+
+        class _Engine:
+            supports_request_scoped_abort = True
+
+            async def abort_request(self, request_id, **_kwargs):
+                aborted.append(request_id)
+                return True
+
+        signal = srv._ClientDisconnectSignal(route_group="messages")
+
+        async def _receive():
+            return {"type": "http.disconnect"}
+
+        req = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                srv._DISCONNECT_SIGNAL_SCOPE_KEY: signal,
+            },
+            receive=_receive,
+        )
+
+        async def _slow_gen():
+            await asyncio.sleep(60)
+            yield "data: never\n\n"
+
+        wrapped = srv._with_request_disconnect_abort(
+            srv._with_sse_keepalive(
+                _slow_gen(),
+                http_request=req,
+                interval=60.0,
+                disconnect_poll=60.0,
+                keepalive_chunk=": keepalive\n\n",
+            ),
+            req,
+            _Engine(),
+            "req-dedup-1",
+        )
+        assert await wrapped.__anext__() == ": keepalive\n\n"
+
+        # Trigger ASGI disconnect signal AND close the wrapped stream.
+        signal.disconnect()
+        await asyncio.sleep(0)
+        await srv._aclose_async_iterator(wrapped)
+
+        assert aborted == ["req-dedup-1"]
+        aborts = client.get("/api/status").json()["reliability"]["stream_aborts"]
+        assert aborts["total"] == 1
+        assert aborts["client_disconnect"] == 1
+        assert aborts["by_route"]["messages"]["client_disconnect"] == 1
+
+    @pytest.mark.asyncio
+    async def test_signal_disconnect_after_normal_completion_does_not_record(
+        self, client
+    ):
+        from starlette.requests import Request
+
+        import omlx.server as srv
+
+        signal = srv._ClientDisconnectSignal(route_group="chat")
+
+        async def _receive():
+            return {"type": "http.request"}
+
+        req = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                srv._DISCONNECT_SIGNAL_SCOPE_KEY: signal,
+            },
+            receive=_receive,
+        )
+
+        async def _fast_gen():
+            yield "data: ok\n\n"
+
+        chunks = [
+            c
+            async for c in srv._with_sse_keepalive(
+                _fast_gen(),
+                http_request=req,
+                keepalive_chunk=None,
+            )
+        ]
+        assert chunks == ["data: ok\n\n"]
+
+        # Socket closing after the stream completed normally must not count as an abort.
+        signal.disconnect()
+
+        aborts = client.get("/api/status").json()["reliability"]["stream_aborts"]
+        assert aborts["total"] == 0
+        assert aborts["client_disconnect"] == 0
+        assert aborts["by_route"]["chat"]["client_disconnect"] == 0
+
+    @pytest.mark.asyncio
+    async def test_asgi_middleware_http_disconnect_records_once_by_route(self, client):
+        import asyncio
+
+        from fastapi import FastAPI, Request
+        from fastapi.responses import StreamingResponse
+
+        import omlx.server as srv
+
+        aborted: list[str] = []
+        abort_seen = asyncio.Event()
+        first_chunk_sent = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+
+        class _Engine:
+            supports_request_scoped_abort = True
+
+            async def abort_request(self, request_id, **_kwargs):
+                aborted.append(request_id)
+                abort_seen.set()
+                return True
+
+        asgi_app = FastAPI()
+        asgi_app.add_middleware(srv.ClientDisconnectTrackingMiddleware)
+
+        @asgi_app.post("/v1/responses")
+        async def _stream_responses(http_request: Request):
+            async def _slow_gen():
+                await asyncio.sleep(60)
+                yield "data: never\n\n"
+
+            body = srv._with_request_disconnect_abort(
+                srv._with_sse_keepalive(
+                    _slow_gen(),
+                    http_request=http_request,
+                    interval=60.0,
+                    disconnect_poll=60.0,
+                    keepalive_chunk=": keepalive\n\n",
+                ),
+                http_request,
+                _Engine(),
+                "asgi-resp-1",
+            )
+            return StreamingResponse(body, media_type="text/event-stream")
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/responses",
+            "raw_path": b"/v1/responses",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def _receive():
+            await disconnect_gate.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(message):
+            if message.get("type") == "http.response.body" and message.get("body"):
+                first_chunk_sent.set()
+
+        app_task = asyncio.create_task(asgi_app(scope, _receive, _send))
+        await asyncio.wait_for(first_chunk_sent.wait(), timeout=2.0)
+        disconnect_gate.set()
+        await asyncio.wait_for(abort_seen.wait(), timeout=2.0)
+        await asyncio.wait_for(app_task, timeout=2.0)
+
+        assert aborted == ["asgi-resp-1"]
+        aborts = client.get("/api/status").json()["reliability"]["stream_aborts"]
+        assert aborts["total"] == 1
+        assert aborts["client_disconnect"] == 1
+        assert aborts["by_route"]["responses"]["client_disconnect"] == 1
