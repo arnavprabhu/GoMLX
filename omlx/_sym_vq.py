@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import mlx.core as mx
@@ -803,6 +802,8 @@ def pack_vq_weights(
     refit_fn: Any = None,
 ) -> tuple[mx.array, mx.array]:
     """Quantize already-rotated ``wf [N, G, 128]`` float32 weights with W2V8/W25V4 + GPU Block-VQ CD."""
+    from .sym_block_int import _cast_sym_scale
+
     N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
     K = G * B
     cb, cb_norm2, vdim = get_vq_codebook(bits)
@@ -812,13 +813,13 @@ def pack_vq_weights(
 
     rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
     base_s = rms / cb_rms
-    scales_f = mx.maximum(base_s, 0.0).astype(scale_dtype).astype(mx.float32)
+    scales_f = _cast_sym_scale(base_s, scale_dtype)
 
     if mse_clip:
         best_s = scales_f
         best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
         for f in (0.76, 0.86, 0.94, 1.00, 1.08, 1.18, 1.30):
-            s_c = mx.maximum(base_s * f, 0.0).astype(scale_dtype).astype(mx.float32)
+            s_c = _cast_sym_scale(base_s * f, scale_dtype)
             inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
             v_in = (wf * inv_c[..., None]).reshape(N, G, n_vecs_per_blk, vdim)
             _, _, qv = _assign_vq_nearest(v_in, cb, cb_norm2, vdim)
@@ -842,9 +843,10 @@ def pack_vq_weights(
             else:
                 num = mx.sum(wf * qv_b, axis=-1)
                 den = mx.sum(qv_b * qv_b, axis=-1)
-            s_c = mx.where(
-                den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
-            ).astype(scale_dtype).astype(mx.float32)
+            s_c = _cast_sym_scale(
+                mx.where(den > 0, num / mx.maximum(den, 1e-30), best_s),
+                scale_dtype,
+            )
             inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
             _, _, qn = _assign_vq_nearest(
                 (wf * inv_n[..., None]).reshape(N, G, n_vecs_per_blk, vdim), cb, cb_norm2, vdim
@@ -867,6 +869,8 @@ def pack_vq_weights(
     cur_s = scales_f
 
     if hessian is not None and is_full_gram:
+        from .sym_block_int import _validate_cd_sweep_step
+
         H = hessian.astype(mx.float32)
         if H.ndim == 2:
             H = H[None]
@@ -932,16 +936,26 @@ def pack_vq_weights(
                 q2_cand = mx.concatenate(q_blks, axis=-1)
                 idx_cand = mx.concatenate(i_blks, axis=-1)
                 sgn_cand = mx.concatenate(s_blks, axis=-1)
-                err_now = s_full * q2_cand - w2
-                obj = float(mx.sum(err_now * (r - rhs if rhs is not None else r)))
-                if not math.isfinite(obj) or obj > last:
+                accepted, should_stop, last = _validate_cd_sweep_step(
+                    q2_cand,
+                    s_full,
+                    w2,
+                    r,
+                    last,
+                    base_scale,
+                    rhs=rhs,
+                    vq_idx_cand=idx_cand,
+                    vq_sgn_cand=sgn_cand,
+                    max_vq_idx=n_code - 1,
+                    max_vq_sgn=(1 << vdim) - 1,
+                )
+                if not accepted:
                     break
                 q2 = q2_cand
                 idx_f = idx_cand
                 sgn_f = sgn_cand
-                if last - obj <= 1e-4 * base_scale:
+                if should_stop:
                     break
-                last = obj
             mx.eval(q2, idx_f, sgn_f)
             if mse_clip and refit_fn is not None:
                 cur_s = refit_fn(w2, q2, cur_s, H0, scale_dtype, rhs=rhs)
@@ -949,5 +963,5 @@ def pack_vq_weights(
         sgn_v = mx.round(sgn_f).astype(mx.uint32)
 
     packed = pack_vq_words(idx_v, sgn_v, bits)
-    scales = cur_s.astype(scale_dtype)
+    scales = _cast_sym_scale(cur_s, scale_dtype).astype(scale_dtype)
     return packed, mx.contiguous(scales)
