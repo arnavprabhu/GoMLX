@@ -14,13 +14,7 @@ from omlx.exceptions import ModelBusyError
 
 @pytest.fixture(autouse=True)
 def _configure_test_model_dirs(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        routes,
-        "_get_global_settings",
-        lambda: SimpleNamespace(
-            get_effective_model_dirs=lambda: [tmp_path, Path("/models")]
-        ),
-    )
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path, Path("/models")])
 
 
 def _client() -> TestClient:
@@ -508,11 +502,7 @@ def test_cluster_plan_validates_and_signs_a_tensor_split(monkeypatch):
         tensor_parallel_split_units=(8, 36),
         tensor_parallel_split_bytes=(4 * gib, 56 * gib),
     )
-    monkeypatch.setattr(
-        routes,
-        "_get_global_settings",
-        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [Path("/")]),
-    )
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [Path("/")])
     monkeypatch.setattr(routes, "inspect_safetensors_layout", lambda path: layout)
     nodes = [
         {"node_id": n, "capacity_bytes": c * gib} for n, c in (("a", 256), ("b", 128))
@@ -1908,11 +1898,7 @@ def _setup_confinement_dirs(tmp_path, monkeypatch):
     symlink_escape = models_dir / "escape-link"
     symlink_escape.symlink_to(outside_canary)
 
-    monkeypatch.setattr(
-        routes,
-        "_get_global_settings",
-        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [models_dir]),
-    )
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [models_dir])
     monkeypatch.setattr(routes, "_get_settings_manager", None)
     return models_dir, valid_model, outside_canary, symlink_escape
 
@@ -2010,7 +1996,8 @@ def test_cluster_endpoints_fail_closed_when_model_dirs_unavailable(
 ):
     valid_model = tmp_path / "models" / "valid-model"
     valid_model.mkdir(parents=True)
-    monkeypatch.setattr(routes, "_get_global_settings", None)
+    monkeypatch.setattr(routes, "_get_model_dirs", None)
+    monkeypatch.setattr(routes, "_get_engine_pool", None)
     monkeypatch.setattr(routes, "_get_settings_manager", None)
 
     response = _client().post(

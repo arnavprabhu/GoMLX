@@ -29,11 +29,7 @@ GIB = 1024**3
 
 @pytest.fixture(autouse=True)
 def _configure_test_model_dirs(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        routes,
-        "_get_global_settings",
-        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path]),
-    )
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path])
 
 
 def _client() -> TestClient:
@@ -167,6 +163,7 @@ def active_deployment(tmp_path, monkeypatch):
     configure_cluster_registry(tmp_path)
     model_path = tmp_path / "models" / "nemotron"
     model_path.mkdir(parents=True)
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [model_path.parent])
     _install_layout(monkeypatch)
     pool = _RecordingPool(model_path)
     monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)

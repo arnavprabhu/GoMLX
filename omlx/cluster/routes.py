@@ -133,7 +133,7 @@ router = APIRouter(prefix="/admin/api/cluster", tags=["cluster"])
 
 _get_engine_pool: Any | None = None
 _get_settings_manager: Any | None = None
-_get_global_settings: Any | None = None
+_get_model_dirs: Any | None = None
 
 
 def inspect_safetensors_layout(model_path: str | Path):
@@ -150,34 +150,37 @@ def inspect_safetensors_layout(model_path: str | Path):
 def set_cluster_getters(
     engine_pool_getter: Any,
     settings_manager_getter: Any | None = None,
-    global_settings_getter: Any | None = None,
+    model_dirs_getter: Any | None = None,
 ) -> None:
     """Inject server-owned dependencies without importing ``omlx.server``."""
 
-    global _get_engine_pool, _get_settings_manager, _get_global_settings
+    global _get_engine_pool, _get_settings_manager, _get_model_dirs
     _get_engine_pool = engine_pool_getter
     _get_settings_manager = settings_manager_getter
-    _get_global_settings = global_settings_getter
+    _get_model_dirs = model_dirs_getter
 
 
-def _get_configured_model_dirs() -> list[Path]:
-    if _get_global_settings is not None:
-        global_settings = _get_global_settings()
-        if global_settings is not None:
-            return list(global_settings.get_effective_model_dirs())
-    if _get_settings_manager is not None:
-        manager = _get_settings_manager()
-        if manager is not None and hasattr(manager, "get_effective_model_dirs"):
-            return list(manager.get_effective_model_dirs())
+def _configured_model_dirs() -> list[Path]:
+    if _get_model_dirs is not None:
+        raw_dirs = _get_model_dirs()
+        if not raw_dirs:
+            return []
+        return [Path(d) for d in raw_dirs if str(d).strip()]
+    if _get_engine_pool is not None:
+        try:
+            pool = _get_engine_pool()
+        except RuntimeError:
+            return []
+        pool_dirs = getattr(pool, "_model_dirs", None)
+        if pool_dirs:
+            return [Path(d) for d in pool_dirs if str(d).strip()]
     return []
 
 
 def _resolve_local_model_path(
     raw_path: str | Path, *, label: str = "Model path"
 ) -> Path:
-    return resolve_confined_model_path(
-        raw_path, _get_configured_model_dirs(), label=label
-    )
+    return resolve_confined_model_path(raw_path, _configured_model_dirs(), label=label)
 
 
 def _confine_local_path_map(
@@ -2472,7 +2475,12 @@ def _catalogue_for_candidates(
     *,
     workload_profile: str,
     prefer_tensor: bool = False,
+    model_dirs: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
+    effective_dirs = (
+        _configured_model_dirs() if model_dirs is None else list(model_dirs)
+    )
+    resolved_local_paths: dict[int, Path] = {}
     validation_errors: dict[int, ValueError] = {}
     candidate_remote_keys: dict[int, tuple[str, str]] = {}
     host_groups: dict[tuple[str, str], list[str]] = {}
@@ -2481,6 +2489,11 @@ def _catalogue_for_candidates(
     for index, candidate in enumerate(candidates):
         source = candidate.model_source.strip()
         if _local_ssh_target(source):
+            resolved_local_paths[index] = resolve_confined_model_path(
+                candidate.model_path,
+                effective_dirs,
+                label="Model path",
+            )
             continue
         try:
             validated_target = validate_ssh_target(source)
@@ -2525,7 +2538,7 @@ def _catalogue_for_candidates(
         is_local = _local_ssh_target(source)
         try:
             if is_local:
-                layout = complete_model_layout(candidate.model_path)
+                layout = complete_model_layout(resolved_local_paths[index])
             else:
                 if index in validation_errors:
                     raise validation_errors[index]
@@ -2583,29 +2596,59 @@ async def cluster_catalogue(request: ClusterCatalogueRequest) -> dict[str, Any]:
 
     nodes = _node_budgets(request.nodes)
     prefer_tensor = _requested_links_fast(request.nodes)
+    model_dirs = _configured_model_dirs()
 
-    paths = [Path(item) for item in request.model_paths]
-    if request.model_dir:
-        root = Path(request.model_dir).expanduser()
+    paths: list[Path] = []
+    for item in request.model_paths:
         try:
-            paths.extend(child for child in sorted(root.iterdir()) if child.is_dir())
+            paths.append(
+                resolve_confined_model_path(item, model_dirs, label="Model path")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if request.model_dir:
+        try:
+            root = resolve_confined_model_path(
+                request.model_dir,
+                model_dirs,
+                label="Model directory",
+                allow_root=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            children = sorted(root.iterdir())
         except OSError as exc:
             raise HTTPException(
                 status_code=400, detail=f"could not read {root}: {exc}"
             ) from exc
+        for child in children:
+            if not child.is_dir():
+                continue
+            try:
+                resolved_child = resolve_confined_model_path(
+                    child, model_dirs, label="Model path"
+                )
+            except ValueError:
+                continue
+            paths.append(resolved_child)
     if not paths and not request.models:
         raise HTTPException(
             status_code=400, detail="provide models, model_paths or model_dir"
         )
 
     if request.models:
-        model_rows = await asyncio.to_thread(
-            _catalogue_for_candidates,
-            request.models,
-            nodes,
-            workload_profile=request.execution_profile,
-            prefer_tensor=prefer_tensor,
-        )
+        try:
+            model_rows = await asyncio.to_thread(
+                _catalogue_for_candidates,
+                request.models,
+                nodes,
+                workload_profile=request.execution_profile,
+                prefer_tensor=prefer_tensor,
+                model_dirs=model_dirs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         catalogue = await asyncio.to_thread(
             catalogue_for_cluster,

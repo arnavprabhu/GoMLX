@@ -50,11 +50,7 @@ def _client() -> TestClient:
 
 @pytest.fixture(autouse=True)
 def _configure_test_model_dirs(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        routes,
-        "_get_global_settings",
-        lambda: SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path]),
-    )
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path])
 
 
 def test_soft_weight_target_is_clamped_to_current_safe_budget():
@@ -185,6 +181,7 @@ def cluster(tmp_path, monkeypatch):
 
     pool = ReadyPool()
     monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path / "models"])
     return model_path
 
 

@@ -152,6 +152,10 @@ class Message(BaseModel):
 _DEEP_NEST_ERRORS = (RecursionError, SyntaxError)
 
 
+def _reject_nonfinite_json_constant(constant: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
 def _coerce_tool_call_arguments(v: Any) -> str:
     """Normalize a tool_call.arguments value to a JSON-object string.
 
@@ -165,7 +169,7 @@ def _coerce_tool_call_arguments(v: Any) -> str:
     """
     if isinstance(v, dict):
         try:
-            return json.dumps(v, ensure_ascii=False)
+            return json.dumps(v, ensure_ascii=False, allow_nan=False)
         except _DEEP_NEST_ERRORS as e:
             raise ValueError(
                 f"arguments are nested too deeply to serialize: {e}."
@@ -180,7 +184,7 @@ def _coerce_tool_call_arguments(v: Any) -> str:
     if not stripped:
         return "{}"
     try:
-        parsed = json.loads(stripped)
+        parsed = json.loads(stripped, parse_constant=_reject_nonfinite_json_constant)
     except (json.JSONDecodeError, ValueError, *_DEEP_NEST_ERRORS) as e:
         snippet = stripped if len(stripped) <= 120 else stripped[:117] + "..."
         raise ValueError(
@@ -280,9 +284,9 @@ class ToolDefinition(BaseModel):
 class ResponseFormatJsonSchema(BaseModel):
     """JSON Schema definition for structured output."""
 
-    name: str
+    name: str = "response"
     description: Optional[str] = None
-    schema_: dict = Field(alias="schema")  # JSON Schema specification
+    schema_: dict = Field(default_factory=dict, alias="schema")
     strict: Optional[bool] = False
 
     model_config = ConfigDict(populate_by_name=True)
@@ -387,7 +391,7 @@ class ChatCompletionRequest(BaseModel):
     tools: Optional[List[ToolDefinition]] = None
     tool_choice: Optional[Union[str, dict]] = None  # "auto", "none", or specific tool
     # Structured output
-    response_format: Optional[Union[ResponseFormat, dict]] = None
+    response_format: ResponseFormat | None = None
     # vLLM-compatible structured output (grammar, regex, choice, json)
     structured_outputs: StructuredOutputOptions | None = None
     # vLLM/OpenAI-compatible grammar alias, normalized to structured_outputs
