@@ -17,6 +17,12 @@ def _make_topk_indices_to_block_masks_kernel():
 
     source = r"""
         const uint elem = thread_position_in_grid.x;
+        const uint K = uint(params[0]);
+        const uint L = uint(params[1]);
+        const uint K_BLOCKS = uint(params[2]);
+        const uint Q_BLOCKS = uint(params[3]);
+        const uint PREFIX_ROWS = uint(params[4]);
+        const uint TOPK_ROWS = uint(params[5]);
         const uint total = B * L * TOPK;
         if (elem >= total) {
           return;
@@ -89,7 +95,7 @@ def _make_topk_indices_to_block_masks_kernel():
 
     return glm_fast.metal_kernel(
         name="glm_dsa_topk_indices_to_block_masks",
-        input_names=["topk_indices"],
+        input_names=["topk_indices", "params"],
         output_names=["block_mask", "block_token_mask"],
         source=source,
     )
@@ -137,20 +143,20 @@ def topk_indices_to_block_masks(
         return None
 
     block_mask, block_token_mask = kernel(
-        inputs=[topk_indices.astype(mx.uint32)],
+        inputs=[
+            topk_indices.astype(mx.uint32),
+            mx.array(
+                [K, L, k_blocks, q_blocks, causal_prefix_rows, L_in],
+                dtype=mx.int32,
+            ),
+        ],
         template=[
             ("B", B),
-            ("L", L),
-            ("K", K),
             ("TOPK", topk),
-            ("TOPK_ROWS", L_in),
             ("Q_BLOCK", q_block_size),
             ("K_BLOCK", k_block_size),
-            ("Q_BLOCKS", q_blocks),
-            ("K_BLOCKS", k_blocks),
             ("CAUSAL", causal),
             ("CAUSAL_PREFIX_INDICES", causal_prefix_indices),
-            ("PREFIX_ROWS", causal_prefix_rows),
             ("COMPACT_PREFIX_TOPK", compact_prefix_topk),
         ],
         grid=(B * L * topk, 1, 1),

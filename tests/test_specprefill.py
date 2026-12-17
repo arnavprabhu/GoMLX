@@ -127,6 +127,59 @@ class TestSelectChunks:
         assert (4096 - 1) not in indices
         assert selected.shape[0] == 32 * 32
 
+    def test_no_ranked_chunks_when_tail_covers_prompt(self):
+        from omlx.patches.specprefill import select_chunks
+
+        # ranked_end == 0: the tail floor covers all chunks.
+        importance = mx.arange(300, dtype=mx.float32)
+        selected = select_chunks(importance, keep_pct=0.1, chunk_size=32)
+        assert selected.tolist() == list(range(300))
+
+    def test_partial_chunk_when_ranked_and_non_divisible(self):
+        from omlx.patches.specprefill import select_chunks
+
+        # M % chunk_size != 0 with tail_tokens=0 ranks the final 4-token
+        # chunk by its own mean, not by a padded chunk average.
+        importance = mx.zeros(100)
+        importance = importance.at[96:].add(10.0)
+        selected = select_chunks(
+            importance, keep_pct=0.25, chunk_size=32, tail_tokens=0
+        )
+        assert selected.tolist() == [96, 97, 98, 99]
+
+    def test_m_shorter_than_chunk_with_tail_disabled(self):
+        from omlx.patches.specprefill import select_chunks
+
+        importance = mx.ones(10)
+        selected = select_chunks(importance, keep_pct=0.5, chunk_size=32, tail_tokens=0)
+        assert selected.tolist() == list(range(10))
+
+    def test_equal_scores_keep_stable_chunk_order(self):
+        from omlx.patches.specprefill import select_chunks
+
+        # 16 chunks, keep 8, tail covers 2 -> 6 ranked slots. Ties retain
+        # their original chunk order, so chunks 0..5 win.
+        importance = mx.ones(64)
+        selected = select_chunks(importance, keep_pct=0.5, chunk_size=4, tail_tokens=8)
+        assert selected.tolist() == list(range(24)) + list(range(56, 64))
+
+    def test_chunk_means_are_vectorized(self, monkeypatch):
+        from omlx.patches.specprefill import select_chunks
+
+        calls = []
+        original_mean = mx.mean
+
+        def counting_mean(x, axis=None, *args, **kwargs):
+            calls.append(axis)
+            return original_mean(x, *args, axis=axis, **kwargs)
+
+        monkeypatch.setattr(mx, "mean", counting_mean)
+        importance = mx.arange(4096, dtype=mx.float32)
+        selected = select_chunks(importance, keep_pct=0.25, chunk_size=32)
+
+        assert selected.shape[0] == 32 * 32
+        assert len(calls) == 1
+
 
 class TestManualRoPE:
     """Tests for manual_rope() at arbitrary positions."""
@@ -290,6 +343,208 @@ class TestAvgPool1d:
         # Center value should be smoothed
         assert result[2].item() < 1.0
         assert result[2].item() > 0.0
+
+
+class TestComputeImportance:
+    """Tests for _compute_importance aggregation and memory behavior."""
+
+    @staticmethod
+    def _inputs(
+        n_layers=3,
+        n_attn_heads=8,
+        n_kv_heads=2,
+        head_dim=16,
+        n_prompt=23,
+        n_lookahead=4,
+        skip_layer=None,
+    ):
+        from types import SimpleNamespace
+
+        mx.random.seed(0)
+        query_buffer = []
+        attn_caches = []
+        for layer in range(n_layers):
+            captures = [
+                mx.random.normal((1, n_attn_heads, 1, head_dim))
+                for _ in range(n_lookahead)
+            ]
+            key_len = n_prompt - 1 if layer == skip_layer else n_prompt + n_lookahead
+            keys = mx.random.normal((1, n_kv_heads, key_len, head_dim))
+            query_buffer.append(captures)
+            attn_caches.append(SimpleNamespace(keys=keys))
+        return query_buffer, attn_caches
+
+    @staticmethod
+    def _reference(
+        query_buffer,
+        attn_caches,
+        n_prompt,
+        n_attn_heads,
+        n_kv_heads,
+        pool_kernel,
+    ):
+        from omlx.patches.specprefill import _avg_pool1d
+
+        heads_per_group = n_attn_heads // n_kv_heads
+        all_scores = []
+        for layer_i, captures in enumerate(query_buffer):
+            if not captures:
+                continue
+            prompt_keys = attn_caches[layer_i].keys[..., :n_prompt, :]
+            if prompt_keys.shape[-2] < n_prompt:
+                continue
+            head_dim = prompt_keys.shape[-1]
+            q_stack = mx.concatenate(captures, axis=2)
+            if heads_per_group > 1:
+                expanded_keys = mx.concatenate(
+                    [
+                        prompt_keys[:, kv : kv + 1, :, :]
+                        for kv in range(n_kv_heads)
+                        for _ in range(heads_per_group)
+                    ],
+                    axis=1,
+                )
+            else:
+                expanded_keys = prompt_keys
+            scores = (q_stack @ expanded_keys.transpose(0, 1, 3, 2)) * (head_dim**-0.5)
+            weights = mx.softmax(scores.astype(mx.float32), axis=-1)
+            all_scores.append(weights.squeeze(0))
+        combined = mx.concatenate(all_scores, axis=0)
+        if pool_kernel and pool_kernel > 1:
+            combined = _avg_pool1d(combined, pool_kernel)
+        return mx.mean(mx.max(combined, axis=0), axis=0)
+
+    @pytest.mark.parametrize("n_kv_heads", [2, 8])
+    @pytest.mark.parametrize("pool_kernel", [0, 5])
+    def test_matches_reference(self, n_kv_heads, pool_kernel):
+        from omlx.patches.specprefill import _compute_importance
+
+        query_buffer, attn_caches = self._inputs(n_kv_heads=n_kv_heads)
+        got = _compute_importance(
+            query_buffer, attn_caches, 23, 8, n_kv_heads, pool_kernel=pool_kernel
+        )
+        want = self._reference(
+            query_buffer, attn_caches, 23, 8, n_kv_heads, pool_kernel
+        )
+        mx.eval(got, want)
+        assert mx.allclose(got, want, atol=1e-5, rtol=1e-5).item()
+
+    def test_gqa_does_not_materialize_repeated_keys(self, monkeypatch):
+        import omlx.patches.specprefill as sp
+
+        query_buffer, attn_caches = self._inputs(n_kv_heads=2)
+        want = self._reference(query_buffer, attn_caches, 23, 8, 2, 5)
+
+        def fail_repeat(*args, **kwargs):
+            raise AssertionError("GQA keys must not be materialized with mx.repeat")
+
+        monkeypatch.setattr(mx, "repeat", fail_repeat)
+        got = sp._compute_importance(query_buffer, attn_caches, 23, 8, 2, pool_kernel=5)
+        mx.eval(got, want)
+        assert mx.allclose(got, want, atol=1e-5, rtol=1e-5).item()
+
+    def test_pools_and_folds_layers_incrementally(self, monkeypatch):
+        import omlx.patches.specprefill as sp
+
+        query_buffer, attn_caches = self._inputs(n_layers=4, skip_layer=1)
+        want = self._reference(query_buffer, attn_caches, 23, 8, 2, 5)
+
+        pool_calls = []
+        maximum_calls = []
+        original_pool = sp._avg_pool1d
+        original_maximum = mx.maximum
+
+        def pool_spy(x, kernel):
+            pool_calls.append(x.shape)
+            return original_pool(x, kernel)
+
+        def maximum_spy(a, b):
+            maximum_calls.append(a.shape)
+            return original_maximum(a, b)
+
+        monkeypatch.setattr(sp, "_avg_pool1d", pool_spy)
+        monkeypatch.setattr(mx, "maximum", maximum_spy)
+        got = sp._compute_importance(query_buffer, attn_caches, 23, 8, 2, pool_kernel=5)
+        mx.eval(got, want)
+        assert len(pool_calls) == 3
+        assert len(maximum_calls) == 2
+        assert mx.allclose(got, want, atol=1e-5, rtol=1e-5).item()
+
+    def test_raises_when_no_layer_contributes(self):
+        from omlx.patches.specprefill import _compute_importance
+
+        with pytest.raises(RuntimeError, match="No attention scores captured"):
+            _compute_importance([[], []], [None, None], 16, 8, 2)
+
+
+class TestLookaheadDecode:
+    """Tests for _lookahead_decode async-eval pipelining."""
+
+    @staticmethod
+    def _model():
+        def model(tokens, cache):
+            next_token = (tokens[0, 0] + 1) % 8
+            logits = (mx.arange(8) == next_token).astype(mx.float32)
+            return logits[None, None, :] * 10.0
+
+        return model
+
+    @staticmethod
+    def _first_logits():
+        logits = (mx.arange(8) == 0).astype(mx.float32)
+        return logits[None, None, :] * 10.0
+
+    def test_pipelines_steps_with_async_eval(self, monkeypatch):
+        import omlx.patches.specprefill as sp
+
+        class MXProxy:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.eval_calls = 0
+                self.async_eval_calls = 0
+
+            def eval(self, *args, **kwargs):
+                self.eval_calls += 1
+                return self._wrapped.eval(*args, **kwargs)
+
+            def async_eval(self, *args, **kwargs):
+                self.async_eval_calls += 1
+                return self._wrapped.async_eval(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+        proxy = MXProxy(mx)
+        monkeypatch.setattr(sp, "mx", proxy)
+        generated = sp._lookahead_decode(
+            self._model(), self._first_logits(), [], 4, temp=0.0
+        )
+
+        assert generated == [0, 1, 2, 3, 4]
+        assert proxy.eval_calls == 0
+        assert proxy.async_eval_calls == 5
+
+    def test_pipelined_tokens_match_reference_sampling(self):
+        import omlx.patches.specprefill as sp
+        from omlx.utils.sampling import make_sampler
+
+        first_logits = mx.random.normal((1, 1, 8), key=mx.random.key(3))
+        model = self._model()
+        mx.random.seed(123)
+        got = sp._lookahead_decode(model, first_logits, [], 4, temp=0.6, top_p=0.95)
+
+        mx.random.seed(123)
+        sampler = make_sampler(temp=0.6, top_p=0.95)
+        y = sampler(first_logits[:, -1, :])
+        mx.eval(y)
+        want = [y.item()]
+        for _ in range(4):
+            logits = model(y.reshape(1, -1), [])
+            y = sampler(logits[:, -1, :])
+            mx.eval(y)
+            want.append(y.item())
+
+        assert got == want
 
 
 class TestKeepRatePresets:
