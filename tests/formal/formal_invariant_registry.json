@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 45,
-    "total_math_api_invariants": 65,
-    "total_quantization_invariants": 43,
+    "total_runtime_invariants": 47,
+    "total_math_api_invariants": 67,
+    "total_quantization_invariants": 45,
     "total_api_invariants": 22,
-    "total_invariants": 120,
+    "total_invariants": 124,
     "total_speculative_invariants": 10
   },
   "invariants": {
@@ -1389,6 +1389,62 @@
         "conversation_token_count",
         "generation_kickoff_index",
         "plan_specprefill_target"
+      ]
+    },
+    "INV-Q43": {
+      "category": "quantization",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q43_gdn_rht_power_of_two_and_metadata_consistency",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q43_gdn_rht_power_of_two_and_metadata_consistency",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_gdn_rht_dimension_supported",
+        "_rht_supports",
+        "_validate_gdn_codec_metadata",
+        "_gdn_rht_metadata"
+      ]
+    },
+    "INV-Q44": {
+      "category": "quantization",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_encode_gdn_state",
+        "_verify_gdn_encode_checks",
+        "_validate_gdn_scale",
+        "_decode_gdn_state"
+      ]
+    },
+    "INV-CAC-11": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_11_boundary_snapshot_cancellation_drain_bmc",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_11_boundary_snapshot_cancellation_drain",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_write_inline",
+        "_process_write_item",
+        "cleanup_request",
+        "cleanup_all",
+        "_dec_cancelled"
+      ]
+    },
+    "INV-CAC-12": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_12_boundary_snapshot_pending_bytes_accounting",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_12_boundary_snapshot_pending_bytes_accounting",
+      "production_target": "omlx/cache/boundary_snapshot_store.py",
+      "production_symbols": [
+        "BoundarySnapshotSSDStore",
+        "_release_pending_reservation_locked",
+        "_write_inline",
+        "pending_bytes"
       ]
     }
   }

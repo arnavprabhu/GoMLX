@@ -9240,6 +9240,87 @@ class TestTurboQuantAttentionSinkGuard:
         assert scheduler._model_uses_attention_sinks() is False
         assert scheduler._turboquant_eligible([KVCache()]) is True
 
+    def test_turboquant_eligible_uses_registry_families_and_fails_closed(
+        self, mock_model, mock_tokenizer
+    ):
+        from mlx_lm.models.cache import KVCache
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._turboquant_kv_bits = 4.0
+        scheduler.model = SimpleNamespace(
+            args=SimpleNamespace(model_type="llama"), modules=lambda: []
+        )
+        scheduler._mla_model = None
+        scheduler._attention_sink_model = None
+
+        rotating = type("PrefillReadyRotatingKVCache", (), {})()
+        packed = type("Affine8KVCache", (), {})()
+        arrays = type("SizedArraysCache", (), {})()
+        unknown = type("UnknownCustomCache", (), {})()
+        ring = type("RingSlidingKVCache", (), {})()
+
+        assert (
+            scheduler._turboquant_eligible([KVCache(), rotating, packed, arrays])
+            is True
+        )
+        assert scheduler._turboquant_eligible([KVCache(), unknown]) is False
+        assert scheduler._turboquant_eligible([KVCache(), ring]) is False
+
+    def test_maybe_load_vlm_cache_skips_import_for_text_only_caches(self, monkeypatch):
+        from mlx_lm.models.cache import KVCache
+
+        import omlx.scheduler as sched_mod
+
+        calls = 0
+
+        def _fail_load():
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(
+                KVCache=type("VLMKVCache", (), {}),
+                ArraysCache=type("VLMArraysCache", (), {}),
+                CacheList=type("VLMCacheList", (), {}),
+            )
+
+        monkeypatch.setattr(sched_mod, "_vlm_cache_loaded", False)
+        monkeypatch.setattr(sched_mod, "_ensure_vlm_cache_loaded", _fail_load)
+        monkeypatch.delitem(sys.modules, "mlx_vlm.models.cache", raising=False)
+
+        assert sched_mod._maybe_load_vlm_cache([KVCache()]) is None
+        kv_types, arrays_types, cachelist_types = sched_mod._vlm_aware_cache_types(
+            [KVCache()]
+        )
+        assert kv_types == (KVCache,)
+        assert len(arrays_types) == 1
+        assert len(cachelist_types) == 1
+        assert calls == 0
+
+        vlm_cls = type("FakeVLMKVCache", (), {"__module__": "mlx_vlm.models.cache"})
+        vlm_mod = sched_mod._maybe_load_vlm_cache([vlm_cls()])
+        assert vlm_mod is not None
+        assert calls == 1
+
+    def test_scheduler_import_keeps_cache_sets_lazy(self):
+        import subprocess
+
+        code = (
+            "import sys; "
+            "import omlx.scheduler; "
+            "assert 'omlx.cache' not in sys.modules; "
+            "assert 'mlx_vlm.models.cache' not in sys.modules; "
+            "from omlx.scheduler import _KNOWN_SLICEABLE_CACHE_TYPES, _TURBOQUANT_KV_CACHE_TYPES; "
+            "from omlx.cache.type_registry import KNOWN_SLICEABLE_CACHE_TYPES, PACKED_KV_CACHE_TYPES; "
+            "assert _KNOWN_SLICEABLE_CACHE_TYPES is KNOWN_SLICEABLE_CACHE_TYPES; "
+            "assert _TURBOQUANT_KV_CACHE_TYPES is PACKED_KV_CACHE_TYPES"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
 
 class TestSchedulerModelIdDerivation:
     """Regression tests for PR #2178: the scheduler must use
