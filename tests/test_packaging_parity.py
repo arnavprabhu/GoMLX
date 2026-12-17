@@ -36,6 +36,10 @@ def _copy_packaging_fixture(tmp_path: Path) -> Path:
         tmp_path / ".github" / "workflows" / "build-wheels.yml",
     )
     shutil.copy2(
+        REPO_ROOT / ".github" / "workflows" / "build-dmg.yml",
+        tmp_path / ".github" / "workflows" / "build-dmg.yml",
+    )
+    shutil.copy2(
         REPO_ROOT / "packaging" / "venvstacks.toml",
         tmp_path / "packaging" / "venvstacks.toml",
     )
@@ -71,6 +75,36 @@ def test_fails_when_build_wheels_hardcodes_nanobind_or_mlx(tmp_path: Path) -> No
     )
     errors = checker.check_build_wheels_no_hardcoded_pins(repo)
     assert len(errors) == 1
+    assert "hardcoded nanobind/mlx pin" in errors[0]
+
+
+def test_fails_when_build_dmg_omits_build_system_requires(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "build-dmg.yml"
+    text = wf.read_text(encoding="utf-8")
+    updated = text.replace("*data['build-system']['requires'], ", "")
+    assert updated != text
+    wf.write_text(updated, encoding="utf-8")
+
+    errors = checker.check_build_wheels_no_hardcoded_pins(repo)
+    assert errors == [
+        ".github/workflows/build-dmg.yml must read [build-system].requires from pyproject.toml"
+    ]
+
+
+def test_fails_when_build_dmg_hardcodes_nanobind_or_mlx(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "build-dmg.yml"
+    wf.write_text(
+        wf.read_text(encoding="utf-8")
+        + '\n          pip install "nanobind==3.1.0" "mlx==0.32.5"\n',
+        encoding="utf-8",
+    )
+    errors = checker.check_build_wheels_no_hardcoded_pins(repo)
+    assert len(errors) == 1
+    assert ".github/workflows/build-dmg.yml:" in errors[0]
     assert "hardcoded nanobind/mlx pin" in errors[0]
 
 
