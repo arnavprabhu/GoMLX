@@ -198,7 +198,7 @@ from .benchmark import (
 )
 from .benchmark import get_queue as get_throughput_queue
 from .hf_downloader import MODEL_FORMATS, _is_repo_id
-from .oq_manager import QUANT_DEFAULTS, default_hadamard_for_format
+from .oq_manager import QUANT_DEFAULTS, QuantOptions, default_hadamard_for_format
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -1080,32 +1080,11 @@ class MSRetryRequest(BaseModel):
     ms_token: str = ""
 
 
-class OQStartRequest(BaseModel):
+class OQStartRequest(QuantOptions):
     """Request model for starting an oQ or GoMLX SymBlock quantization task."""
 
     model_path: str
-    quant_format: str = QUANT_DEFAULTS.quant_format
-    oq_level: float = QUANT_DEFAULTS.oq_level
-    group_size: int = QUANT_DEFAULTS.group_size
-    sensitivity_model_path: str = QUANT_DEFAULTS.sensitivity_model_path
-    text_only: bool = QUANT_DEFAULTS.text_only
-    dtype: str = QUANT_DEFAULTS.dtype
-    preserve_mtp: bool = QUANT_DEFAULTS.preserve_mtp
-    auto_proxy_sensitivity: bool = QUANT_DEFAULTS.auto_proxy_sensitivity
-    enhanced: bool = QUANT_DEFAULTS.enhanced
-    imatrix_cache_path: str = QUANT_DEFAULTS.imatrix_cache_path
-    imatrix_reuse_cache: bool = QUANT_DEFAULTS.imatrix_reuse_cache
-    imatrix_strict: bool = QUANT_DEFAULTS.imatrix_strict
-    imatrix_num_samples: int = QUANT_DEFAULTS.imatrix_num_samples
-    imatrix_seq_length: int = QUANT_DEFAULTS.imatrix_seq_length
-    mtp_assistant_model_path: str = QUANT_DEFAULTS.mtp_assistant_model_path
-    preserve_ngram_table: bool = QUANT_DEFAULTS.preserve_ngram_table
     hadamard: bool | None = None
-    sym_preset: str = QUANT_DEFAULTS.sym_preset
-    sym_mse_clip: bool = QUANT_DEFAULTS.sym_mse_clip
-    sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts
-    sym_hessian_refine: bool = QUANT_DEFAULTS.sym_hessian_refine
-    sym_include_quantized: bool = QUANT_DEFAULTS.sym_include_quantized
     allow_low_memory: bool = False
 
 
@@ -10423,10 +10402,10 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
                 "target_bpw": _AUTO_BUDGET_BPW.get(preset_id),
                 "supports_experts": not is_dense_only,
                 "defaults": {
-                    "hadamard": True,
-                    "mse_clip": True,
+                    "hadamard": QUANT_DEFAULTS.sym_hadamard,
+                    "mse_clip": QUANT_DEFAULTS.sym_mse_clip,
                     "quantize_experts": is_moe_preset,
-                    "hessian_refine": False,
+                    "hessian_refine": QUANT_DEFAULTS.sym_hessian_refine,
                     "include_quantized": is_dense_only,
                 },
             }
@@ -10437,9 +10416,7 @@ def _build_sym_preset_manifest() -> list[dict[str, object]]:
 @router.get("/api/oq/models")
 async def list_oq_models(is_admin: AdminDep):
     """List non-quantized models available for oQ quantization."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-    source_models, all_models = await _oq_manager.list_quantizable_models()
+    source_models, all_models = await _require_oq().list_quantizable_models()
     return {
         "models": source_models,
         "all_models": all_models,
@@ -10478,6 +10455,7 @@ def _get_configured_model_dirs() -> list[Path]:
 async def estimate_oq(
     model_path: str,
     oq_level: float = QUANT_DEFAULTS.oq_level,
+    group_size: int = QUANT_DEFAULTS.group_size,
     quant_format: str = QUANT_DEFAULTS.quant_format,
     sym_preset: str = QUANT_DEFAULTS.sym_preset,
     sym_quantize_experts: bool = QUANT_DEFAULTS.sym_quantize_experts,
@@ -10555,6 +10533,7 @@ async def estimate_oq(
             estimate_bpw_and_size,
             str(resolved_model),
             oq_level,
+            group_size=group_size,
             preserve_mtp=preserve_mtp,
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
@@ -10580,9 +10559,7 @@ async def start_oq_quantization(
     is_admin: AdminDep,
 ):
     """Start an oQ or GoMLX SymBlock quantization task."""
-    if _oq_manager is None:
-        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
-
+    oq_manager = _require_oq()
     hadamard = (
         default_hadamard_for_format(request.quant_format)
         if request.hadamard is None
@@ -10590,23 +10567,12 @@ async def start_oq_quantization(
     )
 
     if request.quant_format == "gomlx_sym":
-        from ..sym_block_int import PRESETS
-
-        if request.sym_preset not in PRESETS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid GoMLX preset. Must be one of {sorted(PRESETS)}",
-            )
         try:
-            task = await _oq_manager.start_sym_quantization(
+            task = await oq_manager.start_sym_quantization(
                 model_path=request.model_path,
-                preset=request.sym_preset,
                 hadamard=hadamard,
-                mse_clip=request.sym_mse_clip,
-                quantize_experts=request.sym_quantize_experts,
-                hessian_refine=request.sym_hessian_refine,
-                include_quantized=request.sym_include_quantized,
                 allow_low_memory=request.allow_low_memory,
+                **request.sym_kwargs(),
             )
             return {"success": True, "task": task.to_dict()}
         except ValueError as e:
@@ -10618,43 +10584,20 @@ async def start_oq_quantization(
             detail="Invalid quant_format. Must be 'oq' or 'gomlx_sym'",
         )
 
-    from ..oq import OQ_LEVELS
-
-    if request.oq_level not in OQ_LEVELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid oQ level. Must be one of {sorted(OQ_LEVELS)}",
-        )
-    if request.dtype not in ("bfloat16", "float16"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid dtype. Must be 'bfloat16' or 'float16'",
-        )
-    if request.enhanced:
-        if not 1 <= request.imatrix_num_samples <= 4096:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_num_samples. Must be between 1 and 4096.",
-            )
-        if not 64 <= request.imatrix_seq_length <= 8192:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid imatrix_seq_length. Must be between 64 and 8192.",
-            )
     try:
         source = resolve_confined_model_path(
-            request.model_path, _oq_manager._model_dirs, label="Model path"
+            request.model_path, oq_manager._model_dirs, label="Model path"
         )
         if request.sensitivity_model_path:
             resolve_confined_model_path(
                 request.sensitivity_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Sensitivity model path",
             )
         if request.mtp_assistant_model_path:
             resolve_confined_model_path(
                 request.mtp_assistant_model_path,
-                _oq_manager._model_dirs,
+                oq_manager._model_dirs,
                 label="Assistant model path",
             )
         resolved_imatrix_cache_path = ""
@@ -10662,7 +10605,7 @@ async def start_oq_quantization(
             resolved_imatrix_cache_path = str(
                 resolve_confined_imatrix_cache_path(
                     request.imatrix_cache_path,
-                    _oq_manager._model_dirs,
+                    oq_manager._model_dirs,
                     label="Imatrix cache path",
                 )
             )
@@ -10678,33 +10621,31 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
-    settings_manager = _get_settings_manager()
-    trust_remote_code = any(
-        settings_manager.get_settings(model_id).trust_remote_code
-        for model_id, entry in _get_engine_pool()._entries.items()
-        if Path(entry.model_path).resolve() == source
-    )
+    trust_remote_code = False
+    if callable(_get_settings_manager) and callable(_get_engine_pool):
+        try:
+            settings_manager = _get_settings_manager()
+            engine_pool = _get_engine_pool()
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+        else:
+            entries = getattr(engine_pool, "_entries", None) or {}
+            if settings_manager is not None and entries:
+                trust_remote_code = any(
+                    settings_manager.get_settings(model_id).trust_remote_code
+                    for model_id, entry in entries.items()
+                    if Path(entry.model_path).resolve() == source
+                )
+    oq_kwargs = request.oq_kwargs()
+    oq_kwargs["imatrix_cache_path"] = resolved_imatrix_cache_path
     try:
-        task = await _oq_manager.start_quantization(
+        task = await oq_manager.start_quantization(
             model_path=request.model_path,
-            oq_level=request.oq_level,
-            group_size=request.group_size,
-            sensitivity_model_path=request.sensitivity_model_path,
-            text_only=request.text_only,
-            dtype=request.dtype,
-            preserve_mtp=request.preserve_mtp,
-            auto_proxy_sensitivity=request.auto_proxy_sensitivity,
-            enhanced=request.enhanced,
-            imatrix_cache_path=resolved_imatrix_cache_path,
-            imatrix_reuse_cache=request.imatrix_reuse_cache,
-            imatrix_strict=request.imatrix_strict,
-            imatrix_num_samples=request.imatrix_num_samples,
-            imatrix_seq_length=request.imatrix_seq_length,
-            mtp_assistant_model_path=request.mtp_assistant_model_path,
-            preserve_ngram_table=request.preserve_ngram_table,
             hadamard=hadamard,
             trust_remote_code=trust_remote_code,
             allow_low_memory=request.allow_low_memory,
+            **oq_kwargs,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
