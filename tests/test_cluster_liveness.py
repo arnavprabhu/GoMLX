@@ -727,3 +727,205 @@ def test_without_an_abort_stage_the_timing_is_unchanged(tmp_path):
     # Two strikes (the failure tolerance) then the exit stage, no grace.
     assert ticks[0] == 2
     assert len(losses) == 1
+
+
+# ---------------------------------------------------------------------------
+# Parallel peer checks and single-SSH heartbeat probes.
+# ---------------------------------------------------------------------------
+
+
+def test_check_peers_runs_single_ssh_heartbeat_probes_in_parallel(
+    tmp_path, monkeypatch
+):
+    """Remote heartbeat checks use one SSH call per peer concurrently in rank order."""
+
+    import threading
+    import time
+
+    from omlx.cluster import liveness
+
+    _marker(tmp_path, "d", 0, age_seconds=0)
+    hosts = {
+        3: ("node-3", "peer-3.local"),
+        0: ("node-0", "127.0.0.1"),
+        2: ("node-2", "peer-2.local"),
+        1: ("node-1", "peer-1.local"),
+        4: ("node-4", "peer-4.local"),
+    }
+    now_ts = datetime.now(UTC).timestamp()
+    updated_iso = datetime.fromtimestamp(now_ts - 1.0, tz=UTC).isoformat()
+    ssh_calls: list[tuple[str, tuple[str, ...]]] = []
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def fake_run_ssh(ssh_target, *remote_args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            ssh_calls.append((ssh_target, remote_args))
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        rank = int(ssh_target.split("-")[1].split(".")[0])
+        # Higher ranks finish earlier to verify returned order is still ascending.
+        time.sleep(0.08 - rank * 0.01)
+        with lock:
+            in_flight -= 1
+        payload = {
+            "marker": {
+                "phase": "ready",
+                "updated_at": updated_iso,
+                "rank": rank,
+                "pid": os.getpid(),
+            },
+            "process_live": True,
+            "peer_now": now_ts,
+        }
+        return subprocess.CompletedProcess(
+            args=["ssh", ssh_target],
+            returncode=0,
+            stdout=json.dumps(payload).encode(),
+            stderr=b"",
+        )
+
+    monkeypatch.setattr(liveness, "run_ssh_command", fake_run_ssh)
+
+    started = time.perf_counter()
+    health = check_peers(
+        hosts,
+        state_dir=str(tmp_path),
+        deployment_id="d",
+        now=now_ts,
+        require_heartbeat=True,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert [h.rank for h in health] == [0, 1, 2, 3, 4]
+    assert all(h.healthy and h.status == "healthy" for h in health)
+    assert len(ssh_calls) == 4
+    assert all(args != ("true",) for _, args in ssh_calls)
+    assert max_in_flight >= 2
+    assert elapsed < 0.22
+
+
+def test_check_peers_single_ssh_distinguishes_unreachable_from_missing_marker(
+    tmp_path, monkeypatch
+):
+    """Exit 255 and timeout are lost hosts; exit 1 is reachable with missing marker."""
+
+    from omlx.cluster import liveness
+
+    hosts = {
+        1: ("exit-255", "peer-255.local"),
+        2: ("timeout-host", "peer-timeout.local"),
+        3: ("missing-marker", "peer-missing.local"),
+    }
+
+    def fake_run_ssh(ssh_target, *remote_args, **kwargs):
+        if ssh_target == "peer-255.local":
+            return subprocess.CompletedProcess(
+                args=["ssh", ssh_target],
+                returncode=255,
+                stdout=b"",
+                stderr=b"ssh: connect to host peer-255.local: Connection refused",
+            )
+        if ssh_target == "peer-timeout.local":
+            raise subprocess.TimeoutExpired(cmd=["ssh", ssh_target], timeout=5.0)
+        return subprocess.CompletedProcess(
+            args=["ssh", ssh_target],
+            returncode=1,
+            stdout=b"",
+            stderr=b"FileNotFoundError: marker missing",
+        )
+
+    monkeypatch.setattr(liveness, "run_ssh_command", fake_run_ssh)
+
+    health = check_peers(
+        hosts,
+        state_dir=str(tmp_path),
+        deployment_id="d",
+        require_heartbeat=True,
+    )
+    by_rank = {h.rank: h for h in health}
+
+    assert by_rank[1].reachable is False
+    assert by_rank[1].status == "lost"
+    assert by_rank[1].detail == "peer-255.local did not answer"
+
+    assert by_rank[2].reachable is False
+    assert by_rank[2].status == "lost"
+    assert by_rank[2].detail == "peer-timeout.local did not answer"
+
+    assert by_rank[3].reachable is True
+    assert by_rank[3].status == "missing"
+    assert by_rank[3].healthy is False
+    assert (
+        by_rank[3].detail
+        == "rank 3 has no observable runtime heartbeat: FileNotFoundError: marker missing"
+    )
+
+
+def test_check_peers_prelaunch_probes_run_in_parallel_and_preserve_rank_order():
+    """Reachability-only checks run concurrently and sort results by ascending rank."""
+
+    import threading
+    import time
+
+    hosts = {
+        3: ("n3", "p3.local"),
+        1: ("n1", "p1.local"),
+        2: ("n2", "p2.local"),
+        4: ("n4", "p4.local"),
+    }
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def slow_probe(target: str) -> bool:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        idx = int(target[1])
+        time.sleep(0.06 - idx * 0.01)
+        with lock:
+            in_flight -= 1
+        return target != "p2.local"
+
+    health = check_peers(hosts, probe=slow_probe, require_heartbeat=False)
+
+    assert [h.rank for h in health] == [1, 2, 3, 4]
+    assert [h.reachable for h in health] == [True, False, True, True]
+    assert max_in_flight >= 2
+
+
+def test_check_peers_custom_hooks_keep_reachability_gating(tmp_path):
+    """Custom probe/remote_reader hooks skip remote_reader when probe returns False."""
+
+    read_targets: list[str] = []
+    hosts = {
+        1: ("n1", "ok.local"),
+        2: ("n2", "down.local"),
+    }
+
+    def fake_reader(target: str, _path: str):
+        read_targets.append(target)
+        return (
+            {"phase": "ready", "updated_at": datetime.now(UTC).isoformat()},
+            True,
+            datetime.now(UTC).timestamp(),
+            "",
+        )
+
+    health = check_peers(
+        hosts,
+        state_dir=str(tmp_path),
+        deployment_id="d",
+        probe=lambda target: target == "ok.local",
+        remote_reader=fake_reader,
+        require_heartbeat=True,
+    )
+
+    assert [h.rank for h in health] == [1, 2]
+    assert read_targets == ["ok.local"]
+    assert health[0].healthy is True
+    assert health[1].status == "lost"

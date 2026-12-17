@@ -1012,7 +1012,7 @@ def responses_route(monkeypatch):
             headers={}, scope={}, is_disconnected=AsyncMock(return_value=False)
         )
         requests.append(http_request)
-        response = await server.create_response(request, http_request)
+        response = await server.create_response(request, http_request, True)
         return response.body_iterator
 
     return SimpleNamespace(
@@ -1380,8 +1380,9 @@ class TestStreamLifecycleProtocolFraming:
             )
         )
         assert not any("[DONE]" in chunk for chunk in chunks)
-        assert chunks[-2].startswith("event: error\n")
-        error_payload = json.loads(chunks[-2].split("data: ", 1)[1])
+        assert not any(chunk.startswith("event: message_stop\n") for chunk in chunks)
+        assert chunks[-1].startswith("event: error\n")
+        error_payload = json.loads(chunks[-1].split("data: ", 1)[1])
         assert error_payload == {
             "type": "error",
             "error": {
@@ -1389,7 +1390,42 @@ class TestStreamLifecycleProtocolFraming:
                 "message": "anthropic backend failure",
             },
         }
-        assert chunks[-1].startswith("event: message_stop\n")
+
+    @pytest.mark.asyncio
+    async def test_sse_keepalive_anthropic_closes_open_block_on_escaped_exception(self):
+        from omlx.api.stream_lifecycle import AnthropicStreamState, StreamProtocol
+
+        state = AnthropicStreamState()
+
+        async def failing_gen():
+            yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
+            state.open_block("thinking")
+            yield 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n'
+            raise RuntimeError("keepalive escaped failure")
+
+        chunks = await _collect(
+            _with_sse_keepalive(
+                failing_gen(),
+                keepalive_chunk=None,
+                protocol=StreamProtocol.ANTHROPIC,
+                anthropic_state=state,
+            )
+        )
+        assert not any("[DONE]" in chunk for chunk in chunks)
+        assert not any(chunk.startswith("event: message_stop\n") for chunk in chunks)
+        assert chunks[-2].startswith("event: content_block_stop\n")
+        stop_payload = json.loads(chunks[-2].split("data: ", 1)[1])
+        assert stop_payload == {"type": "content_block_stop", "index": 0}
+        assert chunks[-1].startswith("event: error\n")
+        error_payload = json.loads(chunks[-1].split("data: ", 1)[1])
+        assert error_payload == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "keepalive escaped failure",
+            },
+        }
+        assert state.open_block_type is None
 
     @pytest.mark.asyncio
     async def test_sse_keepalive_responses_emits_response_failed_without_done(self):
@@ -1476,19 +1512,46 @@ class TestStreamLifecycleProtocolFraming:
         abort_err = RequestAbortedError("Model unloading", request_id="r2")
         http_err = HTTPException(status_code=503, detail="Overloaded")
 
-        # Anthropic: always event: error + message_stop, never [DONE]
+        # Anthropic: single event: error when no block is open, never message_stop or [DONE]
         for exc, expected_type in (
             (prefill_err, "invalid_request_error"),
-            (abort_err, "invalid_request_error"),
-            (http_err, "api_error"),
+            (abort_err, "api_error"),
+            (http_err, "overloaded_error"),
+            (HTTPException(status_code=403, detail="Forbidden"), "permission_error"),
+            (HTTPException(status_code=413, detail="Too large"), "request_too_large"),
+            (HTTPException(status_code=529, detail="Overloaded"), "overloaded_error"),
         ):
             frames = format_sse_error_frames(StreamProtocol.ANTHROPIC, exc)
-            assert len(frames) == 2
+            assert len(frames) == 1
             assert not any("[DONE]" in f for f in frames)
+            assert not any(f.startswith("event: message_stop\n") for f in frames)
             payload = json.loads(frames[0].split("data: ", 1)[1])
             assert payload["type"] == "error"
             assert payload["error"]["type"] == expected_type
-            assert frames[1].startswith("event: message_stop\n")
+            assert set(payload["error"].keys()) == {"type", "message"}
+
+        # Anthropic with open block: content_block_stop followed by event: error, no message_stop
+        from omlx.api.stream_lifecycle import AnthropicStreamState
+
+        for block_type, block_idx in (("thinking", 0), ("text", 1)):
+            anth_state = AnthropicStreamState(
+                block_index=block_idx, open_block_type=block_type
+            )
+            frames = format_sse_error_frames(
+                StreamProtocol.ANTHROPIC, abort_err, anthropic_state=anth_state
+            )
+            assert len(frames) == 2
+            assert frames[0].startswith("event: content_block_stop\n")
+            assert json.loads(frames[0].split("data: ", 1)[1]) == {
+                "type": "content_block_stop",
+                "index": block_idx,
+            }
+            assert frames[1].startswith("event: error\n")
+            assert json.loads(frames[1].split("data: ", 1)[1]) == {
+                "type": "error",
+                "error": {"type": "api_error", "message": "Model unloading"},
+            }
+            assert anth_state.open_block_type is None
 
         # Responses: always single response.failed frame, never [DONE]
         state = _ResponsesStreamState(sequence_number=0)
@@ -1517,3 +1580,202 @@ class TestStreamLifecycleProtocolFraming:
             assert frames[1] == "data: [DONE]\n\n"
             payload = json.loads(frames[0].removeprefix("data: ").strip())
             assert payload["error"]["message"] == "Model unloading"
+
+    @pytest.mark.parametrize(
+        "status_code,expected_type",
+        [
+            (400, "invalid_request_error"),
+            (401, "authentication_error"),
+            (403, "permission_error"),
+            (404, "not_found_error"),
+            (413, "request_too_large"),
+            (429, "rate_limit_error"),
+            (500, "api_error"),
+            (503, "overloaded_error"),
+            (529, "overloaded_error"),
+        ],
+    )
+    def test_anthropic_status_mapping_and_error_body_have_no_openai_keys(
+        self, status_code, expected_type
+    ):
+        from omlx.api.stream_lifecycle import (
+            StreamProtocol,
+            anthropic_error_body,
+            error_body_for_protocol,
+            status_to_anthropic_error_type,
+        )
+
+        assert status_to_anthropic_error_type(status_code) == expected_type
+        expected_body = {
+            "type": "error",
+            "error": {"type": expected_type, "message": "boom"},
+        }
+        assert anthropic_error_body("boom", status_code) == expected_body
+        assert (
+            error_body_for_protocol(
+                StreamProtocol.ANTHROPIC,
+                "boom",
+                status_code,
+                param="messages",
+                code="some_code",
+            )
+            == expected_body
+        )
+
+    def test_format_error_helpers_preserve_invalid_request_and_queue_full(self):
+        from omlx.api.stream_lifecycle import (
+            StreamProtocol,
+            format_json_error_body,
+            format_openai_sse_error_body,
+            format_sse_error_frames,
+        )
+        from omlx.exceptions import InvalidRequestError, SchedulerQueueFullError
+
+        invalid_err = InvalidRequestError("bad bias", field="logit_bias")
+        queue_err = SchedulerQueueFullError(current_depth=8, max_depth=8)
+        rate_err = HTTPException(status_code=429, detail="Too many requests")
+        rate_err.code = "rate_limit_exceeded"
+
+        invalid_body = format_openai_sse_error_body(invalid_err)
+        assert invalid_body == {
+            "error": {
+                "message": "bad bias",
+                "type": "invalid_request_error",
+                "param": "logit_bias",
+                "code": None,
+            }
+        }
+        queue_body = format_openai_sse_error_body(queue_err)
+        assert queue_body["error"]["type"] == "server_error"
+        assert queue_body["error"]["code"] == "scheduler_queue_full"
+        assert "8 >= 8" in queue_body["error"]["message"]
+
+        rate_body = format_openai_sse_error_body(rate_err)
+        assert rate_body == {
+            "error": {
+                "message": "Too many requests",
+                "type": "rate_limit_error",
+                "param": None,
+                "code": "rate_limit_exceeded",
+            }
+        }
+        assert format_openai_sse_error_body(RuntimeError("boom")) == {
+            "error": {"message": "boom", "type": "server_error"}
+        }
+
+        json_invalid = format_json_error_body(StreamProtocol.OPENAI_CHAT, invalid_err)
+        assert json_invalid["error"]["type"] == "invalid_request_error"
+        assert json_invalid["error"]["param"] == "logit_bias"
+        json_queue = format_json_error_body(StreamProtocol.ANTHROPIC, queue_err)
+        assert json_queue["type"] == "error"
+        assert json_queue["error"]["type"] == "api_error"
+        assert json_queue["error"]["code"] == "scheduler_queue_full"
+
+        anth_invalid = format_sse_error_frames(StreamProtocol.ANTHROPIC, invalid_err)
+        assert json.loads(anth_invalid[0].split("data: ", 1)[1])["error"]["type"] == (
+            "invalid_request_error"
+        )
+        anth_queue = format_sse_error_frames(StreamProtocol.ANTHROPIC, queue_err)
+        assert json.loads(anth_queue[0].split("data: ", 1)[1])["error"]["type"] == (
+            "api_error"
+        )
+
+        resp_state = _ResponsesStreamState(sequence_number=0)
+        resp_invalid = _event(
+            format_sse_error_frames(
+                StreamProtocol.OPENAI_RESPONSES,
+                invalid_err,
+                responses_state=resp_state,
+            )[0]
+        )
+        assert resp_invalid["response"]["error"]["code"] == "invalid_request_error"
+        resp_queue = _event(
+            format_sse_error_frames(
+                StreamProtocol.OPENAI_RESPONSES,
+                queue_err,
+                responses_state=resp_state,
+            )[0]
+        )
+        assert resp_queue["response"]["error"]["code"] == "scheduler_queue_full"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["chat", "completion"])
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_type", "expected_param", "expected_code"),
+        [
+            (
+                lambda: RequestAbortedError("Model unloading", request_id="r-abort"),
+                "invalid_request_error",
+                None,
+                None,
+            ),
+            (
+                lambda: HTTPException(status_code=429, detail="Rate limited"),
+                "rate_limit_error",
+                None,
+                None,
+            ),
+            (
+                lambda: __import__(
+                    "omlx.exceptions", fromlist=["InvalidRequestError"]
+                ).InvalidRequestError("Invalid bias", field="logit_bias"),
+                "invalid_request_error",
+                "logit_bias",
+                None,
+            ),
+            (
+                lambda: __import__(
+                    "omlx.exceptions", fromlist=["SchedulerQueueFullError"]
+                ).SchedulerQueueFullError(current_depth=4, max_depth=4),
+                "server_error",
+                None,
+                "scheduler_queue_full",
+            ),
+        ],
+    )
+    async def test_openai_stream_generators_emit_typed_sse_errors(
+        self,
+        endpoint,
+        exc_factory,
+        expected_type,
+        expected_param,
+        expected_code,
+    ):
+        from omlx.api.openai_models import ChatCompletionRequest, CompletionRequest
+
+        exc = exc_factory()
+
+        class _FailingEngine:
+            tokenizer = None
+
+            async def stream_chat(self, *args, **kwargs):
+                if False:
+                    yield None
+                raise exc
+
+            async def stream_generate(self, *args, **kwargs):
+                if False:
+                    yield None
+                raise exc
+
+        engine = _FailingEngine()
+        if endpoint == "chat":
+            req = ChatCompletionRequest(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+            chunks = await _collect(
+                server.stream_chat_completion(
+                    engine, [{"role": "user", "content": "hi"}], req
+                )
+            )
+        else:
+            req = CompletionRequest(model="test-model", prompt="hi", stream=True)
+            chunks = await _collect(server.stream_completion(engine, "hi", req))
+
+        assert chunks[-1] == "data: [DONE]\n\n"
+        payload = json.loads(chunks[-2].removeprefix("data: ").strip())
+        assert payload["error"]["type"] == expected_type
+        assert payload["error"]["param"] == expected_param
+        assert payload["error"]["code"] == expected_code
