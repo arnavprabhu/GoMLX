@@ -1393,4 +1393,3 @@ def test_cleanup_old_runs_evicts_stale_finished_and_keeps_active_and_recent():
         assert ane_tuning.get_active_run() is stale_running
     finally:
         ane_tuning._runs.clear()
-
