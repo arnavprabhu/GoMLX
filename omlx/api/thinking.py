@@ -280,9 +280,9 @@ def extract_thinking(
         thinking_parts.append(match.group(1))
         remaining = remaining[:match.start()] + remaining[match.end():]
 
-    if truncated and _OPEN_TAG in remaining:
+    if (truncated or thinking_parts) and _OPEN_TAG in remaining:
         before, after = remaining.split(_OPEN_TAG, 1)
-        thinking_parts.append(after)
+        thinking_parts.append(after.replace(_OPEN_TAG, ""))
         remaining = before
 
     if thinking_parts:
@@ -950,8 +950,15 @@ def resolve_thinking_intent_and_budget(
         if thinking_budget == 0 and not explicit_req_enable:
             merged_ct_kwargs["enable_thinking"] = False
             thinking_disabled = True
-        elif thinking_budget > 0 and "enable_thinking" not in merged_ct_kwargs:
+        elif (
+            thinking_budget > 0
+            and not thinking_disabled
+            and "enable_thinking" not in merged_ct_kwargs
+        ):
             merged_ct_kwargs["enable_thinking"] = True
+
+    if thinking_disabled:
+        thinking_budget = None
 
     if (
         thinking_disabled
