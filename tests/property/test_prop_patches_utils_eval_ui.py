@@ -23,17 +23,17 @@ from hypothesis import strategies as st
 from omlx import _torch_stub
 from omlx.admin.routes import normalize_update_channel
 from omlx.decode_activity import get_decode_activity
-from omlx.eval.mmlu import MMLUBenchmark
+from omlx.eval.mc import MMLUBenchmark
 from omlx.eval.sandbox import limited_python_command
 from omlx.exceptions import InvalidRequestError
 from omlx.integrations.base import backup_then_write, bracket_host
 from omlx.mcp.client import _sdk_attr
-from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from omlx.patches._shared_layers import (
     AdaptivePrefillConfig,
     grouped_topk_expert_select,
     prefill_step_size_for_progress,
 )
+from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from omlx.patches.lfm3_rope import rope_periods
 from omlx.patches.mlx_vlm_chat_template_sandbox import (
     _PROCESSORS as _SANDBOX_PROCESSORS,
