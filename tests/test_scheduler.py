@@ -1524,8 +1524,9 @@ class TestSchedulerAddRequest:
         scheduler._prefill_states["producer"] = MagicMock(
             request=producer, base_size=0, tokens_processed=256, cache=[object()]
         )
-        prepared_payload = (shared, [{"state": ()}], None, None)
-        eval_calls = []
+        prepared_payload = (shared, [{"state": (mx.zeros((1,)),)}], None, None)
+        eval_threads = []
+        main_thread = threading.get_ident()
 
         try:
             with (
@@ -1537,19 +1538,21 @@ class TestSchedulerAddRequest:
                 patch.object(
                     scheduler_module.mx,
                     "eval",
-                    side_effect=lambda *a, **kw: eval_calls.append(a),
+                    side_effect=lambda *a, **kw: eval_threads.append(
+                        threading.get_ident()
+                    ),
                 ),
             ):
                 scheduled, _ = scheduler._schedule_waiting()
+                wait = scheduler._cache_freshness_waits[waiter.request_id]
+                wait.future.result(timeout=10)
+                scheduler._drain_pending_async_removes()
 
             assert scheduled == []
             assert list(scheduler.waiting) == [waiter]
             assert waiter.request_id in scheduler._cache_freshness_waits
-            assert eval_calls == []
+            assert eval_threads == [main_thread]
             assert prep_spy.call_args.kwargs.get("eval_arrays") is False
-            wait = scheduler._cache_freshness_waits[waiter.request_id]
-            wait.future.result(timeout=10)
-            scheduler._drain_pending_async_removes()
             assert producer.prefix_published_tokens == 256
             assert scheduler._store_cache_gate.in_flight == 0
         finally:

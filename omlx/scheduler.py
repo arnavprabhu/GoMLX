@@ -2744,7 +2744,7 @@ def opened_think_end(
     return tuple(end)
 
 
-def _cache_keys(request: Request) -> tuple[object, ...]:
+def _vlm_extra_cache_keys(request: Request) -> tuple[object, ...]:
     return (
         request.vlm_extra_keys_for_cache,
         request.vlm_extra_key_token_start_for_cache,
@@ -11960,7 +11960,7 @@ class Scheduler:
             self.block_aware_cache is None
             or waiter.request_id in self._prefix_cache_prepared
             or not Scheduler._abort_keeps_cache(self, producer)
-            or _cache_keys(producer) != _cache_keys(waiter)
+            or _vlm_extra_cache_keys(producer) != _vlm_extra_cache_keys(waiter)
         ):
             return 0
         block = max(1, self.config.paged_cache_block_size)
@@ -12040,16 +12040,6 @@ class Scheduler:
         waiter_id: str,
     ) -> None:
         self._store_cache_thread_id = threading.get_ident()
-        _tokens, cache_to_store, _cfg, snapshots = prepared
-        arrays = self._collect_arrays_from_extracted_cache(cache_to_store)
-        if snapshots is not None:
-            iter_fn = getattr(snapshots, "iter_in_memory_extracted", None)
-            if callable(iter_fn):
-                for snapshot in iter_fn():
-                    arrays.extend(self._collect_arrays_from_extracted_cache(snapshot))
-        if arrays:
-            with _ensure_metal_sync_loaded()["_mx_buffer_access_lock"]:
-                mx.eval(*arrays)
         try:
             stored = Scheduler._store_live_cache(
                 self,
@@ -12133,7 +12123,7 @@ class Scheduler:
                 arrays.extend(self._collect_arrays_from_extracted_cache(snapshot))
         if arrays:
             with mx.stream(self._stream):
-                mx.async_eval(*arrays)
+                mx.eval(*arrays)
         store_id = f"{producer.request_id}#prefix:{len(tokens)}"
         self._pending_prefix_lookups.pop(waiter.request_id, None)
         self._ssd_prefetches.pop(waiter.request_id, None)
@@ -16853,7 +16843,7 @@ class Scheduler:
                 )
                 try:
                     stored = self._store_for_memory_requeue(request)
-                    if request.request_id not in self._pending_abort_ids:
+                    if stored > 0 and request.request_id not in self._pending_abort_ids:
                         stored_ids.add(request.request_id)
                     kept.append(f"{request.request_id[:8]} {stored}/{live_tokens}")
                 except Exception as e:
@@ -16997,6 +16987,8 @@ class Scheduler:
         if block_aware_cache is None:
             return 0
         tokens, cache_to_store, model_cache_config, snapshots = prepared
+        if not tokens:
+            return 0
         if snapshots is not None:
             snapshots.keep_staged_files = keep_staged_files
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
@@ -17016,13 +17008,15 @@ class Scheduler:
                     _store_tail_terminal=tail_terminal == len(tokens),
                     should_stop=should_stop,
                 )
-            return table.num_tokens if table else 0
         finally:
             if self.paged_cache_manager is not None:
-                table = self.paged_cache_manager.detach_block_table(store_id) or table
-                if table:
+                detached = self.paged_cache_manager.detach_block_table(store_id)
+                if detached is not None:
+                    table = detached
+                if table is not None:
                     self.paged_cache_manager.release_for_eviction(table.block_ids)
             block_aware_cache.clear_request_entry(store_id)
+        return table.num_tokens if table is not None else 0
 
     @staticmethod
     def _save_requeue_row_state(request: "Request", generation: Any, idx: int) -> None:

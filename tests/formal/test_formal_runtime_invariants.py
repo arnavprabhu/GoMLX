@@ -465,12 +465,12 @@ def test_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
 
 
 def test_inv_sch_10_live_prefix_deferral_and_async_publish():
-    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, and gate capacity."""
+    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, gate capacity, and no worker-thread eval."""
     block, reusable, common, prompt_len, source_len = z3.Ints(
         "block_10 reusable_10 common_10 prompt_10 source_10"
     )
     in_flight, cap = z3.Ints("in_flight_10 cap_10")
-    keys_match, published, sync_eval = z3.Bools("keys_10 pub_10 sync_10")
+    keys_match, published, worker_eval = z3.Bools("keys_10 pub_10 worker_eval_10")
 
     limit = z3_min(prompt_len, source_len - 1)
     target = z3_min(common, limit)
@@ -494,12 +494,12 @@ def test_inv_sch_10_live_prefix_deferral_and_async_publish():
     ]
     post_premises = [
         *base_premises,
-        z3.Implies(published, z3.And(eligible, has_cap, z3.Not(sync_eval))),
+        z3.Implies(published, z3.And(eligible, has_cap, z3.Not(worker_eval))),
     ]
     mut_premises = [
         *base_premises,
         # Mutation: allow publishing without checking key match or gate capacity
-        z3.Implies(published, z3.Not(sync_eval)),
+        z3.Implies(published, z3.Not(worker_eval)),
     ]
     violation = z3.And(
         published,
@@ -507,7 +507,7 @@ def test_inv_sch_10_live_prefix_deferral_and_async_publish():
             z3.Not(keys_match),
             restorable - reusable < block,
             in_flight + 1 > cap,
-            sync_eval,
+            worker_eval,
         ),
     )
     assert_proven_invariant(
