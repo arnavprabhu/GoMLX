@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 from packaging.version import InvalidVersion, Version
 
+from .._distribution import CUDA_HELPER_IMAGE, PRODUCT_NAME
 from ..cluster.identity import get_node_identity
 from ..cluster.pairing import get_pairing_manager
 from ..cluster.registry import get_device_registry
@@ -154,7 +155,7 @@ def resolve_target(node_id: str) -> AgentTarget:
     if no_route:
         raise UnreachableError(
             f"{name} does not answer: macOS has no route to it. If it is on, allow "
-            "local network access for oMLX (or the terminal that runs omlx serve) "
+            f"local network access for {PRODUCT_NAME} (or the terminal that runs omlx serve) "
             "in System Settings > Privacy & Security > Local Network."
         )
     raise UnreachableError(f"{name} does not answer.")
@@ -259,7 +260,7 @@ def _connect_once(target: AgentTarget, timeout: float) -> socket.socket:
         if hello.get("v") != CONTROL_VERSION:
             raise LaunchError(
                 f"{target.name} speaks another control version; update the "
-                "older of oMLX and the helper."
+                f"older of {PRODUCT_NAME} and the helper."
             )
     except (OSError, wire.ProtocolError) as error:
         sock.close()
@@ -348,7 +349,7 @@ def incompatible(
     if info.get("data_protocol") != wire.PROTOCOL:
         return (
             f"{name} speaks another prefill protocol; update the older of "
-            "oMLX and the helper."
+            f"{PRODUCT_NAME} and the helper."
         )
     contracts = info.get("contracts") or {}
     if adapter is None:
@@ -357,7 +358,9 @@ def incompatible(
     if theirs is None:
         return f"{name} does not support this model family yet."
     if theirs != adapter.contract:
-        older = "the helper" if theirs < adapter.contract else "oMLX on this Mac"
+        older = (
+            "the helper" if theirs < adapter.contract else f"{PRODUCT_NAME} on this Mac"
+        )
         return f"{name} and this Mac disagree on this model family; update {older}."
     if oqh is not None:
         reads = info.get("oqh") or {}
@@ -375,8 +378,8 @@ def outdated(info: dict) -> str | None:
     except InvalidVersion:
         pass
     return (
-        f"This oMLX comes with helper {MIN_HELPER_VERSION}; this helper runs "
-        f"{version}. To update, run docker pull jundot/omlx-cuda-helper, then "
+        f"This {PRODUCT_NAME} comes with helper {MIN_HELPER_VERSION}; this helper runs "
+        f"{version}. To update, run docker pull {CUDA_HELPER_IMAGE}, then "
         "remove the omlx-helper container and start it again with the same "
         "docker run command."
     )
