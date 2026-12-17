@@ -1427,19 +1427,23 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
+    {% call ui.modal_dialog('!apiKeySet && !apiKeyDismissed', 'if (!apiKeyVerifying) apiKeyDismissed = true', aria_labelledby='api-key-modal-title', z_cls='z-[1000]') %}
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl" @click.stop>
                 <h2 id="api-key-modal-title" class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
                 <p class="text-sm text-fg-tertiary mb-4">{{ t('chat.api_key_prompt') }}</p>
-                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);" x-text="apiKeyError"') %}{% endcall %}
+                {% call ui.status_banner('apiKeyError', kind='alert', id_attr='chat_api_key_error', cls='mb-4 flex items-start gap-2 px-3.5 py-2.5 rounded-xl border text-sm', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true"></i>
+                    <span x-text="apiKeyError"></span>
+                {% endcall %}
                 {{ ui.credential_input(
                     id='chat_api_key',
                     model_expr='apiKeyInput',
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
+                    disabled_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1447,9 +1451,15 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="!apiKeyInput.trim()">
-                    {{ t('chat.api_key_continue') }}
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    :aria-busy="apiKeyVerifying ? 'true' : 'false'">
+                    <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                        <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"></path>
+                    </svg>
+                    <span x-show="!apiKeyVerifying">{{ t('chat.api_key_continue') }}</span>
+                    <span x-show="apiKeyVerifying" x-cloak>{{ t('chat.api_key_verifying') }}</span>
                 </button>
             </div>
         </div>
@@ -1579,38 +1589,48 @@
                                 <i x-show="chat.pinned" data-lucide="pin-off" class="w-3 h-3" style="color: var(--text-muted);"></i>
                             </button>
                             <div class="relative flex-shrink-0"
-                                @click.outside="if (chatMenuId === chat.id) chatMenuId = null"
-                                @keydown.escape="if (chatMenuId === chat.id) { chatMenuId = null; $event.stopPropagation(); }">
-                                <button type="button" @click.stop="toggleChatMenu(chat.id, $el)"
+                                @click.outside="if (chatMenuId === chat.id) closeChatMenu(false)"
+                                @focusout="if (chatMenuId === chat.id && !$el.contains($event.relatedTarget)) closeChatMenu(false)">
+                                <button type="button"
+                                    :id="'chat-history-menu-trigger-' + chat.id"
+                                    @click.stop="toggleChatMenu(chat.id, $el)"
+                                    @keydown.stop="handleChatMenuTriggerKeydown($event, chat.id, $el)"
+                                    aria-haspopup="menu"
+                                    :aria-controls="'chat-history-menu-' + chat.id"
                                     class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
                                     :class="chatMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'"
                                     title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}"
                                     :aria-expanded="chatMenuId === chat.id ? 'true' : 'false'">
                                     <i data-lucide="ellipsis" class="w-3 h-3" style="color: var(--text-muted);"></i>
                                 </button>
-                                <div x-show="chatMenuId === chat.id" x-transition.opacity x-cloak
-                                    class="absolute right-0 z-50 bg-surface border border-line rounded-lg shadow-lg py-1"
-                                    :style="chatMenuUp ? { bottom: '100%', marginBottom: '4px' } : { top: '100%', marginTop: '4px' }"
-                                    style="min-width: 176px; border-color: var(--border-normal);">
-                                    <button type="button" @click.stop="chatMenuId = null; exportChatAsMarkdown(chat)"
+                                {% call ui.dropdown_panel(
+                                    "chatMenuId === chat.id",
+                                    id_expr="'chat-history-menu-' + chat.id",
+                                    close_expr="closeChatMenu(false)",
+                                    aria_labelledby_expr="'chat-history-menu-trigger-' + chat.id",
+                                    trigger_ref_expr="'chat-history-menu-trigger-' + chat.id",
+                                    panel_cls="absolute right-0 z-50 bg-surface border border-line rounded-lg shadow-lg py-1",
+                                    attrs=':style="chatMenuUp ? { bottom: \'100%\', marginBottom: \'4px\' } : { top: \'100%\', marginTop: \'4px\' }" style="min-width: 176px; border-color: var(--border-normal);"'
+                                ) %}
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); exportChatAsMarkdown(chat)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap hover:bg-surface-muted"
                                         style="color: var(--text-primary);">
                                         <i data-lucide="file-text" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.export_markdown') }}
                                     </button>
-                                    <button type="button" @click.stop="chatMenuId = null; startRenamingChat(chat)"
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); startRenamingChat(chat)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap hover:bg-surface-muted"
                                         style="color: var(--text-primary);">
                                         <i data-lucide="pencil" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.rename_tooltip') }}
                                     </button>
-                                    <div class="my-1 border-t border-line"></div>
-                                    <button type="button" @click.stop="chatMenuId = null; deleteChat(chat.id)"
+                                    <div role="separator" class="my-1 border-t border-line"></div>
+                                    <button type="button" role="menuitem" tabindex="-1" @click.stop="closeChatMenu(false); deleteChat(chat.id)"
                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left whitespace-nowrap text-danger hover:bg-danger-bg">
                                         <i data-lucide="trash-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                         {{ t('chat.delete_tooltip') }}
                                     </button>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
                     </template>
@@ -1725,8 +1745,7 @@
                         <div x-show="msg.role === 'user'" class="flex justify-end">
                             <div class="user-message" :class="{ 'is-editing': editingIndex === index }">
                                 <div x-show="editingIndex !== index" class="user-message-actions"
-                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }"
-                                    x-data="{ contextOpen: false }">
+                                    :class="{ 'user-message-actions--visible': canResendUserMessage(index) }">
                                     <button x-show="canResendUserMessage(index)"
                                         @click="resendUserMessage(index)"
                                         type="button"
@@ -1743,24 +1762,33 @@
                                         title="{{ t('chat.edit_tooltip') }}" aria-label="{{ t('chat.edit_tooltip') }}">
                                         <i data-lucide="pencil" class="w-4 h-4"></i>
                                     </button>
-                                    <div class="relative">
-                                        <button type="button" @click="contextOpen = !contextOpen" @click.outside="contextOpen = false"
+                                    <div class="relative" x-data="omlxMenu()"
+                                        @click.outside="closeMenu(false)"
+                                        @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                                        <button type="button"
+                                            x-ref="trigger"
+                                            :id="'user-msg-menu-trigger-' + index"
+                                            @click="toggle()"
+                                            @keydown="onTriggerKeydown($event)"
+                                            aria-haspopup="menu"
+                                            :aria-controls="'user-msg-menu-' + index"
+                                            :aria-expanded="open ? 'true' : 'false'"
                                             class="user-message-action-btn" title="{{ t('chat.more_actions_tooltip') }}" aria-label="{{ t('chat.more_actions_tooltip') }}">
                                             <i data-lucide="more-vertical" class="w-4 h-4"></i>
                                         </button>
 {% macro msg_menu_common() -%}
-<button x-show="!isTemporaryChat()" @click="branchChat(index); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" x-show="!isTemporaryChat()" @click="branchChat(index); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="git-branch" class="w-3.5 h-3.5"></i>
     {{ t('chat.branch_here') }}
 </button>
-<button @click="deleteMessage(index); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" @click="deleteMessage(index); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-danger-bg">
     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
     {{ t('chat.delete_message') }}
 </button>
-<button @click="copyMarkdown(msg); contextOpen = false"
+<button type="button" role="menuitem" tabindex="-1" @click="copyMarkdown(msg); closeMenu(false)"
     class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
     style="color: var(--text-primary);">
     <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
@@ -1894,11 +1922,17 @@
     x-text="window.t(samplingMode() === 'model' ? 'chat.sampling.model_hint' : 'chat.sampling.readonly_hint')"></p>
 {% endif %}
 {%- endmacro %}
-                                        <div x-show="contextOpen" x-transition
-                                            class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
-                                            style="min-width: 160px; border-color: var(--border-normal);">
+                                        {% call ui.dropdown_panel(
+                                            "open",
+                                            id_expr="'user-msg-menu-' + index",
+                                            close_expr="closeMenu(false)",
+                                            aria_labelledby_expr="'user-msg-menu-trigger-' + index",
+                                            trigger_ref_expr="$refs.trigger",
+                                            panel_cls="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]",
+                                            attrs='x-ref="panel" style="min-width: 160px; border-color: var(--border-normal);"'
+                                        ) %}
                                             {{ msg_menu_common() }}
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <template x-if="editingIndex !== index">
@@ -2112,7 +2146,7 @@
 
                         <!-- Assistant Message -->
                         <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && (!msg._error || hasPartialAssistantContent(msg))" class="assistant-message">
-                            {% call assistant_message_header('variantModelLabel(msg)', 'variantProfileLabel(msg)', 'variantProfileLabel(msg)', 'x-data="{ contextOpen: false }"') %}
+                            {% call assistant_message_header('variantModelLabel(msg)', 'variantProfileLabel(msg)', 'variantProfileLabel(msg)') %}
                                 <!-- Timeline toggle: only visible when timeline data is attached -->
                                 {% call ui.disclosure_button(
                                     'msg._perfVisible',
@@ -2140,21 +2174,29 @@
                                     show_expr='!msg._transcription',
                                     cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary'
                                 ) }}
-                                <div class="relative flex-shrink-0">
+                                <div class="relative flex-shrink-0" x-data="omlxMenu()"
+                                    @click.outside="closeMenu(false)"
+                                    @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
                                     {{ ui.icon_button(
                                         'more-vertical',
-                                        'contextOpen = !contextOpen',
+                                        'toggle()',
                                         aria_label=t('chat.more_actions_tooltip'),
                                         title=t('chat.more_actions_tooltip'),
                                         cls='w-7 h-7 flex items-center justify-center rounded-md bg-transparent text-fg-tertiary cursor-pointer transition-all hover:bg-surface-alt hover:text-fg-secondary',
-                                        attrs='@click.outside="contextOpen = false"'
+                                        attrs='x-ref="trigger" :id="\'assistant-msg-menu-trigger-\' + index" @keydown="onTriggerKeydown($event)" aria-haspopup="menu" :aria-controls="\'assistant-msg-menu-\' + index" :aria-expanded="open ? \'true\' : \'false\'"'
                                     ) }}
-                                    <div x-show="contextOpen" x-transition
-                                        class="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]"
-                                        style="min-width: 160px; border-color: var(--border-normal);">
+                                    {% call ui.dropdown_panel(
+                                        "open",
+                                        id_expr="'assistant-msg-menu-' + index",
+                                        close_expr="closeMenu(false)",
+                                        aria_labelledby_expr="'assistant-msg-menu-trigger-' + index",
+                                        trigger_ref_expr="$refs.trigger",
+                                        panel_cls="absolute right-0 top-full mt-1 z-50 bg-surface border border-line rounded-lg shadow-lg py-1 min-w-[150px]",
+                                        attrs='x-ref="panel" style="min-width: 160px; border-color: var(--border-normal);"'
+                                    ) %}
                                         {{ msg_menu_common() }}
-                                        <div class="my-1 border-t" style="border-color: var(--border-normal);"></div>
-                                        <button @click="regenerateMessage(index, { creative: true }); contextOpen = false"
+                                        <div role="separator" class="my-1 border-t" style="border-color: var(--border-normal);"></div>
+                                        <button type="button" role="menuitem" tabindex="-1" @click="regenerateMessage(index, { creative: true }); closeMenu(false)"
                                             class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                             style="color: var(--text-primary);">
                                             <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
@@ -2166,8 +2208,8 @@
                                                     style="color: var(--text-tertiary);"
                                                     x-text="window.t('chat.regenerate_with')"></div>
                                                 <template x-for="m in availableModels" :key="m.id">
-                                                    <button x-show="m.id !== currentModel"
-                                                        @click="regenerateMessage(index, { model: m.id }); contextOpen = false"
+                                                    <button type="button" role="menuitem" tabindex="-1" x-show="m.id !== currentModel"
+                                                        @click="regenerateMessage(index, { model: m.id }); closeMenu(false)"
                                                         class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-left hover:bg-surface-muted"
                                                         style="color: var(--text-primary);">
                                                         <i data-lucide="refresh-cw" class="w-3.5 h-3.5 flex-shrink-0"></i>
@@ -2176,7 +2218,7 @@
                                                 </template>
                                             </div>
                                         </template>
-                                    </div>
+                                    {% endcall %}
                                 </div>
                             {% endcall %}
                             <!-- Collapsible performance timeline -->
@@ -2404,6 +2446,26 @@
                         </button>
                     </div>
                 {% endcall %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.model_settings_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="modelSwitchError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="_adminModelsList = null; selectModel(currentModel)"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.models_retry') }}
+                        </button>
+                        <button type="button" @click="modelSwitchError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                {% endcall %}
                 <div class="input-container" :class="{ 'drag-over': isDragOver }" @dragover.prevent="isDragOver = true"
                     @dragleave.prevent="isDragOver = false" @drop.prevent="isDragOver = false; handleDrop($event)">
                     <!-- Hidden file input for image upload (multiple) -->
@@ -2507,25 +2569,37 @@
                     <!-- Composer toolbar -->
                     <div class="composer-toolbar flex flex-wrap items-center gap-1 px-2 pb-2 pt-1">
                         <!-- Attach / tools menu -->
-                        <div class="composer-menu flex-shrink-0" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-icon-btn" :class="{ 'is-open': open }"
+                        <div class="composer-menu flex-shrink-0" x-data="omlxMenu()"
+                            @click.outside="closeMenu(false)"
+                            @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                            <button type="button" id="chat-attach-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                @keydown="onTriggerKeydown($event)"
+                                aria-haspopup="menu"
+                                aria-controls="chat-attach-menu"
+                                class="composer-icon-btn" :class="{ 'is-open': open }"
                                 :disabled="!apiKeySet || !currentModel"
                                 :title="window.t('chat.composer.attach')" :aria-label="window.t('chat.composer.attach')"
-                                :aria-expanded="open">
+                                :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="plus" class="w-5 h-5"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-1.5"
-                                style="--popover-w: 15rem;">
-                                <button x-show="hasVisionSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.imageInput.click()"
+                            {% call ui.dropdown_panel(
+                                "open",
+                                id_attr="chat-attach-menu",
+                                close_expr="closeMenu(false)",
+                                trigger_id="chat-attach-trigger",
+                                trigger_ref_expr="$refs.trigger",
+                                panel_cls="composer-popover left-0 p-1.5",
+                                attrs='x-ref="panel" style="--popover-w: 15rem;"'
+                            ) %}
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasVisionSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.imageInput.click()"
                                     :disabled="isCurrentChatStreaming() || imageLimitReached()">
                                     <i data-lucide="image" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_image') }}</span>
                                 </button>
-                                <button x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.documentInput.click()"
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.documentInput.click()"
                                     :disabled="isCurrentChatStreaming() || uploadDocuments.length >= markitdownSettings.max_files_per_request">
                                     <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_document') }}</span>
@@ -2535,13 +2609,13 @@
                                     style="color: var(--text-tertiary);">
                                     {{ t('chat.attach_hint') }}
                                 </div>
-                                <button x-show="hasAsrSupport()" class="composer-menu-item"
-                                    @click="open = false; $refs.audioInput.click()"
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasAsrSupport()" class="composer-menu-item"
+                                    @click="closeMenu(false); $refs.audioInput.click()"
                                     :disabled="isCurrentChatStreaming() || micActive() || uploadAudio">
                                     <i data-lucide="audio-lines" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_audio') }}</span>
                                 </button>
-                                <div x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
+                                <div role="separator" x-show="!hasAsrSupport() && (hasVisionSupport() || hasDocumentSupport())"
                                     class="my-1 border-t border-line"></div>
                                 {% call ui.inline_switch(
                                     'chatSettings.webSearchEnabled',
@@ -2549,12 +2623,14 @@
                                     cls='composer-menu-item',
                                     show_expr='!hasAsrSupport()',
                                     aria_label=t('chat.composer.web_search'),
-                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')"
+                                    title_expr="window.t(chatSettings.webSearchEnabled ? 'chat.web_search_on' : 'chat.web_search_off')",
+                                    role='menuitemcheckbox',
+                                    attrs='tabindex="-1"'
                                 ) %}
                                     <i data-lucide="globe" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span class="flex-1">{{ t('chat.composer.web_search') }}</span>
                                 {% endcall %}
-                            </div>
+                            {% endcall %}
                         </div>
 
                         <!-- Web search chip (visible while enabled) -->
@@ -2567,23 +2643,28 @@
                         </button>
 
                         <!-- Sampling / profile settings -->
-                        <div class="composer-menu flex-shrink-0" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-icon-btn" :class="{ 'is-open': open }"
+                        <div class="composer-menu flex-shrink-0" x-data="omlxPopover()"
+                            @click.outside="closePopover(false)"
+                            @keydown="onKeydown($event)">
+                            <button type="button" id="chat-settings-popover-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                aria-haspopup="dialog"
+                                aria-controls="chat-settings-popover"
+                                class="composer-icon-btn" :class="{ 'is-open': open }"
                                 :disabled="!apiKeySet || !currentModel"
                                 :title="window.t('chat.composer.settings')" :aria-label="window.t('chat.composer.settings')"
-                                :aria-expanded="open">
+                                :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-3 space-y-3"
+                            <div id="chat-settings-popover" role="dialog" aria-label="{{ t('chat.composer.settings') }}"
+                                x-show="open" x-transition.opacity x-cloak class="composer-popover left-0 p-3 space-y-3"
                                 style="--popover-w: 20rem;">
                                 <!-- Active profile -->
                                 <div class="space-y-1">
                                     <div class="flex items-center justify-between">
                                         <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
                                             style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
-                                        <button @click="open = false; rightSidebarTab = 'profile'; openRightDrawer()"
+                                        <button type="button" @click="closePopover(false); rightSidebarTab = 'profile'; openRightDrawer()"
                                             class="text-caption hover:underline" style="color: var(--text-tertiary);">
                                             {{ t('chat.composer.edit_profile') }}
                                         </button>
@@ -2608,7 +2689,7 @@
                                 {{ sampling_grid(editable_profile=false) }}
 
                                 <div class="flex items-center justify-end pt-2 border-t border-line">
-                                    <button @click="open = false; rightSidebarTab = 'chat'; openRightDrawer()"
+                                    <button type="button" @click="closePopover(false); rightSidebarTab = 'chat'; openRightDrawer()"
                                         class="flex items-center gap-1 text-xs hover:underline" style="color: var(--text-secondary);">
                                         <span>{{ t('chat.composer.all_settings') }}</span>
                                         <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
@@ -2621,20 +2702,33 @@
 
                         <!-- Model picker -->
                         <div x-show="apiKeySet && currentModel && availableModels.length > 0" x-cloak
-                            class="composer-menu min-w-0" style="max-width: 15rem;" x-data="{ open: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :title="window.t('chat.switch_model')" :aria-expanded="open" style="max-width: 100%;">
+                            class="composer-menu min-w-0" style="max-width: 15rem;" x-data="omlxMenu()"
+                            @click.outside="closeMenu(false)"
+                            @focusout="if (!$el.contains($event.relatedTarget)) closeMenu(false)">
+                            <button type="button" id="chat-model-picker-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                @keydown="onTriggerKeydown($event)"
+                                aria-haspopup="menu"
+                                aria-controls="chat-model-picker-menu"
+                                class="composer-pill" :class="{ 'is-open': open }"
+                                :title="window.t('chat.switch_model')" :aria-expanded="open ? 'true' : 'false'" style="max-width: 100%;">
                                 <i data-lucide="box" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span class="truncate min-w-0" :title="(availableModels.find(m => m.id === currentModel)?.name) || currentModel" x-text="(availableModels.find(m => m.id === currentModel)?.name) || currentModel"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak
-                                class="composer-popover right-0 p-1.5 overflow-y-auto"
-                                style="--popover-w: 17rem; max-height: 20rem;">
+                            {% call ui.dropdown_panel(
+                                "open",
+                                id_attr="chat-model-picker-menu",
+                                close_expr="closeMenu(false)",
+                                trigger_id="chat-model-picker-trigger",
+                                trigger_ref_expr="$refs.trigger",
+                                panel_cls="composer-popover right-0 p-1.5 overflow-y-auto",
+                                attrs='x-ref="panel" style="--popover-w: 17rem; max-height: 20rem;"'
+                            ) %}
                                 <template x-for="model in availableModels" :key="model.id">
-                                    <button @click="selectModel(model.id); open = false" :title="model.name"
+                                    <button type="button" role="menuitemradio" tabindex="-1"
+                                        :aria-checked="model.id === currentModel ? 'true' : 'false'"
+                                        @click="selectModel(model.id); closeMenu(true)" :title="model.name"
                                         class="composer-menu-item" :class="model.id === currentModel ? 'font-semibold' : ''">
                                         <span class="w-3.5 h-3.5 flex-shrink-0 flex items-center justify-center"
                                             :style="'color: var(--timeline-accent); visibility:' + (model.id === currentModel ? 'visible' : 'hidden')">
@@ -2646,7 +2740,7 @@
                                         </span>
                                     </button>
                                 </template>
-                            </div>
+                            {% endcall %}
                         </div>
 
                         <!-- Interactive recovery pill when API key is missing or model loading failed -->
@@ -2669,20 +2763,25 @@
 
                         <!-- Reasoning level -->
                         <div x-show="currentModel && reasoningStops().length > 0" x-cloak
-                            class="composer-menu flex-shrink-0" x-data="{ open: false, advanced: false }"
-                            @click.outside="open = false"
-                            @keydown.escape="if (open) { open = false; $event.stopPropagation(); }">
-                            <button @click="open = !open" class="composer-pill" :class="{ 'is-open': open }"
-                                :title="window.t('chat.reasoning.label')" :aria-expanded="open">
+                            class="composer-menu flex-shrink-0" x-data="{ ...omlxPopover(), advanced: false }"
+                            @click.outside="closePopover(false)"
+                            @keydown="onKeydown($event)">
+                            <button type="button" id="chat-reasoning-popover-trigger" x-ref="trigger"
+                                @click="toggle()"
+                                aria-haspopup="dialog"
+                                aria-controls="chat-reasoning-popover"
+                                class="composer-pill" :class="{ 'is-open': open }"
+                                :title="window.t('chat.reasoning.label')" :aria-expanded="open ? 'true' : 'false'">
                                 <i data-lucide="brain" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                                 <span x-text="reasoningPillLabel()"></span>
                                 <i data-lucide="chevron-down" class="w-3.5 h-3.5 flex-shrink-0" style="color: var(--text-tertiary);"></i>
                             </button>
-                            <div x-show="open" x-transition.opacity x-cloak class="composer-popover right-0 px-4 pt-3 pb-4"
+                            <div id="chat-reasoning-popover" role="dialog" aria-label="{{ t('chat.reasoning.label') }}"
+                                x-show="open" x-transition.opacity x-cloak class="composer-popover right-0 px-4 pt-3 pb-4"
                                 style="--popover-w: 19rem;">
-                                <button @click="advanced = !advanced"
+                                <button type="button" @click="advanced = !advanced"
                                     class="w-full flex items-center justify-center gap-1 py-1 text-sm font-medium"
-                                    style="color: var(--text-primary);" :aria-expanded="advanced">
+                                    style="color: var(--text-primary);" :aria-expanded="advanced ? 'true' : 'false'">
                                     <span x-text="reasoningLevelLabel(reasoningLevel())"></span>
                                     <span class="inline-flex transition-transform"
                                         :style="advanced ? 'color: var(--text-tertiary); transform: rotate(90deg);' : 'color: var(--text-tertiary);'">
@@ -3278,6 +3377,7 @@
             // API Key
             apiKeySet: Boolean({{ keyless_allowed | default(false) | tojson }} || {{ api_key | default('') | tojson }} || localStorage.getItem(API_KEY_STORAGE_KEY)),
             apiKeyDismissed: false,
+            apiKeyVerifying: false,
             apiKeyInput: '',
             apiKeyError: '',
 
@@ -3285,6 +3385,7 @@
             modelsLoadState: 'idle',
             modelsLoadError: '',
             modelsRefreshError: '',
+            modelSwitchError: '',
             hasOnlyNonChatModels: false,
 
             // UI State
@@ -6094,29 +6195,51 @@
         });
     },
 
-    handleUnauthorized(message) {
+    handleUnauthorized(message, { silentToast = false } = {}) {
         const errorMessage = message || window.t('chat.error.incorrect_api_key');
-        window.omlxToast?.('error', errorMessage);
+        if (!silentToast) {
+            window.omlxToast?.('error', errorMessage);
+        }
         localStorage.removeItem(API_KEY_STORAGE_KEY);
         this.apiKeySet = false;
         this.apiKeyDismissed = false;
         this.apiKeyError = errorMessage;
         this.modelsRefreshError = '';
+        this.modelSwitchError = '';
     },
 
     async saveApiKey() {
-        if (!this.apiKeyInput.trim()) return;
+        if (this.apiKeyVerifying) return;
+        const trimmedKey = this.apiKeyInput.trim();
+        if (!trimmedKey) return;
+        this.apiKeyVerifying = true;
         this.apiKeyError = '';
-        localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKeyInput.trim());
-        this.apiKeySet = true;
-        this.apiKeyInput = '';
+        localStorage.setItem(API_KEY_STORAGE_KEY, trimmedKey);
         try {
-            await this.loadModels();
+            const status = await this.loadModels({ silentUnauthorizedToast: true });
+            if (status !== 'ok') {
+                if (status !== 'unauthorized') {
+                    localStorage.removeItem(API_KEY_STORAGE_KEY);
+                    this.apiKeySet = false;
+                    this.apiKeyDismissed = false;
+                    this.apiKeyError = this.modelsLoadError || window.t('chat.models_error_description');
+                }
+                return;
+            }
+            this.apiKeySet = true;
+            this.apiKeyDismissed = false;
+            this.apiKeyInput = '';
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
         } catch (e) {
             console.error('Failed to load models after saving API key:', e);
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
+            this.apiKeySet = false;
+            this.apiKeyDismissed = false;
+            this.apiKeyError = e?.message || window.t('chat.models_error_description');
+        } finally {
+            this.apiKeyVerifying = false;
         }
         if (this.apiKeySet) {
             await this.loadChatHistory();
@@ -6176,7 +6299,7 @@
         return { signal: controller.signal, dispose };
     },
 
-            async loadModels({ background = false } = {}) {
+            async loadModels({ background = false, silentUnauthorizedToast = false } = {}) {
         if (!background) {
             this.modelsLoadState = 'loading';
             this.modelsLoadError = '';
@@ -6207,12 +6330,12 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    this.handleUnauthorized();
+                    this.handleUnauthorized(null, { silentToast: silentUnauthorizedToast });
                     if (!background) {
                         this.modelsLoadState = 'idle';
                         this.modelsLoadError = '';
                     }
-                    return;
+                    return 'unauthorized';
                 }
                 throw new Error(
                     window.t('chat.models_error_status').replace('{status}', String(modelsResponse.status))
@@ -6309,18 +6432,20 @@
             this.modelsLoadState = this.availableModels.length > 0 ? 'ready' : 'empty';
             this.modelsLoadError = '';
             this.modelsRefreshError = '';
+            return 'ok';
         } catch (error) {
             console.error('Error loading models:', error);
             const errorMessage = error?.message || window.t('chat.models_error_description');
             if (background && this.availableModels.length > 0 && this.currentModel) {
                 this.modelsRefreshError = errorMessage;
-                return;
+                return 'error';
             }
             this.availableModels = [];
             this.reconcileCurrentModelAfterLoad(null);
             this.modelsLoadState = 'error';
             this.modelsLoadError = errorMessage;
             this.modelsRefreshError = '';
+            return 'error';
         }
     },
 
@@ -6346,25 +6471,27 @@
     },
 
     async loadModelCapabilities(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
+            return true;
         } catch (e) {
             console.error('Failed to load model capabilities:', e);
+            return false;
         }
     },
 
     /** One-time defaults from admin when a chat session has no saved settings yet. */
     async loadAdminModelDefaults(modelId) {
-        if (!modelId) return;
+        if (!modelId) return false;
         try {
             const models = await this.fetchAdminModelsList();
             const model = models.find(m => m.id === modelId);
-            if (!model) return;
+            if (!model) return false;
 
             this.isMtpCompatible = !!model.mtp_compatible;
             this.isVlm = model.model_type === 'vlm';
@@ -6388,29 +6515,39 @@
             this.speculativeEngine = 'none';
             this.speculativeDraftModel = '';
             this.modelSettingsDirty = false;
+            return true;
         } catch (e) {
             console.error('Failed to load admin model defaults:', e);
+            return false;
         }
     },
 
     async ensureSessionModelSettings(session, modelId) {
-        if (!session || !modelId) return;
+        if (!session || !modelId) return false;
         const gatewayId = this.resolveGatewayModelId(modelId);
         if (this.loadModelSettingsForModel(session, gatewayId)) {
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         const legacyFlat = session.model === gatewayId && session.modelSettings;
         if (legacyFlat) {
             this.applySessionModelSettings(session);
-            await this.loadModelCapabilities(gatewayId);
-            return;
+            return await this.loadModelCapabilities(gatewayId);
         }
         session.modelSettings = null;
         session.speculativeEngine = null;
         session.speculativeDraftModel = null;
-        await this.loadAdminModelDefaults(gatewayId);
+        const loaded = await this.loadAdminModelDefaults(gatewayId);
+        if (!loaded) {
+            this.modelSettings = this.defaultModelSettings();
+            this.speculativeEngine = 'none';
+            this.speculativeDraftModel = '';
+            this.modelSettingsDirty = false;
+            this.isVlm = false;
+            this.isMtpCompatible = false;
+            return false;
+        }
         this.syncSessionModelSettingsFromUi(session);
+        return true;
     },
 
     onModelSettingsChange() {
@@ -6751,6 +6888,8 @@
     async selectModel(modelId) {
         const session = this.getChatSession(this.currentChatId, true);
         const gatewayId = this.resolveGatewayModelId(modelId);
+        const displayModel = this.availableModels.find(m => m.id === gatewayId)?.name || gatewayId;
+        this.modelSwitchError = '';
         try {
             if (session?.model && session.model !== gatewayId) {
                 this.syncSessionModelSettingsFromUi(session);
@@ -6765,23 +6904,41 @@
                 this.uploadAudio = null;
                 this.stopMicTranscription({ discard: true });
             }
+            let metadataLoaded = true;
             if (session) {
                 session.model = gatewayId;
                 if (!this.loadModelSettingsForModel(session, gatewayId)) {
                     session.modelSettings = null;
                     session.speculativeEngine = null;
                     session.speculativeDraftModel = null;
-                    await this.ensureSessionModelSettings(session, gatewayId);
-                    this.saveModelSettingsForModel(session, gatewayId);
+                    metadataLoaded = await this.ensureSessionModelSettings(session, gatewayId);
+                    if (metadataLoaded) {
+                        this.saveModelSettingsForModel(session, gatewayId);
+                        this.persistChatSettingsToHistory(this.currentChatId);
+                    }
                 } else {
-                    await this.loadModelCapabilities(gatewayId);
+                    metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                    if (!metadataLoaded) {
+                        this.isVlm = false;
+                        this.isMtpCompatible = false;
+                    }
+                    this.persistChatSettingsToHistory(this.currentChatId);
                 }
-                this.persistChatSettingsToHistory(this.currentChatId);
             } else {
-                await this.loadModelCapabilities(gatewayId);
+                metadataLoaded = await this.loadModelCapabilities(gatewayId);
+                if (!metadataLoaded) {
+                    this.isVlm = false;
+                    this.isMtpCompatible = false;
+                }
+            }
+            if (!metadataLoaded) {
+                this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                    .replace('{model}', displayModel);
             }
         } catch (e) {
             console.error('Failed to switch model:', e);
+            this.modelSwitchError = window.t('chat.recovery.model_settings_failed_description')
+                .replace('{model}', displayModel);
         }
     },
 
@@ -7408,15 +7565,42 @@
         this.renameDraft = '';
     },
 
-    toggleChatMenu(chatId, button) {
-        if (this.chatMenuId === chatId) {
-            this.chatMenuId = null;
-            return;
-        }
+    openChatMenu(chatId, button, focusPos = false) {
         // Open upward when the menu would be clipped by the bottom of the scrolling list.
         const list = this.$refs.chatList;
-        this.chatMenuUp = !!list && button.getBoundingClientRect().bottom + 80 > list.getBoundingClientRect().bottom;
+        this.chatMenuUp = !!list && !!button && button.getBoundingClientRect().bottom + 80 > list.getBoundingClientRect().bottom;
         this.chatMenuId = chatId;
+        if (focusPos) {
+            const position = focusPos === 'last' ? 'last' : 'first';
+            this.$nextTick(() => {
+                window.omlxMenuTooltip?.focusMenuItem('chat-history-menu-' + chatId, position);
+            });
+        }
+    },
+
+    closeChatMenu(restoreFocus = false) {
+        const prevId = this.chatMenuId;
+        this.chatMenuId = null;
+        if (restoreFocus && prevId) {
+            const trigger = document.getElementById('chat-history-menu-trigger-' + prevId);
+            if (trigger) trigger.focus();
+        }
+    },
+
+    toggleChatMenu(chatId, button) {
+        if (this.chatMenuId === chatId) {
+            this.closeChatMenu(false);
+            return;
+        }
+        this.openChatMenu(chatId, button, false);
+    },
+
+    handleChatMenuTriggerKeydown(event, chatId, button) {
+        window.omlxMenuTooltip?.handleMenuTriggerKeydown(event, {
+            isOpen: () => this.chatMenuId === chatId,
+            open: (focusPos) => this.openChatMenu(chatId, button, focusPos),
+            close: (restoreFocus) => this.closeChatMenu(restoreFocus),
+        });
     },
 
     saveRenamedChat(chatId) {

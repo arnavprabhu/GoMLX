@@ -307,7 +307,12 @@ def test_dashboard_tab_keyboard_navigation(keyboard_page):
         theme_trigger.focus()
         page.keyboard.press(key)
         expect(theme_menu).to_be_visible()
-        expect(theme_menu.locator('[role="menuitem"]').first).to_be_focused()
+        radios = theme_menu.locator('[role="menuitemradio"]')
+        assert radios.count() == 3
+        expect(radios.first).to_be_focused()
+        expect(
+            theme_menu.locator('[role="menuitemradio"][aria-checked="true"]')
+        ).to_have_count(1)
         readability = theme_menu.locator('[role="menuitemcheckbox"]')
         expect(readability).to_have_attribute("aria-checked", "false")
         page.keyboard.press("Escape")
@@ -666,6 +671,14 @@ def _assert_min_target_size(locator, minimum=24):
     return box
 
 
+def _assert_non_overlapping_horizontal_gap(left_box, right_box, minimum_gap=8):
+    gap = round(right_box["x"] - (left_box["x"] + left_box["width"]), 2)
+    assert gap >= minimum_gap, (
+        f"Expected horizontal gap >= {minimum_gap}px between adjacent controls, got {gap}px "
+        f"(left={left_box}, right={right_box})"
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
@@ -678,6 +691,60 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
             app.globalSettings.auth.sub_keys = [
                 {name: 'CI Key', key: 'sk-omlx-1234567890abcdef', created_at: '2026-01-15T00:00:00Z'}
             ];
+            app.globalSettings.server.distributed_inference_active = true;
+            app.stats.active_models = {
+                memory_pressure: { enabled: false },
+                models: [{
+                    id: 'sample-model',
+                    pinned: false,
+                    request_abort: true,
+                    active_requests: 1,
+                    prefilling: [{
+                        request_id: 'req-prefill-12345678',
+                        processed: 512,
+                        total: 1024,
+                        speed: 120,
+                        elapsed: 1.2,
+                    }],
+                    generating: [{
+                        request_id: 'req-gen-12345678',
+                        generated_tokens: 42,
+                        tokens_per_second: 35.5,
+                        elapsed_seconds: 1.5,
+                        last_activity_age_seconds: 0,
+                    }],
+                }],
+            };
+            app.benchQueue = [{ queue_id: 'q-1', model_id: 'sample-model' }];
+            app.benchSingleResults = [{
+                prompt_tokens: 1024,
+                ttft_ms: 12.3,
+                tpot_ms: 4.5,
+                processing_tps: 100.0,
+                gen_tps: 50.0,
+                e2e_latency_s: 1.234,
+                total_throughput: 80.0,
+                peak_memory_bytes: 1073741824,
+            }];
+            app.benchBatchResults = [{
+                batch_size: 4,
+                gen_tps: 120.0,
+                speedup: 2.4,
+                processing_tps: 200.0,
+                ttft_ms: 20.0,
+                e2e_latency_s: 2.0,
+            }];
+            app.accQueue = [{ model_id: 'sample-model', benchmarks: ['mmlu'] }];
+            app.accAllResults = [{
+                benchmark: 'mmlu',
+                model_id: 'sample-model',
+                accuracy: 0.85,
+                correct: 85,
+                total: 100,
+                time_s: 12.4,
+                category_scores: { math: { correct: 10, total: 10, accuracy: 1.0 } },
+                _showCategories: false,
+            }];
         }""",
         theme,
     )
@@ -705,6 +772,172 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     reveal_subkey = page.locator('button[\\@click*="showSubKeys"]').first
     expect(reveal_subkey).to_be_visible()
     _assert_min_target_size(reveal_subkey)
+
+    # Active models stop-request icon buttons (blocks/_active_models.html)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'status';
+    }""")
+    expect(page.locator("#panel-status")).to_be_visible()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.dashLayout = DashboardLayout.defaultLayout();
+        app.ensureDashboardGrid();
+    }""")
+    stop_buttons = page.locator('button[\\@click*="abortRequest("]:visible')
+    expect(stop_buttons.first).to_be_visible()
+    assert stop_buttons.count() >= 2
+    for idx in range(stop_buttons.count()):
+        _assert_min_target_size(stop_buttons.nth(idx))
+
+    # Logs level help tooltip button (_logs.html)
+    page.locator("#tab-logs").click()
+    logs_tip_btn = page.locator('button[aria-describedby="logs-level-tooltip"]')
+    expect(logs_tip_btn).to_be_visible()
+    _assert_min_target_size(logs_tip_btn)
+
+    # Throughput benchmark table header tooltip buttons and queue remove (_bench.html)
+    page.locator("#tab-bench").click()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.benchTab = 'throughput';
+    }""")
+    bench_panel = page.locator("#panel-bench")
+    bench_queue_remove = bench_panel.locator(
+        'button[\\@click="removeFromBenchQueue(q.queue_id)"]'
+    ).first
+    expect(bench_queue_remove).to_be_visible()
+    _assert_min_target_size(bench_queue_remove)
+
+    bench_th_tips = bench_panel.locator('th button[\\@mouseenter*="showTip("]:visible')
+    expect(bench_th_tips.first).to_be_visible()
+    assert bench_th_tips.count() == 15
+    for idx in range(bench_th_tips.count()):
+        _assert_min_target_size(bench_th_tips.nth(idx))
+
+    # Accuracy benchmark compact controls (_bench_accuracy.html)
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.benchTab = 'accuracy';
+    }""")
+    acc_advanced = bench_panel.locator(
+        'button[\\@click="accAdvancedOptionsOpen = !accAdvancedOptionsOpen"]'
+    )
+    acc_queue_remove = bench_panel.locator(
+        'button[\\@click="removeFromAccQueue(idx)"]'
+    ).first
+    acc_categories = bench_panel.locator(
+        'button[\\@click="r._showCategories = !r._showCategories"]'
+    ).first
+    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
+        expect(ctrl).to_be_visible()
+        _assert_min_target_size(ctrl)
+
+    # Cluster pairing and staging compact caption buttons (_cluster.html)
+    page.locator("#tab-cluster").click()
+    page.evaluate("""() => {
+        const cw = Alpine.$data(document.querySelector('[x-data="clusterWizard()"]'));
+        cw.devicesLoaded = true;
+        cw.devicesUnreachable = false;
+        cw.choosingModel = false;
+        cw.stage = null;
+        cw.join.state = 'error';
+        cw.join.error = 'Code expired';
+        cw.pairing.target = { node_id: 'peer-1', name: 'Peer Mac' };
+    }""")
+    join_restart = page.locator("[data-cluster-join-restart]")
+    pair_deny = page.locator("[data-cluster-deny]")
+    expect(join_restart).to_be_visible()
+    expect(pair_deny).to_be_visible()
+    _assert_min_target_size(join_restart)
+    _assert_min_target_size(pair_deny)
+
+    page.evaluate("""() => {
+        const cw = Alpine.$data(document.querySelector('[x-data="clusterWizard()"]'));
+        cw.choosingModel = true;
+        cw.stage = 'plan';
+        cw.plan = {
+            strategy: 'pipeline',
+            total_layers: 32,
+            assignments: [{ rank: 0, node_id: 'self', start_layer: 0, end_layer: 32, layer_count: 32 }],
+        };
+        cw.stagingJob = { status: 'running', nodes: [] };
+    }""")
+    staging_dismiss = page.locator("[data-cluster-staging-dismiss]")
+    expect(staging_dismiss).to_be_visible()
+    _assert_min_target_size(staging_dismiss)
+
+    # Model settings modal templates, profiles, delete confirm, and footer dismiss (_modal_model_settings.html)
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.presetsDrawerOpen = true;
+        app.templates = [{ name: 'tmpl-1', display_name: 'Fast Template', settings: { temperature: 0.2 } }];
+        app.templateDeleteConfirm = 'tmpl-1';
+        app.profiles = [{ name: 'prof-1', display_name: 'Coding Profile', expose_as_model: true, settings: { temperature: 0.7 } }];
+        app.profileDeleteConfirm = 'prof-1';
+        app.modelSettingsValidation = { message: '', tab: null };
+        app.modelSettingsSaveError = '';
+        app.modelSettingsStatusBanner = { visible: true, message: 'Reload required' };
+        app.profileScope = 'global';
+    }""")
+    footer_dismiss = model_dialog.locator(
+        'button[\\@click="dismissModelSettingsStatusBanner()"]'
+    )
+    expect(footer_dismiss).to_be_visible()
+    _assert_min_target_size(footer_dismiss)
+
+    tmpl_edit = model_dialog.locator(
+        'button[\\@click="editingTemplate = tmpl.name"]'
+    ).first
+    tmpl_delete = model_dialog.locator(
+        'button[\\@click="templateDeleteConfirm = tmpl.name"]'
+    ).first
+    tmpl_yes = model_dialog.locator(
+        'button[\\@click="deleteTemplate(tmpl.name)"]'
+    ).first
+    tmpl_no = model_dialog.locator(
+        'button[\\@click="templateDeleteConfirm = null"]'
+    ).first
+    for ctrl in (tmpl_edit, tmpl_delete, tmpl_yes, tmpl_no):
+        expect(ctrl).to_be_visible()
+    tmpl_edit_box = _assert_min_target_size(tmpl_edit)
+    tmpl_delete_box = _assert_min_target_size(tmpl_delete)
+    tmpl_yes_box = _assert_min_target_size(tmpl_yes)
+    tmpl_no_box = _assert_min_target_size(tmpl_no)
+    _assert_non_overlapping_horizontal_gap(
+        tmpl_edit_box, tmpl_delete_box, minimum_gap=8
+    )
+    _assert_non_overlapping_horizontal_gap(tmpl_yes_box, tmpl_no_box, minimum_gap=8)
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.profileScope = 'model';
+    }""")
+    prof_edit = model_dialog.locator(
+        'button[\\@click*="editingProfile = p.name"]'
+    ).first
+    prof_delete = model_dialog.locator(
+        'button[\\@click="profileDeleteConfirm = p.name"]'
+    ).first
+    prof_yes = model_dialog.locator('button[\\@click="deleteProfile(p.name)"]').first
+    prof_no = model_dialog.locator(
+        'button[\\@click="profileDeleteConfirm = null"]'
+    ).first
+    for ctrl in (prof_edit, prof_delete, prof_yes, prof_no):
+        expect(ctrl).to_be_visible()
+    prof_edit_box = _assert_min_target_size(prof_edit)
+    prof_delete_box = _assert_min_target_size(prof_delete)
+    prof_yes_box = _assert_min_target_size(prof_yes)
+    prof_no_box = _assert_min_target_size(prof_no)
+    _assert_non_overlapping_horizontal_gap(
+        prof_edit_box, prof_delete_box, minimum_gap=8
+    )
+    _assert_non_overlapping_horizontal_gap(prof_yes_box, prof_no_box, minimum_gap=8)
 
 
 @pytest.mark.integration
@@ -1358,6 +1591,27 @@ def test_status_indicator_and_rating_meter_macros_fail_fast_without_labels():
     assert 'aria-hidden="true"' in meter_html
 
 
+def test_tooltip_button_macro_requires_aria_label():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    with pytest.raises(UndefinedError, match="missing_aria_label_on_tooltip_button"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.tooltip_button(icon='info') }}"
+        ).render()
+
+    rendered = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.tooltip_button(aria_label='Help', describedby='help-tip') }}"
+    ).render()
+    assert 'type="button"' in rendered
+    assert 'aria-label="Help"' in rendered
+    assert 'aria-describedby="help-tip"' in rendered
+    assert "target-min-24" in rendered
+    assert 'aria-hidden="true"' in rendered
+
+
 def test_rendered_dashboard_and_chat_images_all_have_alt():
     from html.parser import HTMLParser
 
@@ -1709,4 +1963,323 @@ def test_settings_sticky_bar_does_not_obscure_keyboard_focus(
     assert (
         sticky_button.evaluate("el => getComputedStyle(el).scrollMarginBottom")
         == "16px"
+    )
+
+
+@pytest.mark.integration
+def test_dashboard_kwargs_and_bench_download_menus_keyboard(keyboard_page):
+    page, expect = keyboard_page
+
+    # 1. Model settings kwargs Add menu inside <dialog>: Escape closes ONLY the menu.
+    page.locator("#tab-models").click()
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model_dialog = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model_dialog).to_be_visible()
+    page.evaluate("""() => {
+        Alpine.$data(document.querySelector('[x-data="dashboard()"]')).modelSettingsTab = 'performance';
+    }""")
+
+    add_trigger = model_dialog.locator("#mms-add-kwarg-trigger")
+    add_menu = model_dialog.locator("#mms-add-kwarg-menu")
+    add_trigger.scroll_into_view_if_needed()
+    add_trigger.focus()
+    expect(add_trigger).to_have_attribute("aria-haspopup", "menu")
+    expect(add_trigger).to_have_attribute("aria-expanded", "false")
+
+    page.keyboard.press("ArrowDown")
+    expect(add_menu).to_be_visible()
+    expect(add_trigger).to_have_attribute("aria-expanded", "true")
+    visible_items = add_menu.locator('[role="menuitem"]:visible')
+    expect(visible_items.first).to_be_focused()
+    page.keyboard.press("End")
+    expect(visible_items.last).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(add_menu).not_to_be_visible()
+    expect(add_trigger).to_have_attribute("aria-expanded", "false")
+    expect(add_trigger).to_be_focused()
+    expect(model_dialog).to_be_visible()
+
+    # Second Escape closes the parent modal dialog.
+    page.keyboard.press("Escape")
+    expect(model_dialog).not_to_be_visible()
+
+    # 2. Accuracy benchmark Download menu: Enter/ArrowDown/Escape + focus restore.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'bench';
+        app.benchTab = 'accuracy';
+        app.accAllResults = [{
+            model_id: 'sample-model',
+            benchmark: 'mmlu',
+            accuracy: 0.75,
+            correct: 3,
+            total: 4,
+            time_s: 1.2,
+            timestamp: '2026-01-01T00:00:00Z',
+            category_scores: {},
+        }];
+    }""")
+    dl_trigger = page.locator("#acc-download-trigger-0")
+    dl_menu = page.locator("#acc-download-menu-0")
+    expect(dl_trigger).to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-haspopup", "menu")
+    dl_trigger.focus()
+    page.keyboard.press("Enter")
+    expect(dl_menu).to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-expanded", "true")
+    dl_items = dl_menu.locator('[role="menuitem"]')
+    expect(dl_items.first).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(dl_items.nth(1)).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(dl_menu).not_to_be_visible()
+    expect(dl_trigger).to_have_attribute("aria-expanded", "false")
+    expect(dl_trigger).to_be_focused()
+
+
+@pytest.mark.integration
+def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
+    page, expect = chat_page
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.apiKeySet = true;
+        app.availableModels = [
+            { id: 'model-a', name: 'Model A', is_favorite: false, has_vision: true },
+            { id: 'model-b', name: 'Model B', is_favorite: true, has_vision: false },
+        ];
+        app._adminModelsList = [
+            { id: 'model-a', reasoning_levels: ['off', 'low', 'medium', 'high'] },
+            { id: 'model-b', reasoning_levels: [] },
+        ];
+        app.currentModel = 'model-a';
+        app.chatHistory = [{ id: 'chat-1', title: 'Test Chat', updatedAt: new Date().toISOString(), pinned: false, messages: [] }];
+        app.currentChatId = 'chat-1';
+        app.messages = [
+            { id: 'u1', role: 'user', content: 'Hello', _web: {} },
+            { id: 'a1', role: 'assistant', content: 'Hi there', model: 'model-a', _web: {} },
+        ];
+    }""")
+
+    # 1. Chat history More actions menu
+    hist_trigger = page.locator("#chat-history-menu-trigger-chat-1")
+    hist_menu = page.locator("#chat-history-menu-chat-1")
+    hist_trigger.focus()
+    expect(hist_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("ArrowDown")
+    expect(hist_menu).to_be_visible()
+    expect(hist_trigger).to_have_attribute("aria-expanded", "true")
+    expect(hist_menu.locator('[role="menuitem"]').first).to_be_focused()
+    page.keyboard.press("End")
+    expect(hist_menu.locator('[role="menuitem"]').last).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(hist_menu).not_to_be_visible()
+    expect(hist_trigger).to_be_focused()
+
+    # 2. User and assistant message More actions menus
+    for trigger_id, menu_id in (
+        ("user-msg-menu-trigger-0", "user-msg-menu-0"),
+        ("assistant-msg-menu-trigger-1", "assistant-msg-menu-1"),
+    ):
+        trigger = page.locator(f"#{trigger_id}")
+        menu = page.locator(f"#{menu_id}")
+        trigger.focus()
+        expect(trigger).to_have_attribute("aria-haspopup", "menu")
+        page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        expect(trigger).to_have_attribute("aria-expanded", "true")
+        items = menu.locator('[role="menuitem"]:visible')
+        expect(items.first).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        expect(items.nth(1)).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(menu).not_to_be_visible()
+        expect(trigger).to_be_focused()
+
+    # 3. Composer Attach menu (menuitem + menuitemcheckbox)
+    attach_trigger = page.locator("#chat-attach-trigger")
+    attach_menu = page.locator("#chat-attach-menu")
+    attach_trigger.focus()
+    expect(attach_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("Space")
+    expect(attach_menu).to_be_visible()
+    expect(attach_trigger).to_have_attribute("aria-expanded", "true")
+    expect(attach_menu.locator('[role="menuitem"]:visible').first).to_be_focused()
+    web_search = attach_menu.locator('[role="menuitemcheckbox"]')
+    expect(web_search).to_have_attribute("aria-checked", "false")
+    page.keyboard.press("End")
+    expect(web_search).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(attach_menu).not_to_be_visible()
+    expect(attach_trigger).to_be_focused()
+
+    # 4. Composer Model Picker (menuitemradio + aria-checked + focus restore on selection/Escape)
+    model_trigger = page.locator("#chat-model-picker-trigger")
+    model_menu = page.locator("#chat-model-picker-menu")
+    model_trigger.focus()
+    expect(model_trigger).to_have_attribute("aria-haspopup", "menu")
+    page.keyboard.press("ArrowDown")
+    expect(model_menu).to_be_visible()
+    radios = model_menu.locator('[role="menuitemradio"]')
+    assert radios.count() == 2
+    expect(radios.first).to_be_focused()
+    expect(radios.nth(0)).to_have_attribute("aria-checked", "true")
+    expect(radios.nth(1)).to_have_attribute("aria-checked", "false")
+    page.keyboard.press("ArrowDown")
+    expect(radios.nth(1)).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(model_menu).not_to_be_visible()
+    expect(model_trigger).to_be_focused()
+
+    # Switch back to model-a so Reasoning popover is visible
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+        app.currentModel = 'model-a';
+    }""")
+
+    # 5. Composer Settings popover (role="dialog", native select works, Escape restores focus)
+    settings_trigger = page.locator("#chat-settings-popover-trigger")
+    settings_popover = page.locator("#chat-settings-popover")
+    expect(settings_trigger).to_have_attribute("aria-haspopup", "dialog")
+    settings_trigger.click()
+    expect(settings_popover).to_be_visible()
+    expect(settings_popover).to_have_attribute("role", "dialog")
+    expect(settings_trigger).to_have_attribute("aria-expanded", "true")
+    profile_select = settings_popover.locator("#chat-active-profile-select")
+    profile_select.focus()
+    page.keyboard.press("ArrowDown")
+    expect(settings_popover).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(settings_popover).not_to_be_visible()
+    expect(settings_trigger).to_have_attribute("aria-expanded", "false")
+    expect(settings_trigger).to_be_focused()
+
+    # 6. Composer Reasoning popover (role="dialog", native range slider arrow keys work, Escape restores focus)
+    reasoning_trigger = page.locator("#chat-reasoning-popover-trigger")
+    reasoning_popover = page.locator("#chat-reasoning-popover")
+    expect(reasoning_trigger).to_have_attribute("aria-haspopup", "dialog")
+    reasoning_trigger.click()
+    expect(reasoning_popover).to_be_visible()
+    expect(reasoning_popover).to_have_attribute("role", "dialog")
+    slider = reasoning_popover.locator('input[type="range"]')
+    slider.focus()
+    before_val = slider.input_value()
+    page.keyboard.press("ArrowRight")
+    assert slider.input_value() != before_val
+    expect(reasoning_popover).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(reasoning_popover).not_to_be_visible()
+    expect(reasoning_trigger).to_have_attribute("aria-expanded", "false")
+    expect(reasoning_trigger).to_be_focused()
+
+
+@pytest.mark.integration
+def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_page):
+    page, expect = keyboard_page
+    page.locator("#tab-models").click()
+    expect(page.locator("#panel-models")).to_be_visible()
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.modelsTab = 'manager';
+        app.models = [{
+            id: 'sample-loaded',
+            display_name: 'sample-loaded',
+            loaded: true,
+            is_loading: false,
+            virtual: false,
+            model_format: 'mlx',
+            model_type: 'llm',
+            is_helper: true,
+            is_hidden: true,
+            external_engines: [{ id: 'llama-cpp', label: 'llama.cpp', compatible: true }],
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.hfModels = [{
+            name: 'sample-loaded',
+            display_name: 'sample-loaded',
+            model_format: 'mlx',
+            model_type: 'llm',
+            is_helper: true,
+            is_hidden: true,
+            external_engines: [{ id: 'llama-cpp', label: 'llama.cpp', compatible: true }],
+            exposed_profiles: [{ name: 'fast', api_name: 'fast-api', description: 'Fast profile' }],
+            settings: {},
+        }];
+        app.unloadModel = (name) => {
+            const target = app.models.find(m => m.id === name);
+            if (target) target.loaded = false;
+        };
+    }""")
+
+    # 1. Loaded-model button exposes unload aria-label, toggles "Unload" on focus,
+    # restores "Loaded" on blur, and clears hover state on click.
+    loaded_btn = page.locator(
+        '#panel-models button[\\@click\\.stop*="unloadModel(model.name)"]'
+    ).first
+    expect(loaded_btn).to_be_visible()
+    expect(loaded_btn).to_have_text("Loaded")
+    expect(loaded_btn).to_have_attribute(
+        "aria-label", "Loaded — Unload (sample-loaded)"
+    )
+    loaded_btn.focus()
+    expect(loaded_btn).to_be_focused()
+    expect(loaded_btn).to_have_text("Unload")
+    loaded_btn.blur()
+    expect(loaded_btn).to_have_text("Loaded")
+
+    # 2. All four badges open #dashboard-floating-tooltip with aria-describedby on focus
+    # and dismiss on Escape without moving focus.
+    floating_tip = page.locator("#dashboard-floating-tooltip")
+    badge_locators = (
+        page.locator("#panel-models span.badge", has_text="llama.cpp").first,
+        page.locator("#panel-models span.badge", has_text="helper").first,
+        page.locator("#panel-models span.badge", has_text="hidden").first,
+        page.locator("#panel-models span.badge", has_text="fast-api").first,
+    )
+    for badge in badge_locators:
+        expect(badge).to_be_visible()
+        expect(badge).to_have_attribute("tabindex", "0")
+        badge.focus()
+        expect(badge).to_be_focused()
+        expect(floating_tip).to_be_visible()
+        expect(badge).to_have_attribute(
+            "aria-describedby", "dashboard-floating-tooltip"
+        )
+        page.keyboard.press("Escape")
+        expect(floating_tip).not_to_be_visible()
+        expect(badge).to_be_focused()
+
+    # 3. Clicking the focused loaded-model button resets hover so the unloaded button
+    # does not keep stale hover styling.
+    loaded_btn.focus()
+    expect(loaded_btn).to_have_text("Unload")
+    loaded_btn.click()
+    load_btn = page.locator(
+        '#panel-models button[\\@click\\.stop="loadModel(model.name)"]'
+    ).first
+    expect(load_btn).to_be_visible()
+    expect(load_btn).to_have_class(re.compile(r"\bbg-white\b"))
+
+    # 4. On mobile viewport, the API switch aria-label starts with the visible "API" label
+    # in both hidden and listed states.
+    page.set_viewport_size({"width": 390, "height": 844})
+    mobile_api_btn = page.locator(
+        "#panel-models button[role='switch']", has_text="API"
+    ).first
+    expect(mobile_api_btn).to_be_visible()
+    expect(mobile_api_btn).to_have_attribute("aria-checked", "false")
+    expect(mobile_api_btn).to_have_attribute(
+        "aria-label", re.compile(r"^API: Hidden from /v1/models")
+    )
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models[0].is_hidden = false;
+        app.hfModels[0].is_hidden = false;
+    }""")
+    expect(mobile_api_btn).to_have_attribute("aria-checked", "true")
+    expect(mobile_api_btn).to_have_attribute(
+        "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
