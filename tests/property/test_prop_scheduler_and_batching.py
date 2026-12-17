@@ -6,9 +6,10 @@ from __future__ import annotations
 import copy
 import math
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
@@ -973,3 +974,239 @@ def test_detokenizer_out_of_range_token_index_error_resilience(
             assert outputs[0].new_text == f"t{tok_id}"
         else:
             assert outputs[0].new_text == ""
+
+
+@given(
+    block_size=st.integers(min_value=2, max_value=16),
+    shared_len=st.integers(min_value=0, max_value=40),
+    waiter_tail=st.integers(min_value=1, max_value=12),
+    producer_tail=st.integers(min_value=1, max_value=12),
+    published=st.integers(min_value=0, max_value=32),
+    cached=st.integers(min_value=0, max_value=32),
+    keys_match=st.booleans(),
+)
+def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
+    block_size: int,
+    shared_len: int,
+    waiter_tail: int,
+    producer_tail: int,
+    published: int,
+    cached: int,
+    keys_match: bool,
+) -> None:
+    """Zero-copy _live_prefix_len must match slice-based reference spec and block bounds."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=SchedulerConfig(paged_cache_block_size=block_size),
+    )
+    sched.block_aware_cache = MagicMock()
+    shared = list(range(100, 100 + shared_len))
+    prompt = shared + [1000 + i for i in range(waiter_tail)]
+    source = shared + [2000 + i for i in range(producer_tail)]
+
+    producer = Request(
+        request_id="prod",
+        prompt=source,
+        prompt_token_ids=source,
+        sampling_params=SamplingParams(max_tokens=4),
+        cached_tokens=cached,
+        prefix_published_tokens=published,
+        vlm_image_hash="img-a" if not keys_match else None,
+        vlm_cache_key_start=0,
+    )
+    waiter = Request(
+        request_id="wait",
+        prompt=prompt,
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(max_tokens=4),
+        vlm_image_hash="img-b" if not keys_match else None,
+        vlm_cache_key_start=0,
+    )
+
+    got = sched._live_prefix_len(waiter, producer)
+    reusable = max(published, cached)
+    checked = reusable + block_size
+    limit = min(len(prompt), len(source) - 1)
+    if not keys_match or limit < checked or prompt[:checked] != source[:checked]:
+        expected = 0
+    else:
+        target = min(shared_len, limit)
+        restorable = (target // block_size) * block_size
+        expected = restorable if restorable - reusable >= block_size else 0
+
+    assert got == expected
+    assert got >= 0
+    assert got % block_size == 0
+    assert got <= max(0, limit)
+
+
+@given(
+    admitted=st.integers(min_value=0, max_value=4),
+    cached_tokens=st.integers(min_value=1, max_value=32),
+    outcome=st.sampled_from(["evict", "reject"]),
+)
+def test_prop_pre_restore_memory_pricing_gates_reconstruction(
+    admitted: int,
+    cached_tokens: int,
+    outcome: str,
+) -> None:
+    """When admitted > 0, preflight memory guard must fire before reconstruct_cache."""
+    from omlx.scheduler import (
+        PrefillEvictionRequest,
+        PrefillMemoryExceededError,
+        _PrefillEvictionNeeded,
+        _PreflightRejection,
+    )
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    table = SimpleNamespace(num_tokens=cached_tokens, block_ids=[1])
+    sched.block_aware_cache = MagicMock()
+    sched.block_aware_cache.fetch_cache.return_value = (table, [99])
+    sched.block_aware_cache.reconstruct_cache.return_value = None
+
+    req = Request(
+        request_id="req-price",
+        prompt=list(range(cached_tokens + 1)),
+        prompt_token_ids=list(range(cached_tokens + 1)),
+        sampling_params=SamplingParams(max_tokens=4),
+    )
+
+    if outcome == "evict":
+        check_patch = patch.object(
+            sched,
+            "_preflight_memory_check",
+            side_effect=_PrefillEvictionNeeded(
+                PrefillEvictionRequest(
+                    request_id=req.request_id,
+                    model_id="test-model",
+                    current_bytes=4096,
+                    target_cap_bytes=1024,
+                    predicted_transient_bytes=2048,
+                    reason="pressure",
+                )
+            ),
+        )
+    else:
+        check_patch = patch.object(
+            sched,
+            "_preflight_memory_check",
+            return_value=_PreflightRejection(
+                message="exceeded", estimated_bytes=4096, limit_bytes=1024
+            ),
+        )
+
+    with check_patch:
+        if admitted > 0:
+            exc_type = (
+                _PrefillEvictionNeeded
+                if outcome == "evict"
+                else PrefillMemoryExceededError
+            )
+            with pytest.raises(exc_type):
+                sched._prepare_prefix_cache_for_request(req, admitted=admitted)
+            sched.block_aware_cache.reconstruct_cache.assert_not_called()
+            if outcome == "evict":
+                assert req.block_table is table
+        else:
+            sched._prepare_prefix_cache_for_request(req, admitted=0)
+            sched.block_aware_cache.reconstruct_cache.assert_called_once()
+
+
+@given(
+    n_waiting=st.integers(min_value=0, max_value=5),
+    n_admitting=st.integers(min_value=0, max_value=2),
+    n_finished=st.integers(min_value=0, max_value=2),
+)
+def test_prop_request_memory_requeue_queued_only_retention(
+    n_waiting: int,
+    n_admitting: int,
+    n_finished: int,
+) -> None:
+    """request_memory_requeue retains queued requests iff all unfinished requests are in waiting."""
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(model=SimpleNamespace(layers=[]), tokenizer=tok)
+    sched.paged_cache_manager = None
+
+    for i in range(n_waiting):
+        r = Request(
+            request_id=f"w-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        sched.requests[r.request_id] = r
+        sched.waiting.append(r)
+
+    for i in range(n_admitting):
+        r = Request(
+            request_id=f"a-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        sched.requests[r.request_id] = r
+
+    for i in range(n_finished):
+        r = Request(
+            request_id=f"f-{i}",
+            prompt=[1, 2],
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=4),
+            status=RequestStatus.FINISHED_STOPPED,
+        )
+        sched.requests[r.request_id] = r
+
+    got = sched.request_memory_requeue()
+    if n_waiting > 0 and n_admitting == 0:
+        assert got == n_waiting
+    else:
+        assert got == 0
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    bypass=st.booleans(),
+    skip_store=st.booleans(),
+    has_vlm_hash=st.booleans(),
+    has_cache=st.booleans(),
+    prompt_len=st.integers(min_value=1, max_value=32),
+)
+def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation(
+    bypass: bool,
+    skip_store: bool,
+    has_vlm_hash: bool,
+    has_cache: bool,
+    prompt_len: int,
+) -> None:
+    """bypass_prefix_cache implies skip_cache_store, null cache lookup, no drafter reuse, and 0 requeue store."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+
+    req = Request(
+        request_id="prop-bypass",
+        prompt=list(range(prompt_len)),
+        sampling_params=SamplingParams(max_tokens=2),
+        skip_cache_store=skip_store,
+        bypass_prefix_cache=bypass,
+        vlm_image_hash="img-hash" if has_vlm_hash else None,
+    )
+    cache_obj = object() if has_cache else None
+    sched_stub = Scheduler.__new__(Scheduler)
+    sched_stub.block_aware_cache = cache_obj
+
+    if bypass:
+        assert req.skip_cache_store is True
+        assert Scheduler._prefix_cache_for(sched_stub, req) is None
+        assert _can_reuse_drafter_context(req) is False
+        assert Scheduler._store_for_memory_requeue(sched_stub, req) == 0
+    else:
+        assert req.skip_cache_store is skip_store
+        assert Scheduler._prefix_cache_for(sched_stub, req) is cache_obj
+        assert _can_reuse_drafter_context(req) is (not has_vlm_hash)

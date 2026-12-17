@@ -387,7 +387,7 @@ def run_packed_prefill(model: Any, rows: Sequence[PackedRow]) -> Any:
     try:
         if not _is_vlm_adapter(model):
             return model(inputs, cache=caches)
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         position_ids = _position_ids(model, batch)
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
