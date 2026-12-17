@@ -35,7 +35,8 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     for (const key of ['mtp_enabled', 'vlm_mtp_enabled', 'dflash_enabled']) {
         // The disabled bindings also read selectedModel.
         const scope = {modelSettings: {[enabled]:false, [key]:true}, selectedModel: null};
-        assert.equal(vm.runInNewContext(offload.match(/:disabled="([^"]+)"/)[1], scope), true);
+        const offloadDisabled = (offload.match(/disabled_expr="([^"]+)"/) || offload.match(/:disabled="([^"]+)"/))[1];
+        assert.equal(vm.runInNewContext(offloadDisabled, scope), true);
         const lines = html.split('\n');
         const i = lines.findIndex(line => (line.includes('@click=') || line.includes('ui.switch(')) && line.includes(`modelSettings.${key} = !modelSettings.${key}`));
         let disabled;

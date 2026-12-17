@@ -20,7 +20,6 @@ from omlx.admin.hf_uploader import (
     HFUploader,
     UploadStatus,
     UploadTask,
-    _format_size,
     _generate_model_card,
     _has_meaningful_readme,
     _is_oq_model,
@@ -121,13 +120,34 @@ class TestFormatSize:
     """Test size formatting."""
 
     def test_kb(self):
-        assert _format_size(512 * 1024) == "512.0 KB"
+        task = UploadTask(
+            task_id="t1",
+            model_name="m",
+            model_path="/m",
+            repo_id="u/m",
+            total_size=512 * 1024,
+        )
+        assert task.to_dict()["total_size_formatted"] == "512.0 KB"
 
     def test_mb(self):
-        assert _format_size(100 * 1024**2) == "100.0 MB"
+        task = UploadTask(
+            task_id="t1",
+            model_name="m",
+            model_path="/m",
+            repo_id="u/m",
+            total_size=100 * 1024**2,
+        )
+        assert task.to_dict()["total_size_formatted"] == "100.0 MB"
 
     def test_gb(self):
-        assert _format_size(5 * 1024**3) == "5.0 GB"
+        task = UploadTask(
+            task_id="t1",
+            model_name="m",
+            model_path="/m",
+            repo_id="u/m",
+            total_size=5 * 1024**3,
+        )
+        assert task.to_dict()["total_size_formatted"] == "5.0 GB"
 
 
 class TestGenerateModelCard:
@@ -1083,4 +1103,3 @@ class TestHFUploaderPathConfinement:
             assert upload_called.wait(timeout=5.0)
 
         assert uploaded_readmes == ["# HF Cache Model Card\n"]
-

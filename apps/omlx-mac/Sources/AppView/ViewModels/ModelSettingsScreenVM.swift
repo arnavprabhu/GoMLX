@@ -2551,46 +2551,6 @@ final class ModelSettingsScreenVM {
         return candidate
     }
 
-    func applyProfile(name: String, client: OMLXClient) async {
-        do {
-            _ = try await client.applyModelProfile(id: modelID, name: name)
-            await load(modelID: modelID, client: client)
-        } catch {
-            self.lastError = error.omlxDescription
-        }
-    }
-
-    func createProfile(name: String, client: OMLXClient) async {
-        do {
-            _ = try await client.createModelProfile(
-                id: modelID,
-                body: CreateProfileRequest(
-                    name: name, displayName: name
-                )
-            )
-            self.profiles = (try? await client.listModelProfiles(id: modelID).profiles) ?? []
-        } catch {
-            self.lastError = error.omlxDescription
-        }
-    }
-
-    func deleteProfile(name: String, client: OMLXClient) async {
-        guard name != "default" else { return }
-        do {
-            _ = try await client.deleteModelProfile(id: modelID, name: name)
-            self.profiles = (try? await client.listModelProfiles(id: modelID).profiles) ?? []
-            if activeProfileName == name {
-                activeProfileName = "default"
-            }
-        } catch {
-            self.lastError = error.omlxDescription
-        }
-    }
-
-    func applyTemplate(template: ProfileDTO, client: OMLXClient) async {
-        await applyChip(scope: .global, name: template.name, client: client)
-    }
-
     /// `4.0` → `"4"`, `2.5` → `"2.5"`. The TurboQuant Popup options are
     /// declared as strings; preserving an integral display avoids the
     /// "4.0" mismatch that would prevent the option from highlighting.

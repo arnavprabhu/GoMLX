@@ -22,7 +22,6 @@
     [data-theme="dark"] .text-neutral-700 { color: var(--text-secondary) !important; }
     [data-theme="dark"] h2.text-neutral-900 { color: var(--text-primary) !important; }
     [data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }
-    [data-theme="dark"] input { background-color: var(--bg-secondary) !important; color: var(--text-primary) !important; border-color: var(--border-faint) !important; }
     [data-theme="dark"] button.bg-neutral-900 { background-color: var(--btn-primary) !important; color: var(--btn-primary-text) !important; }
     [data-theme="dark"] button.hover\:bg-neutral-800:hover { background-color: var(--btn-primary-hover) !important; }
     [data-theme="dark"] button.bg-neutral-900 span { color: var(--btn-primary-text) !important; }
@@ -31,7 +30,6 @@
     [data-theme="dark"] button.bg-white:hover { background-color: var(--bg-tertiary) !important; }
     [data-theme="dark"] .shadow-xl { box-shadow: 0 20px 25px -5px rgb(var(--palette-black) / 0.4) !important; }
     [data-theme="dark"] ::selection { background-color: rgb(var(--palette-zinc-700)); color: rgb(var(--palette-night-50)); }
-    [data-theme="dark"] input[type="checkbox"] { background-color: var(--bg-secondary) !important; border-color: var(--border-faint) !important; }
     [data-theme="dark"] input[type="checkbox"]:checked { background-color: var(--btn-primary) !important; border-color: var(--btn-primary) !important; }
 </style>
 {% endblock %}
@@ -89,6 +87,7 @@
                                 attrs='x-init="$el.focus()"'
                             ) }}
                             <button type="button" @click="showSetupKey = !showSetupKey"
+                                    :aria-pressed="showSetupKey ? 'true' : 'false'"
                                     class="px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
                                            hover:text-neutral-600 transition-colors"
@@ -328,41 +327,16 @@
                 this.clearError();
             },
 
-            _copyFallback(text) {
-                const el = document.createElement('textarea');
-                el.value = text;
-                el.setAttribute('readonly', '');
-                el.style.position = 'fixed';
-                el.style.opacity = '0';
-                document.body.appendChild(el);
-                el.select();
-                document.execCommand('copy');
-                document.body.removeChild(el);
-            },
-
             async copySetupKey() {
                 if (!this.apiKey) return;
-                const markCopied = () => {
-                    this.copied = true;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('login.setup.copied'), 'polite');
-                    }
-                    if (this.copyTimer) clearTimeout(this.copyTimer);
-                    this.copyTimer = setTimeout(() => {
-                        this.copied = false;
-                    }, 1500);
-                };
-                if (navigator.clipboard && window.isSecureContext) {
-                    try {
-                        await navigator.clipboard.writeText(this.apiKey);
-                        markCopied();
-                        return;
-                    } catch (_) {
-                        // Fall back to execCommand when Clipboard API rejects.
-                    }
-                }
-                this._copyFallback(this.apiKey);
-                markCopied();
+                await window.omlxCommon.copyText(this.apiKey, {
+                    announceKey: 'login.setup.copied',
+                });
+                this.copied = true;
+                if (this.copyTimer) clearTimeout(this.copyTimer);
+                this.copyTimer = setTimeout(() => {
+                    this.copied = false;
+                }, 1500);
             },
 
             async login() {
