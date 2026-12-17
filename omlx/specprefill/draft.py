@@ -11,6 +11,7 @@ from typing import Any, Protocol
 import mlx.core as mx
 from mlx_lm.models.cache import make_prompt_cache
 
+from ..cache.type_registry import KNOWN_SLICEABLE_CACHE_TYPES
 from ..model_settings import specprefill_draft
 from ..patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
 from ..prefill_progress import get_prefill_tracker
@@ -54,25 +55,6 @@ class DraftPrefixCache(Protocol):
 
 ExtractCacheStates = Callable[[list[Any]], tuple[list[dict[str, Any]], Any | None]]
 SyncAndClearCache = Callable[[], None]
-
-# Keep in sync with Scheduler._KNOWN_SLICEABLE_CACHE_TYPES; importing it creates a cycle.
-_SLICEABLE_CACHE_TYPES = frozenset(
-    {
-        "KVCache",
-        "BatchKVCache",
-        "QuantizedKVCache",
-        "TurboQuantKVCache",
-        "BatchTurboQuantKVCache",
-        "Affine4KVCache",
-        "BatchAffine4KVCache",
-        "Affine8KVCache",
-        "BatchAffine8KVCache",
-        "ChunkedKVCache",
-        "MiniMaxM3KVCache",
-        "QSAKVCache",
-        "QSAQuantizedKVCache",
-    }
-)
 
 
 def _last_reachable_boundary(
@@ -174,7 +156,7 @@ def run_specprefill_draft_scoring(
                 return
             # store_cache slices live KV; excluding it here avoids retaining the growing buffer.
             snapshot_cache = [
-                None if type(layer).__name__ in _SLICEABLE_CACHE_TYPES else layer
+                None if type(layer).__name__ in KNOWN_SLICEABLE_CACHE_TYPES else layer
                 for layer in draft_cache
             ]
             if all(layer is None for layer in snapshot_cache):

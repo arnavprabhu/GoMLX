@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.integrations.base import IntegrationContext
 from omlx.integrations.copilot import copilot_provider_config
 from omlx.model_settings import ModelSettings, ModelSettingsManager
@@ -240,3 +241,65 @@ def test_retrieve_returns_one_visible_model(tmp_path):
     assert response.status_code == 200
     assert response.json()["id"] == "org/a"
     assert missing.status_code == 404
+
+
+def test_public_load_and_unload_accept_path_ids_and_resolve_aliases(tmp_path):
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="chat-a",
+        model_path="/models/chat-a",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+    )
+    pool._entries["chat-a"] = entry
+
+    async def _get_engine(model_id: str):
+        assert model_id == "chat-a"
+        entry.engine = object()
+        return entry.engine
+
+    async def _request_unload(model_id: str, *, reason: str = ""):
+        assert model_id == "chat-a"
+        assert reason == "manual unload"
+        entry.engine = None
+        return True
+
+    pool.get_engine = AsyncMock(side_effect=_get_engine)
+    pool.request_unload = AsyncMock(side_effect=_request_unload)
+
+    state = ServerState()
+    state.engine_pool = pool
+    state.settings_manager = ModelSettingsManager(base_path=tmp_path)
+    state.settings_manager.set_settings("chat-a", ModelSettings(model_alias="org/a"))
+    state.settings_manager.save_profile(
+        "chat-a",
+        "fast",
+        "Fast",
+        None,
+        {"temperature": 0.1},
+        expose_as_model=True,
+    )
+
+    with patch("omlx.server._server_state", state):
+        client = TestClient(app, raise_server_exceptions=False)
+        for identifier in ("org/a", "org%2Fa", "omlx/chat-a", "org/a:fast"):
+            load_resp = client.post(f"/v1/models/{identifier}/load")
+            assert load_resp.status_code == 200, identifier
+            assert load_resp.json() == {
+                "status": "ok",
+                "model_id": "chat-a",
+                "message": "Loaded chat-a",
+            }
+
+            unload_resp = client.post(f"/v1/models/{identifier}/unload")
+            assert unload_resp.status_code == 200, identifier
+            assert unload_resp.json() == {"status": "ok", "model_id": "chat-a"}
+
+        missing_load = client.post("/v1/models/org/missing/load")
+        missing_unload = client.post("/v1/models/org/missing/unload")
+
+    assert missing_load.status_code == 404
+    assert missing_load.json()["error"]["message"] == "Model not found: org/missing"
+    assert missing_unload.status_code == 404
+    assert missing_unload.json()["error"]["message"] == "Model not found: org/missing"

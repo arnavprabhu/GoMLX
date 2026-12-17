@@ -31,6 +31,12 @@ from .base import BaseNonStreamingEngine
 logger = logging.getLogger(__name__)
 
 REALTIME_SAMPLE_RATE = 16000
+MAX_REALTIME_PENDING_SECONDS = 120
+MAX_REALTIME_PENDING_SAMPLES = MAX_REALTIME_PENDING_SECONDS * REALTIME_SAMPLE_RATE
+
+
+class RealtimeBufferOverflowError(Exception):
+    """Raised when buffered realtime STT audio exceeds the pending cap."""
 
 
 # Lowercase full-names are needed for Qwen3-ASR-style prompt builders whose
@@ -368,6 +374,11 @@ class _WhisperRealtimeBackend:
         self._window_tokens: list[int] = []
         self._window_text = ""
 
+    @property
+    def pending_samples(self) -> int:
+        with self._lock:
+            return self._buffered
+
     def feed(self, samples: np.ndarray) -> None:
         with self._lock:
             self._buffer.append(samples)
@@ -551,17 +562,28 @@ class _SegmentedRealtimeBackend:
         self._model = model
         self._language = _normalize_stt_generate_language(model, language)
         self._pending: list[np.ndarray] = []
+        self._pending_samples = 0
+        self._audio_samples = 0
         self._lock = threading.Lock()
         self._audio = np.zeros(0, dtype=np.float32)
         self._emitted = False
 
+    @property
+    def pending_samples(self) -> int:
+        with self._lock:
+            return self._pending_samples + self._audio_samples
+
     def feed(self, samples: np.ndarray) -> None:
         with self._lock:
             self._pending.append(samples)
+            self._pending_samples += len(samples)
 
     def _take(self) -> None:
         with self._lock:
             pending, self._pending = self._pending, []
+            moved = self._pending_samples
+            self._pending_samples = 0
+            self._audio_samples += moved
         if pending:
             self._audio = np.concatenate([self._audio, *pending])
 
@@ -597,26 +619,33 @@ class _SegmentedRealtimeBackend:
             *done, self._audio = _split_audio_segments(
                 self._audio, sr, self.SEGMENT_SECONDS
             )
+            with self._lock:
+                self._audio_samples = len(self._audio)
             return self._transcribe(done)
         voiced, quiet = self._speech_stats()
         if voiced and quiet < self.PAUSE_SECONDS:
             return []
         if voiced >= self.MIN_VOICED_SECONDS:
             audio, self._audio = self._audio, self._audio[:0]
+            with self._lock:
+                self._audio_samples = 0
             return self._transcribe([audio])
         # Silence or a short click: keep a lead-in for the next onset.
         self._audio = self._audio[-int(self.PREROLL_SECONDS * sr) :]
+        with self._lock:
+            self._audio_samples = len(self._audio)
         return []
 
     def close_sync(self) -> list[str]:
         self._take()
         voiced, _ = self._speech_stats()
+        audio, self._audio = self._audio, self._audio[:0]
+        with self._lock:
+            self._audio_samples = 0
         if voiced < self.MIN_VOICED_SECONDS:
             return []
         return self._transcribe(
-            _split_audio_segments(
-                self._audio, REALTIME_SAMPLE_RATE, self.SEGMENT_SECONDS
-            )
+            _split_audio_segments(audio, REALTIME_SAMPLE_RATE, self.SEGMENT_SECONDS)
         )
 
 
@@ -626,6 +655,13 @@ class _VoxtralRealtimeBackend:
     def __init__(self, model: Any):
         self._model = model
         self._session = None
+        self._lock = threading.Lock()
+        self._pending_samples = 0
+
+    @property
+    def pending_samples(self) -> int:
+        with self._lock:
+            return self._pending_samples
 
     def start_sync(self) -> None:
         self._session = self._model.create_streaming_session()
@@ -633,11 +669,18 @@ class _VoxtralRealtimeBackend:
     def feed(self, samples: np.ndarray) -> None:
         if self._session is not None:
             self._session.feed(samples)
+            with self._lock:
+                self._pending_samples += len(samples)
 
     def poll_sync(self) -> list[str]:
         if self._session is None:
             return []
-        return [d for d in self._session.step(max_decode_tokens=8) if d]
+        with self._lock:
+            fed_before = self._pending_samples
+        out: list[str] = [d for d in self._session.step(max_decode_tokens=8) if d]
+        with self._lock:
+            self._pending_samples = max(0, self._pending_samples - fed_before)
+        return out
 
     def close_sync(self) -> list[str]:
         if self._session is None:
@@ -646,6 +689,8 @@ class _VoxtralRealtimeBackend:
         out: list[str] = []
         while not self._session.done:
             out.extend(d for d in self._session.step(max_decode_tokens=16) if d)
+        with self._lock:
+            self._pending_samples = 0
         return out
 
 
@@ -660,41 +705,71 @@ class RealtimeTranscriptionSession:
     finishes the activity that protects the engine from LRU eviction.
     """
 
-    def __init__(self, engine: "STTEngine", backend: Any, activity_id: str):
+    def __init__(
+        self,
+        engine: "STTEngine",
+        backend: Any,
+        activity_id: str,
+        max_pending_samples: int = MAX_REALTIME_PENDING_SAMPLES,
+    ):
         self._engine = engine
         self._backend = backend
         self._activity_id = activity_id
+        self._max_pending_samples = max_pending_samples
         self._closed = False
         self._pcm_remainder = b""
+        self._fallback_pending = 0
+
+    def _pending_samples(self) -> int:
+        pending = getattr(self._backend, "pending_samples", None)
+        if pending is not None:
+            return int(pending)
+        return self._fallback_pending
 
     def feed_pcm16(self, data: bytes) -> None:
         if self._closed or not data:
             return
+        total_bytes = len(self._pcm_remainder) + len(data)
+        usable = total_bytes & ~1
+        incoming_samples = usable // 2
+        if self._pending_samples() + incoming_samples > self._max_pending_samples:
+            raise RealtimeBufferOverflowError(
+                "Pending realtime audio buffer exceeded maximum of "
+                f"{self._max_pending_samples / REALTIME_SAMPLE_RATE:g} s"
+            )
         if self._pcm_remainder:
             data = self._pcm_remainder + data
-        usable = len(data) & ~1
         self._pcm_remainder = data[usable:]
         if not usable:
             return
         samples = np.frombuffer(data[:usable], dtype="<i2").astype(np.float32) / 32768.0
         self._backend.feed(samples)
+        if getattr(self._backend, "pending_samples", None) is None:
+            self._fallback_pending += len(samples)
 
     async def poll(self) -> list[str]:
         if self._closed:
             return []
+        use_fallback = getattr(self._backend, "pending_samples", None) is None
+        fed_before = self._fallback_pending if use_fallback else 0
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        deltas: list[str] = await loop.run_in_executor(
             get_mlx_executor(), self._backend.poll_sync
         )
+        if use_fallback:
+            self._fallback_pending = max(0, self._fallback_pending - fed_before)
+        return deltas
 
     async def close(self) -> list[str]:
         if self._closed:
             return []
         self._closed = True
+        self._fallback_pending = 0
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        deltas: list[str] = await loop.run_in_executor(
             get_mlx_executor(), self._backend.close_sync
         )
+        return deltas
 
     async def release(self) -> None:
         self._closed = True
