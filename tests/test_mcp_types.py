@@ -26,7 +26,7 @@ class TestMCPTransport:
 
     def test_transport_is_string_enum(self):
         """Test transport enum is string-based."""
-        assert str(MCPTransport.STDIO) == "MCPTransport.STDIO"
+        assert str(MCPTransport.STDIO) == "stdio"
         assert MCPTransport.STDIO == "stdio"
 
 

@@ -4,11 +4,18 @@
 
 from __future__ import annotations
 
+import argparse
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 NAX_METALLIB_NAME = "omlx_quant_matmul_kernels_nax.metallib"
 SDPA_DECODE_MAX_ABS_TOL = 5e-3
+REQUIRED_SYM_INT_PROPERTY_TESTS = (
+    "test_sym_fwht_involution_and_sym_block_linear_row_exactness",
+    "test_sym_switch_linear_rmsnorm_and_hessian_monotonicity",
+)
+NAX_PROPERTY_TEST = "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties"
 
 
 def verify_native_packages() -> None:
@@ -72,8 +79,93 @@ def verify_sdpa_decode() -> float:
     return error
 
 
-def main() -> None:
+def _testcase_status(testcase: ET.Element) -> str:
+    if testcase.find("failure") is not None:
+        return "failed"
+    if testcase.find("error") is not None:
+        return "error"
+    if testcase.find("skipped") is not None:
+        return "skipped"
+    return "passed"
+
+
+def verify_native_property_junit(junit_path: Path) -> dict[str, str]:
+    """Verify native-kernel property tests ran without silent skips in JUnit XML."""
+    if not junit_path.is_file():
+        raise SystemExit(f"native property JUnit report missing: {junit_path}")
+    try:
+        root = ET.parse(junit_path).getroot()
+    except ET.ParseError as exc:
+        raise SystemExit(
+            f"invalid native property JUnit XML at {junit_path}: {exc}"
+        ) from exc
+
+    statuses: dict[str, str] = {}
+    for tc in root.iter("testcase"):
+        name = tc.attrib.get("name")
+        if name:
+            statuses[name] = _testcase_status(tc)
+
+    failures: list[str] = []
+    for test_name in REQUIRED_SYM_INT_PROPERTY_TESTS:
+        status = statuses.get(test_name)
+        if status != "passed":
+            failures.append(f"{test_name}={status or 'missing'}")
+        else:
+            print(f"native_property: {test_name}=passed")
+
+    from omlx.custom_kernels.quant_matmul import fast as quant_matmul_fast
+
+    nax_available = bool(quant_matmul_fast.sym_int_nax_available())
+    nax_status = statuses.get(NAX_PROPERTY_TEST)
+    if nax_status is None:
+        failures.append(f"{NAX_PROPERTY_TEST}=missing")
+    elif nax_available:
+        if nax_status != "passed":
+            failures.append(
+                f"{NAX_PROPERTY_TEST}={nax_status} "
+                "(expected passed with M5 NAX available)"
+            )
+        else:
+            print(
+                f"native_property: {NAX_PROPERTY_TEST}=passed "
+                "(sym_int_nax_available=True)"
+            )
+    elif nax_status == "skipped":
+        print(
+            f"native_property: {NAX_PROPERTY_TEST}=skipped "
+            "(hardware skip: sym_int_nax_available=False on non-M5 runner)"
+        )
+    elif nax_status == "passed":
+        print(
+            f"native_property: {NAX_PROPERTY_TEST}=passed "
+            "(sym_int_nax_available=False)"
+        )
+    else:
+        failures.append(f"{NAX_PROPERTY_TEST}={nax_status}")
+
+    if failures:
+        raise SystemExit(
+            "native kernel property test verification failed: " + ", ".join(failures)
+        )
+    return statuses
+
+
+def main(argv: list[str] | None = None) -> None:
     """Run all native custom kernel verification checks."""
+    parser = argparse.ArgumentParser(
+        description="Verify native custom kernels or native property JUnit results."
+    )
+    parser.add_argument(
+        "--property-junit",
+        type=Path,
+        default=None,
+        help="Path to pytest JUnit XML report for native_kernel property tests.",
+    )
+    args = parser.parse_args(argv)
+    if args.property_junit is not None:
+        verify_native_property_junit(args.property_junit)
+        return
     verify_native_packages()
     verify_nax_metallib()
     verify_sdpa_decode()

@@ -16,10 +16,10 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Depends, HTTPException, Request, Response
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
@@ -626,6 +626,9 @@ async def require_admin(request: Request) -> bool:
         detail="Admin authentication required",
         headers={"WWW-Authenticate": "Cookie"},
     )
+
+
+AdminDep = Annotated[bool, Depends(require_admin)]
 
 
 class _RedirectToLogin(Exception):
