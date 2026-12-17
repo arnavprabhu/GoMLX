@@ -52,6 +52,12 @@ struct ModelSettingsScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await vm.load(modelID: modelID, client: services.client, preservingEdits: true) }
         }
+        .onChange(of: services.modelDetailPage) { _, _ in
+            vm.flushPendingPerModelEdits(client: services.client)
+        }
+        .onDisappear {
+            vm.flushPendingPerModelEdits(client: services.client)
+        }
     }
 
     @ViewBuilder
@@ -1011,8 +1017,10 @@ private struct BasicSection: View {
                 sublabel: String(localized: "settings.basic.alias.sub",
                                  defaultValue: "API requests can also call this model by its alias instead of the model name.",
                                  comment: "Sublabel for the model alias field")) {
-                TextInput(text: $vm.alias, placeholder: vm.modelID, mono: true, width: .controlMedium)
-                    .onSubmit { Task { await vm.save(.alias, client: client) } }
+                TextInput(text: vm.bindPerModel($vm.alias, field: .alias),
+                          placeholder: vm.modelID, mono: true, width: .controlMedium,
+                          onBlur: { vm.flushPerModelField(.alias, client: client) })
+                    .onSubmit { vm.flushPerModelField(.alias, client: client) }
             }
             // A GGUF's type comes from its file.
             if vm.model?.isGGUF != true {
@@ -1046,12 +1054,13 @@ private struct BasicSection: View {
                 sublabel: String(localized: "settings.basic.ttl.sub",
                                  defaultValue: "Unloads the model automatically after it stays idle this long.",
                                  comment: "Sublabel for the idle-unload TTL field")) {
-                TextInput(text: $vm.ttlSeconds,
+                TextInput(text: vm.bindPerModel($vm.ttlSeconds, field: .ttl),
                           placeholder: String(localized: "settings.basic.ttl.placeholder",
                                               defaultValue: "No TTL",
                                               comment: "Placeholder shown when no TTL is configured"),
-                          mono: true, suffix: "s", width: .controlCompact)
-                    .onSubmit { Task { await vm.save(.ttl, client: client) } }
+                          mono: true, suffix: "s", width: .controlCompact,
+                          onBlur: { vm.flushPerModelField(.ttl, client: client) })
+                    .onSubmit { vm.flushPerModelField(.ttl, client: client) }
             }
             Row(label: String(localized: "settings.advanced.pin_memory.label",
                               defaultValue: "Pin in memory",
@@ -1418,9 +1427,10 @@ private struct AdvancedPage: View {
                                          defaultValue: "Longer audio is cut at this length (empty = 30 s). The model context caps it at about 5 minutes.",
                                          comment: "Sublabel for the embedding audio length limit"),
                         isLast: true) {
-                        TextInput(text: $vm.embeddingAudioMaxSeconds,
-                                  placeholder: "30", mono: true, suffix: "s", width: .controlCompact)
-                            .onSubmit { Task { await vm.save(.embeddingAudioMaxSeconds, client: client) } }
+                        TextInput(text: vm.bindPerModel($vm.embeddingAudioMaxSeconds, field: .embeddingAudioMaxSeconds),
+                                  placeholder: "30", mono: true, suffix: "s", width: .controlCompact,
+                                  onBlur: { vm.flushPerModelField(.embeddingAudioMaxSeconds, client: client) })
+                            .onSubmit { vm.flushPerModelField(.embeddingAudioMaxSeconds, client: client) }
                     }
                 }
             }

@@ -27,8 +27,10 @@ except ImportError:
     HAS_MLX = False
 
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
+from .deepseek_v41_delta import ReplayBlock as V41ReplayBlock
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -1111,6 +1113,7 @@ class BlockAwarePrefixCache(CacheManager):
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -1680,6 +1683,15 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         tail_in_table = True
                     continue
+
+            if should_stop is not None and should_stop():
+                logger.info(
+                    "Stopping prefix store for %s at %d tokens: the caller asked "
+                    "to stop",
+                    request_id,
+                    global_start,
+                )
+                break
 
             # Allocate new block
             if first_new_block_idx is None:
@@ -4107,18 +4119,20 @@ class BlockAwarePrefixCache(CacheManager):
                     groups.append(("tq", [(part_k, part_v)], params))
 
             if len(groups) == 1 and groups[0][0] == "tq":
-                from mlx_vlm.turboquant import TurboQuantKVCache
                 from ..turboquant_kv import (
+                    TurboQuantKVCache,
                     _concat_state_token_axis,
                     _rebuild_codecs,
                     _state_length,
                 )
 
-                tq_bits, tq_seed = groups[0][2]
+                tq_bits, tq_seed, tq_head_dim = groups[0][2]
                 run_states = groups[0][1]
                 cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
                 cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
                 tq = TurboQuantKVCache(bits=tq_bits, seed=tq_seed)
+                if tq_head_dim is not None:
+                    tq._head_dim = tq_head_dim
                 tq.keys = cat_ks
                 tq.values = cat_vs
                 tq.offset = _state_length(cat_ks)
@@ -4135,8 +4149,10 @@ class BlockAwarePrefixCache(CacheManager):
                     if dense_dtype is None:
                         dense_dtype = group[1].dtype
                     continue
-                tq_bits, tq_seed = group[2]
-                dq = self._dequantize_tq_run(group[1], tq_bits, tq_seed, layer_idx)
+                tq_bits, tq_seed, tq_head_dim = group[2]
+                dq = self._dequantize_tq_run(
+                    group[1], tq_bits, tq_seed, layer_idx, head_dim=tq_head_dim
+                )
                 if dq is None:
                     return None, healed_tq_layers
                 key_parts.append(dq[0])
@@ -4175,6 +4191,7 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         last_block_meta_states: Any,
         valid_token_count: int,
+        replay: V41ReplayBlock | None = None,
     ) -> Any | None:
         last_block_layer_data = all_block_data[-1][layer_idx]
         if (
@@ -4221,6 +4238,7 @@ class BlockAwarePrefixCache(CacheManager):
                 [block[layer_idx] for block in all_block_data],
                 [metas[layer_idx] for metas in all_block_meta_states],
                 valid_token_count,
+                replay=replay,
             )
 
         if (
@@ -4311,6 +4329,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -4401,6 +4422,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
 
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    last_block_meta_states,
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
+
             reconstructed_caches: list[Any] = []
             healed_tq_layers = 0
             pending_settle: list[tuple[int, list[Any]]] = []
@@ -4461,6 +4498,7 @@ class BlockAwarePrefixCache(CacheManager):
                         first_block_meta_states,
                         last_block_meta_states,
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
 
                 if cache is None:
@@ -4692,18 +4730,19 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         block_idx: int,
         layer_idx: int,
-    ) -> tuple[float, int] | None:
-        """Resolve (bits, seed) for one block's TurboQuant payload.
+    ) -> tuple[float, int, int | None] | None:
+        """Resolve (bits, seed, head_dim) for one block's TurboQuant payload.
 
         Prefers the block's own per-block meta_state (TurboQuantKVCache
-        stores ``(offset, bits, seed)``; mixed chains can carry different
-        parameters per block), then the first block's chain-level meta, then
-        the server-configured TurboQuant KV bit depth (blocks admitted for
-        reconstruction already passed the bit-depth eligibility check, and
-        seed 0 is the universal codec default). Returns None when none of
-        these resolve: rebuilding a codec at a guessed width dequantizes to
-        plausible-but-wrong tensors — silent output corruption after a cache
-        hit — so the caller must reject the hit and re-prefill instead.
+        stores ``(offset, bits, seed, key_bits, value_bits[, head_dim])``;
+        mixed chains can carry different parameters per block), then the
+        first block's chain-level meta, then the server-configured
+        TurboQuant KV bit depth (blocks admitted for reconstruction already
+        passed the bit-depth eligibility check, and seed 0 is the universal
+        codec default). Returns None when none of these resolve: rebuilding
+        a codec at a guessed width dequantizes to plausible-but-wrong
+        tensors -- silent output corruption after a cache hit -- so the
+        caller must reject the hit and re-prefill instead.
         """
         candidates = []
         if block_idx < len(all_block_meta_states):
@@ -4717,16 +4756,26 @@ class BlockAwarePrefixCache(CacheManager):
                 if len(ms) > 3 and ms[3] in ("affine4", "affine8"):
                     return None
                 try:
-                    return float(ms[1]), int(ms[2])
+                    bits = float(ms[1])
+                    seed = int(ms[2])
                 except (TypeError, ValueError):
                     continue
+                head_dim: int | None = None
+                if len(ms) > 5:
+                    try:
+                        parsed_dim = int(ms[5])
+                        if parsed_dim > 0:
+                            head_dim = parsed_dim
+                    except (TypeError, ValueError):
+                        head_dim = None
+                return bits, seed, head_dim
         expected_bits = getattr(
             self.paged_ssd_cache, "_expected_turboquant_kv_bits", None
         )
         if isinstance(expected_bits, (int, float)):
             from mlx_vlm.turboquant import DEFAULT_TURBOQUANT_SEED
 
-            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED)
+            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED), None
         return None
 
     def _dequantize_tq_run(
@@ -4735,35 +4784,40 @@ class BlockAwarePrefixCache(CacheManager):
         bits: float,
         seed: int,
         layer_idx: int,
+        head_dim: int | None = None,
     ) -> tuple[Any, Any] | None:
         """Dequantize a run of consecutive TurboQuant block slices to dense KV.
 
         Concatenates the quantized (ks, vs) states in block order and
         dequantizes once, with codecs rebuilt deterministically from
-        (bits, seed). TurboQuant states are per-token (no cross-token
-        coupling), so dequantizing a run equals dequantizing its blocks
-        individually and concatenating — which makes payload-driven
+        (bits, seed[, head_dim]). TurboQuant states are per-token (no
+        cross-token coupling), so dequantizing a run equals dequantizing its
+        blocks individually and concatenating -- which makes payload-driven
         per-block reconstruction valid.
 
         Returns:
             (keys, values) dense float32 arrays, or None when the run cannot
             be decoded (caller rejects the cache hit).
         """
-        from mlx_vlm.turboquant import TurboQuantKVCache
-
-        from ..turboquant_kv import _concat_state_token_axis, _rebuild_codecs
+        from ..turboquant_kv import (
+            TurboQuantKVCache,
+            _concat_state_token_axis,
+            _rebuild_codecs,
+        )
 
         try:
             cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
             cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
             tq = TurboQuantKVCache(bits=bits, seed=seed)
+            if head_dim is not None:
+                tq._head_dim = head_dim
             _rebuild_codecs(tq, cat_ks, cat_vs)
             return tq.dequantize(cat_ks, cat_vs)
         except Exception as e:
             logger.error(
                 f"TQ layer {layer_idx}: failed to dequantize "
                 f"{len(run_states)} block state(s) "
-                f"(bits={bits}, seed={seed}): {e}"
+                f"(bits={bits}, seed={seed}, head_dim={head_dim}): {e}"
             )
             return None
 
@@ -4877,28 +4931,6 @@ class BlockAwarePrefixCache(CacheManager):
         if not cache_data:
             return False
 
-        # Cache types that support per-block KV slicing. When cache type
-        # metadata is present, do not let non-KV hybrid states define the
-        # expected seq_len for KVCache layers.
-        sliceable_types = {
-            "KVCache",
-            "BatchKVCache",
-            "TurboQuantKVCache",
-            "BatchTurboQuantKVCache",
-            "Affine4KVCache",
-            "BatchAffine4KVCache",
-            "Affine8KVCache",
-            "BatchAffine8KVCache",
-            "MiniMaxM3KVCache",
-        }
-        non_sliceable_types = {
-            "ArraysCache",
-            "RotatingKVCache",
-            "BatchRotatingKVCache",
-            "CacheList",
-            "MiniMaxM3BatchKVCache",
-        }
-
         expected_seq_len = None
 
         for layer_idx, layer_data in enumerate(cache_data):
@@ -4907,6 +4939,10 @@ class BlockAwarePrefixCache(CacheManager):
                 cache_type = None
                 if layer_cache_types and layer_idx < len(layer_cache_types):
                     cache_type = layer_cache_types[layer_idx]
+                is_non_sliceable = (
+                    cache_type is not None
+                    and not CacheTypeRegistry.is_known_sliceable(cache_type)
+                )
 
                 # CacheList: sub-cache list format, skip standard (keys, values) unpacking
                 if cache_type == "CacheList":
@@ -4930,7 +4966,7 @@ class BlockAwarePrefixCache(CacheManager):
                     elements = layer_data[2]
                     # Non-sliceable layers may hold a single array (LFM2's
                     # conv-only ArraysCache) and skip the KV checks below.
-                    min_elements = 1 if cache_type in non_sliceable_types else 2
+                    min_elements = 1 if is_non_sliceable else 2
                     if (
                         not isinstance(elements, (list, tuple))
                         or len(elements) < min_elements
@@ -4940,7 +4976,7 @@ class BlockAwarePrefixCache(CacheManager):
                             "invalid N-tuple state"
                         )
                         return False
-                    if cache_type in non_sliceable_types:
+                    if is_non_sliceable:
                         continue
                     keys, values = elements[0], elements[1]
                 else:
@@ -4949,9 +4985,7 @@ class BlockAwarePrefixCache(CacheManager):
                 # Skip seq_len check for non-sliceable types (e.g., ArraysCache, RotatingKVCache)
                 # This includes placeholder entries (1D tensors from non-last blocks)
                 # used by the last-block-only RotatingKVCache storage strategy
-                if cache_type in non_sliceable_types:
-                    continue
-                if layer_cache_types and cache_type not in sliceable_types:
+                if is_non_sliceable:
                     continue
 
                 # Check for None after non-sliceable N-tuple caches have been

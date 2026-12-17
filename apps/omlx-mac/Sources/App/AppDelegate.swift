@@ -324,6 +324,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.services.requestedSection = .models
                 self.presentAppView()
             },
+            openAskAI: { [weak self] in
+                self?.services.askAI.showPanel(animated: true)
+            },
+            askAIState: { [weak self] in
+                guard let prefs = self?.services.askAI.store.prefs else { return .disabled }
+                return MenubarController.AskAIMenuState(
+                    enabled: prefs.enabled,
+                    serverMode: prefs.serverMode,
+                    hotKeyDisplay: prefs.hotKey.displayString
+                )
+            },
             openAppView: { [weak self] in self?.presentAppView() },
             openAppearanceSettings: { [weak self] in
                 guard let self else { return }
@@ -651,6 +662,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: AppControlHandling {
     func handleAppControl(_ command: AppControlServer.Command) async -> AppControlServer.Response {
+        await Self.handleAppControl(command, server: server)
+    }
+
+    static func handleAppControl(
+        _ command: AppControlServer.Command,
+        server: ServerProcess?
+    ) async -> AppControlServer.Response {
         guard let server else {
             return .failure(
                 status: "unavailable",
@@ -662,7 +680,12 @@ extension AppDelegate: AppControlHandling {
 
         switch command {
         case .status:
-            return .success(status: "ok", state: server.state, server: server)
+            return .success(
+                status: "ok",
+                state: server.state,
+                server: server,
+                message: AppControlServer.failureMessage(for: server.state)
+            )
 
         case .start:
             do {

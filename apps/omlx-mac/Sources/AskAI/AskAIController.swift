@@ -13,6 +13,7 @@ final class AskAIController {
     struct Notice: Equatable {
         let text: String
         var offersSettings = false
+        var suggestedVisionModel: String? = nil
     }
 
     let store: AskAIStore
@@ -29,10 +30,10 @@ final class AskAIController {
         }
     }
     var selectedSuggestion = 0
+    var sessionModelOverride: String?
+    private(set) var availableModels: [ModelDTO] = []
     private(set) var attachments: [AskAIImage] = []
     private(set) var fileAttachments: [AskAIFile] = []
-    private(set) var availableModels: [ModelDTO] = []
-    private(set) var isLoadingModels = false
     var showsHistory = false
     private(set) var isPickingFiles = false
     private(set) var notice: Notice?
@@ -64,8 +65,6 @@ final class AskAIController {
     /// Pastes or picks whose images/files are still being checked or encoded.
     @ObservationIgnored private var loadingAttachments = 0
     @ObservationIgnored private var submitAfterAttachments = false
-    /// Model chosen inline in the footer for the current conversation.
-    @ObservationIgnored private var conversationModelOverride: String?
     private var suggestionsDismissed = false
 
     init(store: AskAIStore = AskAIStore(), historyStore: AskAIHistoryStore = AskAIHistoryStore()) {
@@ -81,7 +80,7 @@ final class AskAIController {
             let idleTimeout = store.prefs.newConversationAfter
             if idleTimeout < 0 || Date().timeIntervalSince(latest.updatedAt) <= idleTimeout {
                 conversation.restore(from: latest)
-                conversationModelOverride = latest.profile.model.isEmpty ? nil : latest.profile.model
+                sessionModelOverride = latest.profile.model.isEmpty ? nil : latest.profile.model
             }
         }
     }
@@ -182,7 +181,7 @@ final class AskAIController {
         let lastUse = max(conversation.lastActivity, lastClosedAt)
         if now.timeIntervalSince(lastUse) > idleTimeout {
             archiveCurrentConversation()
-            conversationModelOverride = nil
+            sessionModelOverride = nil
             conversation.reset()
         }
     }
@@ -217,7 +216,7 @@ final class AskAIController {
             archiveCurrentConversation()
         }
         conversation.restore(from: thread)
-        conversationModelOverride = thread.profile.model.isEmpty ? nil : thread.profile.model
+        sessionModelOverride = thread.profile.model.isEmpty ? nil : thread.profile.model
         notice = nil
         showsHistory = false
         inputFocus.focus()
@@ -226,37 +225,12 @@ final class AskAIController {
     func deleteHistoryThread(_ id: UUID) {
         historyStore.delete(id)
         if conversation.id == id, !conversation.isStreaming {
-            conversationModelOverride = nil
+            sessionModelOverride = nil
             conversation.reset()
         }
     }
 
     // MARK: - Model Selection
-
-    func refreshAvailableModels() async {
-        dropModelTypesIfServerChanged()
-        guard let endpoint = currentEndpoint() else { return }
-        isLoadingModels = true
-        defer { isLoadingModels = false }
-        guard let models = try? await listModels(on: endpoint) else { return }
-        modelTypesSource = endpoint
-        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
-                                uniquingKeysWith: { first, _ in first })
-        availableModels = models.filter { AskAIScreen.isChatModel(type: $0.modelType, virtual: $0.virtual) }
-    }
-
-    /// Updates the model for the active conversation (and regeneration) or the
-    /// default model when starting a fresh conversation.
-    func selectModel(_ modelID: String) {
-        guard !modelID.isEmpty else { return }
-        notice = nil
-        if conversation.profile != nil {
-            conversationModelOverride = modelID
-            conversation.updateModel(modelID)
-        } else {
-            store.prefs.defaultModel = modelID
-        }
-    }
 
     func updatePanelLayout(width: CGFloat, maxHeight: CGFloat) {
         panelWidth = width
@@ -276,6 +250,66 @@ final class AskAIController {
         openSettingsAction?()
     }
 
+    // MARK: - Model Selection
+
+    private var effectiveSessionModel: String? {
+        guard let override = sessionModelOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !override.isEmpty else { return nil }
+        return override
+    }
+
+    func selectSessionModel(_ model: String?) {
+        guard let model = model?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty else {
+            sessionModelOverride = nil
+            return
+        }
+        if conversation.command == nil, model == store.prefs.defaultModel {
+            sessionModelOverride = nil
+        } else {
+            sessionModelOverride = model
+        }
+    }
+
+    func resetSessionModel() {
+        sessionModelOverride = nil
+    }
+
+    func switchToVisionModel(_ modelID: String) {
+        selectSessionModel(modelID)
+        notice = nil
+        inputFocus.focus()
+    }
+
+    func modelDisplayTitle(for id: String) -> String {
+        availableModels.first(where: { $0.id == id })?.displayTitle ?? id
+    }
+
+    nonisolated static func isChatModel(_ model: ModelDTO) -> Bool {
+        let type = model.modelType ?? ""
+        return (type.isEmpty || type == "llm" || type == "vlm") && model.virtual != true
+    }
+
+    nonisolated static func partitionModels(
+        _ models: [ModelDTO]
+    ) -> (loaded: [ModelDTO], available: [ModelDTO]) {
+        func alphabetical(_ group: [ModelDTO]) -> [ModelDTO] {
+            group.sorted {
+                $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+            }
+        }
+        let chatModels = models.filter { isChatModel($0) }
+        let loaded = chatModels.filter { $0.loaded || $0.isLoading }
+        let available = chatModels.filter { !$0.loaded && !$0.isLoading }
+        return (loaded: alphabetical(loaded), available: alphabetical(available))
+    }
+
+    nonisolated static func preferredVisionModel(in models: [ModelDTO]) -> ModelDTO? {
+        let (loaded, available) = partitionModels(models)
+        return loaded.first(where: { $0.modelType == "vlm" })
+            ?? available.first(where: { $0.modelType == "vlm" })
+    }
+
     // MARK: - Input
 
     var visibleSuggestions: [AskAIPreset] {
@@ -292,9 +326,10 @@ final class AskAIController {
             return nil
         case .plain:
             if let profile = conversation.profile {
-                return (conversation.command, profile.model)
+                let resolved = currentProfile(command: conversation.command, fallback: profile)
+                return (conversation.command, resolved.model)
             }
-            let model = store.prefs.defaultModel
+            let model = effectiveSessionModel ?? store.prefs.defaultModel
             return model.isEmpty ? nil : (nil, model)
         }
     }
@@ -305,7 +340,7 @@ final class AskAIController {
         case .stop: conversation.stop()
         case .newConversation:
             archiveCurrentConversation()
-            conversationModelOverride = nil
+            sessionModelOverride = nil
             conversation.reset()
             notice = nil
         case .copyLastAnswer: copyLastAnswer()
@@ -355,7 +390,7 @@ final class AskAIController {
                 return
             }
             if modelTypes[model] == nil {
-                await refreshModelTypes()
+                await refreshAvailableModels()
             }
             start(pending, images: images, files: files, submittedDraft: submittedDraft)
         }
@@ -387,7 +422,10 @@ final class AskAIController {
                 return PendingSend(profile: currentProfile(command: conversation.command, fallback: profile),
                                    command: conversation.command, text: text, startsConversation: false)
             }
-            let profile = store.prefs.defaultProfile
+            var profile = store.prefs.defaultProfile
+            if let override = effectiveSessionModel {
+                profile.model = override
+            }
             guard !profile.model.isEmpty else {
                 notice = Self.noDefaultModelNotice
                 return nil
@@ -406,8 +444,8 @@ final class AskAIController {
         } else {
             store.prefs.defaultProfile
         }
-        var resolved = (latest != nil && !latest!.model.isEmpty) ? latest! : fallback
-        if let override = conversationModelOverride, !override.isEmpty {
+        var resolved = (latest.flatMap { !$0.model.isEmpty ? $0 : nil }) ?? fallback
+        if let override = effectiveSessionModel {
             resolved.model = override
         }
         return resolved
@@ -442,7 +480,6 @@ final class AskAIController {
         }
         if pending.startsConversation {
             archiveCurrentConversation()
-            conversationModelOverride = nil
             conversation.begin(profile: pending.profile, command: pending.command,
                                context: PromptContext(app: sourceApp))
         } else {
@@ -532,7 +569,7 @@ final class AskAIController {
                 return
             }
             if modelTypes[model] == nil {
-                await refreshModelTypes()
+                await refreshAvailableModels()
             }
             performRegenerate()
         }
@@ -540,9 +577,9 @@ final class AskAIController {
 
     /// Nil for a vision model, otherwise the notice that explains why images
     /// cannot go to `model`.
-    private func imageRefusal(model: String) async -> Notice? {
+    func imageRefusal(model: String) async -> Notice? {
         if modelTypes[model] == nil {
-            await refreshModelTypes()
+            await refreshAvailableModels()
         }
         switch modelTypes[model] {
         case .some("vlm"):
@@ -554,21 +591,27 @@ final class AskAIController {
                 comment: "Shown when the model list cannot be loaded to check image support"
             ))
         default:
+            let visionModel = Self.preferredVisionModel(in: availableModels)?.id
             return Notice(text: String(
                 localized: "askai.notice.model_no_images",
                 defaultValue: "\(model) can't read images. Use a vision (VLM) model for questions with images.",
                 comment: "Shown when an image is pasted or sent but the target model is not a vision model"
-            ), offersSettings: true)
+            ), offersSettings: visionModel == nil, suggestedVisionModel: visionModel)
         }
     }
 
-    private func refreshModelTypes() async {
+    func applyFetchedModels(_ models: [ModelDTO]) {
+        availableModels = models.filter { Self.isChatModel($0) }
+        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+    }
+
+    func refreshAvailableModels() async {
         dropModelTypesIfServerChanged()
         guard let endpoint = currentEndpoint(),
               let models = try? await listModels(on: endpoint) else { return }
         modelTypesSource = endpoint
-        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
-                                uniquingKeysWith: { first, _ in first })
+        applyFetchedModels(models)
     }
 
     private static func unknownPresetNotice(_ command: String) -> Notice {
@@ -734,7 +777,12 @@ final class AskAIController {
             }
             return preset.model
         case .plain:
-            let model = conversation.profile?.model ?? store.prefs.defaultModel
+            let model: String
+            if let profile = conversation.profile {
+                model = currentProfile(command: conversation.command, fallback: profile).model
+            } else {
+                model = effectiveSessionModel ?? store.prefs.defaultModel
+            }
             guard !model.isEmpty else {
                 notice = Self.noDefaultModelNotice
                 return nil

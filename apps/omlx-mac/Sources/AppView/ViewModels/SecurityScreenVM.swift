@@ -2,26 +2,12 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class SecurityScreenVM {
+final class SecurityScreenVM: SettingsBindable {
     var apiKeySet: Bool = false
     var skipApiKeyVerification: Bool = false
     var allowUnauthenticatedInference: Bool = false
     var subKeys: [SubKeyDTO] = []
     var lastError: String?
-
-    func bind<T: Equatable>(
-        _ binding: Binding<T>,
-        save: @escaping () -> Void
-    ) -> Binding<T> {
-        Binding(
-            get: { binding.wrappedValue },
-            set: { newValue in
-                let changed = binding.wrappedValue != newValue
-                binding.wrappedValue = newValue
-                if changed { save() }
-            }
-        )
-    }
 
     func load(client: OMLXClient) async {
         do {

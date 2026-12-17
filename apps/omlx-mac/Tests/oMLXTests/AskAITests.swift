@@ -770,6 +770,119 @@ final class AskAITests: XCTestCase {
         XCTAssertTrue(historyStore.threads.isEmpty)
     }
 
+    func testPartitionModelsAndPreferredVisionModel() {
+        let models = [
+            makeTestModel("z-available", loaded: false, modelType: "llm"),
+            makeTestModel("a-loaded", loaded: true, modelType: "llm"),
+            makeTestModel("b-vlm-unloaded", loaded: false, modelType: "vlm"),
+            makeTestModel("c-vlm-loaded", loaded: true, modelType: "vlm"),
+            makeTestModel("embed-model", loaded: true, modelType: "embedding"),
+            makeTestModel("markitdown", loaded: true, modelType: "llm", virtual: true),
+        ]
+
+        let (loaded, available) = AskAIController.partitionModels(models)
+        XCTAssertEqual(loaded.map(\.id), ["a-loaded", "c-vlm-loaded"])
+        XCTAssertEqual(available.map(\.id), ["b-vlm-unloaded", "z-available"])
+        XCTAssertEqual(AskAIController.preferredVisionModel(in: models)?.id, "c-vlm-loaded")
+
+        let onlyUnloadedVLM = [
+            makeTestModel("a-loaded", loaded: true, modelType: "llm"),
+            makeTestModel("b-vlm-unloaded", loaded: false, modelType: "vlm"),
+        ]
+        XCTAssertEqual(AskAIController.preferredVisionModel(in: onlyUnloadedVLM)?.id, "b-vlm-unloaded")
+        XCTAssertNil(AskAIController.preferredVisionModel(in: [makeTestModel("text-only", loaded: true, modelType: "llm")]))
+    }
+
+    @MainActor
+    func testSessionModelOverrideAppliesToPlainPromptsAndResetsOnNewConversation() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        store.prefs.defaultModel = "default-llm"
+        store.prefs.presets = [AskAIPreset(command: "tldr", model: "preset-llm")]
+
+        let controller = AskAIController(store: store)
+        controller.applyFetchedModels([
+            makeTestModel("default-llm", loaded: true, modelType: "llm"),
+            makeTestModel("session-llm", loaded: true, modelType: "llm"),
+            makeTestModel("vision-vlm", loaded: true, modelType: "vlm"),
+        ])
+
+        XCTAssertEqual(controller.pendingTarget?.model, "default-llm")
+
+        // Picking a session model overrides plain prompts without changing defaultModel.
+        controller.selectSessionModel("session-llm")
+        XCTAssertEqual(controller.sessionModelOverride, "session-llm")
+        XCTAssertEqual(store.prefs.defaultModel, "default-llm")
+        XCTAssertEqual(controller.pendingTarget?.model, "session-llm")
+
+        // Slash presets still take precedence over the session override.
+        controller.draft = "/tldr summarize this"
+        XCTAssertEqual(controller.pendingTarget?.command, "tldr")
+        XCTAssertEqual(controller.pendingTarget?.model, "preset-llm")
+        controller.draft = "plain follow-up"
+        XCTAssertEqual(controller.pendingTarget?.model, "session-llm")
+
+        // Image refusal on a text-only model suggests an available vision model.
+        let refusal = await controller.imageRefusal(model: "session-llm")
+        XCTAssertEqual(refusal?.suggestedVisionModel, "vision-vlm")
+        XCTAssertEqual(refusal?.offersSettings, false)
+
+        // Inline vision switch updates sessionModelOverride and clears notice.
+        controller.switchToVisionModel("vision-vlm")
+        XCTAssertEqual(controller.sessionModelOverride, "vision-vlm")
+        XCTAssertEqual(controller.pendingTarget?.model, "vision-vlm")
+        XCTAssertEqual(store.prefs.defaultModel, "default-llm")
+        XCTAssertNil(controller.notice)
+        let vlmRefusal = await controller.imageRefusal(model: "vision-vlm")
+        XCTAssertNil(vlmRefusal)
+
+        // Starting a new conversation resets sessionModelOverride back to nil.
+        controller.handle(.newConversation)
+        XCTAssertNil(controller.sessionModelOverride)
+        XCTAssertEqual(controller.pendingTarget?.model, "default-llm")
+    }
+
+    private func makeTestModel(
+        _ id: String,
+        displayName: String? = nil,
+        loaded: Bool = false,
+        isLoading: Bool = false,
+        modelType: String? = "llm",
+        virtual: Bool = false
+    ) -> ModelDTO {
+        ModelDTO(
+            id: id,
+            displayName: displayName,
+            modelPath: nil,
+            loaded: loaded,
+            isLoading: isLoading,
+            estimatedSize: 0,
+            estimatedSizeFormatted: nil,
+            actualSize: nil,
+            actualSizeFormatted: nil,
+            pinned: nil,
+            isDefault: nil,
+            isFavorite: nil,
+            engineType: nil,
+            modelType: modelType,
+            configModelType: nil,
+            modelContextLength: nil,
+            thinkingDefault: nil,
+            dflashCompatible: nil,
+            dflashCompatibilityReason: nil,
+            mtpCompatible: nil,
+            mtpCompatibilityReason: nil,
+            qwen4PleSsdOffloadSupported: nil,
+            qwen4PleSsdOffloadForced: nil,
+            qwen4PleResidentBytes: nil,
+            qwen4PleMmapBytes: nil,
+            virtual: virtual,
+            settings: nil
+        )
+    }
+
     @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
