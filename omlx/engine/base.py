@@ -1297,6 +1297,7 @@ class _BatchedEngineBase(BaseEngine):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
@@ -1650,6 +1651,13 @@ class _BatchedEngineBase(BaseEngine):
             "cpu_shared_resource": getattr(
                 s, "qwen35_ane_prefill_cpu_shared_resource", True
             ),
+            "causal_pipeline": bool(
+                getattr(s, "qwen35_ane_prefill_causal_pipeline", False)
+            ),
+            "attn_mlp_fraction": getattr(
+                s, "qwen35_ane_prefill_attn_mlp_fraction", None
+            ),
+            "attn_q_gate": bool(getattr(s, "qwen35_ane_prefill_attn_q_gate", False)),
         }
         if not install_dispatch:
             kwargs["install_dispatch"] = False

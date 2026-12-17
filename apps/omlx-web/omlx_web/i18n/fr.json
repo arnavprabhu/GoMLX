@@ -1407,6 +1407,7 @@
   "status.layout.dir_left": "vers la gauche",
   "status.layout.dir_right": "vers la droite",
   "status.layout.announce_added": "{block} ajouté au tableau de bord",
+  "status.layout.announce_removed": "{block} retiré du tableau de bord",
   "status.layout.announce_moved": "{block} déplacé {direction}",
   "status.layout.announce_resized": "Largeur de {block} définie sur {width} sur {columns} colonnes",
   "status.layout.announce_tile_moved": "{tile} déplacé en position {position} sur {total}"

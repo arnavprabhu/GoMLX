@@ -1992,3 +1992,114 @@ def test_ssd_read_mtime_lru_reopen_and_hot_cache_only_close(
         assert not any("Failed to flush" in msg for msg in warnings_seen)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=30)
+@given(
+    half_layers=st.integers(min_value=1, max_value=6),
+    window_size=st.integers(min_value=2, max_value=8),
+    mult=st.integers(min_value=1, max_value=3),
+    extra_step=st.integers(min_value=0, max_value=4),
+    held_width=st.integers(min_value=1, max_value=4),
+    extra_width=st.integers(min_value=0, max_value=4),
+)
+def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
+    half_layers: int,
+    window_size: int,
+    mult: int,
+    extra_step: int,
+    held_width: int,
+    extra_width: int,
+) -> None:
+    """Property: ced_tail covers decoder reach, _join_ids pads with -1, and v5 compact/restore validates boundaries."""
+    from omlx.cache.deepseek_v41_delta import (
+        compact_snapshot,
+        prepare_replay,
+        restore_chain,
+    )
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.language import _join_ids
+
+    n_layers = half_layers * 2
+    cfg = ModelConfig(
+        n_layers=n_layers,
+        window_size=window_size,
+        compress_ratios=(0,) * half_layers + (1,) * half_layers,
+        kv_source_layers=(half_layers,),
+        index_source_layers=(half_layers,),
+        engram_layer_ids=(),
+        engram_num_embeddings=(),
+        ced_prefill=True,
+    )
+    tail = cfg.ced_tail()
+    assert tail == half_layers * (window_size - 1) + 1
+    assert tail >= window_size
+
+    held = mx.ones((1, 2, held_width), mx.int32)
+    rows = mx.full((1, 3, held_width + extra_width), 7, mx.int32)
+    joined = _join_ids(held, rows)
+    assert joined.shape == (1, 5, held_width + extra_width)
+    if extra_width:
+        assert (joined[:, :2, held_width:] == -1).all().item()
+
+    step = tail + extra_step
+    block_size = step * mult
+    mid = half_layers
+    base = (
+        mx.array([block_size], mx.int32),
+        mx.zeros((1, window_size, 8), mx.uint8),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, block_size, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    pending = (
+        mx.zeros((1, tail, 4, 8)),
+        mx.zeros((1, tail, 4)),
+        mx.zeros((1, tail, 2), mx.int32),
+        mx.zeros((1, 0, 0), mx.int32),
+    )
+    extracted = []
+    for i in range(n_layers):
+        ratio = 1 if i == mid else 0
+        state = (
+            base + pending
+            if i == mid
+            else (
+                mx.array([block_size], mx.int32),
+                mx.zeros((1, window_size, 8), mx.uint8),
+                mx.zeros((1, 0, 8), mx.uint8),
+                mx.zeros((1, 0, 4), mx.uint8),
+                mx.zeros((1, 0, 8), mx.bfloat16),
+                mx.zeros((1, 0, 8), mx.float32),
+                mx.zeros((1, 0), mx.int64),
+            )
+        )
+        extracted.append(
+            {
+                "class_name": "DeepseekV41Cache",
+                "state": state,
+                "meta_state": ("deepseek_v41", "4" if i == mid else "3", str(ratio)),
+                "replay_span": (0, block_size, step) if i == mid else (0, 0, 0),
+            }
+        )
+    compacted = compact_snapshot(extracted, block_size, block_size)
+    assert len(compacted[mid]["state"]) == 8
+    assert compacted[mid]["meta_state"] == ("deepseek_v41", "5", "1", str(step))
+
+    block = [("__nstate__", "DeepseekV41Delta", layer["state"]) for layer in compacted]
+    metas = [layer["meta_state"] for layer in compacted]
+    tokens = list(range(block_size + 2))
+    replay = prepare_replay([block], metas, block_size, block_size, tokens, cfg, None)
+    assert replay is not None
+    assert replay.step == step
+    assert replay.tokens == tokens[:block_size]
+    restored = restore_chain([block[mid]], [metas[mid]], block_size, replay=replay)
+    assert restored.deferred is replay
+    assert restored.has_pending()
+    assert restored.meta_state == ("deepseek_v41", "5", "1", str(step))
+
+    # Missing replay context must be rejected on v5 restore.
+    with pytest.raises(ValueError, match="Missing V4.1 replay context"):
+        restore_chain([block[mid]], [metas[mid]], block_size, replay=None)
