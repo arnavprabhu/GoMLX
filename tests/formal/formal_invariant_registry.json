@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 47,
-    "total_math_api_invariants": 70,
+    "total_runtime_invariants": 48,
+    "total_math_api_invariants": 72,
     "total_quantization_invariants": 45,
-    "total_api_invariants": 25,
-    "total_invariants": 133,
+    "total_api_invariants": 27,
+    "total_invariants": 136,
     "total_speculative_invariants": 16
   },
   "invariants": {
@@ -1548,6 +1548,39 @@
         "_is_plain_batch_kv",
         "_mixed_rows_agree",
         "_ragged_trim_rows"
+      ]
+    },
+    "INV-SCH-14": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_14_prefix_cache_bypass_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_14_prefix_cache_bypass_isolation",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_prefix_cache_for",
+        "_can_reuse_drafter_context",
+        "_store_for_memory_requeue"
+      ]
+    },
+    "INV-A26": {
+      "category": "api",
+      "subsystem": "server",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a26_admin_trace_exclusion_and_cache_header_precedence",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence",
+      "production_target": "omlx/server.py",
+      "production_symbols": [
+        "DebugRequestLoggingMiddleware",
+        "_cache_kwargs"
+      ]
+    },
+    "INV-A27": {
+      "category": "api",
+      "subsystem": "model_loading",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a27_pinned_remote_code_verification_soundness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a27_pinned_remote_code_verification_soundness",
+      "production_target": "omlx/patches/trusted_remote_code.py",
+      "production_symbols": [
+        "apply_trusted_remote_code_patch"
       ]
     }
   }

@@ -96,3 +96,33 @@ class TestDebugRequestLoggingMiddleware:
         assert received == [body]
         logged = "\n".join(r.getMessage() for r in caplog.records)
         assert '"model": "whisper"' in logged
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "root_path"),
+        [
+            ("/admin/api/login", ""),
+            ("/omlx/admin/api/login", "/omlx"),
+        ],
+    )
+    async def test_admin_body_not_logged(self, caplog, path, root_path):
+        received = []
+
+        async def inner_app(scope, receive, send):
+            message = await receive()
+            received.append(message["body"])
+
+        body = b'{"api_key": "synthetic-admin-key"}'
+        scope = {
+            **_make_scope("application/json"),
+            "path": path,
+            "root_path": root_path,
+        }
+        middleware = DebugRequestLoggingMiddleware(inner_app)
+        caplog.set_level(TRACE, logger="omlx.server")
+
+        await middleware(scope, _make_receive(body), _noop_send)
+
+        assert received == [body]
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert "synthetic-admin-key" not in logged

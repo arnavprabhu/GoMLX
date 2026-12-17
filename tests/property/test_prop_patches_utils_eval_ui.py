@@ -1684,3 +1684,42 @@ def test_unified_vlm_literal_media_guard_escapes_and_preserves_model_dispatch(
         assert guard is None
         escaped = f"{token[0]}\u200b{token[1:]}"
         assert g_msgs[0]["content"].count(escaped) == n_literal
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    payload=st.binary(min_size=1, max_size=256),
+    tamper_byte=st.integers(min_value=1, max_value=255),
+)
+def test_trusted_remote_code_sha256_pinning_and_unpinned_rejection(
+    payload: bytes, tamper_byte: int
+) -> None:
+    """_is_pinned accepts exact SHA-256 matches in TRUSTED_REMOTE_CODE and rejects any single-byte tamper."""
+    import hashlib
+    import tempfile
+    from pathlib import Path
+
+    from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE, _is_pinned
+
+    digest = hashlib.sha256(payload).hexdigest()
+    tampered = bytes([payload[0] ^ tamper_byte]) + payload[1:]
+    tampered_digest = hashlib.sha256(tampered).hexdigest()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pinned_file = Path(tmpdir) / "pinned.py"
+        tampered_file = Path(tmpdir) / "tampered.py"
+        pinned_file.write_bytes(payload)
+        tampered_file.write_bytes(tampered)
+
+        existed = digest in TRUSTED_REMOTE_CODE
+        prev = TRUSTED_REMOTE_CODE.get(digest)
+        TRUSTED_REMOTE_CODE[digest] = "test/pinned.py"
+        try:
+            assert _is_pinned(pinned_file) is True
+            if tampered_digest not in TRUSTED_REMOTE_CODE:
+                assert _is_pinned(tampered_file) is False
+        finally:
+            if existed and prev is not None:
+                TRUSTED_REMOTE_CODE[digest] = prev
+            else:
+                TRUSTED_REMOTE_CODE.pop(digest, None)

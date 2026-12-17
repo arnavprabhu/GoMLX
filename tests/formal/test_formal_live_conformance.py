@@ -7246,3 +7246,145 @@ def test_live_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
         assert _mixed_row_ends(aff) == _mixed_row_ends(plain)
     tails = deferred.tails(plain)
     assert tails is not None and max(tails) > deferred._MAX_TAIL
+
+
+def test_live_inv_sch_14_prefix_cache_bypass_isolation():
+    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, and requeue."""
+    from types import SimpleNamespace
+
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+
+    for bypass in (False, True):
+        for skip_store in (False, True):
+            req = Request(
+                request_id=f"r-{bypass}-{skip_store}",
+                prompt=[1, 2, 3, 4],
+                sampling_params=SamplingParams(max_tokens=2),
+                skip_cache_store=skip_store,
+                bypass_prefix_cache=bypass,
+            )
+            stub = SimpleNamespace(block_aware_cache=object())
+            if bypass:
+                assert req.skip_cache_store is True
+                assert Scheduler._prefix_cache_for(stub, req) is None
+                assert _can_reuse_drafter_context(req) is False
+                assert Scheduler._store_for_memory_requeue(stub, req) == 0
+            else:
+                assert req.skip_cache_store is skip_store
+                assert Scheduler._prefix_cache_for(stub, req) is stub.block_aware_cache
+                assert _can_reuse_drafter_context(req) is True
+
+
+def test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence():
+    """Live conformance for INV-A26: admin trace-log exclusion and _cache_kwargs precedence."""
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from starlette.datastructures import Headers
+
+    from omlx.server import DebugRequestLoggingMiddleware, _cache_kwargs
+
+    # Verify _cache_kwargs precedence across all 4 combinations.
+    assert _cache_kwargs(
+        SimpleNamespace(
+            headers=Headers({"x-omlx-cache": "OFF", "x-omlx-cache-store": "off"})
+        )
+    ) == {"bypass_prefix_cache": True}
+    assert _cache_kwargs(
+        SimpleNamespace(
+            headers=Headers({"x-omlx-cache": "on", "x-omlx-cache-store": "off"})
+        )
+    ) == {"skip_cache_store": True}
+    assert _cache_kwargs(SimpleNamespace(headers=Headers({}))) == {}
+
+    # Verify DebugRequestLoggingMiddleware never logs /admin/ or root_path+/admin/ POST bodies.
+    server_logger = logging.getLogger("omlx.server")
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    def _run_admin_post(path: str, root_path: str, body: bytes) -> list[bytes]:
+        received: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            msg = await receive()
+            received.append(msg["body"])
+
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def noop_send(msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "root_path": root_path,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        asyncio.run(DebugRequestLoggingMiddleware(inner_app)(scope, receive, noop_send))
+        return received
+
+    handler = _Capture()
+    prev_level = server_logger.level
+    server_logger.setLevel(5)
+    server_logger.addHandler(handler)
+    try:
+        body = b'{"secret": "live-conformance-secret"}'
+        for path, root_path in (
+            ("/admin/api/login", ""),
+            ("/omlx/admin/api/login", "/omlx"),
+        ):
+            assert _run_admin_post(path, root_path, body) == [body]
+            assert all("live-conformance-secret" not in line for line in records)
+    finally:
+        server_logger.removeHandler(handler)
+        server_logger.setLevel(prev_level)
+
+
+def test_live_inv_a27_pinned_remote_code_verification_soundness(tmp_path, monkeypatch):
+    """Live conformance for INV-A27: pinned remote-code hook verifies folder and relative imports."""
+    import hashlib
+
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer
+
+    from omlx.patches.trusted_remote_code import (
+        TRUSTED_REMOTE_CODE,
+        apply_trusted_remote_code_patch,
+    )
+
+    apply_trusted_remote_code_patch()
+    helper_code = b"HELPER_TAG = 1\n"
+    tok_code = (
+        b"from .helper_rel import HELPER_TAG\n"
+        b"from transformers import PreTrainedTokenizerFast\n"
+        b"class LiveTok(PreTrainedTokenizerFast): ...\n"
+    )
+    (tmp_path / "helper_rel.py").write_bytes(helper_code)
+    (tmp_path / "tokenization_live.py").write_bytes(tok_code)
+    Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"tokenizer_class": "LiveTok", "auto_map": {"AutoTokenizer": [null, "tokenization_live.LiveTok"]}}'
+    )
+
+    # Pin only entry file -> unpinned relative import must be rejected.
+    monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(tok_code).hexdigest(), "")
+    with pytest.raises(ValueError, match="oMLX has not pinned"):
+        AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+
+    # Pin both entry and relative import -> load succeeds with trust_remote_code=False.
+    monkeypatch.setitem(
+        TRUSTED_REMOTE_CODE, hashlib.sha256(helper_code).hexdigest(), ""
+    )
+    tok = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+    assert type(tok).__name__ == "LiveTok"

@@ -43,6 +43,8 @@ from omlx.scheduler import (
 )
 from omlx.utils.sampling import seed_request_stream
 
+from .conftest import profile_settings
+
 # ---------------------------------------------------------------------------
 # Family 1.1: Scheduler Detokenizer, Stop Sequences & Generation Loop
 # ---------------------------------------------------------------------------
@@ -1007,3 +1009,45 @@ def test_prop_request_memory_requeue_queued_only_retention(
         assert got == n_waiting
     else:
         assert got == 0
+
+
+@profile_settings(ci_max_examples=35)
+@given(
+    bypass=st.booleans(),
+    skip_store=st.booleans(),
+    has_vlm_hash=st.booleans(),
+    has_cache=st.booleans(),
+    prompt_len=st.integers(min_value=1, max_value=32),
+)
+def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation(
+    bypass: bool,
+    skip_store: bool,
+    has_vlm_hash: bool,
+    has_cache: bool,
+    prompt_len: int,
+) -> None:
+    """bypass_prefix_cache implies skip_cache_store, null cache lookup, no drafter reuse, and 0 requeue store."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+
+    req = Request(
+        request_id="prop-bypass",
+        prompt=list(range(prompt_len)),
+        sampling_params=SamplingParams(max_tokens=2),
+        skip_cache_store=skip_store,
+        bypass_prefix_cache=bypass,
+        vlm_image_hash="img-hash" if has_vlm_hash else None,
+    )
+    cache_obj = object() if has_cache else None
+    sched_stub = Scheduler.__new__(Scheduler)
+    sched_stub.block_aware_cache = cache_obj
+
+    if bypass:
+        assert req.skip_cache_store is True
+        assert Scheduler._prefix_cache_for(sched_stub, req) is None
+        assert _can_reuse_drafter_context(req) is False
+        assert Scheduler._store_for_memory_requeue(sched_stub, req) == 0
+    else:
+        assert req.skip_cache_store is skip_store
+        assert Scheduler._prefix_cache_for(sched_stub, req) is cache_obj
+        assert _can_reuse_drafter_context(req) is (not has_vlm_hash)
