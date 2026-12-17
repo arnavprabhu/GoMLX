@@ -6119,3 +6119,280 @@ def test_live_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
     )
     _, calls_b, errors_b = parse_qwen_tool_calls(bad_type, tok, tools, "stop")
     assert calls_b is None and errors_b == ("malformed",)
+
+
+def test_live_inv_cac_11_boundary_snapshot_cancellation_drain(tmp_path):
+    """Live conformance for INV-CAC-11: _write_inline cancellation race drains _cancelled_requests and drops stale registry entries."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c11")
+    try:
+        req_id = "req-live-c11"
+        tok_inline = 16
+        tok_next = 32
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+
+        def _extract(snap):
+            return (
+                [
+                    {
+                        "class_name": "KVCache",
+                        "cache_type": "KVCache",
+                        "meta_state": (),
+                        "state": (snap[0][0], snap[0][1]),
+                    }
+                ],
+                ["KVCache"],
+            )
+
+        # 1. Reproduce the exact _write_inline race: owns_pending=True while _is_cancelled=True.
+        tensors_raw, metadata = store._serialize_extracted(
+            _extract([(k, v)])[0], req_id, tok_inline
+        )
+        pw_key = (req_id, tok_inline)
+        file_path = store._file_path(req_id, tok_inline)
+        pending = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[tok_inline] = file_path
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        ok_inline = store._write_inline(pw_key, pending, file_path)
+        assert ok_inline is False
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, tok_inline) is False
+
+        # 2. Verify _process_write_item drops stale registry entry and decrements _cancelled_requests.
+        pw_key_q = (req_id, 24)
+        file_path_q = store._file_path(req_id, 24)
+        pending_q = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 16,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key_q] = pending_q
+            store._pending_bytes += 16
+            with store._registry_lock:
+                store._file_registry.setdefault(req_id, {})[24] = file_path_q
+        with store._cancelled_lock:
+            store._cancelled_requests[req_id] = 1
+
+        store._process_write_item((pw_key_q, pending_q, file_path_q))
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+        assert store.has(req_id, 24) is False
+
+        # 3. Subsequent save/load for the same request_id must NOT be silently dropped.
+        assert store.save(req_id, tok_next, [(k, v)], _extract, block_size=16) is True
+        loaded = store.load(req_id, tok_next)
+        assert loaded is not None and len(loaded) == 1
+
+        # 4. cleanup_request, _dec_cancelled, and cleanup_all leave cancellation map empty.
+        store.cleanup_request(req_id)
+        store._dec_cancelled(req_id)
+        store.cleanup_all()
+        with store._cancelled_lock:
+            assert store._cancelled_requests == {}
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_cac_12_boundary_snapshot_pending_bytes_accounting(tmp_path):
+    """Live conformance for INV-CAC-12: pending_bytes stays non-negative, releases once, and excludes inline writes."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    store = BoundarySnapshotSSDStore(tmp_path / "bss_c12", pending_max_bytes=64)
+    try:
+        # 1. Queued reservation releases exactly once under repeated _release_pending_reservation_locked calls.
+        pending_q = {"raw_size": 48, "reservation_released": False}
+        with store._pending_cond:
+            store._pending_bytes += 48
+            assert store._pending_bytes == 48
+            store._release_pending_reservation_locked(pending_q)
+            assert pending_q["reservation_released"] is True
+            assert store._pending_bytes == 0
+            # Second release must be a no-op and never underflow.
+            store._release_pending_reservation_locked(pending_q)
+            assert store._pending_bytes == 0
+        assert store.pending_bytes == 0
+
+        # 2. Inline write excludes its payload from pending_bytes.
+        k = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        v = mx.ones((1, 1, 2, 4), dtype=mx.float32)
+        mx.eval(k, v)
+        tensors_raw, metadata = store._serialize_extracted(
+            [
+                {
+                    "class_name": "KVCache",
+                    "cache_type": "KVCache",
+                    "meta_state": (),
+                    "state": (k, v),
+                }
+            ],
+            "req-live-c12",
+            16,
+        )
+        pw_key = ("req-live-c12", 16)
+        file_path = store._file_path("req-live-c12", 16)
+        pending_inl = {
+            "tensors_raw": tensors_raw,
+            "metadata": metadata,
+            "raw_size": 0,
+            "inline": True,
+            "reservation_released": False,
+        }
+        with store._pending_cond:
+            store._pending_writes[pw_key] = pending_inl
+            with store._registry_lock:
+                store._file_registry.setdefault("req-live-c12", {})[16] = file_path
+        assert store.pending_bytes == 0
+        assert store._write_inline(pw_key, pending_inl, file_path) is True
+        assert store.pending_bytes == 0
+        assert pending_inl["reservation_released"] is True
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q43_gdn_rht_power_of_two_and_metadata_consistency(tmp_path):
+    """Live conformance for INV-Q43: GDN RHT power-of-two gating and strict metadata consistency."""
+    from omlx.cache.boundary_snapshot_store import (
+        BoundarySnapshotSSDStore,
+        _gdn_rht_dimension_supported,
+    )
+
+    # 1. Power-of-two gating on Z3-synthesized valid and invalid widths.
+    for valid_dim in (1, 2, 4, 8, 16, 64, 128):
+        assert _gdn_rht_dimension_supported(valid_dim) is True
+    for bad_dim in (-4, 0, 3, 5, 6, 12, 100):
+        assert _gdn_rht_dimension_supported(bad_dim) is False
+
+    store = BoundarySnapshotSSDStore(
+        tmp_path / "bss_q43", gdn_sidecar_state_dtype="rht_int8"
+    )
+    try:
+        t_ok = mx.zeros((1, 2, 8), dtype=mx.float32)
+        t_bad = mx.zeros((1, 2, 6), dtype=mx.float32)
+        mx.eval(t_ok, t_bad)
+        assert store._rht_supports(t_ok) is True
+        assert store._rht_supports(t_bad) is False
+        assert store.gdn_capability_fallbacks == 1
+
+        # 2. _validate_gdn_codec_metadata rejects wrong source dtype and stray RHT keys.
+        store._validate_gdn_codec_metadata(
+            {"state_1_original_dtype": "float32"}, 1, "int8_rowwise_last_axis_v1"
+        )
+        with pytest.raises(ValueError, match="source dtype"):
+            store._validate_gdn_codec_metadata(
+                {"state_1_original_dtype": "float16"}, 1, "int8_rowwise_last_axis_v1"
+            )
+        with pytest.raises(ValueError, match="non-RHT codec"):
+            store._validate_gdn_codec_metadata(
+                {
+                    "state_1_original_dtype": "float32",
+                    "state_1_rht_seed": "0",
+                    "state_1_rht_dim": "8",
+                },
+                1,
+                "int8_rowwise_last_axis_v1",
+            )
+
+        # 3. _gdn_rht_metadata validates seed, literal format, power-of-two, and shape match.
+        seed, dim = store._gdn_rht_metadata(
+            {"state_1_rht_seed": "0", "state_1_rht_dim": "8"}, 1, t_ok
+        )
+        assert (seed, dim) == (0, 8)
+        with pytest.raises(ValueError, match="unsupported GDN RHT seed"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "1", "state_1_rht_dim": "8"}, 1, t_ok
+            )
+        with pytest.raises(ValueError, match="not a power of two"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "6"}, 1, t_bad
+            )
+        with pytest.raises(ValueError, match="expected 8, got 4"):
+            store._gdn_rht_metadata(
+                {"state_1_rht_seed": "0", "state_1_rht_dim": "4"}, 1, t_ok
+            )
+    finally:
+        store.shutdown()
+
+
+def test_live_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness(tmp_path):
+    """Live conformance for INV-Q44: int8/int16 clamping, scale floor > 0, and deferred finiteness rejection."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+
+    # 1. Symmetric int8 and rht_int16 clamping bounds and scale floor on zero tensors.
+    for dtype_name, qmax, expected_dtype in (
+        ("int8", 127, mx.int8),
+        ("rht_int8", 127, mx.int8),
+        ("rht_int16", 32767, mx.int16),
+    ):
+        store = BoundarySnapshotSSDStore(
+            tmp_path / f"bss_q44_{dtype_name}", gdn_sidecar_state_dtype=dtype_name
+        )
+        try:
+            zeros = mx.zeros((1, 2, 8), dtype=mx.float32)
+            mx.eval(zeros)
+            checks = []
+            q_zero, s_zero, codec = store._encode_gdn_state(zeros, checks)
+            store._verify_gdn_encode_checks(checks)
+            mx.eval(q_zero, s_zero)
+            assert q_zero.dtype == expected_dtype
+            assert s_zero is not None and bool(mx.all(s_zero >= 1e-12).item())
+            assert int(mx.min(q_zero).item()) >= -qmax
+            assert int(mx.max(q_zero).item()) <= qmax
+
+            # Valid decode roundtrip via _decode_gdn_state
+            info = {
+                "state_1_storage_codec": codec,
+                "state_1_original_dtype": "float32",
+            }
+            if dtype_name.startswith("rht_"):
+                info["state_1_rht_seed"] = "0"
+                info["state_1_rht_dim"] = "8"
+            restored = store._decode_gdn_state(
+                {"layer_0_state_1__scale": s_zero},
+                info,
+                0,
+                1,
+                q_zero,
+                from_raw=False,
+            )
+            mx.eval(restored)
+            assert restored.shape == zeros.shape
+            assert bool(mx.all(mx.isfinite(restored)).item())
+
+            # 2. Deferred finiteness check rejects NaN and increments gdn_encode_failures.
+            bad_nan = mx.array([[[float("nan")] + [0.0] * 7]], dtype=mx.float32)
+            mx.eval(bad_nan)
+            nan_checks = []
+            store._encode_gdn_state(bad_nan, nan_checks)
+            with pytest.raises(ValueError, match="non-finite"):
+                store._verify_gdn_encode_checks(nan_checks)
+            assert store.gdn_encode_failures == 1
+
+            # 3. _validate_gdn_scale rejects non-positive scales.
+            bad_scale = mx.zeros_like(s_zero)
+            mx.eval(bad_scale)
+            with pytest.raises(ValueError, match="invalid GDN"):
+                store._validate_gdn_scale(
+                    q_zero,
+                    bad_scale,
+                    "layer_0_state_1__scale",
+                    payload_dtype=expected_dtype,
+                )
+        finally:
+            store.shutdown()

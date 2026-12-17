@@ -4505,3 +4505,126 @@ def test_inv_a22_qwen4_drift_recovery_schema_and_fence_gating():
         violation=_build_violation(check_code_and_schema=True),
         mutated_violation=_build_violation(check_code_and_schema=False),
     )
+
+
+def test_inv_q43_gdn_rht_power_of_two_and_metadata_consistency():
+    """INV-Q43: GDN RHT requires positive power-of-two widths and strict codec/metadata agreement."""
+    # (a) _gdn_rht_dimension_supported(dim): positive power-of-two gating
+    dim = z3.BitVec("dim_q43", 32)
+    premises_dim = [dim >= -1024, dim <= 65536]
+
+    def build_dim_violation(require_positive: bool) -> z3.BoolRef:
+        if require_positive:
+            accepted = z3.And(dim > 0, (dim & (dim - 1)) == 0)
+        else:
+            accepted = (dim & (dim - 1)) == 0
+        is_pow2_pos = z3.And(dim > 0, (dim & (dim - 1)) == 0)
+        return accepted != is_pow2_pos
+
+    assert_proven_invariant(
+        name="INV-Q43-rht-pow2",
+        premises=premises_dim,
+        violation=build_dim_violation(require_positive=True),
+        mutated_violation=build_dim_violation(require_positive=False),
+    )
+
+    # (b) _validate_gdn_codec_metadata and _gdn_rht_metadata consistency
+    # codec: 0=bf16, 1=int8, 2=rht_int8, 3=rht_int16
+    codec = z3.Int("codec_q43")
+    orig_is_fp32 = z3.Bool("orig_fp32_q43")
+    has_rht_seed = z3.Bool("has_seed_q43")
+    has_rht_dim = z3.Bool("has_dim_q43")
+    seed = z3.Int("seed_q43")
+    rht_dim = z3.BitVec("rht_dim_q43", 32)
+    tensor_dim = z3.BitVec("tensor_dim_q43", 32)
+
+    is_rht = z3.Or(codec == 2, codec == 3)
+    dim_ok = z3.And(rht_dim > 0, (rht_dim & (rht_dim - 1)) == 0, rht_dim == tensor_dim)
+    premises_meta = [
+        codec >= 0,
+        codec <= 3,
+        tensor_dim >= 1,
+        tensor_dim <= 65536,
+    ]
+
+    def build_meta_violation(reject_stray_rht: bool) -> z3.BoolRef:
+        non_rht_ok = (
+            z3.And(z3.Not(has_rht_seed), z3.Not(has_rht_dim))
+            if reject_stray_rht
+            else z3.BoolVal(True)
+        )
+        rht_ok = z3.And(has_rht_seed, has_rht_dim, seed == 0, dim_ok)
+        accepted = z3.And(orig_is_fp32, z3.If(is_rht, rht_ok, non_rht_ok))
+        # Unsafe decode: wrong source dtype, non-RHT with stray RHT keys, or RHT with bad seed/dim
+        unsafe = z3.Or(
+            z3.Not(orig_is_fp32),
+            z3.And(z3.Not(is_rht), z3.Or(has_rht_seed, has_rht_dim)),
+            z3.And(
+                is_rht,
+                z3.Or(
+                    z3.Not(has_rht_seed), z3.Not(has_rht_dim), seed != 0, z3.Not(dim_ok)
+                ),
+            ),
+        )
+        return z3.And(accepted, unsafe)
+
+    assert_proven_invariant(
+        name="INV-Q43-metadata",
+        premises=premises_meta,
+        violation=build_meta_violation(reject_stray_rht=True),
+        mutated_violation=build_meta_violation(reject_stray_rht=False),
+    )
+
+
+def test_inv_q44_gdn_quantization_bounds_scale_floor_and_finiteness():
+    """INV-Q44: Symmetric int8/int16 clamping bounds, scale floor positivity, and deferred finiteness rejection."""
+    # (a) Scale floor positivity and symmetric clamping bounds for int8 (127) and int16 (32767)
+    is_int16 = z3.Bool("is_int16_q44")
+    absmax = z3.Real("absmax_q44")
+    q_raw = z3.Real("q_raw_q44")
+    scale_floor = z3.RealVal("1e-12")
+    qmax = z3.If(is_int16, z3.RealVal(32767), z3.RealVal(127))
+    premises_q = [absmax >= 0]
+
+    def build_quant_violation(use_scale_floor: bool) -> z3.BoolRef:
+        raw_scale = absmax / qmax
+        scale = z3_max(raw_scale, scale_floor) if use_scale_floor else raw_scale
+        q_clamped = z3_clamp(q_raw, -qmax, qmax)
+        return z3.Or(
+            scale <= 0,
+            q_clamped < -qmax,
+            q_clamped > qmax,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q44-scale-and-clamp",
+        premises=premises_q,
+        violation=build_quant_violation(use_scale_floor=True),
+        mutated_violation=build_quant_violation(use_scale_floor=False),
+    )
+
+    # (b) Deferred encode checks reject non-finite source OR non-finite/non-positive post-RHT scale
+    source_finite = z3.Bool("src_fin_q44")
+    scale_finite = z3.Bool("scale_fin_q44")
+    scale_pos = z3.Bool("scale_pos_q44")
+    premises_fin = [z3.BoolVal(True)]
+
+    def build_fin_violation(check_scale_flag: bool) -> z3.BoolRef:
+        all_checks_pass = (
+            z3.And(source_finite, scale_finite, scale_pos)
+            if check_scale_flag
+            else source_finite
+        )
+        unsafe_payload = z3.Or(
+            z3.Not(source_finite),
+            z3.Not(scale_finite),
+            z3.Not(scale_pos),
+        )
+        return z3.And(all_checks_pass, unsafe_payload)
+
+    assert_proven_invariant(
+        name="INV-Q44-deferred-finiteness",
+        premises=premises_fin,
+        violation=build_fin_violation(check_scale_flag=True),
+        mutated_violation=build_fin_violation(check_scale_flag=False),
+    )
