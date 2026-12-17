@@ -176,6 +176,7 @@ def cluster(tmp_path, monkeypatch):
 
     pool = ReadyPool()
     monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(routes, "_get_model_dirs", lambda: [tmp_path / "models"])
     return model_path
 
 
