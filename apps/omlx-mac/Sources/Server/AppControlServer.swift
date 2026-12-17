@@ -36,7 +36,7 @@ final class AppControlServer: @unchecked Sendable {
                 pid: server?.pid,
                 host: server?.host ?? "127.0.0.1",
                 port: server?.port ?? 8000,
-                message: message
+                message: message ?? AppControlServer.failureMessage(for: state)
             )
         }
 
@@ -252,6 +252,13 @@ final class AppControlServer: @unchecked Sendable {
         case .unresponsive: return "unresponsive"
         case .failed: return "failed"
         }
+    }
+
+    static func failureMessage(for state: ServerProcess.State) -> String? {
+        if case .failed(let message) = state {
+            return message
+        }
+        return nil
     }
 }
 

@@ -188,14 +188,17 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
+from .api.stream_lifecycle import AnthropicStreamState as _AnthropicStreamState
 from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
     format_json_error_body,
+    format_openai_sse_error_body,
     format_sse_error_frames,
     resolve_stream_protocol,
 )
 from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
+from .api.stream_lifecycle import anthropic_error_body as _anthropic_error_body
 from .api.stream_lifecycle import openai_error_body as _openai_error_body
 from .api.stream_lifecycle import (
     prefill_memory_error_body as _prefill_memory_openai_error_body,
@@ -532,6 +535,11 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+ApiKeyDep = Annotated[bool, Depends(verify_api_key)]
+AdminApiKeyDep = Annotated[bool, Depends(verify_admin_api_key)]
+InferenceApiKeyDep = Annotated[bool, Depends(verify_inference_api_key)]
 
 
 def distributed_inference_enabled() -> bool:
@@ -885,6 +893,10 @@ async def lifespan(app: FastAPI):
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
+    responses_store = getattr(_server_state, "responses_store", None)
+    aclose = getattr(responses_store, "aclose", None)
+    if inspect.iscoroutinefunction(aclose):
+        await aclose()
 
 
 app = FastAPI(
@@ -965,6 +977,7 @@ if _web_ui is None:
     set_web_ui_enabled(False)
 else:
     from ._distribution import (
+        CUDA_HELPER_IMAGE,
         HOMEBREW_INSTALL_COMMAND,
         HOMEBREW_UPGRADE_COMMAND,
         PRODUCT_NAME,
@@ -986,6 +999,7 @@ else:
             repo_url=REPO_URL,
             homebrew_install_command=HOMEBREW_INSTALL_COMMAND,
             homebrew_upgrade_command=HOMEBREW_UPGRADE_COMMAND,
+            cuda_helper_image=CUDA_HELPER_IMAGE,
         )
     )
     # Before admin_router so the page routes keep their original order.
@@ -1118,12 +1132,9 @@ def _error_body_for(
 ) -> dict:
     if not _is_api_route(request):
         return {"detail": message}
-    content = _openai_error_body(message, status_code, param=param, code=code)
     if _is_anthropic_route(request):
-        content["type"] = "error"
-        if status_code >= 500:
-            content["error"]["type"] = "api_error"
-    return content
+        return _anthropic_error_body(message, status_code)
+    return _openai_error_body(message, status_code, param=param, code=code)
 
 
 def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
@@ -1137,13 +1148,30 @@ def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
     get_server_metrics().record_http_error(status_code, classify_route_group(path))
 
 
-def _record_stream_exception(exc: Exception) -> None:
+def _route_group_for_request(
+    http_request: FastAPIRequest | None, default: str = "other"
+) -> str:
+    if http_request is None:
+        return default
+    url = getattr(http_request, "url", None)
+    path = getattr(url, "path", None)
+    if isinstance(path, str):
+        return classify_route_group(path)
+    scope = getattr(http_request, "scope", None)
+    if isinstance(scope, dict):
+        scope_path = scope.get("path")
+        if isinstance(scope_path, str):
+            return classify_route_group(scope_path)
+    return default
+
+
+def _record_stream_exception(exc: Exception, route_group: str = "other") -> None:
     reason = (
         "prefill_rejected"
         if isinstance(exc, PrefillMemoryExceededError)
         else "stream_error"
     )
-    get_server_metrics().record_stream_abort(reason)
+    get_server_metrics().record_stream_abort(reason, route_group)
 
 
 @app.exception_handler(HTTPException)
@@ -1232,6 +1260,18 @@ async def invalid_request_error_handler(
 @app.exception_handler(RequestAbortedError)
 async def request_aborted_handler(request: FastAPIRequest, exc: RequestAbortedError):
     """Map a request aborted by a model unload to HTTP 409."""
+    if _is_anthropic_route(request):
+        _record_http_error(request, 409)
+        logger.warning(
+            "%s %s → 409: %s",
+            request.method,
+            request.url.path,
+            exc,
+        )
+        return JSONResponse(
+            status_code=409,
+            content=_anthropic_error_body(str(exc), error_type="api_error"),
+        )
     return await http_exception_handler(
         request, HTTPException(status_code=409, detail=str(exc))
     )
@@ -1284,21 +1324,27 @@ async def distributed_unavailable_handler(
     return JSONResponse(status_code=503, content=content)
 
 
-def _streaming_error_payload(e: Exception, context: str) -> dict:
-    """Error body for a failure inside an OpenAI SSE generator.
-
-    A prefill-guard rejection raised during streaming must keep its
-    structured body (root ``type``, ``omlx_code``, byte fields) — the
-    blanket ``except`` in the generators would otherwise flatten it to a
-    generic ``server_error`` that clients cannot classify, and the correct
-    handler in ``_with_sse_keepalive`` never sees the exception because the
-    generator's own handler is the innermost one (#3036).
-    """
+def _log_stream_exception(e: Exception, context: str) -> None:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
-        return _prefill_memory_openai_error_body(e)
-    logger.error(f"Error during {context}: {e}")
-    return {"error": {"message": str(e), "type": "server_error"}}
+    elif isinstance(
+        e,
+        (
+            InvalidRequestError,
+            RequestAbortedError,
+            SchedulerQueueFullError,
+            HTTPException,
+        ),
+    ):
+        logger.warning(f"{context} aborted/failed: {e}")
+    else:
+        logger.error(f"Error during {context}: {e}")
+
+
+def _streaming_error_payload(e: Exception, context: str) -> dict:
+    """Error body for a failure inside an OpenAI SSE generator."""
+    _log_stream_exception(e, context)
+    return format_openai_sse_error_body(e)
 
 
 @app.exception_handler(PrefillMemoryExceededError)
@@ -1486,10 +1532,13 @@ class _ClientDisconnectSignal:
     cancelling one client can never fall back to aborting every active request.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, route_group: str = "other") -> None:
         self._disconnected = False
         self._next_token = 0
         self._callbacks: dict[int, Callable[[], Awaitable[None]]] = {}
+        self.route_group = route_group
+        self._active_tracked_streams = 0
+        self._disconnect_recorded = False
 
     def register(self, callback: Callable[[], Awaitable[None]]) -> int:
         self._next_token += 1
@@ -1503,10 +1552,37 @@ class _ClientDisconnectSignal:
     def unregister(self, token: int) -> None:
         self._callbacks.pop(token, None)
 
+    def enter_tracked_stream(self, route_group: str | None = None) -> None:
+        if (
+            route_group is not None
+            and self.route_group == "other"
+            and route_group != "other"
+        ):
+            self.route_group = route_group
+        self._active_tracked_streams += 1
+        if self._disconnected:
+            self.record_client_disconnect()
+
+    def exit_tracked_stream(self) -> None:
+        if self._active_tracked_streams > 0:
+            self._active_tracked_streams -= 1
+
+    def record_client_disconnect(self, route_group: str | None = None) -> bool:
+        if self._disconnect_recorded:
+            return False
+        self._disconnect_recorded = True
+        get_server_metrics().record_stream_abort(
+            "client_disconnect",
+            route_group if route_group is not None else self.route_group,
+        )
+        return True
+
     def disconnect(self) -> None:
         if self._disconnected:
             return
         self._disconnected = True
+        if self._active_tracked_streams > 0:
+            self.record_client_disconnect()
         callbacks = tuple(self._callbacks.values())
         self._callbacks.clear()
         for callback in callbacks:
@@ -1539,7 +1615,9 @@ class ClientDisconnectTrackingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        signal = _ClientDisconnectSignal()
+        signal = _ClientDisconnectSignal(
+            route_group=classify_route_group(scope.get("path", ""))
+        )
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
 
         async def tracked_receive():
@@ -2274,11 +2352,16 @@ def _pool_resolve_model_id(
     pool, model_id: str, settings_manager, tier_aliases=None
 ) -> str:
     """Resolve via the pool, threading Claude tier aliases when present."""
+    resolver = getattr(pool, "resolve_model_id", None)
+    if not callable(resolver):
+        return model_id
     if not tier_aliases:
-        return pool.resolve_model_id(model_id, settings_manager)
-    return pool.resolve_model_id(
-        model_id, settings_manager, claude_tier_aliases=tier_aliases
-    )
+        resolved = resolver(model_id, settings_manager)
+    else:
+        resolved = resolver(
+            model_id, settings_manager, claude_tier_aliases=tier_aliases
+        )
+    return resolved if isinstance(resolved, str) else model_id
 
 
 def resolve_model_id(model_id: str | None) -> str | None:
@@ -3119,6 +3202,51 @@ async def _with_prompt_progress(
 _REQUEST_ID_HEADER = "X-oMLX-Request-ID"
 
 
+def _get_disconnect_signal(
+    http_request: FastAPIRequest | None,
+) -> _ClientDisconnectSignal | None:
+    if http_request is None:
+        return None
+    scope = getattr(http_request, "scope", None)
+    if not isinstance(scope, dict):
+        return None
+    signal = scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
+    return signal if isinstance(signal, _ClientDisconnectSignal) else None
+
+
+class _StreamDisconnectTracker:
+    def __init__(self, http_request: FastAPIRequest | None) -> None:
+        self.route_group = _route_group_for_request(http_request)
+        self._signal = _get_disconnect_signal(http_request)
+        self.completed = False
+        self.error_recorded = False
+        self._disconnect_recorded = False
+
+    def __enter__(self) -> _StreamDisconnectTracker:
+        if self._signal is not None:
+            self._signal.enter_tracked_stream(self.route_group)
+        return self
+
+    def record_disconnect(self) -> None:
+        if self._signal is not None:
+            self._signal.record_client_disconnect(self.route_group)
+            self._disconnect_recorded = True
+            return
+        if not self._disconnect_recorded:
+            self._disconnect_recorded = True
+            get_server_metrics().record_stream_abort(
+                "client_disconnect", self.route_group
+            )
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None and issubclass(exc_type, Exception):
+            self.error_recorded = True
+        if not self.completed and not self.error_recorded:
+            self.record_disconnect()
+        if self._signal is not None:
+            self._signal.exit_tracked_stream()
+
+
 async def _with_request_disconnect_abort(
     generator: AsyncIterator[str],
     http_request: FastAPIRequest,
@@ -3127,16 +3255,20 @@ async def _with_request_disconnect_abort(
 ) -> AsyncIterator[str]:
     """Bind one public response transport to one inference request."""
 
-    signal = http_request.scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
+    route_group = _route_group_for_request(http_request)
+    signal = _get_disconnect_signal(http_request)
     abort = getattr(engine, "abort_request", None)
     token: int | None = None
+    if signal is not None:
+        signal.enter_tracked_stream(route_group)
     if (
         getattr(engine, "supports_request_scoped_abort", False)
         and callable(abort)
-        and isinstance(signal, _ClientDisconnectSignal)
+        and signal is not None
     ):
 
         async def abort_disconnected_request() -> None:
+            signal.record_client_disconnect(route_group)
             await abort(
                 request_id,
                 reason="public client transport disconnected",
@@ -3149,8 +3281,10 @@ async def _with_request_disconnect_abort(
         async for chunk in generator:
             yield chunk
     finally:
-        if token is not None:
+        if token is not None and signal is not None:
             signal.unregister(token)
+        if signal is not None:
+            signal.exit_tracked_stream()
         await _aclose_async_iterator(generator)
 
 
@@ -3163,6 +3297,7 @@ async def _with_sse_keepalive(
     *,
     protocol: str | StreamProtocol = StreamProtocol.OPENAI_CHAT,
     responses_state: _ResponsesStreamState | None = None,
+    anthropic_state: _AnthropicStreamState | None = None,
 ) -> AsyncIterator[str]:
     """Wrap an SSE generator to send periodic keepalive frames.
 
@@ -3180,6 +3315,8 @@ async def _with_sse_keepalive(
     the generator yields.
     """
     ait = generator.__aiter__()
+    anext = ait.__anext__
+    loop = asyncio.get_running_loop()
     task = None
     keepalive_elapsed = 0.0
     next_disconnect_check = (
@@ -3198,103 +3335,167 @@ async def _with_sse_keepalive(
             )
         return disconnected
 
-    # Send initial keepalive immediately so clients with short read
-    # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
-    if keepalive_chunk is not None:
-        chunk = keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
-        if chunk is not None:
-            yield chunk
-
-    try:
+    async def resume_anext(awaitable, yielded):
         while True:
-            # A continuously-ready token stream never enters the timeout branch
-            # below. Probe on elapsed wall time as well so aborting a fast client
-            # still closes the upstream generator and its inference request.
-            if (
-                next_disconnect_check is not None
-                and time.monotonic() >= next_disconnect_check
-            ):
-                next_disconnect_check = time.monotonic() + disconnect_poll
-                if await client_disconnected():
-                    get_server_metrics().record_stream_abort("client_disconnect")
-                    return
-            task = asyncio.ensure_future(_safe_anext(ait))
-            keepalive_elapsed = 0.0
-            while not task.done():
-                # Use shorter poll interval for disconnect detection,
-                # accumulate time for keepalive emission
-                wait_time = disconnect_poll if http_request else interval
-                done, _ = await asyncio.wait({task}, timeout=wait_time)
-                if done:
-                    break
-                # Check for client disconnect
-                if http_request is not None:
+            try:
+                if yielded is None:
+                    await asyncio.sleep(0)
+                    value = None
+                else:
+                    if getattr(yielded, "_asyncio_future_blocking", False):
+                        yielded._asyncio_future_blocking = False
+                    value = await yielded
+            except BaseException as exc:
+                try:
+                    yielded = awaitable.throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+            else:
+                try:
+                    yielded = awaitable.send(value)
+                except StopIteration as stop:
+                    return stop.value
+                except StopAsyncIteration:
+                    return _KEEPALIVE_SENTINEL
+
+    async def await_anext(awaitable):
+        try:
+            return await awaitable
+        except StopAsyncIteration:
+            return _KEEPALIVE_SENTINEL
+
+    with _StreamDisconnectTracker(http_request) as tracker:
+        try:
+            # Send initial keepalive immediately so clients with short read
+            # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
+            if keepalive_chunk is not None:
+                chunk = (
+                    keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
+                )
+                if chunk is not None:
+                    yield chunk
+
+            while True:
+                # A continuously-ready token stream never enters the timeout branch
+                # below. Probe on elapsed wall time as well so aborting a fast client
+                # still closes the upstream generator and its inference request.
+                if (
+                    next_disconnect_check is not None
+                    and time.monotonic() >= next_disconnect_check
+                ):
                     next_disconnect_check = time.monotonic() + disconnect_poll
                     if await client_disconnected():
-                        get_server_metrics().record_stream_abort("client_disconnect")
+                        tracker.record_disconnect()
                         return
-                # Send keepalive at the configured interval
-                keepalive_elapsed += wait_time
-                if keepalive_elapsed >= interval:
-                    keepalive_elapsed = 0.0
-                    if keepalive_chunk is not None:
-                        chunk = (
-                            keepalive_chunk()
-                            if callable(keepalive_chunk)
-                            else keepalive_chunk
-                        )
-                        if chunk is not None:
-                            yield chunk
-            if task.done():
-                finished_task = task
                 task = None
+                failure = None
+                result = ""
+                keepalive_elapsed = 0.0
                 try:
-                    result = finished_task.result()
-                except Exception as e:
-                    _record_stream_exception(e)
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                    elif isinstance(e, (RequestAbortedError, HTTPException)):
-                        logger.warning(f"SSE generator aborted/failed: {e}")
+                    awaitable = anext()
+                    send = getattr(awaitable, "send", None)
+                    if send is None:
+                        task = loop.create_task(await_anext(awaitable))
                     else:
-                        logger.error(f"SSE generator error: {e}")
+                        try:
+                            yielded = send(None)
+                        except StopIteration as stop:
+                            if stop.value is _KEEPALIVE_SENTINEL:
+                                tracker.completed = True
+                                return
+                            result = stop.value
+                        else:
+                            task = loop.create_task(resume_anext(awaitable, yielded))
+                except StopAsyncIteration:
+                    tracker.completed = True
+                    return
+                except Exception as e:
+                    failure = e
+                if task is not None:
+                    while not task.done():
+                        # Use shorter poll interval for disconnect detection,
+                        # accumulate time for keepalive emission
+                        wait_time = disconnect_poll if http_request else interval
+                        done, _ = await asyncio.wait({task}, timeout=wait_time)
+                        if done:
+                            break
+                        # Check for client disconnect
+                        if http_request is not None:
+                            next_disconnect_check = time.monotonic() + disconnect_poll
+                            if await client_disconnected():
+                                tracker.record_disconnect()
+                                return
+                        # Send keepalive at the configured interval
+                        keepalive_elapsed += wait_time
+                        if keepalive_elapsed >= interval:
+                            keepalive_elapsed = 0.0
+                            if keepalive_chunk is not None:
+                                chunk = (
+                                    keepalive_chunk()
+                                    if callable(keepalive_chunk)
+                                    else keepalive_chunk
+                                )
+                                if chunk is not None:
+                                    yield chunk
+                    if task.done():
+                        finished_task = task
+                        task = None
+                        try:
+                            result = finished_task.result()
+                        except Exception as e:
+                            failure = e
+                        else:
+                            if result is _KEEPALIVE_SENTINEL:
+                                tracker.completed = True
+                                return
+                if failure is not None:
+                    _record_stream_exception(failure, route_group=tracker.route_group)
+                    tracker.error_recorded = True
+                    _log_stream_exception(failure, "SSE generator")
                     for frame in format_sse_error_frames(
-                        protocol, e, responses_state=responses_state
+                        protocol,
+                        failure,
+                        responses_state=responses_state,
+                        anthropic_state=anthropic_state,
                     ):
                         yield frame
                     return
-                if result is _KEEPALIVE_SENTINEL:
-                    return
                 yield result
-    finally:
-        # Starlette's cancelled response scope would cancel this cleanup again
-        # and cut it short, e.g. closing an upstream connection.
-        with anyio.CancelScope(shield=True):
-            try:
-                if task is not None:
-                    if not task.done():
-                        task.cancel()
-                        try:
-                            await task
-                        except (
-                            asyncio.CancelledError,
-                            StopAsyncIteration,
-                            RequestAbortedError,
-                        ):
-                            pass
-                        except Exception as e:
-                            logger.debug(f"SSE generator raised during teardown: {e}")
-                    elif not task.cancelled():
-                        exc = task.exception()
-                        if exc is not None and not isinstance(
-                            exc, (StopAsyncIteration, RequestAbortedError)
-                        ):
-                            if not isinstance(exc, Exception):
-                                raise exc
-                            logger.debug(f"SSE generator failed before teardown: {exc}")
-            finally:
-                if hasattr(ait, "aclose"):
-                    await ait.aclose()
+        finally:
+            # Starlette's cancelled response scope would cancel this cleanup again
+            # and cut it short, e.g. closing an upstream connection.
+            with anyio.CancelScope(shield=True):
+                try:
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except (
+                                asyncio.CancelledError,
+                                StopAsyncIteration,
+                                RequestAbortedError,
+                            ):
+                                pass
+                            except Exception as e:
+                                logger.debug(
+                                    f"SSE generator raised during teardown: {e}"
+                                )
+                        elif not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None and not isinstance(
+                                exc, (StopAsyncIteration, RequestAbortedError)
+                            ):
+                                if not isinstance(exc, Exception):
+                                    raise exc
+                                logger.debug(
+                                    f"SSE generator failed before teardown: {exc}"
+                                )
+                finally:
+                    if hasattr(ait, "aclose"):
+                        await ait.aclose()
 
 
 async def _run_with_disconnect_guard(
@@ -3310,28 +3511,29 @@ async def _run_with_disconnect_guard(
     which triggers CancelledError -> abort_request() in EngineCore.generate()
     to free scheduler/GPU resources.
     """
-    task = asyncio.create_task(coro)
-    try:
-        while not task.done():
-            done, _ = await asyncio.wait({task}, timeout=poll_interval)
-            if done:
-                break
-            if http_request is not None and await http_request.is_disconnected():
-                get_server_metrics().record_stream_abort("client_disconnect")
-                logger.info("Client disconnected, cancelling generation task")
+    with _StreamDisconnectTracker(http_request) as tracker:
+        task = asyncio.create_task(coro)
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=poll_interval)
+                if done:
+                    break
+                if http_request is not None and await http_request.is_disconnected():
+                    tracker.record_disconnect()
+                    logger.info("Client disconnected, cancelling generation task")
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                    return None
+            result = task.result()
+            tracker.completed = True
+            return result
+        finally:
+            if not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                return None
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            with anyio.CancelScope(shield=True):
-                with suppress(BaseException):
-                    await task
+                with anyio.CancelScope(shield=True):
+                    with suppress(BaseException):
+                        await task
 
 
 # Below this, prefer racing the coroutine to a real HTTP status code over
@@ -3377,94 +3579,98 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
-    try:
-        while not task.done():
-            done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
-            if done:
-                break
-            if http_request is not None:
-                try:
-                    disconnected = await http_request.is_disconnected()
-                    if disconnected:
-                        get_server_metrics().record_stream_abort("client_disconnect")
-                        logger.info(
-                            "Client disconnected during non-streaming response, cancelling"
-                        )
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
-                        return
-                except Exception:
-                    pass
-            keepalive_elapsed += disconnect_poll
-            if keepalive_elapsed >= interval:
-                keepalive_elapsed = 0.0
-                yield " "
+    with _StreamDisconnectTracker(http_request) as tracker:
         try:
-            result = task.result()
-        except PrefillMemoryExceededError as e:
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, 400)
-            logger.warning(f"JSON keepalive prefill rejected: {e}")
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except RequestAbortedError as e:
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, 409)
-            logger.warning("JSON keepalive request aborted: %s", e)
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except HTTPException as e:
-            # Headers are already sent; preserve the API error in the body.
-            _record_stream_exception(e)
-            if http_request is not None:
-                _record_http_error(http_request, e.status_code)
-            logger.warning(
-                "JSON keepalive request failed (%d): %s", e.status_code, e.detail
-            )
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        except Exception as e:
-            _record_stream_exception(e)
-            if (
-                http_request is not None
-                and hasattr(http_request, "url")
-                and hasattr(http_request, "method")
-            ):
-                handler = next(
-                    (
-                        app.exception_handlers[cls]
-                        for cls in type(e).__mro__
-                        if cls in app.exception_handlers
-                    ),
-                    None,
+            yield " "
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
+                if done:
+                    break
+                if http_request is not None:
+                    try:
+                        disconnected = await http_request.is_disconnected()
+                        if disconnected:
+                            tracker.record_disconnect()
+                            logger.info(
+                                "Client disconnected during non-streaming response, cancelling"
+                            )
+                            task.cancel()
+                            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                                await task
+                            return
+                    except Exception:
+                        pass
+                keepalive_elapsed += disconnect_poll
+                if keepalive_elapsed >= interval:
+                    keepalive_elapsed = 0.0
+                    yield " "
+            try:
+                result = task.result()
+            except PrefillMemoryExceededError as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, 400)
+                logger.warning(f"JSON keepalive prefill rejected: {e}")
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except RequestAbortedError as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, 409)
+                logger.warning("JSON keepalive request aborted: %s", e)
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except HTTPException as e:
+                # Headers are already sent; preserve the API error in the body.
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, e.status_code)
+                logger.warning(
+                    "JSON keepalive request failed (%d): %s", e.status_code, e.detail
                 )
-                if handler is not None:
-                    response = await handler(http_request, e)
-                    yield response.body.decode()
-                    return
-            if http_request is not None:
-                _record_http_error(http_request, 500)
-            logger.error("JSON keepalive request error: %s", e)
-            yield json.dumps(format_json_error_body(resolved_protocol, e))
-            return
-        if result is not None:
-            yield result
-    finally:
-        if not task.done():
-            task.cancel()
-            # Same shielded drain as _with_sse_keepalive.
-            with anyio.CancelScope(shield=True):
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            except Exception as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if (
+                    http_request is not None
+                    and hasattr(http_request, "url")
+                    and hasattr(http_request, "method")
+                ):
+                    handler = next(
+                        (
+                            app.exception_handlers[cls]
+                            for cls in type(e).__mro__
+                            if cls in app.exception_handlers
+                        ),
+                        None,
+                    )
+                    if handler is not None:
+                        handled = handler(http_request, e)
+                        response = (
+                            await handled if inspect.isawaitable(handled) else handled
+                        )
+                        yield bytes(response.body).decode()
+                        return
+                if http_request is not None:
+                    _record_http_error(http_request, 500)
+                logger.error("JSON keepalive request error: %s", e)
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
+            if result is not None:
+                yield result
+            tracker.completed = True
+        finally:
+            if not task.done():
+                task.cancel()
+                # Same shielded drain as _with_sse_keepalive.
+                with anyio.CancelScope(shield=True):
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await task
 
 
 async def _json_response_or_keepalive(
@@ -3615,7 +3821,7 @@ async def health(response: Response):
 
 
 @app.get("/api/status")
-async def server_status(_: bool = Depends(verify_api_key)):
+async def server_status(_: ApiKeyDep):
     """Lightweight status endpoint for external tool polling (statuslines, scripts)."""
     from .custom_kernels import native_kernel_status
     from .model_discovery import format_size
@@ -4146,7 +4352,7 @@ async def _list_visible_models() -> list[ModelInfo]:
 
 
 @app.get("/v1/models", response_model=None)
-async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONResponse:
+async def list_models(_: InferenceApiKeyDep) -> JSONResponse:
     """List all available models with load status."""
     models = await _list_visible_models()
 
@@ -4165,7 +4371,7 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
 
 
 @app.get("/v1/models/status")
-async def list_models_status(_: bool = Depends(verify_api_key)):
+async def list_models_status(_: ApiKeyDep):
     """
     List all available models with detailed status.
 
@@ -4216,9 +4422,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
 
 
 @app.get("/v1/models/{model_id:path}", response_model=None)
-async def retrieve_model(
-    model_id: str, _: bool = Depends(verify_inference_api_key)
-) -> JSONResponse:
+async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
     """Return one visible model, matching an OpenAI retrieve call."""
     for model in await _list_visible_models():
         if model.id == model_id:
@@ -4226,35 +4430,38 @@ async def retrieve_model(
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
-@app.post("/v1/models/{model_id}/unload")
-async def unload_model(model_id: str, _: bool = Depends(verify_admin_api_key)):
+@app.post("/v1/models/{model_id:path}/unload")
+async def unload_model(model_id: str, _: AdminApiKeyDep):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    entry = _server_state.engine_pool.get_entry(model_id)
+    resolved_id = resolve_model_id(model_id) or model_id
+    entry = _server_state.engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {resolved_id}")
     if entry.is_loading:
-        raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+        raise HTTPException(
+            status_code=409, detail=f"Model still loading: {resolved_id}"
+        )
 
     # _unload_engine alone leaves active streams open; abort them first.
     unloaded = await _server_state.engine_pool.request_unload(
-        model_id, reason="manual unload"
+        resolved_id, reason="manual unload"
     )
     if not unloaded:
-        logger.info("Queued manual unload for active model: %s", model_id)
+        logger.info("Queued manual unload for active model: %s", resolved_id)
         return JSONResponse(
             status_code=202,
             content={
                 "status": "unloading",
-                "model_id": model_id,
-                "message": f"Aborting active requests before unloading {model_id}",
+                "model_id": resolved_id,
+                "message": f"Aborting active requests before unloading {resolved_id}",
             },
         )
-    return {"status": "ok", "model_id": model_id}
+    return {"status": "ok", "model_id": resolved_id}
 
 
 _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
@@ -4267,24 +4474,25 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 )
 
 
-@app.post("/v1/models/{model_id}/load")
-async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_key)):
+@app.post("/v1/models/{model_id:path}/load")
+async def load_model_public(model_id: str, _: AdminApiKeyDep):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    entry = _server_state.engine_pool.get_entry(model_id)
+    resolved_id = resolve_model_id(model_id) or model_id
+    entry = _server_state.engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
-            "model_id": model_id,
-            "message": f"Already loaded: {model_id}",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
         }
 
     try:
-        await _server_state.engine_pool.get_engine(model_id)
+        await _server_state.engine_pool.get_engine(resolved_id)
     except Exception as e:
         status_code = next(
             (code for exc_cls, code in _MODEL_LOAD_STATUS if isinstance(e, exc_cls)),
@@ -4292,7 +4500,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_ke
         )
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
-    return {"status": "ok", "model_id": model_id, "message": f"Loaded {model_id}"}
+    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 # =============================================================================
@@ -4304,7 +4512,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_admin_api_ke
 async def create_embeddings(
     request: EmbeddingRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create embeddings for input text(s).
@@ -4446,7 +4654,7 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> RerankResponse:
     """
     Rerank documents by relevance to a query.
@@ -4548,7 +4756,7 @@ async def create_rerank(
 async def create_systemone(
     request: SystemOneRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about a state with a decision or chat model.
@@ -4676,7 +4884,7 @@ def _is_decision_model(model: str) -> bool:
 async def create_decisions(
     request: DecisionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Answer typed questions about an input with option probabilities.
@@ -4887,6 +5095,7 @@ async def _streaming_sse_response(
     keepalive_chunk,
     protocol: str | StreamProtocol = StreamProtocol.OPENAI_CHAT,
     responses_state: _ResponsesStreamState | None = None,
+    anthropic_state: _AnthropicStreamState | None = None,
     serving_attribution: str | None = None,
     response_format_warning: str | None = None,
 ) -> StreamingResponse:
@@ -4913,6 +5122,7 @@ async def _streaming_sse_response(
                     keepalive_chunk=keepalive_chunk,
                     protocol=protocol,
                     responses_state=responses_state,
+                    anthropic_state=anthropic_state,
                 ),
                 http_request,
                 engine,
@@ -5016,14 +5226,21 @@ def _resolve_stream_terminal_tool_calls(
     start_in_thinking: bool,
 ) -> tuple[str, list | None, dict | None, tuple, str, str]:
     finish_reason = last_output.finish_reason if last_output else "stop"
-    if last_output and last_output.tool_calls:
-        return "", _convert_parser_tool_calls(last_output.tool_calls), None, (), "", ""
     thinking_content, regular_content = extract_thinking(
         accumulated_text,
         leading_only=leading_only,
         start_in_thinking=start_in_thinking,
         truncated=last_output is not None and last_output.finish_reason == "length",
     )
+    if last_output and last_output.tool_calls:
+        return (
+            clean_special_tokens(regular_content) if regular_content else "",
+            _convert_parser_tool_calls(last_output.tool_calls),
+            None,
+            (),
+            sanitize_tool_call_markup(thinking_content, engine.tokenizer),
+            regular_content,
+        )
     extraction = extract_tool_calls_with_thinking(
         thinking_content,
         regular_content,
@@ -5617,7 +5834,7 @@ def _build_usage_model(
 async def create_completion(
     request: CompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
@@ -5675,6 +5892,20 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
+        gen_kwargs, _temperature, _top_p, max_tokens = (
+            _build_sampling_generation_kwargs(
+                request,
+                engine,
+                resolved_model,
+                http_request=http_request,
+                req_max_tokens=request.max_tokens,
+            )
+        )
+        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
+        thinking_budget = _resolve_thinking_budget(request, request.model)
+        if thinking_budget is not None:
+            gen_kwargs["thinking_budget"] = thinking_budget
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -5683,15 +5914,21 @@ async def create_completion(
             return await _streaming_sse_response(
                 stream_completion(
                     engine,
-                    prompts[0],
+                    prompts,
                     request,
                     model_load_duration=model_load_duration,
-                    prompt_token_ids=prompt_token_ids_by_prompt[0],
+                    prompt_token_ids=prompt_token_ids_by_prompt,
                     resolved_model=resolved_model,
                     response_id=response_id,
-                    inference_request_id=inference_request_id,
+                    inference_request_id=(
+                        inference_request_id if len(prompts) == 1 else None
+                    ),
                     skip_cache_store=bool(_cache_store_kwargs(http_request)),
                     compiled_grammar=compiled_grammar,
+                    route_group=_route_group_for_request(
+                        http_request, default="completions"
+                    ),
+                    gen_kwargs=gen_kwargs,
                 ),
                 http_request,
                 engine,
@@ -5710,19 +5947,6 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
-                request,
-                engine,
-                resolved_model,
-                http_request=http_request,
-                req_max_tokens=request.max_tokens,
-            )
-            _apply_compiled_grammar_kwargs(
-                gen_kwargs, compiled_grammar, None, max_tokens
-            )
-            thinking_budget = _resolve_thinking_budget(request, request.model)
-            if thinking_budget is not None:
-                gen_kwargs["thinking_budget"] = thinking_budget
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
 
@@ -5970,7 +6194,7 @@ def _apply_preserve_thinking_default(
 async def create_chat_completion(
     request: ChatCompletionRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a chat completion.
@@ -6145,6 +6369,7 @@ async def create_chat_completion(
                     model_load_duration=model_load_duration,
                     resolved_model=resolved_model,
                     response_id=response_id,
+                    route_group=_route_group_for_request(http_request, default="chat"),
                     **chat_kwargs,
                 ),
                 http_request,
@@ -6882,12 +7107,18 @@ class _CompletionSSEChunkEncoder:
 
     __slots__ = ("_prefix", "_unfinished_suffix")
 
-    def __init__(self, response_id: str, model: str, created: int | None = None) -> None:
+    def __init__(
+        self,
+        response_id: str,
+        model: str,
+        created: int | None = None,
+        choice_index: int = 0,
+    ) -> None:
         ts = int(time.time()) if created is None else created
         self._prefix = (
             f'data: {{"id": {json.dumps(response_id)}, "object": "text_completion", '
             f'"created": {ts}, "model": {json.dumps(model)}, '
-            f'"choices": [{{"index": 0, "text": '
+            f'"choices": [{{"index": {choice_index}, "text": '
         )
         self._unfinished_suffix = ', "finish_reason": null}]}\n\n'
 
@@ -6903,116 +7134,178 @@ class _CompletionSSEChunkEncoder:
 
 async def stream_completion(
     engine: BaseEngine,
-    prompt: str,
+    prompt: str | list[str],
     request: CompletionRequest,
     model_load_duration: float = 0.0,
-    prompt_token_ids: list[int] | None = None,
+    prompt_token_ids: list[int] | list[list[int]] | None = None,
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
     compiled_grammar: object | None = None,
+    gen_kwargs: dict | None = None,
+    *,
+    route_group: str = "completions",
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
-    sse_encoder = _CompletionSSEChunkEncoder(response_id, request.model)
+    prompts: list[str] = prompt if isinstance(prompt, list) else [prompt]
+    token_ids_by_prompt: list[list[int] | None]
+    if prompt_token_ids is None:
+        token_ids_by_prompt = [None] * len(prompts)
+    elif prompt_token_ids and isinstance(prompt_token_ids[0], list):
+        nested_ids: list[list[int] | None] = [
+            item if isinstance(item, list) else None for item in prompt_token_ids
+        ]
+        if len(nested_ids) < len(prompts):
+            nested_ids.extend([None] * (len(prompts) - len(nested_ids)))
+        token_ids_by_prompt = nested_ids[: len(prompts)]
+    elif isinstance(prompt, list):
+        flat_ids: list[int] | None = [
+            item for item in prompt_token_ids if isinstance(item, int)
+        ]
+        token_ids_by_prompt = [flat_ids] if len(prompts) == 1 else [None] * len(prompts)
+    else:
+        token_ids_by_prompt = [
+            [item for item in prompt_token_ids if isinstance(item, int)]
+        ]
+
+    if gen_kwargs is None:
+        gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
+            request,
+            engine,
+            resolved_model,
+            req_max_tokens=request.max_tokens,
+            skip_cache_store=skip_cache_store,
+        )
+        _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
+        thinking_budget = _resolve_thinking_budget(request, request.model)
+        if thinking_budget is not None:
+            gen_kwargs["thinking_budget"] = thinking_budget
+    base_gen_kwargs = dict(gen_kwargs)
+
+    single_prompt = len(prompts) == 1
     start_time = time.perf_counter()
     first_token_time = None
     last_output = None
-    # Parity with the non-streaming path: when the prompt opens a thinking
-    # block, the first chunk carries the scheduler's synthetic think opener;
-    # strip it once so the stream is a pure continuation of the prompt.
-    pending_think_prefix_strip, think_tag = prompt_opens_thinking(
-        getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
-    )
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_cached_tokens = 0
+    finished_prompts = 0
 
-    gen_kwargs, _, _, max_tokens = _build_sampling_generation_kwargs(
-        request,
-        engine,
-        resolved_model,
-        req_max_tokens=request.max_tokens,
-        skip_cache_store=skip_cache_store,
-    )
-    _apply_compiled_grammar_kwargs(gen_kwargs, compiled_grammar, None, max_tokens)
-    thinking_budget = _resolve_thinking_budget(request, request.model)
-    if thinking_budget is not None:
-        gen_kwargs["thinking_budget"] = thinking_budget
-    if inference_request_id is not None:
-        gen_kwargs["_request_id"] = inference_request_id
-    progress_request_id = None
-    if request.return_progress:
-        # The engine keys the prefill tracker by this id.
-        progress_request_id = gen_kwargs.setdefault("_request_id", str(uuid.uuid4()))
-    outputs = engine.stream_generate(
-        prompt=prompt,
-        stop=request.stop,
-        seed=request.seed,
-        **gen_kwargs,
-    )
-    if progress_request_id is not None:
-        outputs = _with_prompt_progress(outputs, progress_request_id)
-    try:
-        async for output in outputs:
-            if isinstance(output, _PromptProgress):
-                data = {
-                    "id": response_id,
-                    "object": "text_completion",
-                    "created": int(time.time()),
-                    "model": request.model,
-                    "choices": [{"index": 0, "text": "", "finish_reason": None}],
-                    "prompt_progress": asdict(output),
-                }
-                yield f"data: {json.dumps(data)}\n\n"
-                continue
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
-            last_output = output
-
-            chunk_text = output.new_text
-            if pending_think_prefix_strip and chunk_text:
-                chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
-                pending_think_prefix_strip = False
-
-            yield sse_encoder.chunk(
-                chunk_text, output.finish_reason if output.finished else None
+    for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
+        zip(prompts, token_ids_by_prompt)
+    ):
+        sse_encoder = _CompletionSSEChunkEncoder(
+            response_id, request.model, choice_index=choice_index
+        )
+        # Parity with the non-streaming path: when the prompt opens a thinking
+        # block, the first chunk carries the scheduler's synthetic think opener;
+        # strip it once so the stream is a pure continuation of the prompt.
+        pending_think_prefix_strip, think_tag = prompt_opens_thinking(
+            getattr(engine, "tokenizer", None),
+            item_prompt,
+            prompt_token_ids=item_prompt_token_ids,
+        )
+        gen_kwargs = dict(base_gen_kwargs)
+        if single_prompt and inference_request_id is not None:
+            gen_kwargs["_request_id"] = inference_request_id
+        else:
+            gen_kwargs.pop("_request_id", None)
+        progress_request_id = None
+        if request.return_progress:
+            # The engine keys the prefill tracker by this id.
+            progress_request_id = gen_kwargs.setdefault(
+                "_request_id", str(uuid.uuid4())
             )
-    except Exception as e:
-        _record_stream_exception(e)
-        error_data = _streaming_error_payload(e, "completion streaming")
-        yield f"data: {json.dumps(error_data)}\n\n"
-        yield "data: [DONE]\n\n"
-        return
-    finally:
-        await _aclose_async_iterator(outputs)
+
+        outputs = None
+        prompt_last_output = None
+        try:
+            outputs = engine.stream_generate(
+                prompt=item_prompt,
+                stop=request.stop,
+                seed=request.seed,
+                **gen_kwargs,
+            )
+            if progress_request_id is not None:
+                outputs = _with_prompt_progress(outputs, progress_request_id)
+            async for output in outputs:
+                if isinstance(output, _PromptProgress):
+                    data = {
+                        "id": response_id,
+                        "object": "text_completion",
+                        "created": int(time.time()),
+                        "model": request.model,
+                        "choices": [
+                            {"index": choice_index, "text": "", "finish_reason": None}
+                        ],
+                        "prompt_progress": asdict(output),
+                    }
+                    yield f"data: {json.dumps(data)}\n\n"
+                    continue
+                if choice_index == 0 and first_token_time is None and output.new_text:
+                    first_token_time = time.perf_counter()
+                prompt_last_output = output
+                last_output = output
+
+                chunk_text = output.new_text
+                if pending_think_prefix_strip and chunk_text:
+                    chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
+                    pending_think_prefix_strip = False
+
+                yield sse_encoder.chunk(
+                    chunk_text, output.finish_reason if output.finished else None
+                )
+        except Exception as e:
+            _record_stream_exception(e, route_group=route_group)
+            _log_stream_exception(e, "completion streaming")
+            for frame in format_sse_error_frames(StreamProtocol.OPENAI_COMPLETION, e):
+                yield frame
+            return
+        finally:
+            if outputs is not None:
+                await _aclose_async_iterator(outputs)
+
+        if prompt_last_output and prompt_last_output.finished:
+            finished_prompts += 1
+            total_prompt_tokens += prompt_last_output.prompt_tokens
+            total_completion_tokens += prompt_last_output.completion_tokens
+            total_cached_tokens += prompt_last_output.cached_tokens
 
     # Record metrics
-    if last_output and last_output.finished:
+    if finished_prompts > 0:
         serving_model = (
             resolved_model or resolve_model_id(request.model) or request.model
         )
-        total_duration, metric_prefill_duration, metric_gen_duration, ttft, tokens_per_sec = (
-            _record_generation_metrics(
-                engine,
-                prompt_tokens=last_output.prompt_tokens,
-                completion_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                start_time=start_time,
-                first_token_time=first_token_time,
-                resolved_model=serving_model,
-                output=last_output,
-                none_ttft_uses_total=True,
-            )
+        metric_output = last_output if single_prompt else None
+        (
+            total_duration,
+            metric_prefill_duration,
+            metric_gen_duration,
+            ttft,
+            tokens_per_sec,
+        ) = _record_generation_metrics(
+            engine,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            cached_tokens=total_cached_tokens,
+            start_time=start_time,
+            first_token_time=first_token_time,
+            resolved_model=serving_model,
+            output=metric_output,
+            none_ttft_uses_total=True,
         )
         speed_text = _format_generation_speed_for_log(
-            last_output,
+            metric_output,
             tokens_per_sec,
             is_diffusion=getattr(engine, "is_diffusion_model", False),
         )
         logger.info(
             f"Completion: model={serving_model}, "
-            f"{last_output.completion_tokens} tokens in "
+            f"{total_completion_tokens} tokens in "
             f"{total_duration:.2f}s ({speed_text}), "
-            f"prompt: {last_output.prompt_tokens}"
+            f"prompt: {total_prompt_tokens}"
         )
 
         # Emit usage chunk if requested
@@ -7024,14 +7317,15 @@ async def stream_completion(
                 "model": request.model,
                 "choices": [],
                 "usage": _build_usage_model(
-                    last_output.prompt_tokens,
-                    last_output.completion_tokens,
-                    last_output.cached_tokens,
+                    total_prompt_tokens,
+                    total_completion_tokens,
+                    total_cached_tokens,
                     model_load_duration=model_load_duration,
                     total_duration=total_duration,
                     ttft=ttft,
                     prefill_duration=metric_prefill_duration,
                     generation_duration=metric_gen_duration,
+                    include_timing=single_prompt,
                 ).model_dump(exclude_none=True),
             }
             yield f"data: {json.dumps(usage_data)}\n\n"
@@ -7497,6 +7791,8 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    *,
+    route_group: str = "chat",
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7731,10 +8027,10 @@ async def stream_chat_completion(
                             mark_visible_delta()
                             yield event
     except Exception as e:
-        _record_stream_exception(e)
-        error_data = _streaming_error_payload(e, "chat streaming")
-        yield f"data: {json.dumps(error_data)}\n\n"
-        yield "data: [DONE]\n\n"
+        _record_stream_exception(e, route_group=route_group)
+        _log_stream_exception(e, "chat streaming")
+        for frame in format_sse_error_frames(StreamProtocol.OPENAI_CHAT, e):
+            yield frame
         return
 
     finally:
@@ -7952,6 +8248,9 @@ async def stream_anthropic_messages(
     messages: list,
     request: AnthropicMessagesRequest,
     resolved_model: Optional[str] = None,
+    *,
+    route_group: str = "messages",
+    anthropic_state: _AnthropicStreamState | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -7979,6 +8278,9 @@ async def stream_anthropic_messages(
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     accumulated_text = ""
     engine_stream = None
+    stream_state = (
+        anthropic_state if anthropic_state is not None else _AnthropicStreamState()
+    )
 
     try:
         # Track content blocks with thinking separation. Some templates open the
@@ -7987,9 +8289,6 @@ async def stream_anthropic_messages(
         thinking_parser, leading_only, start_in_thinking = _init_stream_thinking_parser(
             engine, messages, kwargs
         )
-        thinking_block_started = False
-        text_block_started = False
-        block_index = 0
         last_output = None  # Track last output for tool_calls and token counts
 
         # Filter tool-call markup from streamed content when tools are present.
@@ -8039,48 +8338,54 @@ async def stream_anthropic_messages(
         )
 
         def _emit_thinking_events(text: str):
-            nonlocal block_index, thinking_block_started, text_block_started
             if not text:
                 return ()
             events = []
-            if text_block_started:
-                events.append(create_content_block_stop_event(index=block_index))
-                block_index += 1
-                text_block_started = False
-            if not thinking_block_started:
+            if stream_state.open_block_type == "text":
+                events.append(
+                    create_content_block_stop_event(index=stream_state.block_index)
+                )
+                stream_state.close_block(advance=True)
+            if stream_state.open_block_type != "thinking":
                 events.append(
                     create_content_block_start_event(
-                        index=block_index, block_type="thinking"
+                        index=stream_state.block_index, block_type="thinking"
                     )
                 )
-                thinking_block_started = True
-            events.append(create_thinking_delta_event(index=block_index, thinking=text))
+                stream_state.open_block("thinking")
+            events.append(
+                create_thinking_delta_event(
+                    index=stream_state.block_index, thinking=text
+                )
+            )
             return events
 
         def _emit_text_events(text: str, *, skip_leading_ws: bool = False):
-            nonlocal block_index, thinking_block_started, text_block_started
             if not text:
                 return ()
             if (
                 skip_leading_ws
-                and not text_block_started
+                and stream_state.open_block_type != "text"
                 and kwargs.get("tools")
                 and not text.strip()
             ):
                 return ()
             events = []
-            if thinking_block_started and not text_block_started:
-                events.append(create_content_block_stop_event(index=block_index))
-                block_index += 1
-                thinking_block_started = False
-            if not text_block_started:
+            if stream_state.open_block_type == "thinking":
+                events.append(
+                    create_content_block_stop_event(index=stream_state.block_index)
+                )
+                stream_state.close_block(advance=True)
+            if stream_state.open_block_type != "text":
                 events.append(
                     create_content_block_start_event(
-                        index=block_index, block_type="text"
+                        index=stream_state.block_index, block_type="text"
                     )
                 )
-                text_block_started = True
-            events.append(create_text_delta_event(index=block_index, text=text))
+                stream_state.open_block("text")
+            events.append(
+                create_text_delta_event(index=stream_state.block_index, text=text)
+            )
             return events
 
         # 3. Stream content with thinking/content separation
@@ -8157,35 +8462,35 @@ async def stream_anthropic_messages(
             for ev in _emit_text_events(recovered_content):
                 yield ev
 
-        # 4. Close open blocks
-        if thinking_block_started and not text_block_started:
-            # Only thinking was emitted. Keep block_index on the just-closed
-            # block so following tool_use blocks start at the next contiguous index.
-            yield create_content_block_stop_event(index=block_index)
-        if text_block_started:
-            yield create_content_block_stop_event(index=block_index)
-        elif not thinking_block_started and not tool_calls:
+        # 4. Close any open thinking or text block before handling tool
+        # failures, fallback empty text blocks, or tool_use blocks.
+        closed_event = stream_state.close_open_block_event(advance=True)
+        if closed_event is not None:
+            yield closed_event
+
+        if tool_failure:
+            get_server_metrics().record_tool_failure("messages")
+            error = tool_failure["error"]
+            yield create_error_event("api_error", error["message"])
+            return
+
+        if stream_state.block_index == 0 and not tool_calls:
             # No content AND no tool_calls — emit an empty text block so the
             # message is well-formed. When tool_calls will follow, skip this —
             # the tool_use blocks carry the semantic content, and an empty
             # preceding text block confuses SDK clients that treat content[0]
             # as authoritative.
-            yield create_content_block_start_event(index=block_index, block_type="text")
-            yield create_content_block_stop_event(index=block_index)
+            yield create_content_block_start_event(
+                index=stream_state.block_index, block_type="text"
+            )
+            yield create_content_block_stop_event(index=stream_state.block_index)
+            stream_state.block_index += 1
 
         _restore_gemma_tool_calls(tool_calls, resolved_model or request.model)
 
         # Emit tool_use blocks if present
-        # When neither text nor thinking was streamed AND the empty-text-block
-        # emission was skipped (because tool_calls are about to follow), the
-        # tool_use block takes index 0. Otherwise it follows the last emitted
-        # text/thinking block at block_index+1.
-        if not text_block_started and not thinking_block_started:
-            tool_block_start = 0
-        else:
-            tool_block_start = block_index + 1
         if tool_calls:
-            for i, tc in enumerate(tool_calls, start=tool_block_start):
+            for i, tc in enumerate(tool_calls, start=stream_state.block_index):
                 # Start tool_use block
                 yield create_content_block_start_event(
                     index=i,
@@ -8199,23 +8504,7 @@ async def stream_anthropic_messages(
                 )
                 # Close tool block
                 yield create_content_block_stop_event(index=i)
-
-        if tool_failure:
-            get_server_metrics().record_tool_failure("messages")
-            error = tool_failure["error"]
-            yield format_sse_event(
-                "error",
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": error["message"],
-                        "code": error["code"],
-                    },
-                },
-            )
-            yield create_message_stop_event()
-            return
+            stream_state.block_index += len(tool_calls)
 
         # 6. Send message_delta with stop_reason and actual token counts
         final_finish_reason = last_output.finish_reason if last_output else "stop"
@@ -8271,14 +8560,16 @@ async def stream_anthropic_messages(
         # 7. Send message_stop
         yield create_message_stop_event()
     except Exception as e:
-        _record_stream_exception(e)
+        _record_stream_exception(e, route_group=route_group)
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Anthropic streaming prefill rejected: {e}")
         elif isinstance(e, (RequestAbortedError, HTTPException)):
             logger.warning(f"Anthropic streaming aborted/failed: {e}")
         else:
             logger.error(f"Error during Anthropic streaming: {e}")
-        for frame in format_sse_error_frames(StreamProtocol.ANTHROPIC, e):
+        for frame in format_sse_error_frames(
+            StreamProtocol.ANTHROPIC, e, anthropic_state=stream_state
+        ):
             yield frame
         return
     finally:
@@ -8427,7 +8718,7 @@ def _count_anthropic_prompt(
 async def create_anthropic_message(
     request: AnthropicMessagesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Create a message using Anthropic Messages API format.
@@ -8528,12 +8819,17 @@ async def create_anthropic_message(
         )
 
         if request.stream:
+            anthropic_state = _AnthropicStreamState()
             return await _streaming_sse_response(
                 stream_anthropic_messages(
                     engine,
                     messages,
                     request,
                     resolved_model=resolved_model,
+                    route_group=_route_group_for_request(
+                        http_request, default="messages"
+                    ),
+                    anthropic_state=anthropic_state,
                     **chat_kwargs,
                 ),
                 http_request,
@@ -8542,6 +8838,7 @@ async def create_anthropic_message(
                 inference_request_id,
                 keepalive_chunk=_resolve_keepalive("anthropic"),
                 protocol=StreamProtocol.ANTHROPIC,
+                anthropic_state=anthropic_state,
             )
 
         # Non-streaming response with keepalive during prefill
@@ -8596,7 +8893,7 @@ async def create_anthropic_message(
 @app.post("/v1/messages/count_tokens")
 async def count_anthropic_tokens(
     request: TokenCountRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """
     Count tokens in a message request.
@@ -8784,7 +9081,7 @@ async def _tokenize_chat_messages(
 @app.post("/v1/tokenize", response_model=TokenizeResponse)
 async def tokenize(
     request: TokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> TokenizeResponse:
     """Tokenize a prompt or chat messages (vLLM-compatible).
 
@@ -8856,7 +9153,7 @@ async def tokenize(
 @app.post("/v1/detokenize", response_model=DetokenizeResponse)
 async def detokenize(
     request: DetokenizeRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ) -> DetokenizeResponse:
     """Decode token IDs to text, keeping special tokens (vLLM-compatible)."""
     _require_not_quantizing()
@@ -8916,27 +9213,43 @@ def _resolve_previous_response_messages(previous_response_id: str) -> list[dict]
         ) from exc
 
 
-def _store_response_state(
-    public_response: dict,
-    input_messages: list[dict],
-) -> None:
-    """Persist the response object and the normalized conversation state."""
+def _prepare_response_store_record(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> dict[str, Any]:
     output_messages = normalize_response_output_to_messages(
         public_response.get("output", [])
     )
-    record = build_response_store_record(
+    return build_response_store_record(
         public_response,
         input_messages=input_messages,
         output_messages=output_messages,
     )
+
+
+def _store_response_state(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> None:
+    record = _prepare_response_store_record(public_response, input_messages)
     _server_state.responses_store.put(public_response["id"], record, copy_record=False)
+
+
+async def _store_response_state_async(
+    public_response: dict[str, Any],
+    input_messages: list[dict[str, Any]],
+) -> None:
+    record = _prepare_response_store_record(public_response, input_messages)
+    await _server_state.responses_store.aput(
+        public_response["id"], record, copy_record=False
+    )
 
 
 @app.post("/v1/responses")
 async def create_response(
     request: ResponsesRequest,
     http_request: FastAPIRequest,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
@@ -9129,6 +9442,9 @@ async def create_response(
                     response_format=response_format,
                     namespace_aliases=namespace_aliases,
                     stream_state=stream_state,
+                    route_group=_route_group_for_request(
+                        http_request, default="responses"
+                    ),
                     **chat_kwargs,
                 ),
                 http_request,
@@ -9231,12 +9547,12 @@ async def create_response(
 
             # Store response
             if should_store:
-                _store_response_state(
+                await _store_response_state_async(
                     response_obj.model_dump(exclude_none=True),
                     input_messages=current_input_messages,
                 )
 
-            return response_obj.model_dump_json()
+            return response_obj.model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if response_format_warning:
@@ -9265,6 +9581,8 @@ async def stream_responses_api(
     response_format=None,
     namespace_aliases: Optional[dict] = None,
     stream_state: _ResponsesStreamState | None = None,
+    *,
+    route_group: str = "responses",
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream Responses API events (SSE with named event types)."""
@@ -9573,7 +9891,7 @@ async def stream_responses_api(
             tool_filter=tool_filter,
             thinking_filter=thinking_filter,
         )
-        if has_tools and not terminal_tool_calls_authoritative:
+        if has_tools:
             if not stream_content:
                 for ev in _emit_reasoning_delta((cleaned_thinking_val or "").strip()):
                     yield ev
@@ -9582,10 +9900,10 @@ async def stream_responses_api(
                         status="completed" if cleaned_text else terminal_item_status
                     ):
                         yield ev
-            if not stream_content and cleaned_text:
-                for ev in _emit_message_delta(cleaned_text):
-                    yield ev
-        elif not terminal_tool_calls_authoritative and not has_tools:
+                if cleaned_text:
+                    for ev in _emit_message_delta(cleaned_text):
+                        yield ev
+        elif not terminal_tool_calls_authoritative:
             # No tools — use raw accumulated text minus thinking.
             _, regular_content = extract_thinking(
                 accumulated_text,
@@ -9808,9 +10126,11 @@ async def stream_responses_api(
 
         # Store for future previous_response_id usage
         if store_response:
-            _store_response_state(final_response, input_messages=input_messages or [])
+            await _store_response_state_async(
+                final_response, input_messages=input_messages or []
+            )
     except Exception as e:
-        _record_stream_exception(e)
+        _record_stream_exception(e, route_group=route_group)
         stream_state.prefilling = False
         if isinstance(e, PrefillMemoryExceededError):
             logger.warning(f"Responses API streaming prefill rejected: {e}")
@@ -9832,7 +10152,7 @@ async def stream_responses_api(
 @app.get("/v1/responses/{response_id}")
 async def get_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Retrieve a stored response."""
     data = _server_state.responses_store.get(response_id)
@@ -9844,10 +10164,10 @@ async def get_response(
 @app.delete("/v1/responses/{response_id}")
 async def delete_response(
     response_id: str,
-    _: bool = Depends(verify_inference_api_key),
+    _: InferenceApiKeyDep,
 ):
     """Delete a stored response."""
-    if not _server_state.responses_store.delete(response_id):
+    if not await _server_state.responses_store.adelete(response_id):
         raise HTTPException(status_code=404, detail="Response not found")
     return {"id": response_id, "object": "response.deleted", "deleted": True}
 
