@@ -706,6 +706,22 @@ class MSDownloader(_BaseDownloader):
         """Retry a failed or cancelled download, resuming from existing files."""
         return await self._retry_task(task_id, ms_token)
 
+    async def resume_download(self, task_id: str, ms_token: str = "") -> DownloadTask:
+        """Resume a paused ModelScope download from existing files on disk."""
+        if not MS_SDK_AVAILABLE:
+            raise RuntimeError(
+                "ModelScope SDK not installed. "
+                'Install with: pip install "omlx[modelscope]"'
+            )
+        return await super().resume_download(task_id, ms_token)
+
+    async def _on_cancel_paused(self, task: DownloadTask) -> None:
+        await asyncio.to_thread(
+            self._cleanup_cancelled_target,
+            self._model_dir / task.repo_id,
+            task.repo_id,
+        )
+
     def _cleanup_cancelled_target(self, target_dir: Path, repo_id: str) -> None:
         """Delete partial files and empty org folder after a cancelled MS download."""
         try:
@@ -747,10 +763,11 @@ class MSDownloader(_BaseDownloader):
 
         try:
             async with self._download_sem:
-                # Check if cancelled while waiting in queue
-                if task_id in self._cancelled:
+                # Check if cancelled or paused while waiting in queue
+                if task_id in self._cancelled or task_id in self._paused:
                     return
 
+                self._resumed.discard(task_id)
                 task.status = DownloadStatus.DOWNLOADING
                 task.started_at = time.time()
 
@@ -813,11 +830,14 @@ class MSDownloader(_BaseDownloader):
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait({payload})
                     payload.exception()  # Retrieved, so asyncio does not log it.
-                    if task_id in self._cancelled:
+                    if task_id in self._cancelled and task_id not in self._paused:
                         await asyncio.to_thread(
                             self._cleanup_cancelled_target, target_dir, task.repo_id
                         )
                     raise
+
+                if task_id in self._paused:
+                    return
 
                 # Check if cancelled while downloading - clean up downloaded files
                 if task_id in self._cancelled:
@@ -841,18 +861,27 @@ class MSDownloader(_BaseDownloader):
                 )
 
         except asyncio.CancelledError:
-            if task.status not in (
+            if task_id in self._paused or task.status == DownloadStatus.PAUSED:
+                task.status = DownloadStatus.PAUSED
+                task.speed_bps = 0.0
+                task.eta_speed_bps = 0.0
+                task.partial_bytes_on_disk = None
+            elif task.status not in (
                 DownloadStatus.CANCELLED,
                 DownloadStatus.FAILED,
             ):
                 task.status = DownloadStatus.CANCELLED
         except InsufficientDiskSpaceError as e:
-            if task_id not in self._cancelled and task.status != DownloadStatus.FAILED:
+            if (
+                task_id not in self._cancelled
+                and task_id not in self._paused
+                and task.status != DownloadStatus.FAILED
+            ):
                 task.status = DownloadStatus.FAILED
                 task.error = str(e)
                 logger.warning("MS disk preflight failed for %s: %s", task.repo_id, e)
         except Exception as e:
-            if task_id not in self._cancelled:
+            if task_id not in self._cancelled and task_id not in self._paused:
                 task.status = DownloadStatus.FAILED
                 # Provide user-friendly error messages
                 err_msg = str(e)

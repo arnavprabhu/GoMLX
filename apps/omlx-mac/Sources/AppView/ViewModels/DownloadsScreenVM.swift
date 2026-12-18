@@ -287,7 +287,7 @@ final class DownloadsScreenVM {
     }
 
     private enum TaskMutation: Sendable {
-        case cancel, retry, remove
+        case pause, resume, cancel, retry, remove
     }
 
     func saveMirror(client: OMLXClient) {
@@ -562,6 +562,14 @@ final class DownloadsScreenVM {
         }
     }
 
+    func pause(taskId: String, client: OMLXClient) {
+        mutateTask(.pause, taskId: taskId, client: client)
+    }
+
+    func resume(taskId: String, client: OMLXClient) {
+        mutateTask(.resume, taskId: taskId, client: client)
+    }
+
     func cancel(taskId: String, client: OMLXClient) {
         mutateTask(.cancel, taskId: taskId, client: client)
     }
@@ -579,6 +587,14 @@ final class DownloadsScreenVM {
         Task { [weak self] in
             do {
                 switch (activeSource, mutation) {
+                case (.recommended, .pause), (.hf, .pause):
+                    _ = try await client.pauseHFDownload(taskId: taskId)
+                case (.ms, .pause):
+                    _ = try await client.pauseMSDownload(taskId: taskId)
+                case (.recommended, .resume), (.hf, .resume):
+                    _ = try await client.resumeHFDownload(taskId: taskId)
+                case (.ms, .resume):
+                    _ = try await client.resumeMSDownload(taskId: taskId)
                 case (.recommended, .cancel), (.hf, .cancel):
                     _ = try await client.cancelHFDownload(taskId: taskId)
                 case (.ms, .cancel):

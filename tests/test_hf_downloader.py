@@ -6537,3 +6537,238 @@ class TestHFDownloaderThreadOffloading:
         assert failed_task.status == DownloadStatus.FAILED
         assert fail_cleanup_threads
         assert all(tid != loop_thread for tid in fail_cleanup_threads)
+
+
+class TestHFPauseResume:
+    """Pause and resume lifecycle, partial file preservation, HTTP resume, and routes."""
+
+    @pytest.mark.asyncio
+    async def test_pause_downloading_preserves_partial_files_and_reaps_worker(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        started = threading.Event()
+        release_worker = threading.Event()
+
+        def blocking_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(filename="model.safetensors", file_size=2048)]
+            target = Path(kwargs["local_dir"])
+            staging = target / ".cache" / "huggingface" / "download"
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "model.safetensors.incomplete").write_bytes(b"p" * 1024)
+            (target / "config.json").write_text("{}")
+            started.set()
+            assert release_worker.wait(timeout=5.0)
+            raise RuntimeError("aborted")
+
+        mock_api = MagicMock()
+        mock_api.model_info.return_value = SimpleNamespace(
+            safetensors=None, siblings=[], sha="abc123"
+        )
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api", return_value=(mock_api, None)
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=blocking_snapshot,
+            ),
+            patch("omlx.admin.hf_downloader.abort_xet_session") as mock_abort,
+        ):
+            task = await downloader.start_download("owner/pause-model")
+            await asyncio.to_thread(started.wait, 5.0)
+            assert task.status == DownloadStatus.DOWNLOADING
+            task.downloaded_size = 1024
+            task.progress = 50.0
+            task.speed_bps = 12345.0
+
+            assert await downloader.pause_download(task.task_id) is True
+            assert task.status == DownloadStatus.PAUSED
+            assert task.speed_bps == 0.0
+            mock_abort.assert_called()
+
+            # Semaphore stays held while worker thread is still exiting.
+            assert downloader._download_sem.locked()
+            release_worker.set()
+            await _wait_for_downloads(downloader)
+
+        assert not downloader._download_sem.locked()
+        assert task.status == DownloadStatus.PAUSED
+        assert task.speed_bps == 0.0
+        target_dir = tmp_path / "owner" / "pause-model"
+        partial = (
+            target_dir
+            / ".cache"
+            / "huggingface"
+            / "download"
+            / "model.safetensors.incomplete"
+        )
+        assert partial.exists()
+        assert (target_dir / "config.json").exists()
+        rows = {row["task_id"]: row for row in downloader.get_tasks()}
+        assert rows[task.task_id]["status"] == "paused"
+        assert rows[task.task_id]["partial_bytes_on_disk"] >= 1024
+        assert downloader.reserved_bytes() == 0
+
+    @pytest.mark.asyncio
+    async def test_pause_pending_task_does_not_start_and_prevents_duplicates(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        await downloader._download_sem.acquire()
+        try:
+            task = await downloader.start_download("owner/queued-model")
+            await asyncio.sleep(0)
+            assert task.status == DownloadStatus.PENDING
+            assert await downloader.pause_download(task.task_id) is True
+            assert task.status == DownloadStatus.PAUSED
+            with pytest.raises(ValueError, match="already paused"):
+                await downloader.start_download("owner/queued-model")
+        finally:
+            downloader._download_sem.release()
+
+        await _wait_for_downloads(downloader)
+        assert task.status == DownloadStatus.PAUSED
+
+    @pytest.mark.asyncio
+    async def test_resume_with_incomplete_files_skips_cleanup_and_uses_http_fallback(
+        self, tmp_path
+    ):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        target_dir = tmp_path / "owner" / "resume-model"
+        staging = target_dir / ".cache" / "huggingface" / "download"
+        staging.mkdir(parents=True)
+        partial = staging / "weights.safetensors.incomplete"
+        partial.write_bytes(b"a" * 512)
+
+        task = DownloadTask(
+            task_id="t-resume",
+            repo_id="owner/resume-model",
+            status=DownloadStatus.PAUSED,
+            total_size=1024,
+            downloaded_size=512,
+            progress=50.0,
+            token="hf_saved",
+        )
+        downloader._tasks[task.task_id] = task
+        downloader._paused.add(task.task_id)
+
+        mock_api = MagicMock()
+        mock_api.model_info.return_value = SimpleNamespace(
+            safetensors=None, siblings=[], sha="rev1"
+        )
+        http_calls: list[dict] = []
+
+        async def fake_http_fallback(task_id: str, dl_kwargs: dict) -> None:
+            assert partial.exists(), "partial .incomplete file must be preserved"
+            http_calls.append(dl_kwargs)
+            partial.unlink()
+            (target_dir / "weights.safetensors").write_bytes(b"b" * 1024)
+
+        def fake_snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return [SimpleNamespace(filename="weights.safetensors", file_size=1024)]
+            raise AssertionError(
+                "Xet snapshot_download should not run when resuming .incomplete"
+            )
+
+        with (
+            patch(
+                "omlx.admin.hf_downloader._get_hf_api", return_value=(mock_api, None)
+            ),
+            patch(
+                "omlx.admin.hf_downloader.snapshot_download",
+                side_effect=fake_snapshot,
+            ),
+            patch.object(
+                downloader, "_run_http_fallback", side_effect=fake_http_fallback
+            ),
+            patch.object(downloader, "_check_disk_preflight") as mock_preflight,
+        ):
+            resumed = await downloader.resume_download("t-resume")
+            assert resumed.task_id == "t-resume"
+            assert resumed.downloaded_size == 512
+            assert resumed.progress == 50.0
+            await _wait_for_downloads(downloader)
+
+        assert len(http_calls) == 1
+        assert http_calls[0]["token"] == "hf_saved"
+        mock_preflight.assert_called_once()
+        assert task.status == DownloadStatus.COMPLETED
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_cancel_and_remove_paused_task(self, tmp_path):
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        cancel_dir = tmp_path / "owner" / "cancel-paused"
+        staging = cancel_dir / ".cache" / "huggingface" / "download"
+        staging.mkdir(parents=True)
+        incomplete = staging / "shard.incomplete"
+        incomplete.write_bytes(b"x" * 256)
+        (cancel_dir / "done.json").write_text("{}")
+
+        t_cancel = DownloadTask(
+            task_id="t-cancel",
+            repo_id="owner/cancel-paused",
+            status=DownloadStatus.PAUSED,
+        )
+        downloader._tasks["t-cancel"] = t_cancel
+        downloader._paused.add("t-cancel")
+
+        assert await downloader.cancel_download("t-cancel") is True
+        assert t_cancel.status == DownloadStatus.CANCELLED
+        assert not incomplete.exists()
+        assert (cancel_dir / "done.json").exists()
+
+        remove_dir = tmp_path / "owner" / "remove-paused"
+        remove_dir.mkdir(parents=True)
+        (remove_dir / "part.bin").write_bytes(b"y" * 512)
+        t_remove = DownloadTask(
+            task_id="t-remove",
+            repo_id="owner/remove-paused",
+            status=DownloadStatus.PAUSED,
+        )
+        downloader._tasks["t-remove"] = t_remove
+        downloader._paused.add("t-remove")
+
+        assert downloader.remove_task("t-remove", delete_files=True) is True
+        assert "t-remove" not in downloader._tasks
+        assert not remove_dir.exists()
+
+    def test_pause_and_resume_routes_for_hf(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from omlx.admin.auth import require_admin
+
+        downloader = HFDownloader(model_dir=str(tmp_path))
+        downloader.pause_download = AsyncMock(side_effect=[True, False])
+        resumed_task = DownloadTask(
+            task_id="t-1",
+            repo_id="owner/model",
+            status=DownloadStatus.PENDING,
+            progress=40.0,
+            downloaded_size=400,
+            total_size=1000,
+        )
+        downloader.resume_download = AsyncMock(return_value=resumed_task)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        with patch.object(admin_routes, "_hf_downloader", downloader):
+            r_pause = client.post("/admin/api/hf/pause/t-1")
+            r_missing = client.post("/admin/api/hf/pause/missing")
+            r_resume = client.post(
+                "/admin/api/hf/resume/t-1", json={"hf_token": "hf_tok"}
+            )
+
+        assert r_pause.status_code == 200
+        assert r_pause.json() == {"success": True}
+        assert r_missing.status_code == 404
+        assert r_resume.status_code == 200
+        assert r_resume.json()["task"]["task_id"] == "t-1"
+        downloader.resume_download.assert_awaited_once_with("t-1", "hf_tok")
