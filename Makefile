@@ -102,7 +102,7 @@ test-web-browser:
 	$(PYTHON) -m pytest -o addopts="" --noconftest -v -m integration \
 		apps/omlx-web/tests/test_admin_a11y_changes.py \
 		apps/omlx-web/tests/test_feedback_and_chat_errors.py \
-		apps/omlx-web/tests/ui/test_target_size_and_reflow.py
+		apps/omlx-web/tests/ui
 
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:
