@@ -77,6 +77,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
 from .api.anthropic_models import (
@@ -306,20 +307,9 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_MODULE_EXPORTS[name]
-    mod = importlib.import_module(mod_name, __package__)
-    val = getattr(mod, attr_name)
-    globals()[name] = val
-    return val
-
-
-def __getattr__(name: str):
-    if name in _LAZY_MODULE_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY_MODULE_EXPORTS, package=__package__
+)
 
 
 # Security bearer for API key authentication

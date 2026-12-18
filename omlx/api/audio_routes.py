@@ -11,7 +11,6 @@ This module provides OpenAI-compatible audio endpoints:
 import asyncio
 import base64
 import contextlib
-import importlib
 import io
 import json
 import logging
@@ -38,6 +37,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 
+from .._lazy import make_lazy_exports
 from ..engine.audio_utils import wav_bytes_to_pcm_frames, wav_header
 from ..engine.realtime_voice import (
     SAMPLE_RATE,
@@ -62,19 +62,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_EXPORTS[name]
-    val = getattr(importlib.import_module(mod_name, __package__), attr_name)
-    globals()[name] = val
-    return val
-
-
-def __getattr__(name: str):
-    if name in _LAZY_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY_EXPORTS, package=__package__
+)
 
 logger = logging.getLogger(__name__)
 
