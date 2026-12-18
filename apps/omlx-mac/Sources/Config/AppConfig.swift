@@ -605,4 +605,3 @@ enum DistributionConfig: Sendable {
         return #"=anchor apple generic and identifier "\#(identifier)" and certificate leaf[subject.OU] = "\#(teamID)""#
     }
 }
-
