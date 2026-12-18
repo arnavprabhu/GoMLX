@@ -1455,8 +1455,7 @@ final class MenubarController: NSObject {
 
     @objc private func copyModelNameAction(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(id, forType: .string)
+        Clipboard.copy(id)
     }
 
     // MARK: - Models — pure helpers
