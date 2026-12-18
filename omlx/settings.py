@@ -306,6 +306,8 @@ class ModelSettings:
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
     single_model_mode: bool = False  # Evict other idle models before loading a new one
+    ollama_models_enabled: bool = False
+    lmstudio_models_enabled: bool = False
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -343,6 +345,8 @@ class ModelSettings:
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
             "single_model_mode": self.single_model_mode,
+            "ollama_models_enabled": self.ollama_models_enabled,
+            "lmstudio_models_enabled": self.lmstudio_models_enabled,
         }
 
     @classmethod
@@ -358,6 +362,8 @@ class ModelSettings:
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
             single_model_mode=data.get("single_model_mode", False),
+            ollama_models_enabled=bool(data.get("ollama_models_enabled", False)),
+            lmstudio_models_enabled=bool(data.get("lmstudio_models_enabled", False)),
         )
 
 
@@ -1658,10 +1664,20 @@ class GlobalSettings:
             return (Path(hf_home).expanduser() / "hub").resolve()
         return (Path.home() / ".cache" / "huggingface" / "hub").resolve()
 
+    def get_ollama_models_dir(self) -> Path:
+        """Return the Ollama model store directory."""
+        if ollama_models := os.getenv("OLLAMA_MODELS"):
+            return Path(ollama_models).expanduser().resolve()
+        return (Path.home() / ".ollama" / "models").resolve()
+
+    def get_lmstudio_models_dir(self) -> Path:
+        """Return the LM Studio model store directory."""
+        return (Path.home() / ".lmstudio" / "models").resolve()
+
     def get_effective_model_dirs(
         self, model_dirs: list[str] | None = None
     ) -> list[Path]:
-        """Return model directories in discovery order, including HF cache."""
+        """Return model directories in discovery order, including external stores."""
         if model_dirs is None:
             configured = self.model.get_model_dirs(self.base_path)
         elif model_dirs:
@@ -1686,6 +1702,10 @@ class GlobalSettings:
             add(self.get_hf_cache_dir(), require_exists=True)
         for directory in configured[1:]:
             add(directory)
+        if self.model.ollama_models_enabled:
+            add(self.get_ollama_models_dir(), require_exists=True)
+        if self.model.lmstudio_models_enabled:
+            add(self.get_lmstudio_models_dir(), require_exists=True)
 
         return effective
 

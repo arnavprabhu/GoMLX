@@ -678,6 +678,33 @@ def model_size(model: GgufModel) -> int:
     return size
 
 
+def _part_link_names(model: GgufModel) -> list[str]:
+    names: list[str] = []
+    total = len(model.parts)
+    for index, part in enumerate(model.parts, start=1):
+        if part.name.lower().endswith(".gguf"):
+            base = part.name
+        elif total > 1:
+            base = f"{model.model_id}-{index:05d}-of-{total:05d}.gguf"
+        else:
+            base = f"{model.model_id}.gguf"
+        names.append(f"{SPLIT_VARIANT}/{base}" if total > 1 else base)
+    return names
+
+
+def _projector_link_names(model: GgufModel) -> list[str]:
+    names: list[str] = []
+    total = len(model.projectors)
+    for index, path in enumerate(model.projectors, start=1):
+        if path.name.lower().endswith(".gguf"):
+            names.append(path.name)
+        elif total > 1:
+            names.append(f"{model.model_id}-mmproj-{index}.gguf")
+        else:
+            names.append(f"{model.model_id}-mmproj.gguf")
+    return names
+
+
 def prepare_model_folder(model: GgufModel, root: Path) -> Path:
     """The generated folder for ``model``, built on first use."""
     folder = root / _folder_name(model)
@@ -692,13 +719,12 @@ def prepare_model_folder(model: GgufModel, root: Path) -> Path:
         tokenizer = tokenizer_files(metadata)
     projector = read_metadata(model.projectors[0]) if model.projectors else None
     config = derive_config(metadata, projector)
+    part_names = _part_link_names(model)
+    projector_names = _projector_link_names(model)
     config["omlx_gguf"] = {
         "source": str(model.path),
-        "parts": [
-            f"{SPLIT_VARIANT}/{part.name}" if len(model.parts) > 1 else part.name
-            for part in model.parts
-        ],
-        "projectors": [path.name for path in model.projectors],
+        "parts": part_names,
+        "projectors": projector_names,
     }
     config["omlx_gguf"]["directory"] = str(model.source_folder)
     config["omlx_gguf"]["source_parts"] = [
@@ -707,12 +733,12 @@ def prepare_model_folder(model: GgufModel, root: Path) -> Path:
     partial = root / f".{folder.name}.partial"
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
-    for part, name in zip(model.parts, config["omlx_gguf"]["parts"], strict=True):
+    for part, name in zip(model.parts, part_names, strict=True):
         link = partial / name
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(part.resolve())
-    for path in model.projectors:
-        (partial / path.name).symlink_to(path.resolve())
+    for path, name in zip(model.projectors, projector_names, strict=True):
+        (partial / name).symlink_to(path.resolve())
     (partial / CONFIG_FILE).write_text(json.dumps(config, indent=2))
     template = metadata.get("tokenizer.chat_template")
     if isinstance(template, str) and template.strip():

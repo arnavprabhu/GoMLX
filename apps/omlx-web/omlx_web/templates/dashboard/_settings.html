@@ -432,6 +432,26 @@
                                     </div>
                                     {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled', id_attr='settings-model-hf-cache', aria_labelledby='settings-model-hf-cache-label') }}
                                 </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label id="settings-model-ollama-label" for="settings-model-ollama" class="text-sm text-neutral-700">{{ t('settings.model.ollama_models') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.ollama_models_desc') }}</p>
+                                        <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                           x-show="globalSettings.model.ollama_models_path"
+                                           x-text="globalSettings.model.ollama_models_path"></p>
+                                    </div>
+                                    {{ ui.switch('globalSettings.model.ollama_models_enabled', 'globalSettings.model.ollama_models_enabled = !globalSettings.model.ollama_models_enabled', id_attr='settings-model-ollama', aria_labelledby='settings-model-ollama-label') }}
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label id="settings-model-lmstudio-label" for="settings-model-lmstudio" class="text-sm text-neutral-700">{{ t('settings.model.lmstudio_models') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.lmstudio_models_desc') }}</p>
+                                        <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                           x-show="globalSettings.model.lmstudio_models_path"
+                                           x-text="globalSettings.model.lmstudio_models_path"></p>
+                                    </div>
+                                    {{ ui.switch('globalSettings.model.lmstudio_models_enabled', 'globalSettings.model.lmstudio_models_enabled = !globalSettings.model.lmstudio_models_enabled', id_attr='settings-model-lmstudio', aria_labelledby='settings-model-lmstudio-label') }}
+                                </div>
                                 {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"
