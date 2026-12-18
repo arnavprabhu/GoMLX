@@ -443,12 +443,33 @@ class TestModelSettings:
             "model_fallback": False,
             "hide_helper_models": False,
             "single_model_mode": False,
+            "ollama_models_enabled": False,
+            "lmstudio_models_enabled": False,
         }
+
+    def test_external_store_toggles_roundtrip(self):
+        """Test ollama_models_enabled and lmstudio_models_enabled round-trip."""
+        assert ModelSettings().ollama_models_enabled is False
+        assert ModelSettings().lmstudio_models_enabled is False
+        s = ModelSettings.from_dict(
+            {
+                "model_dirs": ["/models"],
+                "ollama_models_enabled": True,
+                "lmstudio_models_enabled": True,
+            }
+        )
+        assert s.ollama_models_enabled is True
+        assert s.lmstudio_models_enabled is True
+        d = s.to_dict()
+        assert d["ollama_models_enabled"] is True
+        assert d["lmstudio_models_enabled"] is True
 
     def test_single_model_mode_roundtrip(self):
         """Test single_model_mode defaults to False and round-trips through dict."""
         assert ModelSettings().single_model_mode is False
-        s = ModelSettings.from_dict({"model_dirs": ["/models"], "single_model_mode": True})
+        s = ModelSettings.from_dict(
+            {"model_dirs": ["/models"], "single_model_mode": True}
+        )
         assert s.single_model_mode is True
         assert s.to_dict()["single_model_mode"] is True
 
@@ -1397,6 +1418,120 @@ class TestGlobalSettings:
         settings.huggingface.hf_cache_enabled = False
 
         assert settings.get_effective_model_dirs() == [primary.resolve()]
+
+    def test_get_ollama_and_lmstudio_models_dirs(self, tmp_path, monkeypatch):
+        """Ollama respects OLLAMA_MODELS; both fall back to standard home paths."""
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.delenv("OLLAMA_MODELS", raising=False)
+
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+        assert (
+            settings.get_ollama_models_dir()
+            == (fake_home / ".ollama" / "models").resolve()
+        )
+        assert (
+            settings.get_lmstudio_models_dir()
+            == (fake_home / ".lmstudio" / "models").resolve()
+        )
+
+        custom_ollama = tmp_path / "custom-ollama"
+        monkeypatch.setenv("OLLAMA_MODELS", str(custom_ollama))
+        assert settings.get_ollama_models_dir() == custom_ollama.resolve()
+
+    def test_get_effective_model_dirs_appends_enabled_external_stores(
+        self, tmp_path, monkeypatch
+    ):
+        """Enabled existing Ollama and LM Studio dirs append after local dirs."""
+        fake_home = tmp_path / "home"
+        primary = tmp_path / "primary"
+        additional = tmp_path / "additional"
+        ollama_dir = tmp_path / "ollama-store"
+        lmstudio_dir = fake_home / ".lmstudio" / "models"
+        for d in (fake_home, primary, additional, ollama_dir, lmstudio_dir):
+            d.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("OLLAMA_MODELS", str(ollama_dir))
+
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+        settings.huggingface.hf_cache_enabled = False
+        settings.model.model_dirs = [str(primary), str(additional)]
+        settings.model.ollama_models_enabled = True
+        settings.model.lmstudio_models_enabled = True
+
+        assert settings.get_effective_model_dirs() == [
+            primary.resolve(),
+            additional.resolve(),
+            ollama_dir.resolve(),
+            lmstudio_dir.resolve(),
+        ]
+
+        # Disabled or missing external stores are omitted.
+        settings.model.ollama_models_enabled = False
+        assert settings.get_effective_model_dirs() == [
+            primary.resolve(),
+            additional.resolve(),
+            lmstudio_dir.resolve(),
+        ]
+
+    def test_admin_external_store_toggles_persist_and_apply_runtime(
+        self, tmp_path, monkeypatch
+    ):
+        """Admin global-settings GET/POST exposes and persists external store toggles."""
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        fake_home = tmp_path / "home"
+        ollama_dir = tmp_path / "ollama-store"
+        lmstudio_dir = fake_home / ".lmstudio" / "models"
+        for d in (fake_home, ollama_dir, lmstudio_dir):
+            d.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("OLLAMA_MODELS", str(ollama_dir))
+
+        gs = GlobalSettings(base_path=tmp_path / "omlx")
+        gs.huggingface.hf_cache_enabled = False
+        (tmp_path / "omlx" / "models").mkdir(parents=True)
+        applied_dirs: list[list[str]] = []
+
+        async def _fake_apply(dirs, *, writable=False):
+            applied_dirs.append(list(dirs))
+            return True, "ok"
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_apply_model_dirs_runtime", _fake_apply)
+
+        initial = asyncio.run(admin_routes.get_global_settings(is_admin=True))
+        assert initial["model"]["ollama_models_enabled"] is False
+        assert initial["model"]["ollama_models_path"] == str(ollama_dir.resolve())
+        assert initial["model"]["ollama_models_exists"] is True
+        assert initial["model"]["lmstudio_models_enabled"] is False
+        assert initial["model"]["lmstudio_models_path"] == str(lmstudio_dir.resolve())
+        assert initial["model"]["lmstudio_models_exists"] is True
+
+        req = admin_routes.GlobalSettingsRequest(
+            ollama_models_enabled=True,
+            lmstudio_models_enabled=True,
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(
+                request=req,
+                is_admin=True,
+                response=Response(),
+                http_request=Request({"type": "http", "headers": []}),
+            )
+        )
+        assert "ollama_models_enabled" in result["runtime_applied"]
+        assert "lmstudio_models_enabled" in result["runtime_applied"]
+        assert len(applied_dirs) == 1
+        assert str(ollama_dir.resolve()) in applied_dirs[0]
+        assert str(lmstudio_dir.resolve()) in applied_dirs[0]
+
+        reloaded = GlobalSettings.load(base_path=tmp_path / "omlx")
+        assert reloaded.model.ollama_models_enabled is True
+        assert reloaded.model.lmstudio_models_enabled is True
 
     def test_cli_override_memory_guard_tier(self, tmp_path):
         """CLI memory guard tier should override loaded settings."""
