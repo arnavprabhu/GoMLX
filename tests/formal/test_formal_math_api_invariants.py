@@ -4821,3 +4821,68 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
         violation=violation,
         mutated_violation=mutated_violation,
     )
+
+
+def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
+    """INV-A28: GGUF tensor_bytes alignment padding and offset bounds, plus _Reader.skip stream limit."""
+    # Part 1: alignment padding and non-negative bounded tensor span
+    file_size, header, alignment, start, next_off = z3.Ints(
+        "file_size_a28 header_a28 alignment_a28 start_a28 next_off_a28"
+    )
+    pad = (-header) % alignment
+    padded = header + pad
+    data = file_size - padded
+    base_premises = [
+        file_size >= 0,
+        header >= 0,
+        z3.Or(
+            alignment == 1,
+            alignment == 8,
+            alignment == 16,
+            alignment == 32,
+            alignment == 64,
+            alignment == 128,
+            alignment == 256,
+            alignment == 4096,
+        ),
+        data >= 0,
+        start >= 0,
+        next_off >= 0,
+        next_off <= data,
+    ]
+    span = z3.If(next_off > start, next_off - start, data - start)
+    violation_span = z3.Or(
+        pad < 0,
+        pad >= alignment,
+        padded < header,
+        padded % alignment != 0,
+        span < 0,
+        span > data,
+    )
+    # Mutation (pre-fix): omit start <= data bound -> negative byte count (data - start < 0).
+    m_span = assert_proven_invariant(
+        name="INV-A28-gguf-tensor-bytes-bounds",
+        premises=[*base_premises, start <= data],
+        violation=violation_span,
+        mutated_premises=base_premises,
+    )
+    assert eval_int(m_span, start) > eval_int(m_span, data)
+
+    # Part 2: _Reader.skip never advances past stream_size
+    stream_size, pos, skip_size = z3.Ints("stream_size_a28 pos_a28 skip_size_a28")
+    base_seek = [
+        stream_size >= 0,
+        pos >= 0,
+        pos <= stream_size,
+        skip_size >= 0,
+    ]
+    new_pos = pos + skip_size
+    violation_seek = z3.Or(new_pos < pos, new_pos > stream_size)
+    # Mutation (pre-fix): omit skip_size <= stream_size - pos guard -> seek past EOF.
+    m_seek = assert_proven_invariant(
+        name="INV-A28-gguf-reader-skip-bounds",
+        premises=[*base_seek, skip_size <= stream_size - pos],
+        violation=violation_seek,
+        mutated_premises=base_seek,
+    )
+    assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)
