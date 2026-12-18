@@ -458,7 +458,10 @@ def test_live_bug_06_memory_monitor_estimate_blocks_zero():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not qmm_fast.sym_int_available(), reason="sym_int kernels unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not qmm_fast.sym_int_available(), reason="sym_int kernels unavailable"
+)
 def test_live_bug_q1_sym_dequant_noncontiguous():
     """BUG-Q1 live: sym_dequant on non-contiguous pw[::2] must match contiguous or raise."""
     rng = np.random.default_rng(42)
@@ -591,7 +594,10 @@ def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
         mx.eval(y)
 
 
-@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not lowbit_fast.has_native(), reason="lowbit native extension unavailable"
+)
 def test_live_bug_q4_t5_qmv_bfloat16_ones():
     """BUG-Q4 live: t5_qmv on bfloat16 ones must produce 1.0, not 1.875."""
     # Z3 confirmed 0x3F80 bitcast as FP16 is 1.875
@@ -610,7 +616,10 @@ def test_live_bug_q4_t5_qmv_bfloat16_ones():
     assert abs(got - 1.0) < 1e-2, f"BUG-Q4 unfixed: expected 1.0, got {got}"
 
 
-@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not lowbit_fast.has_native(), reason="lowbit native extension unavailable"
+)
 def test_live_bug_q5_t5_qmv_wide_m1():
     """BUG-Q5 live: t5_qmv_wide with M=1 must succeed without RuntimeError nv_1."""
     K, N = 128, 32
@@ -951,6 +960,7 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
     )
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
     """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128)."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1009,6 +1019,7 @@ def test_live_inv_q20_hessian_coordinate_descent_monotonicity():
     assert obj1 <= obj0 + 1e-5
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     """Live conformance for INV-Q22 (verify8 + rmsnorm_a8)."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1046,6 +1057,7 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     assert int(mx.max(mx.abs(qa.astype(mx.int32) - qa_ref.astype(mx.int32)))) <= 1
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
     """Live conformance for INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1102,6 +1114,7 @@ def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
     assert rel < 0.02
 
 
+@pytest.mark.native_kernel
 def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
     """Live conformance for INV-Q1/Q2: v2 [qmin, qmax] bounds, W8S bijectivity, underflow, and K==0 rejection."""
     from omlx.sym_block_int import _unpack_sym_codes
@@ -2992,6 +3005,7 @@ def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
             assert bool(mx.all(mx.isfinite(dq_l)).item())
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q3_fwht_128_involution_and_orthogonality():
     """Live conformance for INV-Q3: FWHT-128 butterfly is an involution and isometry."""
     def _fwht_128(v: mx.array) -> mx.array:
@@ -3493,6 +3507,7 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     assert used <= int(((4.71 - 4.125) * total_elems) / 8.0)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
     """Live conformance for INV-Q25: W2N/W3N/W4N/W5N/W2V8/W25V4/W3V4 Metal kernels & CD descent."""
     from omlx.custom_kernels.quant_matmul import fast

@@ -54,20 +54,10 @@ kernels: clean-kernels
 # Verify compiled native custom kernels and run the CI native kernel test suite.
 test-kernels:
 	$(PYTHON) scripts/verify_custom_kernels.py
-	$(PYTHON) -m pytest -m "not slow and not integration" -n 3 --dist loadgroup --no-loadscope-reorder \
+	$(PYTHON) -m pytest -m "native_kernel and not slow and not integration" \
+		-n 3 --dist loadgroup --no-loadscope-reorder \
 		--junitxml=custom-kernels-test-results.xml \
-		tests/test_custom_kernel_abi_probe.py \
-		tests/test_custom_kernel_import_warning.py \
-		tests/test_oqh.py \
-		tests/formal/test_formal_live_conformance.py \
-		tests/test_sym_block_int.py \
-		tests/test_decode_fast_sdpa.py \
-		tests/test_qwen4_qsa_native_indexer.py \
-		tests/test_qwen4_qsa_native_topk.py \
-		tests/test_qwen4_qsa_sparse_gqa.py \
-		tests/test_dsa_indexer_scores_mma.py \
-		tests/test_deepseek_v41_native_attention.py \
-		tests/property/test_prop_quantization_and_kernels.py
+		tests/
 	$(PYTHON) scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml
 
 # Delete compiled custom kernels and their CMake build trees.
