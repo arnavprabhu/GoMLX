@@ -751,6 +751,10 @@ final class AskAITests: XCTestCase {
         // Flush and reload from disk to verify persistence across app restarts.
         historyStore.flush()
         let reloaded = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(reloaded.hasLoaded)
+        XCTAssertTrue(reloaded.threads.isEmpty)
+        await reloaded.loadIfNeeded()
+        XCTAssertTrue(reloaded.hasLoaded)
         XCTAssertEqual(reloaded.threads.count, 1)
         XCTAssertEqual(reloaded.threads.first?.turns.first?.answer, "Prefix cache uses 256-token blocks.")
 
@@ -768,6 +772,355 @@ final class AskAITests: XCTestCase {
         // Deleting removes the thread from history.
         controller.deleteHistoryThread(threadID)
         XCTAssertTrue(historyStore.threads.isEmpty)
+    }
+
+    @MainActor
+    func testHistoryStoreMigratesLegacyJSONAndBacksUpUnreadableFile() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryMigration-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let image = try await makeTestAskAIImage()
+        let fileData = Data(repeating: 0x42, count: 4096)
+        let file = AskAIFile(filename: "quarterly-report.pdf", mimeType: "application/pdf", data: fileData)
+        let profile = AskAIProfile(model: "Qwen3-VL-32B", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let threadID = UUID()
+        let legacyThread = AskAIHistoryThread(
+            id: threadID,
+            title: "Legacy report review",
+            createdAt: Date().addingTimeInterval(-120),
+            updatedAt: Date().addingTimeInterval(-60),
+            profile: profile,
+            command: nil,
+            turns: [
+                AskAIHistoryTurn(
+                    id: UUID(),
+                    question: "Summarize the attached chart",
+                    images: [AskAIHistoryImage(id: image.id, jpegData: image.jpegData)],
+                    files: [file],
+                    answer: "Revenue grew 24% year over year."
+                ),
+            ]
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([legacyThread]).write(to: historyURL, options: [.atomic])
+
+        // Init must be lazy and perform zero disk I/O.
+        let store = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(store.hasLoaded)
+        XCTAssertTrue(store.threads.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.path))
+
+        await store.loadIfNeeded()
+        XCTAssertTrue(store.hasLoaded)
+        XCTAssertEqual(store.threads.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: historyURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.appendingPathExtension("migrated").path))
+
+        // Search parity works across title, modelName, question, answer, and filename without loading blobs.
+        let summary = try XCTUnwrap(store.threads.first)
+        XCTAssertTrue(summary.matches(query: "Legacy report"))
+        XCTAssertTrue(summary.matches(query: "Qwen3-VL"))
+        XCTAssertTrue(summary.matches(query: "attached chart"))
+        XCTAssertTrue(summary.matches(query: "Revenue grew"))
+        XCTAssertTrue(summary.matches(query: "quarterly-report.pdf"))
+        XCTAssertFalse(summary.matches(query: "nonexistent-token"))
+        XCTAssertEqual(summary.turns.first?.files.first?.data.count, 0)
+        XCTAssertEqual(summary.turns.first?.images.first?.jpegData.count, 0)
+
+        // Raw binary blobs exist on disk without base64 inflation.
+        let imageBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
+        let fileBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        XCTAssertEqual(try Data(contentsOf: imageBlobURL), image.jpegData)
+        XCTAssertEqual(try Data(contentsOf: fileBlobURL), fileData)
+
+        // Thread JSON is compact and omits inline base64 payloads.
+        let threadFileURL = store.persistence.threadsDirectoryURL.appendingPathComponent("\(threadID.uuidString).json")
+        let threadJSON = try String(contentsOf: threadFileURL, encoding: .utf8)
+        XCTAssertFalse(threadJSON.contains("\n  "))
+        XCTAssertFalse(threadJSON.contains(fileData.base64EncodedString()))
+
+        // Hydration loads raw bytes and decodes thumbnails off @MainActor.
+        let hydrated = try XCTUnwrap(await store.loadHydratedThread(id: threadID))
+        XCTAssertEqual(hydrated.turns.first?.files, [file])
+        XCTAssertEqual(hydrated.turns.first?.images.first?.id, image.id)
+        XCTAssertEqual(hydrated.turns.first?.images.first?.jpegData, image.jpegData)
+        XCTAssertGreaterThan(hydrated.turns.first?.images.first?.thumbnail.width ?? 0, 0)
+
+        // Unreadable legacy file is backed up to .bak.
+        let badDir = dir.appendingPathComponent("corrupt")
+        try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+        let badURL = badDir.appendingPathComponent("ask-ai-history.json")
+        let corruptBytes = Data("{ not valid json".utf8)
+        try corruptBytes.write(to: badURL, options: [.atomic])
+        let badStore = AskAIHistoryStore(url: badURL)
+        await badStore.loadIfNeeded()
+        XCTAssertTrue(badStore.threads.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: badURL.appendingPathExtension("bak")), corruptBytes)
+    }
+
+    @MainActor
+    func testHistoryStorePerThreadSaveReloadWithImagesAndFiles() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryAttachments-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        store.prefs.newConversationAfter = 300
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "spec.md", mimeType: "text/markdown", data: Data("# Spec\nDetails".utf8))
+        let chat = ScriptedChat([[.content("Looks good.")]])
+        let profile = AskAIProfile(model: "vision-model", systemPrompt: "", allowThinking: false, autoCopy: false)
+
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Review both", images: [image], files: [file], using: chat))
+        try await waitUntilDone(controller.conversation)
+
+        let threadID = controller.conversation.id
+        await historyStore.flushAsync()
+
+        let reloadedStore = AskAIHistoryStore(url: historyURL)
+        let reloadedController = AskAIController(store: store, historyStore: reloadedStore)
+        await reloadedController.restoreHistoryThread(threadID)
+
+        XCTAssertEqual(reloadedController.conversation.id, threadID)
+        let restoredTurn = try XCTUnwrap(reloadedController.conversation.turns.first)
+        XCTAssertEqual(restoredTurn.reply, "Looks good.")
+        XCTAssertEqual(restoredTurn.files, [file])
+        XCTAssertEqual(restoredTurn.images.count, 1)
+        XCTAssertEqual(restoredTurn.images.first?.id, image.id)
+        XCTAssertEqual(restoredTurn.images.first?.jpegData, image.jpegData)
+        XCTAssertGreaterThan(restoredTurn.images.first?.thumbnail.width ?? 0, 0)
+    }
+
+    @MainActor
+    func testHistoryStoreEvictionAndDeleteGarbageCollectOrphanBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryGC-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-10_000)
+
+        var created: [(threadID: UUID, imageID: UUID, fileID: UUID)] = []
+        for i in 0..<(AskAIHistoryStore.maxThreads + 1) {
+            let threadID = UUID()
+            let imageID = UUID()
+            let fileID = UUID()
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            let thread = AskAIHistoryThread(
+                id: threadID,
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [
+                    AskAIHistoryTurn(
+                        id: UUID(),
+                        question: "Question \(i)",
+                        images: [AskAIHistoryImage(id: imageID, jpegData: Data("img-\(i)".utf8))],
+                        files: [AskAIFile(id: fileID, filename: "doc-\(i).txt", mimeType: "text/plain", data: Data("file-\(i)".utf8))],
+                        answer: "Answer \(i)"
+                    ),
+                ]
+            )
+            historyStore.upsert(thread)
+            created.append((threadID, imageID, fileID))
+        }
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+        let threadsDir = historyStore.persistence.threadsDirectoryURL
+
+        // Thread 0 was evicted once count exceeded maxThreads = 50.
+        XCTAssertEqual(historyStore.threads.count, AskAIHistoryStore.maxThreads)
+        let evicted = created[0]
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(evicted.threadID.uuidString).json").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.imageID.uuidString).jpg").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.fileID.uuidString).bin").path))
+
+        // Surviving thread 1 still has its thread file and blobs.
+        let survivor = created[1]
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+
+        // Explicit delete removes the thread file and garbage-collects its blobs.
+        historyStore.delete(survivor.threadID)
+        await historyStore.flushAsync()
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+
+        // Other surviving threads remain untouched.
+        let kept = created[2]
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(kept.threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.imageID.uuidString).jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.fileID.uuidString).bin").path))
+    }
+
+    @MainActor
+    func testHistoryStoreLazyLoadDoesNotOverwriteUserStartedConversation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryRace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        store.prefs.newConversationAfter = 300
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+
+        // Persist an existing recent thread on disk.
+        let seedStore = AskAIHistoryStore(url: historyURL)
+        let oldThreadID = UUID()
+        seedStore.upsert(AskAIHistoryThread(
+            id: oldThreadID,
+            title: "Earlier thread",
+            createdAt: Date().addingTimeInterval(-30),
+            updatedAt: Date().addingTimeInterval(-20),
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Old question", answer: "Old answer")]
+        ))
+        await seedStore.flushAsync()
+
+        // Relaunch with lazy store, then user immediately sends a new prompt before load completes.
+        let reloadedStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: reloadedStore)
+        let chat = ScriptedChat([[.content("Fresh answer.")]])
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("New prompt", using: chat))
+        let newThreadID = controller.conversation.id
+        try await waitUntilDone(controller.conversation)
+
+        await controller.loadHistoryIfNeeded(restoreLatest: true)
+
+        // The user's active conversation must not be overwritten, and both threads must be preserved.
+        XCTAssertEqual(controller.conversation.id, newThreadID)
+        XCTAssertEqual(controller.conversation.turns.first?.question, "New prompt")
+        XCTAssertEqual(Set(reloadedStore.threads.map(\.id)), Set([newThreadID, oldThreadID]))
+    }
+
+    @MainActor
+    func testHistoryStoreIncrementalSaveDoesNotRewriteUntouchedThreadsOrBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryIncremental-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-5000)
+
+        var threads: [AskAIHistoryThread] = []
+        for i in 0..<AskAIHistoryStore.maxThreads {
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            let file = AskAIFile(
+                filename: "attachment-\(i).bin",
+                mimeType: "application/octet-stream",
+                data: Data(repeating: UInt8(i % 251), count: 64 * 1024)
+            )
+            let thread = AskAIHistoryThread(
+                id: UUID(),
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [AskAIHistoryTurn(id: UUID(), question: "Q \(i)", files: [file], answer: "A \(i)")]
+            )
+            threads.append(thread)
+            historyStore.upsert(thread)
+        }
+        await historyStore.flushAsync()
+
+        // Reloading store init must do zero disk I/O.
+        let reloaded = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(reloaded.hasLoaded)
+        XCTAssertTrue(reloaded.threads.isEmpty)
+        await reloaded.loadIfNeeded()
+        XCTAssertEqual(reloaded.threads.count, AskAIHistoryStore.maxThreads)
+
+        // Capture inodes of all 49 untouched thread files and all 50 existing blob files.
+        let fm = FileManager.default
+        let threadsDir = reloaded.persistence.threadsDirectoryURL
+        let blobsDir = reloaded.persistence.blobsDirectoryURL
+
+        func inode(of url: URL) throws -> UInt64 {
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            return try XCTUnwrap(attrs[.systemFileNumber] as? NSNumber).uint64Value
+        }
+
+        let targetThread = threads[0]
+        var untouchedThreadInodes: [UUID: UInt64] = [:]
+        var existingBlobInodes: [UUID: UInt64] = [:]
+        for thread in threads {
+            if thread.id != targetThread.id {
+                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appendingPathComponent("\(thread.id.uuidString).json"))
+            }
+            let fileID = try XCTUnwrap(thread.turns.first?.files.first?.id)
+            existingBlobInodes[fileID] = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+        }
+
+        // Update only thread 0 (keeping its existing file attachment and adding a second turn).
+        var updatedTarget = targetThread
+        updatedTarget.updatedAt = Date()
+        updatedTarget.turns.append(AskAIHistoryTurn(id: UUID(), question: "Follow-up", answer: "Follow-up answer"))
+        reloaded.upsert(updatedTarget)
+        await reloaded.flushAsync()
+
+        // Untouched thread files and all existing blob files (including thread 0's blob) must not be rewritten.
+        for (id, expectedInode) in untouchedThreadInodes {
+            let currentInode = try inode(of: threadsDir.appendingPathComponent("\(id.uuidString).json"))
+            XCTAssertEqual(currentInode, expectedInode, "Untouched thread file \(id) was unexpectedly rewritten")
+        }
+        for (fileID, expectedInode) in existingBlobInodes {
+            let currentInode = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            XCTAssertEqual(currentInode, expectedInode, "Existing blob file \(fileID) was unexpectedly rewritten")
+        }
+
+        // Updated thread reloads with both turns and its original file bytes intact.
+        let hydrated = try XCTUnwrap(await reloaded.loadHydratedThread(id: targetThread.id))
+        XCTAssertEqual(hydrated.turns.count, 2)
+        XCTAssertEqual(hydrated.turns[1].answer, "Follow-up answer")
+        XCTAssertEqual(hydrated.turns[0].files, targetThread.turns[0].files)
+    }
+
+    @MainActor
+    private func makeTestAskAIImage() async throws -> AskAIImage {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 8,
+            pixelsHigh: 8,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        return try XCTUnwrap(await AskAIImage.make(from: .data(pngData)))
     }
 
     func testPartitionModelsAndPreferredVisionModel() {
