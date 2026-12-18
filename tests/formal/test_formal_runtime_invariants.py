@@ -3436,3 +3436,236 @@ def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+
+def test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink():
+    """INV-CAC-13: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
+
+    def build_model(guard_pending_and_dir: bool):
+        tag = "fix" if guard_pending_and_dir else "bug"
+        # Lock ranks: _file_op_locks[i]=1 < _write_commit_lock=2 < _pending_write_hashes_lock=3
+        r_file_op, r_commit, r_pending = z3.Ints(f"r_fop_{tag} r_com_{tag} r_pnd_{tag}")
+        stripe = z3.Int(f"stripe_{tag}")
+        in_pending = z3.Bool(f"in_pending_{tag}")
+        in_directory = z3.Bool(f"in_dir_{tag}")
+        file_live = z3.Or(in_pending, in_directory)
+
+        unlink_exec = (
+            z3.And(z3.Not(in_pending), z3.Not(in_directory))
+            if guard_pending_and_dir
+            else z3.BoolVal(True)
+        )
+        premises = [
+            r_file_op == 1,
+            r_commit == 2,
+            r_pending == 3,
+            stripe >= 0,
+            stripe < 64,
+        ]
+        # Every nested lock acquisition strictly increases rank, and unlink never deletes live file.
+        violation = z3.Or(
+            z3.Not(r_file_op < r_commit),
+            z3.Not(r_commit < r_pending),
+            z3.Not(r_file_op < r_pending),
+            z3.And(unlink_exec, file_live),
+        )
+        return premises, violation
+
+    premises, violation = build_model(guard_pending_and_dir=True)
+    mut_premises, mut_violation = build_model(guard_pending_and_dir=False)
+    assert_proven_invariant(
+        name="INV-CAC-13",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_14_vision_ssd_striped_lock_order_and_cleanup_ownership():
+    """INV-CAC-14: Vision cache lock order, pending-eviction unlink, and ownership-safe error cleanup."""
+
+    def build_model(check_ownership_and_evict_unlink: bool):
+        tag = "fix" if check_ownership_and_evict_unlink else "bug"
+        r_file_op, r_ssd, r_pending = z3.Ints(f"vr_fop_{tag} vr_ssd_{tag} vr_pnd_{tag}")
+        # Ownership IDs: 0 = absent from _ssd_index, 1 = old write, 2 = newer re-added entry
+        current_owner = z3.Int(f"cur_owner_{tag}")
+        failed_owner = z3.Int(f"fail_owner_{tag}")
+        write_failed = z3.Bool(f"write_failed_{tag}")
+        pending_owner = z3.Int(f"pnd_owner_{tag}")
+
+        premises = [
+            r_file_op == 1,
+            r_ssd == 2,
+            r_pending == 3,
+            failed_owner == 1,
+            z3.Or(current_owner == 0, current_owner == 1, current_owner == 2),
+            z3.Or(pending_owner == 0, pending_owner == 1, pending_owner == 2),
+        ]
+
+        # Normal path after rename when evicted while pending (current_owner == 0):
+        # Must unlink file_path inside _file_op_lock_for_key.
+        normal_file_remains = (
+            z3.If(current_owner == 0, False, True)
+            if check_ownership_and_evict_unlink
+            else z3.BoolVal(True)
+        )
+        normal_orphan = z3.And(
+            z3.Not(write_failed), current_owner == 0, normal_file_remains
+        )
+
+        # Error path cleanup: must only remove/unlink when failed write owns key.
+        err_owns = (
+            z3.Or(
+                current_owner == failed_owner,
+                z3.And(current_owner == 0, pending_owner == failed_owner),
+            )
+            if check_ownership_and_evict_unlink
+            else z3.BoolVal(True)
+        )
+        err_deletes_newer = z3.And(write_failed, current_owner == 2, err_owns)
+
+        violation = z3.Or(
+            z3.Not(r_file_op < r_ssd),
+            z3.Not(r_ssd < r_pending),
+            normal_orphan,
+            err_deletes_newer,
+        )
+        return premises, violation
+
+    premises, violation = build_model(check_ownership_and_evict_unlink=True)
+    mut_premises, mut_violation = build_model(check_ownership_and_evict_unlink=False)
+    assert_proven_invariant(
+        name="INV-CAC-14",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_15_disk_usage_generation_staleness_guard():
+    """INV-CAC-15: Stale unlocked disk_usage snapshot is never cached after ENOSPC generation bump."""
+
+    def build_model(enforce_gen_check: bool):
+        tag = "fix" if enforce_gen_check else "bug"
+        gen_snap = z3.Int(f"gen_snap_{tag}")
+        gen_curr = z3.Int(f"gen_curr_{tag}")
+        enospc_intervened = z3.Bool(f"enospc_{tag}")
+        premises = [
+            gen_snap >= 0,
+            gen_curr == z3.If(enospc_intervened, gen_snap + 1, gen_snap),
+        ]
+        committed = (gen_curr == gen_snap) if enforce_gen_check else z3.BoolVal(True)
+        violation = z3.And(enospc_intervened, committed)
+        return premises, violation
+
+    premises, violation = build_model(enforce_gen_check=True)
+    mut_premises, mut_violation = build_model(enforce_gen_check=False)
+    assert_proven_invariant(
+        name="INV-CAC-15",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_16_paged_ssd_index_add_sync_directory_subset():
+    """INV-CAC-16: PagedSSDCacheIndex.add(sync_directory=False) preserves view <= directory subset."""
+
+    def build_model(guard_directory_membership: bool):
+        tag = "fix" if guard_directory_membership else "bug"
+        in_dir = z3.Bool(f"in_dir_{tag}")
+        in_view_before = z3.Bool(f"in_view_b_{tag}")
+        sync_directory = z3.Bool(f"sync_dir_{tag}")
+        size_old = z3.Int(f"sz_old_{tag}")
+        size_new = z3.Int(f"sz_new_{tag}")
+        tot_before = z3.Int(f"tot_b_{tag}")
+
+        premises = [
+            z3.Implies(in_view_before, in_dir),
+            size_old >= 0,
+            size_new >= 0,
+            tot_before == z3.If(in_view_before, size_old, 0),
+        ]
+
+        skip_insert = (
+            z3.And(z3.Not(sync_directory), z3.Not(in_dir))
+            if guard_directory_membership
+            else z3.BoolVal(False)
+        )
+        in_dir_after = z3.Or(in_dir, sync_directory)
+        in_view_after = z3.If(skip_insert, in_view_before, True)
+        tot_after = z3.If(skip_insert, tot_before, size_new)
+
+        violation = z3.Or(
+            z3.And(in_view_after, z3.Not(in_dir_after)),
+            tot_after < 0,
+            z3.And(z3.Not(in_view_after), tot_after != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(guard_directory_membership=True)
+    mut_premises, mut_violation = build_model(guard_directory_membership=False)
+    assert_proven_invariant(
+        name="INV-CAC-16",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_cac_17_safetensors_header_bounds_and_tensor_schema():
+    """INV-CAC-17: _read_safetensors_metadata_no_mx accepts only non-empty, in-bounds, valid-schema headers."""
+
+    def build_model(enforce_non_empty_and_schema: bool):
+        tag = "fix" if enforce_non_empty_and_schema else "bug"
+        max_hdr = 100 * 1024 * 1024
+        file_size = z3.Int(f"fsize_{tag}")
+        header_size = z3.Int(f"hsize_{tag}")
+        num_tensors = z3.Int(f"ntens_{tag}")
+        dtype_ok = z3.Bool(f"dtype_ok_{tag}")
+        shape_ok = z3.Bool(f"shape_ok_{tag}")
+        start = z3.Int(f"start_{tag}")
+        end = z3.Int(f"end_{tag}")
+
+        payload_size = file_size - (8 + header_size)
+        premises = [file_size >= 0, header_size >= 0, num_tensors >= 0]
+
+        base_accept = z3.And(
+            header_size >= 1,
+            header_size <= max_hdr,
+            8 + header_size <= file_size,
+            start >= 0,
+            start <= end,
+            end <= payload_size,
+        )
+        accepted = (
+            z3.And(base_accept, num_tensors >= 1, dtype_ok, shape_ok)
+            if enforce_non_empty_and_schema
+            else base_accept
+        )
+        violation = z3.And(
+            accepted,
+            z3.Or(
+                payload_size < 0,
+                num_tensors == 0,
+                z3.Not(dtype_ok),
+                z3.Not(shape_ok),
+                end > payload_size,
+                start < 0,
+            ),
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_non_empty_and_schema=True)
+    mut_premises, mut_violation = build_model(enforce_non_empty_and_schema=False)
+    assert_proven_invariant(
+        name="INV-CAC-17",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )

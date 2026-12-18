@@ -1206,6 +1206,9 @@ def _write_safetensors_no_mx(
 
 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+_VALID_SAFETENSORS_DTYPES = frozenset(_ST_DTYPE_TO_NP) | frozenset(
+    {"F64", "F8_E4M3", "F8_E5M2"}
+)
 
 
 def _read_safetensors_metadata_no_mx(
@@ -1242,18 +1245,31 @@ def _read_safetensors_metadata_no_mx(
         if type(val) is not str:
             return None
 
-    payload_size = file_stat.st_size - (8 + header_size)
-    try:
-        for info in header.values():
-            start, end = info["data_offsets"]
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not (0 <= start <= end <= payload_size)
-            ):
-                return None
-    except (KeyError, TypeError, ValueError):
+    if not header:
         return None
+
+    payload_size = file_stat.st_size - (8 + header_size)
+    for info in header.values():
+        if type(info) is not dict:
+            return None
+        dtype = info.get("dtype")
+        if type(dtype) is not str or dtype not in _VALID_SAFETENSORS_DTYPES:
+            return None
+        shape = info.get("shape")
+        if type(shape) is not list or any(
+            type(dim) is not int or dim < 0 for dim in shape
+        ):
+            return None
+        offsets = info.get("data_offsets")
+        if type(offsets) is not list or len(offsets) != 2:
+            return None
+        start, end = offsets
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not (0 <= start <= end <= payload_size)
+        ):
+            return None
 
     return metadata, file_stat
 
