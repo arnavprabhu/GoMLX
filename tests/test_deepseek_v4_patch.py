@@ -1668,6 +1668,7 @@ class TestDeepseekV4CompressedNativeAttention:
         assert actual is expected
         assert len(calls) == 1
 
+    @pytest.mark.native_kernel
     @pytest.mark.parametrize(
         ("dtype_name", "max_tolerance"),
         (("float16", 0.004), ("bfloat16", 0.032)),

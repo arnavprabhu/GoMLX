@@ -14,6 +14,8 @@ from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 from mlx_vlm.models.qwen4_exp import qsa_fast, qsa_nax  # noqa: E402
 
+pytestmark = pytest.mark.native_kernel
+
 
 def _native_available() -> bool:
     return fast.is_native_available() and fast.has_symbol(

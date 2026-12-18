@@ -704,6 +704,7 @@ def test_vector_gate_kernel_matches_reference_with_padding_mask():
     assert mx.allclose(actual_state, expected_state, atol=2e-3, rtol=2e-3).item()
 
 
+@pytest.mark.native_kernel
 def test_native_glm_indexer_scores_match_mlx_reference_when_available():
     from mlx_vlm.models.glm5_next.language import Glm5NextIndexer
 
@@ -731,6 +732,7 @@ def test_native_glm_indexer_scores_match_mlx_reference_when_available():
     assert mx.allclose(actual, reference, atol=0.08, rtol=0.02).item()
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_switch_moe_uses_opt_in_native_weighted_sum():
     from omlx.custom_kernels.quant_matmul import fast as quant_fast
     from omlx.patches.deepseek_v4.switch_layers import SwitchGLU
@@ -757,6 +759,7 @@ def test_glm5_next_switch_moe_uses_opt_in_native_weighted_sum():
     assert mx.allclose(native, reference, atol=2e-3, rtol=2e-3).item()
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_affine_prefill_uses_shared_qmm_kernel(monkeypatch):
     import mlx.nn as nn
     from mlx_vlm.models.glm5_next.linear import linear_forward
@@ -788,6 +791,7 @@ def test_glm5_next_affine_prefill_uses_shared_qmm_kernel(monkeypatch):
     assert mx.allclose(actual, reference, atol=2e-3, rtol=2e-3).item()
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_q8_indexer_prefill_uses_shared_qmm_kernel(monkeypatch):
     import mlx.nn as nn
     from mlx_vlm.models.glm5_next.linear import linear_forward
@@ -820,6 +824,7 @@ def test_glm5_next_q8_indexer_prefill_uses_shared_qmm_kernel(monkeypatch):
     assert mx.allclose(actual, reference, atol=2e-3, rtol=2e-3).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(("bits", "tokens"), [(5, 128), (8, 1024)])
 def test_glm5_next_prefill_qmm_handles_strided_input(bits, tokens):
     import mlx.nn as nn
@@ -848,6 +853,7 @@ def test_glm5_next_prefill_qmm_handles_strided_input(bits, tokens):
     assert mx.allclose(actual, reference, atol=2e-3, rtol=2e-3).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(("bits", "tokens"), [(5, 128), (8, 1024)])
 def test_glm5_next_fused_qmm_handles_strided_input(bits, tokens):
     import mlx.nn as nn
@@ -981,6 +987,7 @@ def test_sparse_attention_native_routes_get_fp16_despite_fp32_activations(monkey
     )
 
 
+@pytest.mark.native_kernel
 def test_q8_vup_flat_gates_dtype_mismatch_and_preserves_projection_contract():
     """Use fused v-up only for matching dtypes and preserve FP32 scales otherwise."""
     from omlx.custom_kernels.quant_matmul import fast as quant_fast
@@ -1020,6 +1027,7 @@ def test_q8_vup_flat_gates_dtype_mismatch_and_preserves_projection_contract():
     assert float(mx.max(mx.abs(fused - ref.astype(mx.float16))).item()) <= 0.125
 
 
+@pytest.mark.native_kernel
 def test_sparse_attention_completes_at_32k_with_fp32_scale_projection(monkeypatch):
     """Verify native sparse MLA output can feed an FP32-scale projection at 32K."""
     from omlx.custom_kernels.attention import fast as attention_fast
@@ -2543,6 +2551,7 @@ def _native_masked_scores(q, pool_keys, weights, before, pool_len, ratio):
     return mx.where(valid, scores, -1e30)
 
 
+@pytest.mark.native_kernel
 def test_indexer_fast_path_plumbing_is_exact(monkeypatch):
     """With the old score computation plugged in, the all-rows fast path
     returns bit-identical top-k indices to the 512-row loop."""
@@ -2730,6 +2739,7 @@ def _smla_native(q, kv, idx, scale):
     return sparse_mla.sparse_mla_attention(q, zq, kv, zk, idx, scale)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(
     "L,K,topk,q_scale",
     [(128, 4096, 2051, 1.0), (37, 700, 200, 1.0), (96, 8192, 2051, 3.0)],
@@ -2752,6 +2762,7 @@ def test_native_sparse_mla_matches_fp32_reference(L, K, topk, q_scale):
     assert mx.all(err <= mx.abs(ref) * 2.0**-8 + 1e-3).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(
     "L,K,width,heads",
     [(128, 4100, 2051, 64), (64, 2080, 2056, 64), (64, 4100, 2051, 32)],
@@ -2785,6 +2796,7 @@ def test_native_sparse_mla_nope_matches_zero_rope(L, K, width, heads):
     assert _mismatches(nope, rope) == 0
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(
     "L,K,width,pe",
     # The 3-slot tail of GLM's 2051-slot selection; early rows whose causal
@@ -2814,6 +2826,7 @@ def test_native_sparse_mla_one_fragment_tail_matches_the_tile_loop(L, K, width, 
     assert _mismatches(tail, loop) == 0
 
 
+@pytest.mark.native_kernel
 def test_native_sparse_mla_reads_evaluated_unaligned_rows():
     if not attention_fast.is_native_available():
         pytest.skip("GLM MoE DSA native extension is unavailable")
@@ -3823,6 +3836,7 @@ def _row_exact_block(model, block, cache):
     return logits
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode", "verify_router")
 @pytest.mark.parametrize("batch_cache", [False, True])
 @pytest.mark.parametrize(
@@ -3838,6 +3852,7 @@ def test_row_exact_verify_rows_match_their_decode_steps(prompt_len, width, batch
     _check_row_exact_verify(prompt_len, width, batch_cache)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode", "verify_router")
 @pytest.mark.parametrize("batch_cache", [False, True])
 @pytest.mark.parametrize("prompt_len,width", [(300, 5), (2101, 8)])
@@ -4195,6 +4210,7 @@ def _native_indexer_available():
     return index_fast.has_symbol("dsa_indexer_scores") and index_fast.has_symbol("dsa_topk_indices")
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("length", [1, 2, 4, 5, 8])
 def test_dsa_decode_scores_match_native_steel_tile(length):
@@ -4247,6 +4263,7 @@ def _expand_reference(
     return mx.concatenate([topk, pad], axis=-1)[:, None]
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("pool", [512, 1025, 1026, 1500, 2048, 2049, 5000, 66000])
 def test_dsa_select_topk_matches_native_topk_expanded(pool):
@@ -4280,6 +4297,7 @@ def test_dsa_select_topk_matches_native_topk_expanded(pool):
             assert mx.array_equal(got, expected).item(), (rows, trial)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("native_topk", [True, False])
 def test_indexer_fast_selection_matches_general_path(monkeypatch, native_topk):
@@ -4491,6 +4509,7 @@ def _check_small_model(seed=41, prompt_len=2101, heads=16, quantize_mla=False):
 _CORE_FUSED = {"hc_mix", "kda", "moe_gate_up", "moe_down"}
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 def test_small_model_decode_and_verify_logits_are_bitwise_reference(monkeypatch):
     if not _native_indexer_available():
@@ -4516,6 +4535,7 @@ def test_small_model_quantized_mla_is_bitwise_reference():
     assert "mla_head_qmv" in used, used
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 def test_small_model_bitwise_reference_with_nax_tf32():
     if not _native_indexer_available():
@@ -4539,6 +4559,7 @@ def test_small_model_bitwise_reference_with_nax_tf32():
         )
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 def test_small_model_mtp_runtime_loop_defers_hc_bitwise():
     """The MTP runtime's replacement model loop and KDA layer call (plain
@@ -5276,6 +5297,7 @@ def test_down_combine_folds_glm_shared_down_bitwise(tokens):
     assert _mismatches(fused, reference) == 0
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("seed", [44, 48])
 @pytest.mark.parametrize("prompt_len", [300, 2101])
@@ -5331,6 +5353,7 @@ def test_decode_experts_read_fused_gate_up_layout(length, monkeypatch):
         assert _mismatches(moe(x), reference) == 0
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 def test_upstream_kda_prefill_then_fused_decode_is_bitwise_reference(monkeypatch):
     """Caches written by upstream's fused KDA prefill (glm53_kda_prework,
@@ -5702,6 +5725,7 @@ def _forbid_padded_tile(monkeypatch, fast):
     )
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("pool_len,native", [(1023, False), (1024, True), (8199, True)])
 def test_glm5_next_decode_indexer_uses_fused_decode_scan(pool_len, native, monkeypatch):
     fast = _require_native_kernel("dsa_decode_scores")
@@ -5719,6 +5743,7 @@ def test_glm5_next_decode_indexer_uses_fused_decode_scan(pool_len, native, monke
         _assert_matches_indexer_reference(actual, q, keys, weights)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(
     "batch,rows,native", [(2, 2, False), (2, 31, False), (2, 32, True), (1, 25, True)]
 )
@@ -5740,6 +5765,7 @@ def test_glm5_next_indexer_skips_the_tile_only_for_short_batched_queries(
         _assert_matches_indexer_reference(actual, q, keys, weights)
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_decode_indexer_reads_non_row_contiguous_keys():
     _require_native_kernel("dsa_decode_scores")
     indexer, _ = _native_decode_indexer()
@@ -5754,6 +5780,7 @@ def test_glm5_next_decode_indexer_reads_non_row_contiguous_keys():
     _assert_matches_indexer_reference(actual, q, keys, weights)
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_decode_scan_matches_reference_in_float16():
     _require_native_kernel("dsa_decode_scores")
     indexer, _ = _native_decode_indexer()
@@ -5926,6 +5953,7 @@ def _decode_step_matches_reference(indexer, config, cache, batch, monkeypatch):
     _assert_matches_indexer_reference(actual, q, pool_keys, weights)
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_decode_scan_matches_reference_through_pooling_cache(monkeypatch):
     from mlx_lm.models.cache import PoolingCache
 
@@ -5938,6 +5966,7 @@ def test_glm5_next_decode_scan_matches_reference_through_pooling_cache(monkeypat
     _decode_step_matches_reference(indexer, config, cache, 1, monkeypatch)
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_decode_scan_matches_reference_after_state_restore(monkeypatch):
     from mlx_lm.models.cache import PoolingCache
 
@@ -5951,6 +5980,7 @@ def test_glm5_next_decode_scan_matches_reference_after_state_restore(monkeypatch
     _decode_step_matches_reference(indexer, config, restored, 1, monkeypatch)
 
 
+@pytest.mark.native_kernel
 def test_glm5_next_decode_scan_matches_reference_for_batched_unequal_pools(
     monkeypatch,
 ):
@@ -5998,4 +6028,3 @@ for alias, canonical in _GOMLX_SUBMODULES.items():
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
-

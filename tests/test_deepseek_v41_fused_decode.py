@@ -171,8 +171,8 @@ def shared_build():
         ("mxfp", False, 384),
         ("affine", False, 256),
         ("affine", True, 384),
-        pytest.param("oqh", False, 256, marks=_NEEDS_OQH),
-        pytest.param("oqh", True, 256, marks=_NEEDS_OQH),
+        pytest.param("oqh", False, 256, marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
+        pytest.param("oqh", True, 256, marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
     ],
 )
 def test_fused_decode_matches_unfused_block(monkeypatch, fmt, tiles, inter):
@@ -580,7 +580,14 @@ def test_paired_weight_decoders_are_exact():
     assert np.array_equal(np.signbit(np.asarray(out4)), np.arange(16) >= 8)
 
 
-@pytest.mark.parametrize("fmt", ["mxfp", "affine", pytest.param("oqh", marks=_NEEDS_OQH)])
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        "mxfp",
+        "affine",
+        pytest.param("oqh", marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
+    ],
+)
 @pytest.mark.parametrize("nb", [3, 16])
 def test_batched_moe_matches_single_token_moe(monkeypatch, shared_build, nb, fmt):
     """Without matrix tiles, each token of the batched MoE gets the single-token kernels'
