@@ -4675,6 +4675,35 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
                 mx.array_equal(pw_fault, pw_base).item()
             ), f"Expected exact rollback for bits={bits}, fault={fault}"
 
+    w_high = mx.full((e_cnt, n_out, k_in), 45000.0, dtype=mx.float32)
+    all_tiers_with_u68 = (4, 6, 8, 2, 3, 5, 14, 22, 23, 25)
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
+    ):
+        for bits in all_tiers_with_u68:
+            for mse_clip in (True, False):
+                pw_hi, sc_hi = streaming._pack_batched_experts_v4(
+                    w_high,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    [16],
+                    h_sh,
+                    hadamard=True,
+                    mse_clip=mse_clip,
+                    alpha=0.0,
+                    scale_dtype=mx.float16,
+                    batch_experts=1,
+                )
+                mx.eval(pw_hi, sc_hi)
+                assert sc_hi.dtype == mx.float16
+                assert bool(mx.all(mx.isfinite(sc_hi)).item())
+                sc_hi_f32 = sc_hi.astype(mx.float32)
+                assert bool(mx.all(sc_hi_f32 >= 0.0).item())
+                assert float(mx.max(sc_hi_f32)) <= 65504.0
+
 
 # ---------------------------------------------------------------------------
 # API / Streaming / Tool-Calling Live Conformance (INV-A2..A19)
