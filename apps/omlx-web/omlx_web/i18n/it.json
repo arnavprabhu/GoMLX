@@ -2599,5 +2599,17 @@
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Picco",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} token · {tier}",
-  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli."
+  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli.",
+  "chat.toast.history_save_failed": "Impossibile salvare la cronologia chat sul server.",
+  "chat.toast.delete_chat_failed": "Impossibile eliminare la chat dal server. La conversazione è stata mantenuta.",
+  "chat.toast.clear_history_failed": "Impossibile cancellare la cronologia chat sul server. Le conversazioni sono state mantenute.",
+  "chat.toast.rename_chat_failed": "Impossibile salvare il titolo della chat. Ripristinato il titolo precedente.",
+  "chat.toast.pin_chat_failed": "Impossibile aggiornare lo stato bloccato. Ripristinato lo stato precedente.",
+  "chat.toast.settings_save_failed": "Impossibile salvare le impostazioni chat. Ripristinate le impostazioni precedenti.",
+  "chat.recovery.history_load_failed_title": "Impossibile caricare la cronologia chat",
+  "chat.recovery.history_load_failed_description": "Impossibile raggiungere l'archivio chat del server.",
+  "chat.recovery.load_chat_failed_title": "Impossibile aprire la conversazione",
+  "chat.recovery.load_chat_failed_description": "Impossibile caricare questa conversazione dall'archivio del server.",
+  "chat.recovery.migration_failed_title": "Impossibile importare le chat salvate",
+  "chat.recovery.migration_failed_description": "Le chat salvate nel browser sono state mantenute in locale per riprovare l'importazione."
 }
