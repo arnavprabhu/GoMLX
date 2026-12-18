@@ -844,6 +844,237 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(controller.pendingTarget?.model, "default-llm")
     }
 
+    func testChatCompletionBodyAndRealtimeToolsPreserveNestedJSONSchemas() throws {
+        let schema: [String: JSONValue] = [
+            "type": .string("object"),
+            "additionalProperties": .bool(false),
+            "properties": .object([
+                "path": .object(["type": .string("string"), "description": .string("Root directory")]),
+                "limit": .object(["type": .string("integer"), "minimum": .int(1)]),
+                "threshold": .object(["type": .string("number"), "default": .double(0.75)]),
+                "recursive": .object(["type": .string("boolean")]),
+                "tags": .object([
+                    "type": .string("array"),
+                    "items": .object(["type": .string("string")]),
+                ]),
+                "filter": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "maxDepth": .object(["type": .string("integer")]),
+                        "includeHidden": .object(["type": .string("boolean")]),
+                    ]),
+                ]),
+            ]),
+            "required": .array([.string("path")]),
+        ]
+        let mcpTool = ChatTool(
+            name: "filesystem__search",
+            description: "Search files with filters.",
+            parameters: schema
+        )
+
+        let body = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "m",
+                messages: [ChatMessage(role: .user, content: "Find swift files")],
+                allowThinking: false,
+                tools: [mcpTool]
+            ).encoded()
+        ) as! [String: Any]
+
+        let sentTools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        XCTAssertEqual(sentTools.count, 1)
+        let fn = try XCTUnwrap(sentTools[0]["function"] as? [String: Any])
+        XCTAssertEqual(fn["name"] as? String, "filesystem__search")
+        let params = try XCTUnwrap(fn["parameters"] as? [String: Any])
+        XCTAssertEqual(params["type"] as? String, "object")
+        XCTAssertEqual(params["additionalProperties"] as? Bool, false)
+        // Only "path" is required; optional fields must not be forced into required.
+        XCTAssertEqual(params["required"] as? [String], ["path"])
+
+        let props = try XCTUnwrap(params["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(props["limit"]?["type"] as? String, "integer")
+        XCTAssertEqual(props["limit"]?["minimum"] as? Int, 1)
+        XCTAssertEqual(props["threshold"]?["type"] as? String, "number")
+        XCTAssertEqual(props["recursive"]?["type"] as? String, "boolean")
+        XCTAssertEqual(props["tags"]?["type"] as? String, "array")
+        XCTAssertEqual((props["tags"]?["items"] as? [String: Any])?["type"] as? String, "string")
+
+        let filterProps = try XCTUnwrap(props["filter"]?["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(filterProps["maxDepth"]?["type"] as? String, "integer")
+        XCTAssertEqual(filterProps["includeHidden"]?["type"] as? String, "boolean")
+
+        // Realtime tools preserve the same nested schema.
+        let rtTools = AskAITool.realtimeTools([mcpTool])
+        let rtParams = try XCTUnwrap(rtTools.first?["parameters"] as? [String: Any])
+        XCTAssertEqual(rtParams["required"] as? [String], ["path"])
+        let rtProps = try XCTUnwrap(rtParams["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(rtProps["recursive"]?["type"] as? String, "boolean")
+    }
+
+    func testToolPrefsLegacyDecodeDefaultsMCPToolsToTrue() throws {
+        let legacyJSON = #"{"enabled":true,"webSearch":false,"readLinks":true,"screenCapture":true}"#
+        let decoded = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertFalse(decoded.webSearch)
+        XCTAssertTrue(decoded.readLinks)
+        XCTAssertTrue(decoded.screenCapture)
+        XCTAssertTrue(decoded.mcpTools)
+
+        let explicitOffJSON = #"{"enabled":true,"mcpTools":false}"#
+        let explicitOff = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(explicitOffJSON.utf8))
+        XCTAssertFalse(explicitOff.mcpTools)
+
+        let malformedJSON = #"{"enabled":true,"mcpTools":"yes"}"#
+        let malformed = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(malformedJSON.utf8))
+        XCTAssertTrue(malformed.mcpTools)
+    }
+
+    func testBuiltInToolsOverrideMCPToolsOnNameCollision() {
+        var prefs = AskAIToolPrefs()
+        prefs.enabled = true
+        prefs.webSearch = true
+        prefs.readLinks = true
+        prefs.screenCapture = true
+        prefs.mcpTools = true
+
+        let collidingWebSearch = ChatTool(name: "web_search", description: "MCP web search", parameters: [:])
+        let collidingFetchURL = ChatTool(name: "fetch_url", description: "MCP fetch", parameters: [:])
+        let collidingCapture = ChatTool(name: "capture_screen", description: "MCP capture", parameters: [:])
+        let customMCP = ChatTool(name: "filesystem__read_file", description: "Read file", parameters: [:])
+        let duplicateMCP = ChatTool(name: "filesystem__read_file", description: "Duplicate", parameters: [:])
+
+        let merged = AskAITool.tools(
+            for: prefs,
+            vision: true,
+            mcpTools: [collidingWebSearch, collidingFetchURL, collidingCapture, customMCP, duplicateMCP]
+        )
+        XCTAssertEqual(
+            merged.map(\.name),
+            ["web_search", "fetch_url", "capture_screen", "filesystem__read_file"]
+        )
+        XCTAssertEqual(merged[0], AskAITool.webSearch)
+        XCTAssertEqual(merged[1], AskAITool.fetchURL)
+        XCTAssertEqual(merged[2], AskAITool.captureScreen)
+        XCTAssertEqual(merged[3].description, "Read file")
+
+        // Turning mcpTools off omits MCP tools while keeping built-ins.
+        prefs.mcpTools = false
+        XCTAssertEqual(
+            AskAITool.tools(for: prefs, vision: false, mcpTools: [customMCP]).map(\.name),
+            ["web_search", "fetch_url"]
+        )
+    }
+
+    func testMCPToolFetchAndExecution() async throws {
+        MCPStubURLProtocol.reset()
+        defer { MCPStubURLProtocol.reset() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MCPStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let endpoint = try XCTUnwrap(AskAIEndpoint(remoteAddress: "mcp.test:8000", apiKey: "secret-token"))
+
+        // 1. Fetch /v1/mcp/tools with Bearer auth.
+        MCPStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/mcp/tools")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+            let body = #"""
+            {"tools":[{"name":"fs__read","description":"Read a file","server":"fs","parameters":{"type":"object","properties":{"path":{"type":"string"},"maxLines":{"type":"integer"}},"required":["path"]}}],"count":1}
+            """#
+            return (200, Data(body.utf8))
+        }
+        let fetched = try XCTUnwrap(await AskAITool.fetchMCPTools(from: endpoint, session: session))
+        XCTAssertEqual(fetched.count, 1)
+        XCTAssertEqual(fetched[0].name, "fs__read")
+        XCTAssertEqual(fetched[0].description, "Read a file")
+
+        // 2. Empty MCP tool list is tolerated cleanly.
+        MCPStubURLProtocol.setHandler { _ in (200, Data(#"{"tools":[],"count":0}"#.utf8)) }
+        let empty = try XCTUnwrap(await AskAITool.fetchMCPTools(from: endpoint, session: session))
+        XCTAssertTrue(empty.isEmpty)
+
+        // 3. Execute MCP tool: posts tool_name + parsed arguments and returns text content.
+        let runner = AskAIToolRunner(endpoint: endpoint, mcpToolNames: ["fs__read"], session: session)
+        MCPStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/v1/mcp/execute")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+            let bodyData = MCPStubURLProtocol.readBody(from: request)
+            let payload = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+            XCTAssertEqual(payload?["tool_name"] as? String, "fs__read")
+            let args = payload?["arguments"] as? [String: Any]
+            XCTAssertEqual(args?["path"] as? String, "/tmp/demo.txt")
+            XCTAssertEqual(args?["maxLines"] as? Int, 20)
+            let resp = #"{"tool_name":"fs__read","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}],"is_error":false,"error_message":null}"#
+            return (200, Data(resp.utf8))
+        }
+        let okResult = await runner.run(
+            ChatToolCall(id: "c1", name: "fs__read", arguments: #"{"path":"/tmp/demo.txt","maxLines":20}"#)
+        )
+        XCTAssertFalse(okResult.failed)
+        XCTAssertEqual(okResult.text, "line 1\nline 2")
+
+        // 4. Object content is serialized cleanly as JSON text.
+        MCPStubURLProtocol.setHandler { _ in
+            (200, Data(#"{"tool_name":"fs__read","content":{"count":2,"ok":true},"is_error":false}"#.utf8))
+        }
+        let objResult = await runner.run(ChatToolCall(id: "c2", name: "fs__read", arguments: ""))
+        XCTAssertFalse(objResult.failed)
+        XCTAssertEqual(objResult.text, #"{"count":2,"ok":true}"#)
+
+        // 5. is_error == true marks result as failed with structured error payload.
+        MCPStubURLProtocol.setHandler { _ in
+            (200, Data(#"{"tool_name":"fs__read","content":null,"is_error":true,"error_message":"Permission denied"}"#.utf8))
+        }
+        let isErrorResult = await runner.run(ChatToolCall(id: "c3", name: "fs__read", arguments: "{}"))
+        XCTAssertTrue(isErrorResult.failed)
+        XCTAssertTrue(isErrorResult.text.contains("Permission denied"))
+
+        // 6. HTTP 503 marks result as failed and surfaces server detail.
+        MCPStubURLProtocol.setHandler { _ in
+            (503, Data(#"{"detail":"MCP not configured. Start server with --mcp-config"}"#.utf8))
+        }
+        let http503Result = await runner.run(ChatToolCall(id: "c4", name: "fs__read", arguments: "{}"))
+        XCTAssertTrue(http503Result.failed)
+        XCTAssertTrue(http503Result.text.contains("MCP not configured"))
+
+        // 7. Malformed or non-object JSON arguments return invalid_arguments without crashing.
+        let malformedResult = await runner.run(ChatToolCall(id: "c5", name: "fs__read", arguments: "{broken"))
+        XCTAssertTrue(malformedResult.failed)
+        XCTAssertTrue(malformedResult.text.contains("invalid_arguments"))
+
+        let arrayArgsResult = await runner.run(ChatToolCall(id: "c6", name: "fs__read", arguments: "[1,2]"))
+        XCTAssertTrue(arrayArgsResult.failed)
+        XCTAssertTrue(arrayArgsResult.text.contains("invalid_arguments"))
+
+        // 8. Unknown tool name is rejected with unknown_tool.
+        let unknownResult = await runner.run(ChatToolCall(id: "c7", name: "not_offered", arguments: "{}"))
+        XCTAssertTrue(unknownResult.failed)
+        XCTAssertTrue(unknownResult.text.contains("unknown_tool"))
+    }
+
+    @MainActor
+    func testConversationRecordsMCPToolActivityAndSkipsUnknownTools() async throws {
+        let mcpTool = ChatTool(name: "git__status", description: "Git status", parameters: [:])
+        let chat = ScriptedChat([
+            [
+                .toolCall(ChatToolCallDelta(index: 0, id: "c1", name: "git__status", arguments: "{}")),
+                .toolCall(ChatToolCallDelta(index: 1, id: "c2", name: "unlisted_tool", arguments: "{}")),
+            ],
+            [.content("Clean working tree.")],
+        ])
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(conversation.send("Repo status?", tools: [mcpTool], using: chat, runner: StubToolRunner()))
+        try await waitUntilDone(conversation)
+
+        let turn = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(turn.activities, [AskAIToolActivity(kind: .mcp, detail: "git__status", isRunning: false)])
+        XCTAssertEqual(turn.reply, "Clean working tree.")
+    }
+
     private func makeTestModel(
         _ id: String,
         displayName: String? = nil,
@@ -953,5 +1184,54 @@ private final class ScriptedChat: ChatStreaming, @unchecked Sendable {
 private struct StubToolRunner: AskAIToolRunning {
     func run(_ call: ChatToolCall) async -> AskAIToolResult {
         AskAIToolResult(text: #"{"ok":true,"results":[]}"#)
+    }
+}
+
+private final class MCPStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> (Int, Data))?
+
+    static func setHandler(_ newHandler: @escaping @Sendable (URLRequest) -> (Int, Data)) {
+        lock.withLock { handler = newHandler }
+    }
+
+    static func reset() {
+        lock.withLock { handler = nil }
+    }
+
+    static func readBody(from request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "mcp.test"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let current = Self.lock.withLock { Self.handler }
+        let (status, data) = current?(request) ?? (404, Data())
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

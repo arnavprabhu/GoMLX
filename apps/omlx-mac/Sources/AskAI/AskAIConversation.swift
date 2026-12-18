@@ -338,8 +338,14 @@ final class AskAIConversation {
                     guard let result = try await self?.streamRound(client.stream(body), turn: turnID,
                                                                    generation: gen),
                           !result.calls.isEmpty, let runner else { break }
-                    guard let messages = await self?.runTools(result.calls, text: result.text,
-                                                              runner: runner, turn: turnID, generation: gen)
+                    guard let messages = await self?.runTools(
+                        result.calls,
+                        text: result.text,
+                        offeredToolNames: Set(tools.map(\.name)),
+                        runner: runner,
+                        turn: turnID,
+                        generation: gen
+                    )
                     else { return }
                     exchanges += messages
                     self?.finishRound(exchanges, turn: turnID, generation: gen)
@@ -399,13 +405,14 @@ final class AskAIConversation {
 
     /// Runs one round of calls and returns the messages that record it, or
     /// nil when the answer was stopped meanwhile.
-    private func runTools(_ calls: [ChatToolCall], text: String, runner: any AskAIToolRunning,
+    private func runTools(_ calls: [ChatToolCall], text: String, offeredToolNames: Set<String>,
+                          runner: any AskAIToolRunning,
                           turn id: UUID, generation gen: Int) async -> [ChatMessage]? {
         var messages = [ChatMessage(role: .assistant, content: text, toolCalls: calls)]
         var images: [AskAIImage] = []
         for call in calls {
             guard gen == generation, let index = turns.firstIndex(where: { $0.id == id }) else { return nil }
-            let slot = AskAITool.activity(for: call).map { activity in
+            let slot = AskAITool.activity(for: call, offeredToolNames: offeredToolNames).map { activity in
                 turns[index].activities.append(activity)
                 return turns[index].activities.count - 1
             }
