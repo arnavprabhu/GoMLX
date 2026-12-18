@@ -11,6 +11,7 @@ import json
 import logging
 import socket
 import struct
+import threading
 import time
 from types import SimpleNamespace
 
@@ -663,6 +664,248 @@ def test_explicit_candidate_probe_bypasses_periodic_dedupe():
     [state] = service.health()["candidate_states"]
     assert state["last_transport"] == "custom"
     assert state["last_error"] == "probe returned no identity"
+
+
+def test_unreachable_tailscale_candidates_do_not_stall_healthy_peer_liveness():
+    healthy_probes = 0
+    unreachable_probes = 0
+    probe_lock = threading.Lock()
+    transitions: list[tuple[str, str]] = []
+
+    def prober(ip, port, timeout):
+        nonlocal healthy_probes, unreachable_probes
+        if ip == "100.64.0.1":
+            with probe_lock:
+                healthy_probes += 1
+            return {
+                "node_id": "healthy-peer",
+                "version": "0.6.4",
+                "cluster_name": "omlx",
+            }
+        time.sleep(0.25)
+        with probe_lock:
+            unreachable_probes += 1
+        return None
+
+    cfg = DiscoveryConfig(
+        cluster_name="omlx",
+        http_port=8000,
+        heartbeat_interval=0.2,
+        probe_interval=2.0,
+        probe_timeout=0.25,
+        suspect_after=0.9,
+        dead_after=2.5,
+        enable_mdns=False,
+        enable_multicast=False,
+        enable_tailscale=False,
+    )
+    service = DiscoveryService(
+        _identity("aaaa-node"),
+        DeviceRegistry("/nonexistent/dir/devices.json"),
+        cfg,
+        prober=prober,
+        interface_lister=lambda: [],
+        zeroconf_module=None,
+    )
+    service.add_manual("100.64.0.1", 8000)
+    service.probe_candidate_now("100.64.0.1", 8000)
+    service.on_change(lambda peer: transitions.append((peer.node_id, peer.state)))
+
+    for i in range(15):
+        service._add_candidate(
+            f"100.64.1.{i + 1}", 8000, node_id=None, if_type="tailscale"
+        )
+
+    service.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with probe_lock:
+                if unreachable_probes >= 15 and healthy_probes >= 3:
+                    break
+            time.sleep(0.02)
+    finally:
+        service.stop()
+
+    assert unreachable_probes >= 15
+    assert healthy_probes >= 3
+    assert [state for _, state in transitions if state in ("suspect", "dead")] == []
+    [peer] = service.peers()
+    assert peer.node_id == "healthy-peer"
+    assert peer.state == "discovered"
+
+
+def test_handle_wassup_is_non_blocking_when_service_started():
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    probe_done = threading.Event()
+
+    def slow_prober(ip, port, timeout):
+        probe_started.set()
+        release_probe.wait(timeout=1.0)
+        probe_done.set()
+        return {
+            "node_id": "aaaa-node",
+            "version": "0.6.4",
+            "cluster_name": "omlx",
+        }
+
+    cfg = DiscoveryConfig(
+        cluster_name="omlx",
+        http_port=8000,
+        enable_mdns=False,
+        enable_multicast=False,
+        enable_tailscale=False,
+    )
+    service = DiscoveryService(
+        _identity("zzzz-node"),
+        DeviceRegistry("/nonexistent/dir/devices.json"),
+        cfg,
+        prober=slow_prober,
+        interface_lister=lambda: [],
+        zeroconf_module=None,
+    )
+    _announce_nonce(service)
+    service.start()
+    try:
+        t0 = time.monotonic()
+        service._handle_wassup(
+            {"nonce": 42, "node_id": "aaaa-node", "http_port": 8000},
+            ("fe80::99", 53413),
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05
+        assert probe_started.wait(timeout=1.0)
+        assert service.health()["in_flight_probes"] == 1
+        release_probe.set()
+        assert probe_done.wait(timeout=1.0)
+    finally:
+        release_probe.set()
+        service.stop()
+
+
+def test_in_flight_probe_deduplication_skips_duplicate_submission():
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    calls: list[tuple[str, int]] = []
+    calls_lock = threading.Lock()
+
+    def blocking_prober(ip, port, timeout):
+        with calls_lock:
+            calls.append((ip, port))
+        probe_started.set()
+        release_probe.wait(timeout=2.0)
+        return None
+
+    cfg = DiscoveryConfig(
+        cluster_name="omlx",
+        http_port=8000,
+        probe_interval=0.0,
+        enable_mdns=False,
+        enable_multicast=False,
+        enable_tailscale=False,
+    )
+    service = DiscoveryService(
+        _identity("zzzz-node"),
+        DeviceRegistry("/nonexistent/dir/devices.json"),
+        cfg,
+        prober=blocking_prober,
+        interface_lister=lambda: [],
+        zeroconf_module=None,
+    )
+    service.add_manual("10.0.0.5", 8000)
+    service.start()
+    try:
+        assert service._dispatch_probe("10.0.0.5", 8000) is True
+        assert probe_started.wait(timeout=1.0)
+        assert service.health()["in_flight_probes"] == 1
+        assert service._dispatch_probe("10.0.0.5", 8000) is False
+        service._probe_sweep(async_dispatch=True)
+        with calls_lock:
+            assert calls == [("10.0.0.5", 8000)]
+        release_probe.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and service.health()["in_flight_probes"] > 0:
+            time.sleep(0.01)
+        assert service.health()["in_flight_probes"] == 0
+    finally:
+        release_probe.set()
+        service.stop()
+
+
+def test_unverified_candidate_exponential_backoff_and_resets():
+    calls: list[tuple[str, int]] = []
+    succeed = [False]
+    clock = FakeClock()
+
+    def prober(ip, port, timeout):
+        calls.append((ip, port))
+        if succeed[0]:
+            return {
+                "node_id": "peer-node",
+                "version": "0.6.4",
+                "cluster_name": "omlx",
+            }
+        return None
+
+    service, _ = _service(
+        "aaaa-node",
+        clock=clock,
+        prober=prober,
+        config=DiscoveryConfig(
+            cluster_name="omlx",
+            http_port=8000,
+            probe_interval=10.0,
+            max_probe_backoff=300.0,
+        ),
+    )
+    service.add_manual("10.0.0.5", 8000)
+
+    # Initial probe fails -> consecutive_failures=1 -> next interval 10.0s
+    service.probe_now()
+    assert len(calls) == 1
+
+    for expected_interval in (10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0):
+        before = len(calls)
+        clock.advance(expected_interval - 0.1)
+        service.probe_now()
+        assert len(calls) == before
+        clock.advance(0.1)
+        service.probe_now()
+        assert len(calls) == before + 1
+
+    # Candidate is never evicted during backoff.
+    assert ("10.0.0.5", 8000) in service._candidates
+
+    # add_manual resets consecutive_failures to 0 -> interval back to 10.0s.
+    service.add_manual("10.0.0.5", 8000)
+    assert service._candidates[("10.0.0.5", 8000)]["consecutive_failures"] == 0
+    before = len(calls)
+    clock.advance(10.0)
+    service.probe_now()
+    assert len(calls) == before + 1
+
+    # Fresh WASSUP resets consecutive_failures to 0.
+    clock.advance(10.0)
+    service.probe_now()
+    assert service._candidates[("10.0.0.5", 8000)]["consecutive_failures"] == 2
+    _announce_nonce(service)
+    service._handle_wassup(
+        {"nonce": 42, "node_id": "peer-node", "http_port": 8000},
+        ("10.0.0.5", 53413),
+    )
+    assert service._candidates[("10.0.0.5", 8000)]["consecutive_failures"] == 0
+
+    # Probe success resets consecutive_failures and restores heartbeat_interval.
+    succeed[0] = True
+    clock.advance(10.0)
+    service.probe_now()
+    assert service._candidates[("10.0.0.5", 8000)]["consecutive_failures"] == 0
+    assert service._candidates[("10.0.0.5", 8000)]["verified"] is True
+    before = len(calls)
+    clock.advance(service.config.heartbeat_interval)
+    service.probe_now()
+    assert len(calls) == before + 1
 
 
 # -- liveness -------------------------------------------------------------------
