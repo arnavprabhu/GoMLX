@@ -1718,4 +1718,3 @@ def test_summarize_offload_admission_matches_estimator_in_memory(tmp_path):
     missing = summarize_offload_admission(tmp_path / "missing")
     assert missing.containers == ()
     assert missing.admission_bytes(full, 0.25) == full
-

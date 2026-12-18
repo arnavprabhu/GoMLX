@@ -6824,4 +6824,3 @@ class TestEngineEntryResidencyCache:
         # One open from qwen4_exp_residency_estimate and one from
         # summarize_offload_admission; binary search probes do zero extra opens.
         assert shard_opens <= 2
-
