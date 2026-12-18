@@ -4599,11 +4599,17 @@ async def create_embeddings(
 
     async def _build_embeddings():
         start_time = time.perf_counter()
-        try:
-            async with acquire_embedding_engine(
+        residency_seconds = request.resolved_residency_seconds()
+        acquire_ctx = (
+            acquire_embedding_engine(request.model)
+            if residency_seconds is None
+            else acquire_embedding_engine(
                 request.model,
-                residency_seconds=request.resolved_residency_seconds(),
-            ) as engine:
+                residency_seconds=residency_seconds,
+            )
+        )
+        try:
+            async with acquire_ctx as engine:
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
