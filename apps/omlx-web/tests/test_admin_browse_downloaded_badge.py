@@ -27,7 +27,7 @@ def _rendered_models_template() -> str:
         loader=jinja2.FileSystemLoader(ROOT / "omlx_web/templates"),
     )
     env.globals["t"] = lambda key, **_kw: f"t('{key}')"
-    return env.get_template("dashboard/_models.html").render()
+    return str(env.get_template("dashboard/_models.html").render())
 
 
 def test_every_browse_download_button_yields_to_the_badge():
