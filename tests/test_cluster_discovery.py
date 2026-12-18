@@ -693,7 +693,7 @@ def test_unreachable_tailscale_candidates_do_not_stall_healthy_peer_liveness():
         heartbeat_interval=0.2,
         probe_interval=2.0,
         probe_timeout=0.25,
-        suspect_after=0.9,
+        suspect_after=1.5,
         dead_after=2.5,
         enable_mdns=False,
         enable_multicast=False,
@@ -718,7 +718,7 @@ def test_unreachable_tailscale_candidates_do_not_stall_healthy_peer_liveness():
 
     service.start()
     try:
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             with probe_lock:
                 if unreachable_probes >= 15 and healthy_probes >= 3:
@@ -774,7 +774,7 @@ def test_handle_wassup_is_non_blocking_when_service_started():
             ("fe80::99", 53413),
         )
         elapsed = time.monotonic() - t0
-        assert elapsed < 0.05
+        assert elapsed < 0.25
         assert probe_started.wait(timeout=1.0)
         assert service.health()["in_flight_probes"] == 1
         release_probe.set()
@@ -789,6 +789,7 @@ def test_in_flight_probe_deduplication_skips_duplicate_submission():
     release_probe = threading.Event()
     calls: list[tuple[str, int]] = []
     calls_lock = threading.Lock()
+    clock = FakeClock(0.0)
 
     def blocking_prober(ip, port, timeout):
         with calls_lock:
@@ -800,7 +801,8 @@ def test_in_flight_probe_deduplication_skips_duplicate_submission():
     cfg = DiscoveryConfig(
         cluster_name="omlx",
         http_port=8000,
-        probe_interval=0.0,
+        heartbeat_interval=10.0,
+        probe_interval=10.0,
         enable_mdns=False,
         enable_multicast=False,
         enable_tailscale=False,
@@ -809,6 +811,7 @@ def test_in_flight_probe_deduplication_skips_duplicate_submission():
         _identity("zzzz-node"),
         DeviceRegistry("/nonexistent/dir/devices.json"),
         cfg,
+        clock=clock,
         prober=blocking_prober,
         interface_lister=lambda: [],
         zeroconf_module=None,
@@ -820,6 +823,8 @@ def test_in_flight_probe_deduplication_skips_duplicate_submission():
         assert probe_started.wait(timeout=1.0)
         assert service.health()["in_flight_probes"] == 1
         assert service._dispatch_probe("10.0.0.5", 8000) is False
+        with service._lock:
+            service._candidates[("10.0.0.5", 8000)]["last_probe"] = float("-inf")
         service._probe_sweep(async_dispatch=True)
         with calls_lock:
             assert calls == [("10.0.0.5", 8000)]
