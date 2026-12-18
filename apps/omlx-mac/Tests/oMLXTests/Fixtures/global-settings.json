@@ -23,7 +23,13 @@
         ],
         "model_dir": "/Users/test/.omlx/models",
         "max_model_memory": "auto",
-        "model_fallback": false
+        "model_fallback": false,
+        "ollama_models_enabled": false,
+        "ollama_models_path": "/Users/test/.ollama/models",
+        "ollama_models_exists": false,
+        "lmstudio_models_enabled": false,
+        "lmstudio_models_path": "/Users/test/.lmstudio/models",
+        "lmstudio_models_exists": false
     },
     "memory": {
         "max_process_memory": "auto",

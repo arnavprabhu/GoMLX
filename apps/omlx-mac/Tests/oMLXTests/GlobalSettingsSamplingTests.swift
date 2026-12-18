@@ -205,6 +205,18 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         XCTAssertEqual(json["hf_cache_enabled"] as? Bool, false)
     }
 
+    func testPatchEncodesExternalStoreTogglesAsSnakeCaseFlatKeys() throws {
+        var patch = GlobalSettingsPatch()
+        patch.ollamaModelsEnabled = true
+        patch.lmstudioModelsEnabled = true
+
+        let data = try encoder.encode(patch)
+        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+
+        XCTAssertEqual(json["ollama_models_enabled"] as? Bool, true)
+        XCTAssertEqual(json["lmstudio_models_enabled"] as? Bool, true)
+    }
+
     func testPatchEncodesHfTokenAsSnakeCaseFlatKey() throws {
         var patch = GlobalSettingsPatch()
         patch.hfToken = ""

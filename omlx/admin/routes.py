@@ -87,6 +87,8 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_lmstudio_models_dir,
+    is_ollama_models_dir,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -965,10 +967,12 @@ class GlobalSettingsRequest(BaseModel):
 
     save_logs_to_disk: bool | None = None
 
-    # HuggingFace settings
+    # HuggingFace and external model store settings
     hf_endpoint: str | None = None
     hf_token: str | None = None
     hf_cache_enabled: bool | None = None
+    ollama_models_enabled: bool | None = None
+    lmstudio_models_enabled: bool | None = None
 
     # ModelScope settings
     ms_endpoint: str | None = None
@@ -5659,6 +5663,12 @@ def _global_settings_response(global_settings):
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
             "single_model_mode": global_settings.model.single_model_mode,
+            "ollama_models_enabled": global_settings.model.ollama_models_enabled,
+            "ollama_models_path": str(global_settings.get_ollama_models_dir()),
+            "ollama_models_exists": global_settings.get_ollama_models_dir().is_dir(),
+            "lmstudio_models_enabled": global_settings.model.lmstudio_models_enabled,
+            "lmstudio_models_path": str(global_settings.get_lmstudio_models_dir()),
+            "lmstudio_models_exists": global_settings.get_lmstudio_models_dir().is_dir(),
         },
         "memory": _copy_attrs(
             global_settings.memory,
@@ -6562,17 +6572,35 @@ async def update_global_settings(
         runtime_applied.append("network")
         logger.info("Network settings updated")
 
-    if request.hf_cache_enabled is not None:
-        if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
-            global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
-            effective_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs, writable=False)
-            if not success:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Failed to change HuggingFace cache discovery: {msg}",
-                )
-            runtime_applied.append("hf_cache_enabled")
+    external_store_changes: list[str] = []
+    if (
+        request.hf_cache_enabled is not None
+        and global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled
+    ):
+        global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
+        external_store_changes.append("hf_cache_enabled")
+    if (
+        request.ollama_models_enabled is not None
+        and global_settings.model.ollama_models_enabled != request.ollama_models_enabled
+    ):
+        global_settings.model.ollama_models_enabled = request.ollama_models_enabled
+        external_store_changes.append("ollama_models_enabled")
+    if (
+        request.lmstudio_models_enabled is not None
+        and global_settings.model.lmstudio_models_enabled
+        != request.lmstudio_models_enabled
+    ):
+        global_settings.model.lmstudio_models_enabled = request.lmstudio_models_enabled
+        external_store_changes.append("lmstudio_models_enabled")
+    if external_store_changes:
+        effective_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
+        success, msg = await _apply_model_dirs_runtime(effective_dirs, writable=False)
+        if not success:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to update external model store discovery: {msg}",
+            )
+        runtime_applied.extend(external_store_changes)
 
     sampling_changed = False
     for req_attr, section_attr, use_set in _GLOBAL_SAMPLING_FIELDS:
@@ -9195,19 +9223,22 @@ async def list_hf_models(is_admin: AdminDep):
         # (folder, row name, source type) of folders of GGUF models.
         gguf_folders: list[tuple[Path, str, str]] = []
         for model_dir in model_dirs:
-            if not model_dir.exists():
+            if not model_dir.exists() or is_ollama_models_dir(model_dir):
                 continue
+            dir_source_type = (
+                "lmstudio" if is_lmstudio_models_dir(model_dir) else "local"
+            )
             for subdir in sorted(model_dir.iterdir()):
                 if not subdir.is_dir() or subdir.name.startswith("."):
                     continue
 
                 if gguf.is_gguf_folder(subdir):
-                    gguf_folders.append((subdir, subdir.name, "local"))
+                    gguf_folders.append((subdir, subdir.name, dir_source_type))
                 elif is_adapter_dir(subdir):
-                    _add_adapter(subdir, subdir.name)
+                    _add_adapter(subdir, subdir.name, source_type=dir_source_type)
                 elif (subdir / "config.json").exists():
                     # Level 1: direct model folder
-                    _add_model(subdir, subdir.name)
+                    _add_model(subdir, subdir.name, source_type=dir_source_type)
                 else:
                     # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
                     hf_resolved = _resolve_hf_cache_entry(subdir)
@@ -9241,14 +9272,20 @@ async def list_hf_models(is_admin: AdminDep):
                         if not child.is_dir() or child.name.startswith("."):
                             continue
                         if gguf.is_gguf_folder(child):
-                            gguf_folders.append((child, child.name, "local"))
+                            gguf_folders.append((child, child.name, dir_source_type))
                         elif is_adapter_dir(child):
                             _add_adapter(
-                                child, child.name, repo_id=f"{subdir.name}/{child.name}"
+                                child,
+                                child.name,
+                                repo_id=f"{subdir.name}/{child.name}",
+                                source_type=dir_source_type,
                             )
                         elif (child / "config.json").exists():
                             _add_model(
-                                child, child.name, repo_id=f"{subdir.name}/{child.name}"
+                                child,
+                                child.name,
+                                repo_id=f"{subdir.name}/{child.name}",
+                                source_type=dir_source_type,
                             )
 
         registered: set[Path] = set()
@@ -9337,6 +9374,37 @@ def _is_compatible_hf_cache_snapshot(hf_resolved) -> bool:
     )
 
 
+_READ_ONLY_STORE_LABELS = {
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+}
+
+
+def _read_only_store_for_path(path: Path, global_settings) -> str | None:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return None
+    ollama_dir = global_settings.get_ollama_models_dir()
+    if resolved.is_relative_to(ollama_dir) or is_ollama_models_dir(resolved):
+        return "ollama"
+    lmstudio_dir = global_settings.get_lmstudio_models_dir()
+    if resolved.is_relative_to(lmstudio_dir) or is_lmstudio_models_dir(resolved):
+        return "lmstudio"
+    return None
+
+
+def _reject_read_only_delete(source_type: str, model_name: str) -> None:
+    label = _READ_ONLY_STORE_LABELS.get(source_type, source_type)
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"Cannot delete read-only {label} model '{model_name}'. "
+            f"Manage it in {label} or disable external store discovery in settings."
+        ),
+    )
+
+
 @router.delete("/api/hf/models/{model_name}")
 async def delete_hf_model(
     model_name: str,
@@ -9352,8 +9420,10 @@ async def delete_hf_model(
     model_dirs = global_settings.get_effective_model_dirs()
 
     entry = engine_pool.get_entry(model_name) if engine_pool is not None else None
+    if entry is not None and entry.source_type in _READ_ONLY_STORE_LABELS:
+        _reject_read_only_delete(entry.source_type, model_name)
     if entry is not None and entry.model_format == "gguf":
-        await _delete_gguf_model(entry, model_dirs, engine_pool)
+        await _delete_gguf_model(entry, model_dirs, engine_pool, global_settings)
         await _refresh_pool_after_delete_async(
             model_name, engine_pool, global_settings
         )
@@ -9364,7 +9434,7 @@ async def delete_hf_model(
         found_path: Path | None = None
         found_parent: Path | None = None
         for model_dir in model_dirs:
-            if not model_dir.exists():
+            if not model_dir.exists() or is_ollama_models_dir(model_dir):
                 continue
             candidate = model_dir / model_name
             if candidate.is_dir() and _is_listed_model_folder(candidate):
@@ -9396,6 +9466,12 @@ async def delete_hf_model(
 
         if found_path is None or found_parent is None:
             raise HTTPException(status_code=404, detail="Model not found")
+
+        read_only_source = _read_only_store_for_path(
+            found_path, global_settings
+        ) or _read_only_store_for_path(found_parent, global_settings)
+        if read_only_source is not None:
+            _reject_read_only_delete(read_only_source, model_name)
 
         # Validate path traversal against parent model directory
         try:
@@ -9490,14 +9566,23 @@ def _unlink_hf_cache_file(link: Path, repo_dir: Path) -> None:
     blob.unlink(missing_ok=True)
 
 
-async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None:
+async def _delete_gguf_model(
+    entry, model_dirs: list[Path], engine_pool, global_settings=None
+) -> None:
     """Delete one GGUF model's files; its folder goes with its last GGUF.
 
     Vision projectors stay while another GGUF in the folder pairs with them.
     """
+    if entry.source_type in _READ_ONLY_STORE_LABELS:
+        _reject_read_only_delete(entry.source_type, entry.model_id)
+
     def _resolve_gguf_delete_plan():
         info = gguf.source_info(entry.model_path) or {}
         folder = Path(info.get("directory") or Path(entry.source_path).parent)
+        if global_settings is not None:
+            read_only_source = _read_only_store_for_path(folder, global_settings)
+            if read_only_source is not None:
+                _reject_read_only_delete(read_only_source, entry.model_id)
         if not any(
             folder.resolve().is_relative_to(model_dir.resolve())
             for model_dir in model_dirs
