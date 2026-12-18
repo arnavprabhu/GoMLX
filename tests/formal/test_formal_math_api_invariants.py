@@ -3503,6 +3503,121 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
         mutated_violation=build_scale_violation(guarded=False),
     )
 
+    # (c) Post-cast float16 subnormal underflow, overflow, sign preservation,
+    # and IEEE-754 NaN comparison semantics in err < best_err.
+    fp16_min_subnormal = z3.RealVal("1/16777216")  # 2^-24
+    fp16_underflow_thresh = z3.RealVal("1/33554432")  # 2^-25
+    fp16_max_finite = z3.RealVal(65504)
+
+    s0_fp16 = z3.Real("s0_fp16_q40")
+    err0_fp16 = z3.Real("err0_fp16_q40")
+    start_err_fp16 = z3.Real("start_err_fp16_q40")
+    cand_errs_fp16 = [z3.Real(f"cand_err_fp16_q40_{r}") for r in range(n_rounds)]
+    denoms_fp16 = [z3.Real(f"denom_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_s_fp16 = [z3.Real(f"cand_s_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_b_fin_fp16 = [z3.Bool(f"cand_b_fin_fp16_q40_{r}") for r in range(n_rounds)]
+
+    premises_fp16 = [
+        z3_abs(s0_fp16) <= fp16_max_finite,
+        err0_fp16 >= 0,
+        start_err_fp16 >= 0,
+        *[e >= 0 for e in cand_errs_fp16],
+    ]
+
+    def build_fp16_violation(guarded: bool) -> z3.BoolRef:
+        def cast_fp16_scale(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
+            raw = z3.If(z3_abs(x) <= fp16_underflow_thresh, z3.RealVal(0), x)
+            fin = z3_abs(x) <= fp16_max_finite
+            if guarded:
+                floor = z3.If(x < 0, -fp16_min_subnormal, fp16_min_subnormal)
+                return z3.If(raw == 0, floor, raw), fin
+            return raw, fin
+
+        init_s, init_s_fin = cast_fp16_scale(s0_fp16)
+        best_s = init_s
+        best_s_fin = init_s_fin
+        best_err = err0_fp16
+        init_err_fin = z3.And(best_s_fin, best_s != 0)
+        best_err_fin = init_err_fin
+
+        s = best_s
+        s_fin = best_s_fin
+        invalid_scale = z3.Or(z3.Not(s_fin), s == 0)
+        non_monotonic = z3.BoolVal(False)
+
+        for r in range(n_rounds):
+            err = cand_errs_fp16[r]
+            err_fin = z3.And(s_fin, s != 0)
+            if guarded:
+                take = z3.And(
+                    err_fin,
+                    z3.Or(z3.Not(best_err_fin), err < best_err),
+                )
+            else:
+                # IEEE-754 `<` is always False if either operand is NaN
+                take = z3.And(err_fin, best_err_fin, err < best_err)
+            prev_best_err = best_err
+            prev_best_err_fin = best_err_fin
+            best_err = z3.If(take, err, best_err)
+            best_err_fin = z3.If(take, err_fin, best_err_fin)
+            best_s = z3.If(take, s, best_s)
+            best_s_fin = z3.If(take, s_fin, best_s_fin)
+            non_monotonic = z3.Or(
+                non_monotonic,
+                z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
+            )
+
+            d = denoms_fp16[r]
+            ns = cand_s_fp16[r]
+            nb_fin = cand_b_fin_fp16[r]
+            raw_ns = z3.If(z3_abs(ns) <= fp16_underflow_thresh, z3.RealVal(0), ns)
+            ns_fin = z3_abs(ns) <= fp16_max_finite
+            if guarded:
+                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, nb_fin)
+            else:
+                ok = z3.And(d > 0, z3_abs(ns) > tiny)
+            next_s, next_s_fin = cast_fp16_scale(ns)
+            s = z3.If(ok, next_s, s)
+            s_fin = z3.If(ok, next_s_fin, s_fin)
+            invalid_scale = z3.Or(invalid_scale, z3.Not(s_fin), s == 0)
+
+        # Follow-up start with guaranteed finite non-zero scale
+        start_s = fp16_min_subnormal
+        start_s_fin = z3.BoolVal(True)
+        start_err_fin = z3.BoolVal(True)
+        if guarded:
+            take_start = z3.And(
+                start_err_fin,
+                z3.Or(z3.Not(best_err_fin), start_err_fp16 < best_err),
+            )
+        else:
+            take_start = z3.And(start_err_fin, best_err_fin, start_err_fp16 < best_err)
+        best_err = z3.If(take_start, start_err_fp16, best_err)
+        best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
+        best_s = z3.If(take_start, start_s, best_s)
+        best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+
+        sign_lost = z3.And(
+            s0_fp16 < 0, z3_abs(s0_fp16) <= fp16_underflow_thresh, init_s >= 0
+        )
+        return z3.Or(
+            invalid_scale,
+            sign_lost,
+            z3.Not(best_s_fin),
+            best_s == 0,
+            z3.Not(best_err_fin),
+            non_monotonic,
+            z3.And(init_err_fin, best_err > err0_fp16),
+            best_err > start_err_fp16,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q40-lsq-fp16-underflow-guard",
+        premises=premises_fp16,
+        violation=build_fp16_violation(guarded=True),
+        mutated_violation=build_fp16_violation(guarded=False),
+    )
+
 
 # V4 Streaming Quantizer Invariants (BUG-Q10..Q12, INV-Q29..Q31)
 # ---------------------------------------------------------------------------
