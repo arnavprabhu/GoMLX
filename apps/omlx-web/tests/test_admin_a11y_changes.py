@@ -829,7 +829,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator("#acc-download-trigger-0")
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)

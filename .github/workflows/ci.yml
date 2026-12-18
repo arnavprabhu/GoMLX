@@ -296,10 +296,17 @@ jobs:
       - name: Check CUDA helper Dockerfile
         run: docker buildx build --check apps/omlx-cuda-helper
 
-      - name: Check CUDA helper build scripts
+      - name: Check shell scripts
         run: |
-          bash -n apps/omlx-cuda-helper/mlx-build/*.sh
-          shellcheck apps/omlx-cuda-helper/mlx-build/*.sh
+          mapfile -t scripts < <(git ls-files '*.sh')
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "No tracked shell scripts found."
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          shellcheck "${scripts[@]}"
 
   formal:
     runs-on: ubuntu-latest
