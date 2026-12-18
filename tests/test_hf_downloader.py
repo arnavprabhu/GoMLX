@@ -6740,6 +6740,7 @@ class TestHFPauseResume:
     def test_pause_and_resume_routes_for_hf(self, tmp_path):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
+
         from omlx.admin.auth import require_admin
 
         downloader = HFDownloader(model_dir=str(tmp_path))
