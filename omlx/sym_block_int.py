@@ -14,6 +14,7 @@ block-Hadamard (FWHT-128) rotation and MSE-optimal block clipping:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -21,8 +22,9 @@ import shutil
 import struct
 import threading
 import weakref
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -59,6 +61,53 @@ def _cast_sym_scale(scale: mx.array, scale_dtype: mx.Dtype) -> mx.array:
     if scale_dtype == mx.float16:
         s = mx.minimum(s, _FP16_MAX)
     return s.astype(scale_dtype).astype(mx.float32)
+
+
+def _search_wls_scales(
+    wf: mx.array,
+    init_scales: mx.array,
+    candidates: Sequence[mx.array],
+    scale_dtype: mx.Dtype,
+    quantize_fn: Callable[[mx.array], mx.array],
+    *,
+    chan_weights: mx.array | None = None,
+    refit_iters: int = 0,
+) -> mx.array:
+    best_s = _cast_sym_scale(init_scales, scale_dtype)
+    best_err = mx.full(best_s.shape, float("inf"), dtype=mx.float32)
+
+    def _score(s_c: mx.array) -> mx.array:
+        inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
+        q_c = quantize_fn(wf * inv_c[..., None])
+        sq_err = (wf - q_c * s_c[..., None]) ** 2
+        if chan_weights is not None:
+            return mx.sum(sq_err * chan_weights, axis=-1)
+        return mx.mean(sq_err, axis=-1)
+
+    for s_raw in candidates:
+        s_c = _cast_sym_scale(s_raw, scale_dtype)
+        err = _score(s_c)
+        take = err < best_err
+        best_err = mx.where(take, err, best_err)
+        best_s = mx.where(take, s_c, best_s)
+
+    for _ in range(refit_iters):
+        inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
+        q_val = quantize_fn(wf * inv_c[..., None])
+        if chan_weights is not None:
+            num = mx.sum((wf * q_val) * chan_weights, axis=-1)
+            den = mx.sum((q_val * q_val) * chan_weights, axis=-1)
+        else:
+            num = mx.sum(wf * q_val, axis=-1)
+            den = mx.sum(q_val * q_val, axis=-1)
+        s_fit = mx.where(den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s)
+        s_c = _cast_sym_scale(s_fit, scale_dtype)
+        err_n = _score(s_c)
+        take = err_n < best_err
+        best_err = mx.where(take, err_n, best_err)
+        best_s = mx.where(take, s_c, best_s)
+
+    return best_s
 
 
 def _sym_eff_bits(bits: int) -> float:
@@ -754,6 +803,133 @@ def _validate_cd_sweep_step(
     return True, converged, obj
 
 
+def _run_gpu_cd_refinement(
+    w3: mx.array,
+    codes: mx.array,
+    cur_s: mx.array,
+    h_b: mx.array,
+    *,
+    rounds: int,
+    sweeps_for_round: int | Callable[[int], int],
+    eval_every: int,
+    group_step: Callable[
+        [mx.array, mx.array, mx.array, mx.array, mx.array | None, mx.array | None],
+        tuple[mx.array, ...],
+    ],
+    rhs: mx.array | None = None,
+    lut: mx.array | None = None,
+    qmin: float = 0.0,
+    max_code: int | None = None,
+    vq_idx: mx.array | None = None,
+    vq_sgn: mx.array | None = None,
+    max_vq_idx: int | None = None,
+    max_vq_sgn: int | None = None,
+    refit_scales_fn: Callable[[mx.array, mx.array], mx.array] | None = None,
+) -> tuple[mx.array, mx.array, mx.array | None, mx.array | None]:
+    b_e, n_rows, k_dim = int(w3.shape[0]), int(w3.shape[1]), int(w3.shape[2])
+    total_rows = b_e * n_rows
+    gs_cd = 64
+    n_cd_groups = k_dim // gs_cd
+    is_vq = vq_idx is not None or vq_sgn is not None
+    nvec_cd = int(vq_idx.shape[2]) // n_cd_groups if vq_idx is not None else 0
+
+    def _decode_q(c_arr: mx.array) -> mx.array:
+        if lut is not None:
+            return lut[c_arr.astype(mx.int32)]
+        if is_vq:
+            return c_arr
+        return c_arr + qmin
+
+    for r_idx in range(max(1, rounds)):
+        s64 = mx.repeat(cur_s, 2, axis=-1)
+        s_full = mx.repeat(cur_s, SYM_GROUP_SIZE, axis=-1)
+        err = s_full * _decode_q(codes) - w3
+        r = mx.matmul(err, h_b)
+        if rhs is not None:
+            r = r - rhs
+        obj_grad = r - rhs if rhs is not None else r
+        before = last = float(mx.sum(err * obj_grad).item())
+        base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
+        n_sw = (
+            sweeps_for_round(r_idx) if callable(sweeps_for_round) else sweeps_for_round
+        )
+        for _ in range(n_sw):
+            blocks: list[mx.array] = []
+            i_blks: list[mx.array] = []
+            s_blks: list[mx.array] = []
+            for g in range(n_cd_groups):
+                c0, c1 = g * gs_cd, (g + 1) * gs_cd
+                vq_i_g = (
+                    vq_idx[:, :, g * nvec_cd : (g + 1) * nvec_cd].reshape(
+                        total_rows, nvec_cd
+                    )
+                    if vq_idx is not None
+                    else None
+                )
+                vq_s_g = (
+                    vq_sgn[:, :, g * nvec_cd : (g + 1) * nvec_cd].reshape(
+                        total_rows, nvec_cd
+                    )
+                    if vq_sgn is not None
+                    else None
+                )
+                step_out = group_step(
+                    codes[:, :, c0:c1].reshape(total_rows, gs_cd),
+                    s64[:, :, g].reshape(total_rows),
+                    r[:, :, c0:c1].reshape(total_rows, gs_cd),
+                    h_b[:, c0:c1, c0:c1],
+                    vq_i_g,
+                    vq_s_g,
+                )
+                r = r + mx.matmul(
+                    step_out[1].reshape(b_e, n_rows, gs_cd), h_b[:, c0:c1, :]
+                )
+                blocks.append(step_out[0].reshape(b_e, n_rows, gs_cd))
+                if is_vq:
+                    i_blks.append(step_out[2].reshape(b_e, n_rows, nvec_cd))
+                    s_blks.append(step_out[3].reshape(b_e, n_rows, nvec_cd))
+                if g % eval_every == eval_every - 1:
+                    if is_vq:
+                        mx.eval(r, blocks, i_blks, s_blks)
+                    else:
+                        mx.eval(r, blocks)
+            codes_cand = mx.concatenate(blocks, axis=-1)
+            idx_cand = mx.concatenate(i_blks, axis=-1) if vq_idx is not None else None
+            sgn_cand = mx.concatenate(s_blks, axis=-1) if vq_sgn is not None else None
+            accepted, should_stop, last = _validate_cd_sweep_step(
+                codes_cand,
+                s_full,
+                w3,
+                r,
+                last,
+                base_scale,
+                rhs=rhs,
+                lut=lut,
+                qmin=qmin,
+                max_code=max_code,
+                vq_idx_cand=idx_cand,
+                vq_sgn_cand=sgn_cand,
+                max_vq_idx=max_vq_idx,
+                max_vq_sgn=max_vq_sgn,
+            )
+            if not accepted:
+                break
+            codes = codes_cand
+            if idx_cand is not None:
+                vq_idx = idx_cand
+            if sgn_cand is not None:
+                vq_sgn = sgn_cand
+            if should_stop:
+                break
+        if vq_idx is not None and vq_sgn is not None:
+            mx.eval(codes, vq_idx, vq_sgn)
+        else:
+            mx.eval(codes)
+        if refit_scales_fn is not None:
+            cur_s = refit_scales_fn(_decode_q(codes), cur_s)
+    return codes, cur_s, vq_idx, vq_sgn
+
+
 def _hessian_refine_nonuniform_gpu(
     wf: mx.array,
     scales_f: mx.array,
@@ -767,80 +943,59 @@ def _hessian_refine_nonuniform_gpu(
     refit_scales: bool = True,
 ) -> tuple[mx.array, mx.array]:
     """Full-KxK non-uniform Lloyd-Max GPU coordinate descent + exact Full-H scale refit."""
-    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
-    K = G * B
+    n_rows, n_groups, blk_size = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    k_dim = n_groups * blk_size
     lut = _sym_lut_array(bits)
     n_lev = len(SYM_CODEBOOKS[bits])
-    H = gram_full.astype(mx.float32)
-    if H.ndim == 2:
-        H = H[None]
-    H0 = H[0]
-    w2 = wf.reshape(N, K)
-    w3 = w2[None]
-    u3 = idx_blk.astype(mx.float32).reshape(1, N, K)
-    cur_s = scales_f
-    rhs = asym_rhs.astype(mx.float32).reshape(N, K) if asym_rhs is not None else None
-    rhs3 = rhs[None] if rhs is not None else None
+    h_mat = gram_full.astype(mx.float32)
+    if h_mat.ndim == 2:
+        h_mat = h_mat[None]
+    h0 = h_mat[0]
+    w2 = wf.reshape(n_rows, k_dim)
+    u3 = idx_blk.astype(mx.float32).reshape(1, n_rows, k_dim)
+    rhs = (
+        asym_rhs.astype(mx.float32).reshape(n_rows, k_dim)
+        if asym_rhs is not None
+        else None
+    )
     kernel = _nu_code_refine_kernel()
-    gs_cd = 64
-    n_cd_groups = K // gs_cd
-    sweeps_per_round = 2 if K >= 8192 else 4
+    sweeps_per_round = 2 if k_dim >= 8192 else 4
+    tpl = [("T", n_rows), ("GS", 64), ("ROWS", n_rows), ("NLEV", n_lev), ("PASSES", 2)]
 
-    for r_idx in range(max(1, rounds)):
-        s64 = mx.repeat(cur_s, 2, axis=-1)[None]
-        s_full = mx.repeat(cur_s, B, axis=-1)[None]
-        c_cur = lut[u3.astype(mx.int32)]
-        err = s_full * c_cur - w3
-        r = err @ H - rhs3 if rhs3 is not None else err @ H
-        before = last = float(
-            mx.sum(err * (r - rhs3 if rhs3 is not None else r)).item()
-        )
-        base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
-        n_sw = 1 if (K >= 8192 and r_idx > 0) else sweeps_per_round
-        for _ in range(n_sw):
-            blocks: list[mx.array] = []
-            for g in range(n_cd_groups):
-                c0, c1 = g * gs_cd, (g + 1) * gs_cd
-                new_codes, delta = kernel(
-                    inputs=[
-                        u3[..., c0:c1].reshape(N, gs_cd),
-                        s64[..., g].reshape(N),
-                        r[..., c0:c1].reshape(N, gs_cd),
-                        H[:, c0:c1, c0:c1],
-                        lut,
-                    ],
-                    template=[
-                        ("T", N),
-                        ("GS", gs_cd),
-                        ("ROWS", N),
-                        ("NLEV", n_lev),
-                        ("PASSES", 2),
-                    ],
-                    grid=(N, 1, 1),
-                    threadgroup=(min(256, N), 1, 1),
-                    output_shapes=[(N, gs_cd)] * 2,
-                    output_dtypes=[mx.float32, mx.float32],
-                )
-                r = r + delta.reshape(1, N, gs_cd) @ H[:, c0:c1, :]
-                blocks.append(new_codes.reshape(1, N, gs_cd))
-                if g % 16 == 15:
-                    mx.eval(r, blocks)
-            u3_cand = mx.concatenate(blocks, axis=-1)
-            accepted, should_stop, last = _validate_cd_sweep_step(
-                u3_cand, s_full, w3, r, last, base_scale, lut=lut, rhs=rhs3
+    u3_out, s_out, _, _ = _run_gpu_cd_refinement(
+        w2[None],
+        u3,
+        scales_f[None],
+        h_mat,
+        rounds=max(1, rounds),
+        sweeps_for_round=lambda r_idx: (
+            1 if (k_dim >= 8192 and r_idx > 0) else sweeps_per_round
+        ),
+        eval_every=16,
+        group_step=lambda c_g, s_g, r_g, h_gg, _vi, _vs: kernel(
+            inputs=[c_g, s_g, r_g, h_gg, lut],
+            template=tpl,
+            grid=(n_rows, 1, 1),
+            threadgroup=(min(256, n_rows), 1, 1),
+            output_shapes=[(n_rows, 64)] * 2,
+            output_dtypes=[mx.float32, mx.float32],
+        ),
+        rhs=rhs[None] if rhs is not None else None,
+        lut=lut,
+        refit_scales_fn=(
+            (
+                lambda q_cur, s_cur: _refit_block_scales_full_h(
+                    w2, q_cur[0], s_cur[0], h0, scale_dtype, rhs=rhs
+                )[None]
             )
-            if not accepted:
-                break
-            u3 = u3_cand
-            if should_stop:
-                break
-        mx.eval(u3)
-        if refit_scales:
-            cur_s = _refit_block_scales_full_h(
-                w2, lut[u3[0].astype(mx.int32)], cur_s, H0, scale_dtype, rhs=rhs
-            )
-
-    return mx.round(u3[0]).astype(mx.int32).reshape(N, G, B), cur_s
+            if refit_scales
+            else None
+        ),
+    )
+    return (
+        mx.round(u3_out[0]).astype(mx.int32).reshape(n_rows, n_groups, blk_size),
+        s_out[0],
+    )
 
 
 def _hessian_refine_full_gpu(
@@ -863,100 +1018,86 @@ def _hessian_refine_full_gpu(
     """
     from . import oq
 
-    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
-    K = G * B
+    n_rows, n_groups, blk_size = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    k_dim = n_groups * blk_size
     qmin = float(-(1 << (bits - 1)))
     qmax = float((1 << (bits - 1)) - 1)
-    H = gram_full.astype(mx.float32)
-    if H.ndim == 2:
-        H = H[None]
-    H0 = H[0]
-    w2 = wf.reshape(N, K)
+    h_mat = gram_full.astype(mx.float32)
+    if h_mat.ndim == 2:
+        h_mat = h_mat[None]
+    h0 = h_mat[0]
+    w2 = wf.reshape(n_rows, k_dim)
     w3 = w2[None]
-    u3 = (q_blk.astype(mx.float32) - qmin).reshape(1, N, K)
+    u3 = (q_blk.astype(mx.float32) - qmin).reshape(1, n_rows, k_dim)
     cur_s = scales_f
     n_rounds = 1 if bits >= 6 else max(1, rounds)
-    rhs = asym_rhs.astype(mx.float32).reshape(N, K) if asym_rhs is not None else None
+    rhs = (
+        asym_rhs.astype(mx.float32).reshape(n_rows, k_dim)
+        if asym_rhs is not None
+        else None
+    )
     rhs3 = rhs[None] if rhs is not None else None
-    kernel = oq._code_refine_kernel() if rhs is not None else None
     qmax_u = (1 << bits) - 1
-    gs_cd = 64
-    n_cd_groups = K // gs_cd
-    max_sweeps = 2 if (K >= 8192 or bits >= 6) else oq._OQE_REFINE_SWEEPS
 
-    for _ in range(n_rounds):
-        s64 = mx.repeat(cur_s, 2, axis=-1)[None]
-        b64 = qmin * s64
-        if rhs3 is None and K < 8192 and bits < 6:
+    if rhs3 is None and k_dim < 8192 and bits < 6:
+        for _ in range(n_rounds):
+            s64 = mx.repeat(cur_s, 2, axis=-1)[None]
+            b64 = qmin * s64
             u3_cand, before, after = oq._refine_code_block(
-                w3, u3, s64, b64, H, bits, gs_cd
+                w3, u3, s64, b64, h_mat, bits, 64
             )
             if math.isfinite(after) and after <= before:
                 u3 = mx.clip(u3_cand, 0.0, float(qmax_u))
                 mx.eval(u3)
-        else:
-            if kernel is None:
-                kernel = oq._code_refine_kernel()
-            s_full = mx.repeat(cur_s, B, axis=-1)[None]
-            b_full = qmin * s_full
-            err = s_full * u3 + b_full - w3
-            r = err @ H - rhs3 if rhs3 is not None else err @ H
-            before = last = float(
-                mx.sum(err * (r - rhs3 if rhs3 is not None else r)).item()
-            )
-            base_scale = max(abs(before), float(mx.sum(err * err).item()), 1e-12)
-            for _ in range(max_sweeps):
-                blocks: list[mx.array] = []
-                for g in range(n_cd_groups):
-                    c0, c1 = g * gs_cd, (g + 1) * gs_cd
-                    new_codes, delta = kernel(
-                        inputs=[
-                            u3[..., c0:c1].reshape(N, gs_cd),
-                            s64[..., g].reshape(N),
-                            r[..., c0:c1].reshape(N, gs_cd),
-                            H[:, c0:c1, c0:c1],
-                        ],
-                        template=[
-                            ("T", N),
-                            ("GS", gs_cd),
-                            ("ROWS", N),
-                            ("QMAX", qmax_u),
-                            ("PASSES", oq._OQE_REFINE_PASSES),
-                        ],
-                        grid=(N, 1, 1),
-                        threadgroup=(min(256, N), 1, 1),
-                        output_shapes=[(N, gs_cd)] * 2,
-                        output_dtypes=[mx.float32, mx.float32],
-                    )
-                    r = r + delta.reshape(1, N, gs_cd) @ H[:, c0:c1, :]
-                    blocks.append(new_codes.reshape(1, N, gs_cd))
-                    if g % 16 == 15:
-                        mx.eval(r, blocks)
-                u3_cand = mx.clip(mx.concatenate(blocks, axis=-1), 0.0, float(qmax_u))
-                accepted, should_stop, last = _validate_cd_sweep_step(
-                    u3_cand,
-                    s_full,
-                    w3,
-                    r,
-                    last,
-                    base_scale,
-                    rhs=rhs3,
-                    qmin=qmin,
-                    max_code=qmax_u,
+            if refit_scales:
+                cur_s = _refit_block_scales_full_h(
+                    w2, u3[0] + qmin, cur_s, h0, scale_dtype, rhs=rhs
                 )
-                if not accepted:
-                    break
-                u3 = u3_cand
-                if should_stop:
-                    break
-            mx.eval(u3)
-        if refit_scales:
-            cur_s = _refit_block_scales_full_h(
-                w2, u3[0] + qmin, cur_s, H0, scale_dtype, rhs=rhs
-            )
+    else:
+        kernel = oq._code_refine_kernel()
+        max_sweeps = 2 if (k_dim >= 8192 or bits >= 6) else oq._OQE_REFINE_SWEEPS
+        tpl = [
+            ("T", n_rows),
+            ("GS", 64),
+            ("ROWS", n_rows),
+            ("QMAX", qmax_u),
+            ("PASSES", oq._OQE_REFINE_PASSES),
+        ]
+        u3, s_out, _, _ = _run_gpu_cd_refinement(
+            w3,
+            u3,
+            cur_s[None],
+            h_mat,
+            rounds=n_rounds,
+            sweeps_for_round=max_sweeps,
+            eval_every=16,
+            group_step=lambda c_g, s_g, r_g, h_gg, _vi, _vs: kernel(
+                inputs=[c_g, s_g, r_g, h_gg],
+                template=tpl,
+                grid=(n_rows, 1, 1),
+                threadgroup=(min(256, n_rows), 1, 1),
+                output_shapes=[(n_rows, 64)] * 2,
+                output_dtypes=[mx.float32, mx.float32],
+            ),
+            rhs=rhs3,
+            qmin=qmin,
+            max_code=qmax_u,
+            refit_scales_fn=(
+                (
+                    lambda q_cur, s_cur: _refit_block_scales_full_h(
+                        w2, q_cur[0], s_cur[0], h0, scale_dtype, rhs=rhs
+                    )[None]
+                )
+                if refit_scales
+                else None
+            ),
+        )
+        cur_s = s_out[0]
 
     q_out = (
-        mx.clip(mx.round(u3[0] + qmin), qmin, qmax).astype(mx.int32).reshape(N, G, B)
+        mx.clip(mx.round(u3[0] + qmin), qmin, qmax)
+        .astype(mx.int32)
+        .reshape(n_rows, n_groups, blk_size)
     )
     return q_out, cur_s
 
@@ -1161,46 +1302,15 @@ def pack_sym_weights(
             cands = [base_s * f for f in mults] + [
                 amax * (a / lut_max) for a in (0.75, 0.85, 0.95, 1.00)
             ]
-            best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
-            best_s = scales_f
-            for s_raw in cands:
-                s_c = _cast_sym_scale(s_raw, dt)
-                inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                idx_c = _nearest_lut_idx(wf * inv_c[..., None], lut)
-                sq_err = (wf - lut[idx_c] * s_c[..., None]) ** 2
-                err = (
-                    mx.sum(sq_err * chan_weights, axis=-1)
-                    if chan_weights is not None
-                    else mx.mean(sq_err, axis=-1)
-                )
-                take = err < best_err
-                best_err = mx.where(take, err, best_err)
-                best_s = mx.where(take, s_c, best_s)
-            for _ in range(3):
-                inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
-                c_val = lut[_nearest_lut_idx(wf * inv_c[..., None], lut)]
-                if chan_weights is not None:
-                    num = mx.sum((wf * c_val) * chan_weights, axis=-1)
-                    den = mx.sum((c_val * c_val) * chan_weights, axis=-1)
-                else:
-                    num = mx.sum(wf * c_val, axis=-1)
-                    den = mx.sum(c_val * c_val, axis=-1)
-                s_fit = mx.where(
-                    den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
-                )
-                s_c = _cast_sym_scale(s_fit, dt)
-                inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                c_n = lut[_nearest_lut_idx(wf * inv_n[..., None], lut)]
-                sq_err = (wf - c_n * s_c[..., None]) ** 2
-                err_n = (
-                    mx.sum(sq_err * chan_weights, axis=-1)
-                    if chan_weights is not None
-                    else mx.mean(sq_err, axis=-1)
-                )
-                take = err_n < best_err
-                best_err = mx.where(take, err_n, best_err)
-                best_s = mx.where(take, s_c, best_s)
-            scales_f = best_s
+            scales_f = _search_wls_scales(
+                wf,
+                scales_f,
+                cands,
+                dt,
+                lambda scaled: lut[_nearest_lut_idx(scaled, lut)],
+                chan_weights=chan_weights,
+                refit_iters=3,
+            )
         inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
         idx_blk = _nearest_lut_idx(wf * inv[..., None], lut)
         if hessian is not None:
@@ -1242,58 +1352,28 @@ def pack_sym_weights(
             )
             amax_mults = (0.85, 0.92, 0.96, 1.00)
         cands = [rms * f for f in rms_mults] + [amax * (a / qmax) for a in amax_mults]
-        best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
-        best_s = scales_f
-        for s_raw in cands:
-            s_c = _cast_sym_scale(s_raw, dt)
-            inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
-            sq_err = (wf - q_c * s_c[..., None]) ** 2
-            err = (
-                mx.sum(sq_err * chan_weights, axis=-1)
-                if chan_weights is not None
-                else mx.mean(sq_err, axis=-1)
-            )
-            better = err < best_err
-            best_err = mx.where(better, err, best_err)
-            best_s = mx.where(better, s_c, best_s)
-        for _ in range(3):
-            inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
-            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
-            if chan_weights is not None:
-                num = mx.sum((wf * q_c) * chan_weights, axis=-1)
-                den = mx.sum((q_c * q_c) * chan_weights, axis=-1)
-            else:
-                num = mx.sum(wf * q_c, axis=-1)
-                den = mx.sum(q_c * q_c, axis=-1)
-            s_fit = mx.where(
-                den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s
-            )
-            s_c = _cast_sym_scale(s_fit, dt)
-            inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-            q_n = mx.clip(mx.round(wf * inv_n[..., None]), qmin, qmax)
-            sq_err = (wf - q_n * s_c[..., None]) ** 2
-            err_n = (
-                mx.sum(sq_err * chan_weights, axis=-1)
-                if chan_weights is not None
-                else mx.mean(sq_err, axis=-1)
-            )
-            take = err_n < best_err
-            best_err = mx.where(take, err_n, best_err)
-            best_s = mx.where(take, s_c, best_s)
-        scales_f = best_s
+        scales_f = _search_wls_scales(
+            wf,
+            scales_f,
+            cands,
+            dt,
+            lambda scaled: mx.clip(mx.round(scaled), qmin, qmax),
+            chan_weights=chan_weights,
+            refit_iters=3,
+        )
     elif mse_clip and bits == 8 and chan_weights is not None:
-        best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
-        best_s = scales_f
-        for alpha in (0.95, 0.97, 0.985, 0.995, 1.00, 1.005):
-            s_c = _cast_sym_scale(amax * (alpha / qmax), dt)
-            inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-            q_c = mx.clip(mx.round(wf * inv_c[..., None]), qmin, qmax)
-            err = mx.sum(((wf - q_c * s_c[..., None]) ** 2) * chan_weights, axis=-1)
-            better = err < best_err
-            best_err = mx.where(better, err, best_err)
-            best_s = mx.where(better, s_c, best_s)
-        scales_f = best_s
+        cands = [
+            amax * (alpha / qmax) for alpha in (0.95, 0.97, 0.985, 0.995, 1.00, 1.005)
+        ]
+        scales_f = _search_wls_scales(
+            wf,
+            scales_f,
+            cands,
+            dt,
+            lambda scaled: mx.clip(mx.round(scaled), qmin, qmax),
+            chan_weights=chan_weights,
+            refit_iters=0,
+        )
 
     inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
     q_blk = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax).astype(mx.int32)
@@ -2547,6 +2627,69 @@ def _filter_strict_weights(
     return [(k, weights[k]) for k in expected]
 
 
+def _instantiate_model_shell(
+    model_path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+    is_vlm: bool | None = None,
+    strip_quantization: bool = True,
+) -> tuple[nn.Module, Any, bool]:
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+
+    cfg = (
+        config
+        if config is not None
+        else json.loads((model_path / "config.json").read_text())
+    )
+    resolved_vlm = (
+        bool(is_vlm)
+        if is_vlm is not None
+        else any(
+            isinstance(cfg.get(k), dict)
+            for k in ("vision_config", "vit_config", "mm_vision_tower")
+        )
+    )
+    with contextlib.suppress(Exception):
+        maybe_apply_pre_load_patches(str(model_path), for_vlm=resolved_vlm)
+
+    raw_config = dict(cfg)
+    raw_config.pop("quantization_config", None)
+    if strip_quantization:
+        raw_config.pop("quantization", None)
+
+    if resolved_vlm:
+        from mlx_vlm.utils import (
+            apply_generation_config_defaults,
+            get_model_and_args,
+            load_processor,
+            update_module_configs,
+        )
+
+        raw_config.setdefault("text_config", raw_config.pop("llm_config", {}))
+        raw_config.setdefault("vision_config", {})
+        raw_config.setdefault("audio_config", {})
+        model_class, _ = get_model_and_args(raw_config, model_path=model_path)
+        model_cfg = model_class.ModelConfig.from_dict(raw_config)
+        model_cfg = update_module_configs(
+            model_cfg,
+            model_class,
+            raw_config,
+            ["text", "vision", "perceiver", "projector", "audio"],
+        )
+        model_cfg = apply_generation_config_defaults(model_cfg, raw_config)
+        if hasattr(model_cfg, "model_path"):
+            model_cfg.model_path = str(model_path)
+        model = model_class.Model(model_cfg)
+        processor = load_processor(model_path, trust_remote_code=True)
+    else:
+        from mlx_lm.utils import _get_classes, load_tokenizer
+
+        model_class, model_args_class = _get_classes(raw_config)
+        model = model_class(model_args_class.from_dict(raw_config))
+        processor = load_tokenizer(model_path)
+    return model, processor, resolved_vlm
+
+
 def load_sym_block_int_model(
     model_dir: str | Path, *, is_vlm: bool
 ) -> tuple[nn.Module, Any]:
@@ -2570,10 +2713,6 @@ def load_sym_block_int_model(
         (quant_config.get("switch_layers") or {}).keys()
     )
     mlx_quant = config.get("quantization") if isinstance(config.get("quantization"), dict) else None
-    raw_config = dict(config)
-    raw_config.pop("quantization_config", None)
-    if mlx_quant is None:
-        raw_config.pop("quantization", None)
 
     weights: dict[str, mx.array] = {}
     index_file = model_path / "model.safetensors.index.json"
@@ -2617,45 +2756,39 @@ def load_sym_block_int_model(
         else:
             weights.update(loaded)
 
-    if is_vlm:
-        from mlx_vlm.utils import (
-            _has_quantized_weights,
-            _quantization_for_module_path,
-            _quantization_for_path,
-            apply_generation_config_defaults,
-            get_model_and_args,
-            load_processor,
-            skip_multimodal_module,
-            update_module_configs,
-        )
+    model, processor, _ = _instantiate_model_shell(
+        model_path,
+        config=config,
+        is_vlm=is_vlm,
+        strip_quantization=(mlx_quant is None),
+    )
 
-        raw_config.setdefault("text_config", raw_config.pop("llm_config", {}))
-        raw_config.setdefault("vision_config", {})
-        raw_config.setdefault("audio_config", {})
-        model_class, _ = get_model_and_args(raw_config, model_path=model_path)
-        model_cfg = model_class.ModelConfig.from_dict(raw_config)
-        model_cfg = update_module_configs(
-            model_cfg,
-            model_class,
-            raw_config,
-            ["text", "vision", "perceiver", "projector", "audio"],
-        )
-        model_cfg = apply_generation_config_defaults(model_cfg, raw_config)
-        if hasattr(model_cfg, "model_path"):
-            model_cfg.model_path = str(model_path)
-        model = model_class.Model(model_cfg)
-        processor = load_processor(model_path, trust_remote_code=True)
+    if mlx_quant is not None:
+        if is_vlm:
+            from mlx_vlm.utils import (
+                _has_quantized_weights,
+                _quantization_for_module_path,
+                _quantization_for_path,
+                skip_multimodal_module,
+            )
 
-        if mlx_quant is not None:
-            skip_vision = (raw_config.get("vision_config") or {}).get("skip_vision", False)
+            skip_vision = (config.get("vision_config") or {}).get("skip_vision", False)
 
-            def _pred(p, m):
+            def _pred(p: str, m: nn.Module) -> Any:
                 if p in sym_layers:
                     return False
                 per_mod = _quantization_for_module_path(mlx_quant, p, model)
-                if skip_multimodal_module(p) and skip_vision and not _has_quantized_weights(p, weights):
+                if (
+                    skip_multimodal_module(p)
+                    and skip_vision
+                    and not _has_quantized_weights(p, weights)
+                ):
                     return False
-                mod_q = per_mod if per_mod is not None else _quantization_for_path(mlx_quant, p)
+                mod_q = (
+                    per_mod
+                    if per_mod is not None
+                    else _quantization_for_path(mlx_quant, p)
+                )
                 if mod_q.get("bits") == 1:
                     return False
                 if per_mod is not None:
@@ -2673,14 +2806,9 @@ def load_sym_block_int_model(
                 mode=mlx_quant.get("mode", "affine"),
                 class_predicate=_pred,
             )
-    else:
-        from mlx_lm.utils import _get_classes, load_tokenizer
+        else:
 
-        model_class, model_args_class = _get_classes(raw_config)
-        model = model_class(model_args_class.from_dict(raw_config))
-        processor = load_tokenizer(model_path)
-        if mlx_quant is not None:
-            def _lm_pred(p, m):
+            def _lm_pred(p: str, m: nn.Module) -> bool:
                 if p in sym_layers or not hasattr(m, "to_quantized"):
                     return False
                 return f"{p}.scales" in weights
