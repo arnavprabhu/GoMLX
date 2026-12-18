@@ -3461,7 +3461,7 @@ def test_inv_q45_oqh_dequantize_input_validation():
         block <= 512,
         n_groups >= 0,
     ]
-    pow2_block = z3.Or(*[block == (1 << k) for k in range(9)])
+    pow2_block = z3.Or(*[block == (1 << k) for k in range(10)])
     supported_bits = z3.Or(*[bits == b for b in supported])
     packed_bits = packed_cols * 32
     n_in = packed_bits / bits
@@ -3471,7 +3471,6 @@ def test_inv_q45_oqh_dequantize_input_validation():
             accepted = z3.And(
                 supported_bits,
                 block >= 1,
-                block <= 256,
                 pow2_block,
                 packed_bits > 0,
                 packed_bits % bits == 0,
@@ -3491,7 +3490,6 @@ def test_inv_q45_oqh_dequantize_input_validation():
                 packed_bits <= 0,
                 n_in * bits != packed_bits,
                 block < 1,
-                block > 256,
                 z3.Not(pow2_block),
                 n_in % block != 0,
                 z3.And(is_affine, z3.Or(n_groups <= 0, n_in % n_groups != 0)),

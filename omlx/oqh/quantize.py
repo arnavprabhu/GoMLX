@@ -215,12 +215,8 @@ def _validate_dequantize_args(packed: mx.array, bits: int, block: int) -> int:
     """Validate bit width, packed width divisibility, and rotation block; return n_in."""
     if bits not in fmt.SUPPORTED_BITS:
         raise ValueError(f"oQh bits must be one of {fmt.SUPPORTED_BITS}, got {bits}")
-    if block <= 0 or block > fmt.MAX_BLOCK:
-        raise ValueError(
-            f"oQh rotation block {block} out of range (1..{fmt.MAX_BLOCK})"
-        )
-    if (block & (block - 1)) != 0:
-        raise ValueError(f"oQh rotation block {block} must be a power of two")
+    if block <= 0 or (block & (block - 1)) != 0:
+        raise ValueError(f"oQh rotation block {block} must be a positive power of two")
     if packed.ndim < 1:
         raise ValueError(f"oQh packed weight must be at least 1D, got {packed.ndim}D")
     packed_bits = int(packed.shape[-1]) * 32

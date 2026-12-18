@@ -4467,21 +4467,26 @@ def test_live_inv_q45_oqh_dequantize_input_validation():
             packed_trunc, scales, biases, bits=3, signs=signs, block=32
         )
 
-    # Out-of-range and non-power-of-two blocks
-    for bad_block in (0, -8, 512):
-        with pytest.raises(ValueError, match="out of range"):
+    # Valid offline block=512 succeeds when n_in=512 (used by offline tests/helpers)
+    packed512 = mx.zeros((out_dim, (512 * 4) // 32), dtype=mx.uint32)
+    signs512 = mx.ones((512,), dtype=mx.float32)
+    out_512 = oqh_q.dequantize(packed512, rscale, bits=4, signs=signs512, block=512)
+    mx.eval(out_512)
+    assert out_512.shape == (out_dim, 512)
+
+    # Non-positive and non-power-of-two blocks
+    for bad_block in (0, -8, 12, 192):
+        with pytest.raises(ValueError, match="positive power of two"):
             oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=bad_block)
-    for bad_block in (12, 192):
-        with pytest.raises(ValueError, match="power of two"):
-            oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=bad_block)
-        with pytest.raises(ValueError, match="power of two"):
+        with pytest.raises(ValueError, match="positive power of two"):
             oqh_q.dequantize_affine(
                 packed4, scales, biases, bits=4, signs=signs, block=bad_block
             )
 
-    # Input width not divisible by block (128 % 256 != 0)
-    with pytest.raises(ValueError, match="not divisible by rotation block"):
-        oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=256)
+    # Input width not divisible by block (128 % 256 != 0, 128 % 512 != 0)
+    for bad_block in (256, 512):
+        with pytest.raises(ValueError, match="not divisible by rotation block"):
+            oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=bad_block)
 
     # Affine invalid group counts (0 or non-dividing 3)
     for bad_groups in (0, 3):
