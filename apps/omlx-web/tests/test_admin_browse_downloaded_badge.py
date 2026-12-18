@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import jinja2
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,10 +22,18 @@ def _models_template() -> str:
     return (ROOT / "omlx_web/templates/dashboard/_models.html").read_text()
 
 
+def _rendered_models_template() -> str:
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(ROOT / "omlx_web/templates"),
+    )
+    env.globals["t"] = lambda key, **_kw: f"t('{key}')"
+    return env.get_template("dashboard/_models.html").render()
+
+
 def test_every_browse_download_button_yields_to_the_badge():
-    html = _models_template()
+    html = _rendered_models_template()
     buttons = list(DOWNLOAD_BUTTON.finditer(html))
-    assert buttons
+    assert len(buttons) >= 2
 
     for button in buttons:
         repo = button.group(1)

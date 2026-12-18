@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -11,9 +12,19 @@ const DASHBOARD_JS = fs.readFileSync(
     path.join(ROOT, 'omlx_web/static/js/dashboard.js'),
     'utf8',
 );
-const MODELS_HTML = fs.readFileSync(
-    path.join(ROOT, 'omlx_web/templates/dashboard/_models.html'),
-    'utf8',
+const MODELS_HTML = execFileSync(
+    process.env.PYTHON || 'python3',
+    [
+        '-c',
+        [
+            'import jinja2, sys',
+            'env = jinja2.Environment(loader=jinja2.FileSystemLoader(sys.argv[1]))',
+            'env.globals["t"] = lambda k, **kw: k',
+            'sys.stdout.write(env.get_template("dashboard/_models.html").render())',
+        ].join('; '),
+        path.join(ROOT, 'omlx_web/templates'),
+    ],
+    { encoding: 'utf8' },
 );
 
 function extractMethod(name) {
