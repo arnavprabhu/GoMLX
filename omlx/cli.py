@@ -866,7 +866,7 @@ def _send_app_control(
         )
     )
     if read_timeout <= 0:
-        raise TimeoutError("Timed out waiting for oMLX.app response")
+        raise TimeoutError(f"Timed out waiting for {PRODUCT_NAME} response")
 
     sock_path = _app_control_socket_path()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -880,7 +880,7 @@ def _send_app_control(
         while True:
             remaining = read_deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Timed out waiting for oMLX.app response")
+                raise TimeoutError(f"Timed out waiting for {PRODUCT_NAME} response")
             sock.settimeout(remaining)
             chunk = sock.recv(4096)
             if not chunk:
@@ -891,7 +891,7 @@ def _send_app_control(
     raw = b"".join(chunks).split(b"\n", 1)[0]
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
-        raise RuntimeError("Invalid response from oMLX.app control socket")
+        raise RuntimeError(f"Invalid response from {PRODUCT_NAME} control socket")
     return data
 
 
@@ -919,7 +919,7 @@ def _send_app_control_with_launch(
             if sleep_for <= 0:
                 break
             time.sleep(sleep_for)
-    raise RuntimeError(f"Could not reach oMLX.app control socket: {last_error}")
+    raise RuntimeError(f"Could not reach {PRODUCT_NAME} control socket: {last_error}")
 
 
 def _wait_app_control_state(
@@ -1044,6 +1044,147 @@ def lifecycle_command(args) -> int:
     else:
         print("Background stop/restart requires the macOS app or Homebrew service.")
     return 1
+
+
+def status_command(args) -> int:
+    """Check and display the GoMLX server status without starting the server."""
+    import json
+
+    import requests
+
+    from .cli_models import resolve_connection
+    from .integrations.base import bracket_host
+    from .utils.install import get_install_method, is_app_bundle
+
+    install_method = get_install_method()
+    timeout = getattr(args, "timeout", 3.0)
+    as_json = bool(getattr(args, "json", False))
+
+    state = "stopped"
+    url = ""
+    pid: int | None = None
+    default_model: str | None = None
+    loaded_models: int | None = None
+    model_count: int | None = None
+    message: str | None = None
+
+    if is_app_bundle():
+        try:
+            response = _send_app_control("status", timeout=timeout)
+        except (FileNotFoundError, ConnectionRefusedError):
+            url, _ = resolve_connection(args)
+            state = "stopped"
+        except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+            url, _ = resolve_connection(args)
+            state = "unreachable"
+            message = str(exc)
+        else:
+            raw_state = response.get("state")
+            state = (
+                str(raw_state)
+                if isinstance(raw_state, str) and raw_state
+                else "unknown"
+            )
+            raw_host = response.get("host")
+            host = (
+                raw_host.strip()
+                if isinstance(raw_host, str) and raw_host.strip()
+                else "127.0.0.1"
+            )
+            if host in {"0.0.0.0", "::"}:
+                host = "127.0.0.1"
+            raw_port = response.get("port")
+            port = (
+                raw_port
+                if isinstance(raw_port, int) and not isinstance(raw_port, bool)
+                else 8000
+            )
+            url = f"http://{bracket_host(host)}:{port}"
+            raw_pid = response.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                pid = raw_pid
+            raw_default = response.get("default_model")
+            if isinstance(raw_default, str) and raw_default:
+                default_model = raw_default
+            raw_loaded = response.get("loaded_models")
+            if isinstance(raw_loaded, int) and not isinstance(raw_loaded, bool):
+                loaded_models = raw_loaded
+            raw_message = response.get("message")
+            if isinstance(raw_message, str) and raw_message:
+                message = raw_message
+    else:
+        url, api_key = resolve_connection(args)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        try:
+            resp = requests.get(f"{url}/health", headers=headers, timeout=timeout)
+        except requests.RequestException:
+            state = "stopped"
+        else:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                state = "unreachable"
+                message = f"HTTP {resp.status_code}"
+            else:
+                health_status = data.get("status")
+                if (resp.status_code == 503 and health_status == "loading") or (
+                    resp.status_code == 200 and health_status == "loading"
+                ):
+                    state = "loading"
+                elif resp.status_code == 200:
+                    state = "running"
+                else:
+                    state = "unreachable"
+                    message = f"HTTP {resp.status_code}"
+
+                raw_pid = data.get("pid")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                    pid = raw_pid
+                raw_default = data.get("default_model")
+                if isinstance(raw_default, str) and raw_default:
+                    default_model = raw_default
+                pool = data.get("engine_pool")
+                if isinstance(pool, dict):
+                    raw_loaded = pool.get("loaded_count")
+                    if isinstance(raw_loaded, int) and not isinstance(raw_loaded, bool):
+                        loaded_models = raw_loaded
+                    raw_count = pool.get("model_count")
+                    if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+                        model_count = raw_count
+
+    payload: dict[str, object] = {
+        "status": state,
+        "install_method": install_method,
+        "url": url,
+        "pid": pid,
+        "default_model": default_model,
+        "loaded_models": loaded_models,
+        "model_count": model_count,
+    }
+    if message:
+        payload["message"] = message
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"{PRODUCT_NAME} server: {state}")
+        print(f"  Install:        {install_method}")
+        print(f"  URL:            {url}")
+        if pid is not None:
+            print(f"  PID:            {pid}")
+        if default_model is not None:
+            print(f"  Default model:  {default_model}")
+        if loaded_models is not None:
+            if model_count is not None:
+                print(f"  Loaded models:  {loaded_models} / {model_count}")
+            else:
+                print(f"  Loaded models:  {loaded_models}")
+        if message:
+            print(f"  Message:        {message}")
+
+    return 0 if state in {"running", "loading"} else 1
 
 
 def diagnose_menubar() -> int:
@@ -1632,10 +1773,57 @@ Examples:
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
+    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--host",
+            type=str,
+            default=None,
+            help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+        )
+        subparser.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
+        )
+        subparser.add_argument(
+            "--api-key",
+            type=str,
+            default=None,
+            help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
+        )
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help=f"Show {PRODUCT_NAME} server status",
+        description=f"Check whether the {PRODUCT_NAME} server is running, loading, or stopped.",
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    status_parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=3.0,
+        help="Timeout in seconds for checking server status (default: 3.0)",
+    )
+    _add_connection_args(status_parser)
+
     for name, help_text in (
-        ("start", f"Start {PRODUCT_NAME} as a managed background server"),
-        ("stop", f"Stop the managed background {PRODUCT_NAME} server"),
-        ("restart", f"Restart the managed background {PRODUCT_NAME} server"),
+        (
+            "start",
+            f"Start {PRODUCT_NAME} as a managed background server (macOS app or Homebrew)",
+        ),
+        (
+            "stop",
+            f"Stop the managed background {PRODUCT_NAME} server (macOS app or Homebrew)",
+        ),
+        (
+            "restart",
+            f"Restart the managed background {PRODUCT_NAME} server (macOS app or Homebrew)",
+        ),
     ):
         lifecycle_parser = subparsers.add_parser(
             name,
@@ -1925,26 +2113,6 @@ Example directory structure:
             "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
         ),
     )
-    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument(
-            "--host",
-            type=str,
-            default=None,
-            help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
-        )
-        subparser.add_argument(
-            "--port",
-            type=int,
-            default=None,
-            help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
-        )
-        subparser.add_argument(
-            "--api-key",
-            type=str,
-            default=None,
-            help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
-        )
-
     launch_parser.add_argument(
         "--model",
         type=str,
@@ -2559,6 +2727,8 @@ Example directory structure:
                     "--memory-guard-gb (a custom ceiling needs the guard on)"
                 )
             serve_command(args)
+        elif args.command == "status":
+            sys.exit(status_command(args))
         elif args.command in {"start", "stop", "restart"}:
             sys.exit(lifecycle_command(args))
         elif args.command == "diagnose":
