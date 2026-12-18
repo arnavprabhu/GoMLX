@@ -25,6 +25,7 @@ from rich.progress import (
 from tabulate import tabulate
 
 from .integrations.base import bracket_host
+from .residency import parse_keep_alive
 from .settings import GlobalSettings
 from .utils.formatting import format_bytes
 
@@ -344,6 +345,7 @@ class CLIModelClient:
         thinking: str = "auto",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        keep_alive: str | int | float | None = None,
         verbose: bool = False,
     ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
@@ -359,6 +361,8 @@ class CLIModelClient:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         if verbose:
             payload["stream_options"] = {"include_usage": True}
 
@@ -1136,6 +1140,7 @@ _REPL_HELP_TEXT = """Available commands:
   /set system <prompt>      Set or clear the system prompt
   /set temperature <float>  Set sampling temperature (or 'default')
   /set thinking <mode>      Set thinking mode (auto, show, hide, off)
+  /set keep_alive <dur>     Set model keep-alive duration (e.g. 5m, 0, -1, default)
   /set verbose [on|off]     Toggle token usage and speed stats
   /clear                    Reset conversation history
   /help                     Show this help message
@@ -1259,6 +1264,19 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     if max_tokens is not None and max_tokens <= 0:
         raise CLIError("--max-tokens must be a positive integer.")
 
+    raw_keep_alive = getattr(args, "keep_alive", None)
+    keep_alive: str | None = None
+    if raw_keep_alive is not None:
+        try:
+            parse_keep_alive(raw_keep_alive, field_name="--keep-alive")
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+        keep_alive = (
+            raw_keep_alive.strip()
+            if isinstance(raw_keep_alive, str)
+            else str(raw_keep_alive)
+        )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
@@ -1302,6 +1320,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             thinking=thinking,
             temperature=temperature,
             max_tokens=max_tokens,
+            keep_alive=keep_alive,
             verbose=verbose,
         )
         return 0
@@ -1340,6 +1359,9 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     f"temperature: {temperature if temperature is not None else '(default)'}"
                 )
                 print(f"thinking:    {thinking}")
+                print(
+                    f"keep_alive:  {keep_alive if keep_alive is not None else '(default)'}"
+                )
                 if max_tokens is not None:
                     print(f"max_tokens:  {max_tokens}")
                 print(f"verbose:     {'on' if verbose else 'off'}")
@@ -1421,6 +1443,20 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                             f"Invalid thinking mode: {value or '(missing)'}. "
                             f"Choose from: {', '.join(_THINKING_MODES)}."
                         )
+                elif option in ("keep_alive", "keep-alive", "keepalive"):
+                    if not value:
+                        print("Usage: /set keep_alive <duration|default>")
+                    elif value.lower() in ("default", "none"):
+                        keep_alive = None
+                        print("Keep-alive reset to default.")
+                    else:
+                        try:
+                            parse_keep_alive(value, field_name="keep_alive")
+                        except ValueError as exc:
+                            print(f"Invalid keep_alive: {exc}")
+                            continue
+                        keep_alive = value
+                        print(f"Keep-alive set to {keep_alive}.")
                 else:
                     print(
                         f"Unknown /set option: {user_input}. Type /help for available commands."
@@ -1435,6 +1471,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     thinking=thinking,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    keep_alive=keep_alive,
                     verbose=verbose,
                 )
             except KeyboardInterrupt:
