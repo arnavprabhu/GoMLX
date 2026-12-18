@@ -92,7 +92,7 @@ struct HFTaskDTO: Codable, Equatable, Sendable, Identifiable {
 
     var statusEnum: Status? { Status(rawValue: status) }
     var isActive: Bool {
-        statusEnum == .pending || statusEnum == .downloading
+        statusEnum == .pending || statusEnum == .downloading || statusEnum == .paused
     }
 }
 

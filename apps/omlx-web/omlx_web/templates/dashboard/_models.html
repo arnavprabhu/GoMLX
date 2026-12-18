@@ -983,7 +983,7 @@
                             </div>
                         </div>
 
-                        {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='', disk_free_expr='null', disk_reserved_expr='0') %}
+                        {% macro download_queue(tasks_expr, title_expr, copy_expr, pause_fn, resume_fn, cancel_fn, retry_fn, remove_fn, progress_el='', disk_free_expr='null', disk_reserved_expr='0') %}
                         <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
                                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
@@ -1014,6 +1014,7 @@
                                                         <span class="badge uppercase tracking-wider shrink-0"
                                                               :class="{
                                                                   'bg-blue-50 text-blue-700 border border-blue-200': task.status === 'downloading',
+                                                                  'bg-amber-50 text-amber-700 border border-amber-200': task.status === 'paused',
                                                                   'bg-green-50 text-green-700 border border-green-200': task.status === 'completed',
                                                                   'bg-red-50 text-red-700 border border-red-200': task.status === 'failed',
                                                                   'bg-neutral-100 text-neutral-600 border border-neutral-200': task.status === 'pending',
@@ -1022,16 +1023,17 @@
                                                               x-text="task.status"></span>
                                                     </div>
                                                     {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 truncate', attrs='x-text="task.error"') %}{% endcall %}
-                                                    <p x-show="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0"
+                                                    <p x-show="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0"
                                                        x-cloak
                                                        class="text-xs text-neutral-500 tabular-nums mt-1"
                                                        x-text="(window.t('models.queue.partial_on_disk') || '{size} partial on disk').replace('{size}', formatFileSize(task.partial_bytes_on_disk))"></p>
-                                                    <template x-if="task.status === 'downloading'">
+                                                    <template x-if="task.status === 'downloading' || task.status === 'paused'">
                                                         <div class="mt-2.5">
-                                                            {{ ui.progress_bar('task.total_size > 0 ? task.progress : 100', aria_label=t('models.queue.downloading'), valuenow_expr='task.total_size > 0 ? Math.round(task.progress) : null', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden', fill_class_expr="task.total_size <= 0 ? 'animate-pulse' : ''") }}
+                                                            {{ ui.progress_bar("task.total_size > 0 ? task.progress : (task.status === 'paused' ? 0 : 100)", aria_label_expr="task.status === 'paused' ? (window.t('models.queue.paused') || 'Paused') : window.t('models.queue.downloading')", valuenow_expr='task.total_size > 0 ? Math.round(task.progress) : null', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden', fill_cls='h-full rounded-full transition-all duration-500', fill_class_expr="task.status === 'paused' ? 'bg-amber-500' : (task.total_size <= 0 ? 'bg-neutral-900 animate-pulse' : 'bg-neutral-900')") }}
                                                             <div class="flex items-center gap-3 mt-1.5 text-xs text-neutral-400">
                                                                 <template x-if="task.total_size > 0">{{ progress_el | safe }}</template>
-                                                                <template x-if="task.total_size <= 0"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
+                                                                <template x-if="task.total_size <= 0 && task.status === 'downloading'"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
+                                                                <template x-if="task.total_size <= 0 && task.status === 'paused'"><span>{{ t('models.queue.paused') }}</span></template>
                                                             </div>
                                                         </div>
                                                     </template>
@@ -1042,6 +1044,20 @@
                                                 </div>
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
                                                     <button type="button" x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
+                                                            @click="{{ pause_fn }}(task.task_id)"
+                                                            class="p-1.5 text-neutral-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-all"
+                                                            :title="window.t('models.queue.pause_tooltip') || 'Pause download'"
+                                                            :aria-label="window.t('models.queue.pause_tooltip') || 'Pause download'">
+                                                        <i data-lucide="pause" class="w-4 h-4"></i>
+                                                    </button>
+                                                    <button type="button" x-show="task.status === 'paused'" x-cloak
+                                                            @click="{{ resume_fn }}(task.task_id)"
+                                                            class="p-1.5 text-neutral-400 hover:text-green-600 hover:bg-green-50 rounded-lg transition-all"
+                                                            :title="window.t('models.queue.resume_tooltip') || 'Resume download'"
+                                                            :aria-label="window.t('models.queue.resume_tooltip') || 'Resume download'">
+                                                        <i data-lucide="play" class="w-4 h-4"></i>
+                                                    </button>
+                                                    <button type="button" x-show="task.status === 'downloading' || task.status === 'pending' || task.status === 'paused'" x-cloak
                                                             @click="{{ cancel_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
                                                             :title="window.t('models.queue.cancel_tooltip')"
@@ -1056,21 +1072,21 @@
                                                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                                                     </button>
                                                     <div class="relative"
-                                                         x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
+                                                         x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused'"
                                                          x-cloak
                                                          @click.outside="if (queueRemoveMenuTaskId === task.task_id) queueRemoveMenuTaskId = null"
                                                          @keydown.escape.window="if (queueRemoveMenuTaskId === task.task_id) queueRemoveMenuTaskId = null">
                                                         <button type="button"
-                                                                @click.stop="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? (queueRemoveMenuTaskId = queueRemoveMenuTaskId === task.task_id ? null : task.task_id) : {{ remove_fn }}(task.task_id, false)"
+                                                                @click.stop="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? (queueRemoveMenuTaskId = queueRemoveMenuTaskId === task.task_id ? null : task.task_id) : {{ remove_fn }}(task.task_id, false)"
                                                                 class="p-1.5 rounded-lg transition-all"
                                                                 :class="queueRemoveMenuTaskId === task.task_id ? 'bg-neutral-200 text-neutral-900' : 'text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                :aria-haspopup="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? 'menu' : null"
-                                                                :aria-expanded="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? String(queueRemoveMenuTaskId === task.task_id) : null"
+                                                                :aria-haspopup="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? 'menu' : null"
+                                                                :aria-expanded="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? String(queueRemoveMenuTaskId === task.task_id) : null"
                                                                 :title="window.t('models.queue.remove_tooltip')"
-                                                                :aria-label="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? (window.t('models.queue.delete_options_aria') || 'Remove options') : window.t('models.queue.remove_tooltip')">
+                                                                :aria-label="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? (window.t('models.queue.delete_options_aria') || 'Remove options') : window.t('models.queue.remove_tooltip')">
                                                             <i data-lucide="trash-2" class="w-4 h-4"></i>
                                                         </button>
-                                                        <div x-show="queueRemoveMenuTaskId === task.task_id && (task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0"
+                                                        <div x-show="queueRemoveMenuTaskId === task.task_id && (task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0"
                                                              x-cloak
                                                              role="menu"
                                                              class="absolute right-0 top-full mt-2 w-64 bg-white border border-neutral-200 rounded-xl shadow-lg py-1.5 z-30">
@@ -1101,7 +1117,7 @@
                         </template>
                         {% endmacro %}
                         <!-- Download Queue Section -->
-                        {{ download_queue('hfTasks', "taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id", 'apiModelName(taskModelId(task))', 'cancelHFDownload', 'retryHFDownload', 'removeHFTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='hfDiskFree', disk_reserved_expr='hfDiskReserved') }}
+                        {{ download_queue('hfTasks', "taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id", 'apiModelName(taskModelId(task))', 'pauseHFDownload', 'resumeHFDownload', 'cancelHFDownload', 'retryHFDownload', 'removeHFTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='hfDiskFree', disk_reserved_expr='hfDiskReserved') }}
 
                         </div><!-- end HuggingFace Source -->
 
@@ -1262,7 +1278,7 @@
                                     </div>
 
                                     <!-- MS Download Queue -->
-                                    {{ download_queue('msTasks', 'task.repo_id', "apiModelName(task.repo_id.split('/').pop())", 'cancelMSDownload', 'retryMSDownload', 'removeMSTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='msDiskFree', disk_reserved_expr='msDiskReserved') }}
+                                    {{ download_queue('msTasks', 'task.repo_id', "apiModelName(task.repo_id.split('/').pop())", 'pauseMSDownload', 'resumeMSDownload', 'cancelMSDownload', 'retryMSDownload', 'removeMSTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='msDiskFree', disk_reserved_expr='msDiskReserved') }}
                                 </div>
                             </template>
                         </div><!-- end ModelScope Source -->
