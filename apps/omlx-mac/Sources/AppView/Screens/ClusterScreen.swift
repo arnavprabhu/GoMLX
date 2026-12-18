@@ -49,6 +49,14 @@ struct ClusterScreen: View {
             guard vm.distributedInferenceActive else { return }
             await vm.pollRuntime(client: services.client)
         }
+        .task(id: vm.showingAutoconfigure) {
+            guard vm.showingAutoconfigure, vm.distributedInferenceActive else { return }
+            await vm.loadCatalogueIfNeeded(client: services.client)
+        }
+        .task(id: vm.executionProfile) {
+            guard vm.showingAutoconfigure, vm.distributedInferenceActive, vm.needsCatalogueRefresh else { return }
+            await vm.loadCatalogueIfNeeded(client: services.client)
+        }
         .onDisappear {
             vm.cancelPolling()
         }
@@ -325,7 +333,17 @@ struct ClusterScreen: View {
         FreeRow(isLast: vm.deployments.isEmpty) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    if vm.inventoryModels.isEmpty {
+                    if vm.isLoadingCatalogue && vm.inventoryModels.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(String(localized: "cluster.autoconfigure.loading_models",
+                                        defaultValue: "Scanning cluster models…",
+                                        comment: "Hint while cluster model inventory and catalogue are loading"))
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                    } else if vm.inventoryModels.isEmpty {
                         Text(String(localized: "cluster.autoconfigure.no_models",
                                     defaultValue: "No cluster models discovered yet. Refresh or download a model first.",
                                     comment: "Hint when no models are available for cluster auto-configuration"))

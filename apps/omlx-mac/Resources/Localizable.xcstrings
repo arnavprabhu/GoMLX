@@ -64800,6 +64800,36 @@
         }
       }
     },
+    "cluster.autoconfigure.loading_models" : {
+      "comment" : "Cluster screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster-Modelle werden gesucht…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scanning cluster models…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scansione dei modelli del cluster…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在扫描集群模型…"
+          }
+        }
+      }
+    },
     "cluster.autoconfigure.no_models" : {
       "comment" : "Cluster screen",
       "extractionState" : "manual",
