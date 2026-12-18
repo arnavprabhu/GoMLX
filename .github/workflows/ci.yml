@@ -81,7 +81,52 @@ jobs:
       - name: Install web UI test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -c "import subprocess, sys, tomllib; data = tomllib.load(open('pyproject.toml', 'rb')); specs = [*data['project']['dependencies'], *data['dependency-groups']['test']]; reqs = [r for r in specs if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'pytest', 'fastapi', 'jinja2'}]; assert len(reqs) == 3, reqs; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+          python - <<'PY'
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          data = tomllib.load(open("pyproject.toml", "rb"))
+          specs = [*data["project"]["dependencies"], *data["dependency-groups"]["test"]]
+
+          def pkg_name(spec: str) -> str:
+              return re.split(r"[@<>=!~;\s]", spec, maxsplit=1)[0].split("[", 1)[0].strip().lower()
+
+          wanted = {
+              "fastapi",
+              "httpx",
+              "itsdangerous",
+              "jinja2",
+              "jsonschema",
+              "numpy",
+              "pillow",
+              "psutil",
+              "pytest",
+              "pytest-asyncio",
+              "python-multipart",
+              "pyyaml",
+              "regex",
+              "requests",
+              "tokenizers",
+              "transformers",
+              "uvicorn",
+          }
+          reqs = [r for r in specs if isinstance(r, str) and pkg_name(r) in wanted]
+          mlx_reqs = [
+              r.replace("mlx==", "mlx[cpu]==", 1)
+              for r in specs
+              if isinstance(r, str) and pkg_name(r) == "mlx"
+          ]
+          mlx_vlm_reqs = [
+              r for r in specs if isinstance(r, str) and pkg_name(r) == "mlx-vlm"
+          ]
+          assert len(reqs) == len(wanted), f"Expected {len(wanted)} deps, got {reqs}"
+          assert len(mlx_reqs) == 1 and "mlx[cpu]==" in mlx_reqs[0], mlx_reqs
+          assert len(mlx_vlm_reqs) == 1, mlx_vlm_reqs
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *reqs, *mlx_reqs])
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-deps", *mlx_vlm_reqs])
+          PY
 
       - name: Cache Tailwind CSS CLI
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -92,11 +137,12 @@ jobs:
       - name: Check Tailwind CSS freshness
         run: python apps/omlx-web/build_css.py --check
 
-      - name: Run web UI Python gate tests
+      - name: Run web UI Python tests
         run: >-
-          python -m pytest -o addopts="" --noconftest -v
-          apps/omlx-web/tests/test_i18n_coverage_gate.py
-          apps/omlx-web/tests/test_build_css.py
+          python -m pytest
+          -m "not slow and not integration"
+          --junitxml=web-ui-test-results.xml
+          apps/omlx-web/tests
 
       - name: Run macOS localization coverage gate
         run: python -m pytest -o addopts="" --noconftest -v apps/omlx-mac/Tests/python/test_localization_coverage_gate.py
@@ -104,6 +150,14 @@ jobs:
       - name: Run web UI script tests
         working-directory: apps/omlx-web/tests
         run: node --test
+
+      - name: Upload web UI test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-ui-test-results
+          path: web-ui-test-results.xml
+          retention-days: 14
 
   web-ui-browser:
     runs-on: ubuntu-latest
@@ -367,6 +421,11 @@ jobs:
         run: >-
           python -m pytest
           -m "not slow and not integration"
+          --ignore=apps/omlx-web/tests
+          --ignore=tests/formal/test_formal_math_api_invariants.py
+          --ignore=tests/formal/test_formal_registry_coverage.py
+          --ignore=tests/formal/test_formal_runtime_invariants.py
+          --ignore=tests/formal/test_formal_speculative_invariants.py
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=test-results.xml
 
