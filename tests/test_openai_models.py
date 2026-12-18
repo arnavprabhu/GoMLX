@@ -1222,3 +1222,120 @@ def test_audio_speech_request_rejects_invalid_cfg_scale(cfg_scale):
     with pytest.raises(ValidationError):
         AudioSpeechRequest(model="ming3", input="hi", cfg_scale=cfg_scale)
 
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0),
+        ("0", 0),
+        ("0s", 0),
+        ("0m", 0),
+        (0.0, 0),
+        (-1, -1),
+        ("-1", -1),
+        (-1.0, -1),
+        (300, 300),
+        ("300", 300),
+        ("30s", 30),
+        ("5m", 300),
+        ("10m", 600),
+        ("1h30m", 5400),
+        ("1h30m45s", 5445),
+        ("1.5h", 5400),
+        ("2d", 172800),
+        ("500ms", 1),
+        (0.2, 1),
+        (" 15m ", 900),
+    ],
+)
+def test_parse_keep_alive_valid_values(raw, expected):
+    from omlx.residency import parse_keep_alive
+
+    assert parse_keep_alive(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "",
+        "   ",
+        "abc",
+        "10x",
+        "5min",
+        "10m5",
+        "-5",
+        "-5m",
+        "-30s",
+        -2,
+        -0.5,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        {"seconds": 60},
+        [60],
+    ],
+)
+def test_parse_keep_alive_rejects_invalid_values(bad_value):
+    from omlx.residency import parse_keep_alive
+
+    with pytest.raises(ValueError):
+        parse_keep_alive(bad_value)
+
+
+def _residency_request_cases():
+    from omlx.api.embedding_models import EmbeddingRequest
+    from omlx.api.responses_models import ResponsesRequest
+
+    return [
+        (
+            ChatCompletionRequest,
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (CompletionRequest, {"model": "m", "prompt": "hi"}),
+        (EmbeddingRequest, {"model": "m", "input": "hi"}),
+        (ResponsesRequest, {"model": "m", "input": "hi"}),
+        (
+            AnthropicMessagesRequest,
+            {
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("model_cls", "base_payload"), _residency_request_cases())
+def test_all_inference_schemas_accept_and_validate_residency(model_cls, base_payload):
+    default_req = model_cls.model_validate(base_payload)
+    assert default_req.resolved_residency_seconds() is None
+
+    keep_alive_req = model_cls.model_validate({**base_payload, "keep_alive": "5m"})
+    assert keep_alive_req.resolved_residency_seconds() == 300
+
+    ttl_req = model_cls.model_validate({**base_payload, "ttl": 300})
+    assert ttl_req.resolved_residency_seconds() == 300
+
+    matching_req = model_cls.model_validate(
+        {**base_payload, "keep_alive": "5m", "ttl": 300}
+    )
+    assert matching_req.resolved_residency_seconds() == 300
+
+    unload_req = model_cls.model_validate({**base_payload, "keep_alive": 0})
+    assert unload_req.resolved_residency_seconds() == 0
+
+    forever_req = model_cls.model_validate({**base_payload, "keep_alive": -1})
+    assert forever_req.resolved_residency_seconds() == -1
+
+    for bad_fields in (
+        {"keep_alive": "abc"},
+        {"ttl": -5},
+        {"keep_alive": True},
+        {"keep_alive": "5m", "ttl": 600},
+    ):
+        with pytest.raises(ValidationError):
+            model_cls.model_validate({**base_payload, **bad_fields})
+
+

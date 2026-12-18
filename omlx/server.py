@@ -2000,6 +2000,15 @@ def _serving_attribution(
     return resolved_model
 
 
+async def _apply_request_residency(
+    model_id: str | None,
+    residency_seconds: int | None,
+) -> None:
+    if model_id is None or residency_seconds is None:
+        return
+    await get_engine_pool().apply_request_residency(model_id, residency_seconds)
+
+
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
@@ -2037,7 +2046,11 @@ async def get_reranker_engine(model: str) -> RerankerEngine:
 
 
 @asynccontextmanager
-async def acquire_embedding_engine(model: str):
+async def acquire_embedding_engine(
+    model: str,
+    *,
+    residency_seconds: int | None = None,
+):
     """Acquire an embedding engine with an atomic, eviction-proof in-use lease.
 
     Resolves + loads + validates exactly like get_embedding_engine, but holds
@@ -2050,6 +2063,8 @@ async def acquire_embedding_engine(model: str):
         model, EngineType.EMBEDDING, _lease=True, _leased_out=leased
     )
     try:
+        if leased:
+            await _apply_request_residency(leased[0], residency_seconds)
         yield engine
     finally:
         if leased:
@@ -4585,7 +4600,10 @@ async def create_embeddings(
     async def _build_embeddings():
         start_time = time.perf_counter()
         try:
-            async with acquire_embedding_engine(request.model) as engine:
+            async with acquire_embedding_engine(
+                request.model,
+                residency_seconds=request.resolved_residency_seconds(),
+            ) as engine:
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
@@ -5891,6 +5909,9 @@ async def create_completion(
         model_load_duration = time.perf_counter() - load_start
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         # Handle single prompt or list of prompts
         prompts = (
@@ -6275,6 +6296,9 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
         serving_attribution = _serving_attribution(resolved_model, request.model)
 
         # Get per-model settings
@@ -8790,6 +8814,9 @@ async def create_anthropic_message(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         prompt = await _prepare_anthropic_prompt(request, engine, resolved_model)
         messages = prompt.messages
@@ -9296,6 +9323,9 @@ async def create_response(
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         # Images in function_call_output lists survive only for engines that
         # can extract them; text engines get a placeholder instead so base64

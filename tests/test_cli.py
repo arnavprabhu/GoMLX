@@ -3280,6 +3280,25 @@ class TestCLIModelCommands:
         assert captured["args"].token == "ms-secret"
         assert captured["args"].no_pull is True
 
+        for flag, value in (
+            ("--keep-alive", "0"),
+            ("--keep-alive", "5m"),
+            ("--keep-alive", "-1"),
+            ("--keepalive", "1h30m"),
+        ):
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["omlx", "run", "Qwen3-8B-4bit", "Hi", flag, value],
+                ),
+                patch("omlx.cli_models.run_command", _capture),
+                pytest.raises(SystemExit) as exc,
+            ):
+                cli.main()
+            assert exc.value.code == 0
+            assert captured["args"].keep_alive == value
+
     def test_resolve_connection_precedence_and_tls_loopback(self, monkeypatch):
         from omlx.cli_models import resolve_connection
 
@@ -5225,6 +5244,111 @@ class TestCLIModelCommandsEndToEnd:
 
         # Turn 4: after /set system (clear) and /clear, no system message remains
         assert chat_posts[3]["messages"] == [{"role": "user", "content": "fourth turn"}]
+
+    def test_run_keep_alive_one_shot_validation_and_repl_commands(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        # Invalid --keep-alive fails locally before contacting the server.
+        bad_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="hello",
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            keep_alive="not-a-duration",
+            verbose=False,
+        )
+        assert run_command(bad_args) == 1
+        err = capsys.readouterr().err
+        assert "--keep-alive" in err
+        assert state["requests"] == []
+
+        # One-shot with --keep-alive 0 forwards keep_alive in /v1/chat/completions payload.
+        one_shot_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="hello",
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            keep_alive="0",
+            verbose=False,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(one_shot_args) == 0
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 1
+        assert chat_posts[0]["keep_alive"] == "0"
+
+        # Interactive REPL: /show displays keep_alive, /set keep_alive updates and validates it.
+        state["requests"].clear()
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            keep_alive="10m",
+            verbose=False,
+        )
+        scripted_inputs = iter(
+            [
+                "/help",
+                "/show",
+                "first turn",
+                "/set keep_alive bogus",
+                "/set keep_alive 30m",
+                "/show",
+                "second turn",
+                "/set keep_alive default",
+                "/show",
+                "third turn",
+                "/bye",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _p: next(scripted_inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        out = capsys.readouterr().out
+        assert "/set keep_alive" in out
+        assert "keep_alive:  10m" in out
+        assert "Invalid keep_alive:" in out
+        assert "Keep-alive set to 30m." in out
+        assert "keep_alive:  30m" in out
+        assert "Keep-alive reset to default." in out
+        assert "keep_alive:  (default)" in out
+
+        repl_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(repl_posts) == 3
+        assert repl_posts[0]["keep_alive"] == "10m"
+        assert repl_posts[1]["keep_alive"] == "30m"
+        assert "keep_alive" not in repl_posts[2]
 
 
 class TestCLIQuantizeAndHelpOverhaul:
