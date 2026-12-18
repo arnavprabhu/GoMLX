@@ -65,6 +65,8 @@ final class AskAIController {
     /// Pastes or picks whose images/files are still being checked or encoded.
     @ObservationIgnored private var loadingAttachments = 0
     @ObservationIgnored private var submitAfterAttachments = false
+    @ObservationIgnored private var didAttemptInitialHistoryRestore = false
+    @ObservationIgnored private var historyRestoreGeneration = 0
     private var suggestionsDismissed = false
 
     init(store: AskAIStore = AskAIStore(), historyStore: AskAIHistoryStore = AskAIHistoryStore()) {
@@ -74,14 +76,8 @@ final class AskAIController {
         talk.willOpen = { [weak self] in self?.panel?.hide(animated: true) }
         talk.openText = { [weak self] in self?.showPanel(animated: true) }
         conversation.onChange = { [weak self] in
+            self?.historyRestoreGeneration += 1
             self?.archiveCurrentConversation()
-        }
-        if let latest = historyStore.threads.first {
-            let idleTimeout = store.prefs.newConversationAfter
-            if idleTimeout < 0 || Date().timeIntervalSince(latest.updatedAt) <= idleTimeout {
-                conversation.restore(from: latest)
-                sessionModelOverride = latest.profile.model.isEmpty ? nil : latest.profile.model
-            }
         }
     }
 
@@ -169,6 +165,7 @@ final class AskAIController {
         panel.show(animated: animated)
         inputFocus.focus()
         dropModelTypesIfServerChanged()
+        Task { [weak self] in await self?.loadHistoryIfNeeded(restoreLatest: true) }
         Task { await refreshAvailableModels() }
     }
 
@@ -180,6 +177,7 @@ final class AskAIController {
         // Idle time counts from the last send, answer, or close.
         let lastUse = max(conversation.lastActivity, lastClosedAt)
         if now.timeIntervalSince(lastUse) > idleTimeout {
+            historyRestoreGeneration += 1
             archiveCurrentConversation()
             sessionModelOverride = nil
             conversation.reset()
@@ -199,6 +197,25 @@ final class AskAIController {
 
     // MARK: - History
 
+    func loadHistoryIfNeeded(restoreLatest: Bool = true) async {
+        let shouldAttemptRestore = restoreLatest && !didAttemptInitialHistoryRestore
+        if shouldAttemptRestore {
+            didAttemptInitialHistoryRestore = true
+        }
+        let restoreGen = historyRestoreGeneration
+        await historyStore.loadIfNeeded()
+        guard shouldAttemptRestore,
+              restoreGen == historyRestoreGeneration,
+              conversation.isEmpty,
+              !conversation.isStreaming,
+              !isSubmitting,
+              let latest = historyStore.threads.first
+        else { return }
+        let idleTimeout = store.prefs.newConversationAfter
+        guard idleTimeout < 0 || Date().timeIntervalSince(latest.updatedAt) <= idleTimeout else { return }
+        await applyHydratedRestore(latest.id, generation: restoreGen, onlyIfConversationEmpty: true)
+    }
+
     func archiveCurrentConversation() {
         if let thread = conversation.snapshot() {
             historyStore.upsert(thread)
@@ -208,21 +225,66 @@ final class AskAIController {
     func toggleHistory() {
         archiveCurrentConversation()
         showsHistory.toggle()
+        if showsHistory {
+            Task { [weak self] in await self?.loadHistoryIfNeeded(restoreLatest: false) }
+        }
     }
 
     func selectHistoryThread(_ id: UUID) {
-        guard let thread = historyStore.threads.first(where: { $0.id == id }) else { return }
-        if conversation.id != thread.id {
+        guard historyStore.threads.contains(where: { $0.id == id }) else { return }
+        historyRestoreGeneration += 1
+        let restoreGen = historyRestoreGeneration
+        if conversation.id != id {
             archiveCurrentConversation()
         }
-        conversation.restore(from: thread)
-        sessionModelOverride = thread.profile.model.isEmpty ? nil : thread.profile.model
         notice = nil
         showsHistory = false
         inputFocus.focus()
+
+        if let immediate = historyStore.immediateHydratedThread(for: id) {
+            conversation.restore(from: immediate)
+            sessionModelOverride = immediate.thread.profile.model.isEmpty ? nil : immediate.thread.profile.model
+            return
+        }
+        Task { [weak self] in
+            await self?.applyHydratedRestore(id, generation: restoreGen, onlyIfConversationEmpty: false)
+        }
+    }
+
+    /// Loads and restores a history thread asynchronously, hydrating blobs and
+    /// thumbnails off `@MainActor`.
+    func restoreHistoryThread(_ id: UUID) async {
+        if !historyStore.hasLoaded {
+            await historyStore.loadIfNeeded()
+        }
+        guard historyStore.threads.contains(where: { $0.id == id }) else { return }
+        historyRestoreGeneration += 1
+        let restoreGen = historyRestoreGeneration
+        if conversation.id != id {
+            archiveCurrentConversation()
+        }
+        notice = nil
+        showsHistory = false
+        inputFocus.focus()
+        await applyHydratedRestore(id, generation: restoreGen, onlyIfConversationEmpty: false)
+    }
+
+    private func applyHydratedRestore(
+        _ id: UUID,
+        generation: Int,
+        onlyIfConversationEmpty: Bool
+    ) async {
+        guard let hydrated = await historyStore.loadHydratedThread(id: id) else { return }
+        guard generation == historyRestoreGeneration else { return }
+        if onlyIfConversationEmpty {
+            guard conversation.isEmpty, !conversation.isStreaming, !isSubmitting else { return }
+        }
+        conversation.restore(from: hydrated)
+        sessionModelOverride = hydrated.thread.profile.model.isEmpty ? nil : hydrated.thread.profile.model
     }
 
     func deleteHistoryThread(_ id: UUID) {
+        historyRestoreGeneration += 1
         historyStore.delete(id)
         if conversation.id == id, !conversation.isStreaming {
             sessionModelOverride = nil
@@ -339,6 +401,7 @@ final class AskAIController {
         case .submit: submit()
         case .stop: conversation.stop()
         case .newConversation:
+            historyRestoreGeneration += 1
             archiveCurrentConversation()
             sessionModelOverride = nil
             conversation.reset()
@@ -479,6 +542,7 @@ final class AskAIController {
             return
         }
         if pending.startsConversation {
+            historyRestoreGeneration += 1
             archiveCurrentConversation()
             conversation.begin(profile: pending.profile, command: pending.command,
                                context: PromptContext(app: sourceApp))
