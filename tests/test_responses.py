@@ -3068,4 +3068,3 @@ async def test_stream_responses_api_routes_exceptions_through_log_stream_excepti
     assert str(logged[0][0]) == "boom-responses"
     assert logged[0][1] == "Responses API streaming"
     assert any("response.failed" in ev and "boom-responses" in ev for ev in events)
-

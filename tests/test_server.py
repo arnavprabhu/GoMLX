@@ -3692,4 +3692,3 @@ async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_ex
     assert str(logged[0][0]) == "boom-anthropic"
     assert logged[0][1] == "Anthropic streaming"
     assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
-
