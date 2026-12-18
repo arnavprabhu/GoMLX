@@ -1337,5 +1337,3 @@ def test_all_inference_schemas_accept_and_validate_residency(model_cls, base_pay
     ):
         with pytest.raises(ValidationError):
             model_cls.model_validate({**base_payload, **bad_fields})
-
-
