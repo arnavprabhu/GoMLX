@@ -5196,6 +5196,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         self,
         prompt: str,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls (VLM)."""
@@ -5207,7 +5208,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 kwargs=kwargs,
             )
             return
-        await super().preflight_completion(prompt, request_id=request_id, **kwargs)
+        await super().preflight_completion(
+            prompt,
+            request_id=request_id,
+            prompt_token_ids=prompt_token_ids,
+            **kwargs,
+        )
 
     async def stream_chat(
         self,
