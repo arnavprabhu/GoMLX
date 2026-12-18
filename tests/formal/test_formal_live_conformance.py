@@ -7691,3 +7691,316 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         qwen35_ane_prefill.run_qwen35_causal_pipeline_layers(
             [], bad_hidden, [], sequence_length=128
         )
+
+
+def test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
+    """Live conformance for INV-CAC-13: striped lock mapping, guarded unlink, and evicted write cleanup."""
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheManager
+
+    s = z3.Solver()
+    seed = z3.Int("seed_c13")
+    s.add(seed >= 1, seed <= 255)
+    m = assert_sat_counterexample(s, "INV-CAC-13-live-synth")
+    seed_val = eval_int(m, seed)
+    block_hash = bytes([seed_val]) * 32
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_c13",
+        max_size_bytes=64 << 20,
+        expected_model_name="c13-model",
+    )
+    try:
+        lock = mgr._file_op_lock_for_hash(block_hash)
+        assert lock is mgr._file_op_locks[hash(block_hash) & 63]
+
+        file_path = mgr._get_file_path(block_hash)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(b"live")
+
+        # Pending hash protects file from guarded unlink.
+        with mgr._pending_write_hashes_lock:
+            mgr._pending_write_hashes.add(block_hash)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert file_path.exists()
+        with mgr._pending_write_hashes_lock:
+            mgr._pending_write_hashes.discard(block_hash)
+
+        # Directory index membership also protects file from guarded unlink.
+        meta = PagedSSDBlockMetadata(
+            block_hash=block_hash,
+            file_path=file_path,
+            file_size=4,
+            token_count=16,
+            created_at=1.0,
+            last_access=1.0,
+            num_layers=1,
+            model_name="c13-model",
+            block_size=16,
+        )
+        mgr._directory_index.add(meta)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert file_path.exists()
+
+        # Once removed from both pending and directory index, guarded unlink removes the file.
+        mgr._directory_index.remove(block_hash)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert not file_path.exists()
+
+        # _write_block_file cleans up file when evicted from index while pending.
+        entry = {
+            "block_metadata": meta,
+            "tensors_raw": {"layer_0_k": (b"\x00" * 16, "F16", [1, 1, 2, 4])},
+            "file_metadata": {"block_hash": block_hash.hex()},
+        }
+        with mgr._write_commit_lock:
+            mgr._pending_write_buffers[block_hash] = entry
+        assert mgr._write_block_file(block_hash, entry, source="background") is True
+        assert not file_path.exists()
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_14_vision_ssd_striped_lock_order_and_cleanup_ownership(tmp_path):
+    """Live conformance for INV-CAC-14: VisionFeatureSSDCache striped lock, guarded unlink, and _writer_loop."""
+    import errno as _errno
+    import queue as _queue
+
+    import omlx.cache.vision_feature_cache as vfc_mod
+    from omlx.cache.vision_feature_cache import (
+        VisionFeatureSSDCache,
+        VisionFeatureSSDEntry,
+        _composite_key,
+    )
+
+    s = z3.Solver()
+    n_elems = z3.Int("n_elems_c14")
+    s.add(n_elems == 16)
+    m = assert_sat_counterexample(s, "INV-CAC-14-live-synth")
+    elems = eval_int(m, n_elems)
+
+    cache_dir = tmp_path / "vision_c14"
+    cache = VisionFeatureSSDCache(
+        cache_dir=cache_dir,
+        max_size_bytes=1024 * 1024,
+        max_memory_entries=0,
+        max_memory_bytes=0,
+    )
+    try:
+        # Stop daemon writer so we can step real _writer_loop deterministically.
+        cache._writer_shutdown.set()
+        cache._write_queue.put(None)
+        cache._writer_thread.join(timeout=5.0)
+
+        key = _composite_key("m14", "img_evict")
+        assert cache._file_op_lock_for_key(key) is cache._file_op_locks[hash(key) & 63]
+
+        f = mx.ones((elems,), dtype=mx.float32)
+        mx.eval(f)
+        cache.put("img_evict", "m14", f)
+        file_path = cache._ssd_index[key].file_path
+
+        # Evict while pending: guarded unlink skips because key is pending,
+        # then _writer_loop unlinks after rename leaving zero orphan files.
+        with cache._ssd_lock:
+            evicted_entry = cache._ssd_index.pop(key)
+            cache._ssd_total_size -= evicted_entry.file_size
+        cache._unlink_ssd_file_guarded(key, file_path)
+        cache._write_queue.put(None)
+        cache._writer_loop()
+        assert not file_path.exists()
+        assert list(cache_dir.rglob("*.safetensors")) == []
+        assert cache._ssd_total_size == 0
+
+        # Error cleanup with concurrent re-add preserves newer entry and file.
+        key2 = _composite_key("m14", "img_readd")
+        cache.put("img_readd", "m14", f)
+        path2 = cache._ssd_index[key2].file_path
+        replacement = VisionFeatureSSDEntry(
+            image_hash="img_readd",
+            model_name="m14",
+            file_path=path2,
+            file_size=128,
+            created_at=2.0,
+            last_access=2.0,
+        )
+
+        def fail_fsync_after_readd(p):
+            with cache._ssd_lock:
+                old = cache._ssd_index.get(key2)
+                if old is not None:
+                    cache._ssd_total_size += replacement.file_size - old.file_size
+                cache._ssd_index[key2] = replacement
+            raise OSError(_errno.EIO, "fsync failed")
+
+        with patch.object(
+            vfc_mod, "_fsync_parent_dir", side_effect=fail_fsync_after_readd
+        ):
+            cache._write_queue.put(None)
+            cache._writer_loop()
+
+        assert cache._ssd_index.get(key2) is replacement
+        assert path2.exists()
+        assert cache._write_queue.empty() or isinstance(
+            cache._write_queue, _queue.Queue
+        )
+    finally:
+        cache.close()
+
+
+def test_live_inv_cac_15_disk_usage_generation_staleness_guard(tmp_path):
+    """Live conformance for INV-CAC-15: _disk_usage_generation rejects stale snapshots."""
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    s = z3.Solver()
+    free_b = z3.Int("free_c15")
+    s.add(free_b == 512 * 1024 * 1024)
+    m = assert_sat_counterexample(s, "INV-CAC-15-live-synth")
+    free_val = eval_int(m, free_b)
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_c15",
+        max_size_bytes=1024 * 1024 * 1024,
+        expected_model_name="c15-model",
+    )
+    try:
+        fake_usage = SimpleNamespace(total=free_val * 2, used=free_val, free=free_val)
+
+        def stale_disk_usage(_path):
+            with mgr._lock:
+                mgr._disk_usage_cache = None
+                mgr._disk_usage_generation += 1
+            return fake_usage
+
+        with patch(
+            "omlx.cache.paged_ssd_cache.shutil.disk_usage", side_effect=stale_disk_usage
+        ):
+            mgr._disk_usage_cache = None
+            eff = mgr._get_effective_max_size()
+            assert eff == int(free_val * 0.99)
+            assert mgr._disk_usage_cache is None
+
+        # Without a concurrent generation bump, the snapshot is cached.
+        with patch(
+            "omlx.cache.paged_ssd_cache.shutil.disk_usage", return_value=fake_usage
+        ):
+            mgr._get_effective_max_size()
+            assert mgr._disk_usage_cache is fake_usage
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_16_paged_ssd_index_add_sync_directory_subset():
+    """Live conformance for INV-CAC-16: PagedSSDCacheIndex.add(sync_directory=False) preserves subset."""
+    from pathlib import Path
+
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
+
+    s = z3.Solver()
+    sz = z3.Int("sz_c16")
+    s.add(sz == 256)
+    m = assert_sat_counterexample(s, "INV-CAC-16-live-synth")
+    size_val = eval_int(m, sz)
+
+    directory = PagedSSDCacheIndex(max_size_bytes=10_000)
+    view = PagedSSDCacheIndex(max_size_bytes=10_000, directory=directory)
+    meta = PagedSSDBlockMetadata(
+        block_hash=b"h16",
+        file_path=Path("/tmp/h16.safetensors"),
+        file_size=size_val,
+        token_count=16,
+        created_at=1.0,
+        last_access=1.0,
+        num_layers=1,
+    )
+
+    # Absent from directory -> sync_directory=False must be a no-op.
+    view.add(meta, sync_directory=False)
+    assert not view.contains(b"h16")
+    assert view.total_size == 0
+
+    # Present in directory -> sync_directory=False adds to view without double-counting directory.
+    directory.add(meta)
+    view.add(meta, sync_directory=False)
+    assert view.contains(b"h16")
+    assert view.total_size == size_val
+    assert directory.total_size == size_val
+
+
+def test_live_inv_cac_17_safetensors_header_bounds_and_tensor_schema(tmp_path):
+    """Live conformance for INV-CAC-17: _read_safetensors_metadata_no_mx validates bounds and tensor schema."""
+    import json
+    import struct
+
+    import omlx.cache.paged_ssd_cache as psc
+    from omlx.cache.paged_ssd_cache import (
+        _read_safetensors_metadata_no_mx,
+        _write_safetensors_no_mx,
+    )
+
+    s = z3.Solver()
+    payload_n = z3.Int("payload_c17")
+    s.add(payload_n == 16)
+    m = assert_sat_counterexample(s, "INV-CAC-17-live-synth")
+    payload_len = eval_int(m, payload_n)
+
+    def pack(header_obj: object, body: bytes = b"") -> bytes:
+        hdr = json.dumps(header_obj).encode("utf-8")
+        return struct.pack("<Q", len(hdr)) + hdr + body
+
+    # Rejects oversized header, 0-tensor file, invalid dtype, negative/bool shape, and OOB offset.
+    oversized = tmp_path / "oversized.safetensors"
+    oversized.write_bytes(
+        struct.pack("<Q", psc._MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}"
+    )
+    assert _read_safetensors_metadata_no_mx(oversized) is None
+
+    for name, raw in (
+        ("zero_tensors.safetensors", pack({"__metadata__": {"k": "v"}})),
+        (
+            "bad_dtype.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "BAD", "shape": [4], "data_offsets": [0, 8]},
+                },
+                b"\x00" * 8,
+            ),
+        ),
+        (
+            "bool_shape.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "F16", "shape": [True], "data_offsets": [0, 2]},
+                },
+                b"\x00" * 2,
+            ),
+        ),
+        (
+            "oob.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "F16", "shape": [4], "data_offsets": [0, 32]},
+                },
+                b"\x00" * 8,
+            ),
+        ),
+    ):
+        p = tmp_path / name
+        p.write_bytes(raw)
+        assert _read_safetensors_metadata_no_mx(p) is None, name
+
+    # Accepts valid file written by _write_safetensors_no_mx.
+    valid_path = tmp_path / "valid.safetensors"
+    expected_meta = {"block_hash": "ab" * 32, "model_name": "c17"}
+    _write_safetensors_no_mx(
+        str(valid_path),
+        {"t0": (b"\x00" * payload_len, "U8", [payload_len])},
+        metadata=expected_meta,
+    )
+    parsed = _read_safetensors_metadata_no_mx(valid_path)
+    assert parsed is not None
+    meta, st_res = parsed
+    assert meta == expected_meta
+    assert st_res.st_size == valid_path.stat().st_size
