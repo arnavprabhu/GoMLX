@@ -2656,6 +2656,10 @@ def _prepare_chat_prompt_for_request(
     )
 
 
+def _encode_completion_prompt(engine: BaseEngine, prompt: str) -> list[int]:
+    return list(engine.tokenizer.encode(prompt))
+
+
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
     """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
 
@@ -5900,7 +5904,9 @@ async def create_completion(
         # Validate context window for each prompt
         prompt_token_ids_by_prompt = []
         for prompt in prompts:
-            prompt_token_ids = list(engine.tokenizer.encode(prompt))
+            prompt_token_ids = await _prepare_prompt_off_loop(
+                engine, _encode_completion_prompt, prompt
+            )
             prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
 
@@ -5911,8 +5917,12 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt in prompts:
-            await engine.preflight_completion(prompt, request_id=upstream_request_id)
+        for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt):
+            await engine.preflight_completion(
+                prompt,
+                request_id=upstream_request_id,
+                prompt_token_ids=prompt_token_ids,
+            )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
@@ -5983,9 +5993,20 @@ async def create_completion(
             # after earlier generations, so their first_token_at would count
             # prior generation time as prefill.
             first_token_at = None
-            for i, prompt in enumerate(prompts):
+            use_prompt_token_ids = type(engine) in (
+                _lazy_import("BatchedEngine"),
+                _lazy_import("VLMBatchedEngine"),
+            )
+            for i, (prompt, prompt_token_ids) in enumerate(
+                zip(prompts, prompt_token_ids_by_prompt)
+            ):
+                engine_prompt: str | list[int] = (
+                    prompt_token_ids
+                    if use_prompt_token_ids and prompt_token_ids is not None
+                    else prompt
+                )
                 output = await engine.generate(
-                    prompt=prompt,
+                    prompt=engine_prompt,
                     stop=request.stop,
                     seed=request.seed,
                     **gen_kwargs,
@@ -7250,9 +7271,18 @@ async def stream_completion(
 
         outputs = None
         prompt_last_output = None
+        use_prompt_token_ids = type(engine) in (
+            _lazy_import("BatchedEngine"),
+            _lazy_import("VLMBatchedEngine"),
+        )
+        engine_prompt: str | list[int] = (
+            item_prompt_token_ids
+            if use_prompt_token_ids and item_prompt_token_ids is not None
+            else item_prompt
+        )
         try:
             outputs = engine.stream_generate(
-                prompt=item_prompt,
+                prompt=engine_prompt,
                 stop=request.stop,
                 seed=request.seed,
                 **gen_kwargs,
