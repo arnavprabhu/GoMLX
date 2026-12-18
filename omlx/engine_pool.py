@@ -2732,9 +2732,12 @@ class EnginePool:
         """Mark a loaded model for unload once it is no longer busy.
 
         Caller must hold ``self._lock``. Returns True when a pending marker was
-        installed. The method deliberately does not unload by itself; call
-        ``_unload_pending_if_idle_locked`` after abort/release state changes.
-        Pinning is respected unless an explicit caller opts out.
+        installed. The method deliberately does not unload by itself; callers
+        holding ``self._lock`` must either schedule teardown with
+        ``_schedule_pending_unload_locked`` or ``_unload_pending_if_idle_locked``,
+        or claim via ``_claim_pending_unload_locked`` and await ``_unload_engine``
+        only after releasing ``self._lock``. Pinning is respected unless an
+        explicit caller opts out.
         """
         entry = self._entries.get(model_id)
         if (
@@ -2769,9 +2772,9 @@ class EnginePool:
         candidates.sort()
         return candidates[0][1]
 
-    def _claim_pending_unload_locked(self, model_id: str) -> bool:
+    def _can_claim_pending_unload_locked(self, model_id: str) -> bool:
         entry = self._entries.get(model_id)
-        if (
+        return not (
             entry is None
             or entry.engine is None
             or not entry.pending_unload_reason
@@ -2779,9 +2782,12 @@ class EnginePool:
             or model_id in self._unloading_models
             or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
             or not self._entry_is_quiescent(entry)
-        ):
-            return False
+        )
 
+    def _claim_pending_unload_locked(self, model_id: str) -> bool:
+        if not self._can_claim_pending_unload_locked(model_id):
+            return False
+        entry = self._entries[model_id]
         reason = entry.pending_unload_reason
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
@@ -2794,10 +2800,15 @@ class EnginePool:
         return True
 
     async def _unload_pending_if_idle_locked(self, model_id: str) -> bool:
-        """Unload a pending model if all leases and active requests have drained."""
-        if not self._claim_pending_unload_locked(model_id):
+        """Schedule a pending unload if all leases and active requests have drained.
+
+        Caller must hold ``self._lock``. Never awaits ``_unload_engine`` while
+        locked; the scheduled task claims and unloads after ``self._lock`` is
+        released.
+        """
+        if not self._can_claim_pending_unload_locked(model_id):
             return False
-        await self._unload_engine(model_id)
+        self._schedule_pending_unload_locked(model_id)
         return True
 
     def _finish_pending_unload_task(
