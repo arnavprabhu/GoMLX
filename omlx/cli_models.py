@@ -5,9 +5,11 @@ import contextlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
@@ -521,6 +523,384 @@ def _is_repo_id(repo_id: str) -> bool:
     return len(parts) == 2 and not any(part in ("", ".", "..") for part in parts)
 
 
+def _split_repo_quant(raw: str) -> tuple[str, str | None]:
+    stripped = raw.strip()
+    if ":" not in stripped:
+        return stripped, None
+    repo_part, _, quant_part = stripped.partition(":")
+    if not _is_repo_id(repo_part):
+        return stripped, None
+    quant = quant_part.strip()
+    if not quant or ":" in quant or "/" in quant:
+        raise CLIError(
+            f"Invalid quantization tag in '{stripped}'. Expected 'owner/model:QUANT'."
+        )
+    return repo_part, quant
+
+
+def _format_size_bytes(size: object) -> str:
+    if _is_non_negative_number(size) and size > 0:
+        return format_bytes(size, max_unit="PB", space=False, unit_decimals={"B": 2})
+    return "-"
+
+
+@dataclass(frozen=True)
+class _GGUFEntry:
+    label: str
+    files: tuple[str, ...]
+    size: int
+    shards: int
+    mmproj: str | None
+    mmproj_size: int
+    model_id: str
+
+
+def _build_gguf_entries(info: dict) -> list[_GGUFEntry]:
+    raw_files = info.get("files")
+    if not isinstance(raw_files, list):
+        return []
+
+    file_rows = [
+        row
+        for row in raw_files
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+    ]
+    file_sizes: dict[str, int] = {
+        row["name"]: int(row["size"]) if _is_non_negative_number(row.get("size")) else 0
+        for row in file_rows
+    }
+
+    order: list[tuple[str, str | dict]] = []
+    grouped: dict[str, list[dict]] = {}
+    for row in file_rows:
+        if row.get("kind") != "gguf":
+            continue
+        group = row.get("group")
+        if isinstance(group, str) and group:
+            if group not in grouped:
+                grouped[group] = []
+                order.append(("group", group))
+            grouped[group].append(row)
+        else:
+            order.append(("single", row))
+
+    entries: list[_GGUFEntry] = []
+    for entry_type, item in order:
+        if entry_type == "group":
+            assert isinstance(item, str)
+            members = grouped[item]
+            names = tuple(str(r["name"]) for r in members)
+            total_size = sum(file_sizes[n] for n in names)
+            mmproj = next(
+                (
+                    str(r["mmproj"])
+                    for r in members
+                    if isinstance(r.get("mmproj"), str) and r["mmproj"]
+                ),
+                None,
+            )
+            entries.append(
+                _GGUFEntry(
+                    label=item,
+                    files=names,
+                    size=total_size,
+                    shards=len(names),
+                    mmproj=mmproj,
+                    mmproj_size=file_sizes.get(mmproj, 0) if mmproj else 0,
+                    model_id=item.rsplit("/", 1)[-1],
+                )
+            )
+        else:
+            assert isinstance(item, dict)
+            name = str(item["name"])
+            mmproj = (
+                str(item["mmproj"])
+                if isinstance(item.get("mmproj"), str) and item["mmproj"]
+                else None
+            )
+            base = name.rsplit("/", 1)[-1]
+            stem = base[:-5] if base.lower().endswith(".gguf") else base
+            entries.append(
+                _GGUFEntry(
+                    label=name,
+                    files=(name,),
+                    size=file_sizes[name],
+                    shards=1,
+                    mmproj=mmproj,
+                    mmproj_size=file_sizes.get(mmproj, 0) if mmproj else 0,
+                    model_id=stem,
+                )
+            )
+    return entries
+
+
+def _match_gguf_entries(entries: list[_GGUFEntry], quant: str) -> list[_GGUFEntry]:
+    needle = quant.strip().lower()
+    if not needle:
+        return []
+
+    exact: list[_GGUFEntry] = []
+    for entry in entries:
+        candidates = {entry.label.lower(), entry.model_id.lower()}
+        candidates.update(f.lower() for f in entry.files)
+        if "/" in entry.label:
+            candidates.add(entry.label.split("/", 1)[0].lower())
+        if needle in candidates:
+            exact.append(entry)
+    if exact:
+        return exact
+
+    boundary = re.compile(rf"(?:^|[-_./]){re.escape(needle)}(?:[-_./]|$)")
+    token_matches = [
+        entry
+        for entry in entries
+        if boundary.search(entry.label.lower())
+        or boundary.search(entry.model_id.lower())
+    ]
+    if token_matches:
+        return token_matches
+
+    return [
+        entry
+        for entry in entries
+        if needle in entry.label.lower()
+        or any(needle in f.lower() for f in entry.files)
+    ]
+
+
+def _gguf_entry_files(entry: _GGUFEntry, *, no_mmproj: bool) -> list[str]:
+    selected = list(entry.files)
+    if not no_mmproj and entry.mmproj and entry.mmproj not in selected:
+        selected.append(entry.mmproj)
+    return selected
+
+
+def _validate_pull_selectors(
+    *,
+    source: str,
+    repo_quant: str | None,
+    flag_quant: str | None,
+    requested_files: list[str] | None,
+    all_files: bool,
+) -> tuple[str | None, list[str] | None]:
+    cleaned_flag_quant: str | None = None
+    if flag_quant is not None:
+        cleaned_flag_quant = flag_quant.strip()
+        if not cleaned_flag_quant:
+            raise CLIError("--quant cannot be empty.")
+
+    cleaned_files: list[str] | None = None
+    if requested_files:
+        deduped: list[str] = []
+        for raw_path in requested_files:
+            path = raw_path.strip()
+            if not path:
+                raise CLIError("--file path cannot be empty.")
+            if path not in deduped:
+                deduped.append(path)
+        cleaned_files = deduped
+
+    if repo_quant is not None and cleaned_flag_quant is not None:
+        raise CLIError(
+            "Specify quantization either as 'owner/model:QUANT' or via --quant, not both."
+        )
+
+    quant = repo_quant if repo_quant is not None else cleaned_flag_quant
+
+    if source == "ms" and (quant is not None or cleaned_files):
+        raise CLIError(
+            "--quant, ':QUANT', and --file are only supported for HuggingFace (--source hf) downloads."
+        )
+    if cleaned_files and quant is not None:
+        raise CLIError("Cannot combine --file with --quant or ':QUANT'.")
+    if all_files and (quant is not None or cleaned_files):
+        raise CLIError("Cannot combine --all-files with --quant, ':QUANT', or --file.")
+
+    return quant, cleaned_files
+
+
+def _pick_gguf_entry(
+    client: CLIModelClient,
+    repo_id: str,
+    entries: list[_GGUFEntry],
+    *,
+    quant: str | None = None,
+    no_mmproj: bool = False,
+) -> tuple[_GGUFEntry | None, int]:
+    ceiling = _fetch_memory_ceiling(client)
+    rows = []
+    for idx, entry in enumerate(entries, start=1):
+        total_size = entry.size + (0 if no_mmproj else entry.mmproj_size)
+        mmproj_label = entry.mmproj if (entry.mmproj and not no_mmproj) else "-"
+        rows.append(
+            [
+                idx,
+                entry.label,
+                _format_size_bytes(total_size),
+                entry.shards,
+                mmproj_label,
+                _memory_fit_label(total_size, ceiling),
+            ]
+        )
+
+    headers = ["#", "QUANT", "SIZE", "SHARDS", "MMPROJ", "FIT"]
+    if not sys.stdin.isatty():
+        if quant is not None:
+            print(
+                f"Multiple GGUF quantizations in '{repo_id}' match '{quant}':",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Repository '{repo_id}' contains multiple GGUF quantizations:",
+                file=sys.stderr,
+            )
+        print(tabulate(rows, headers=headers, tablefmt="plain"), file=sys.stderr)
+        print(
+            f"Re-run with a quantization selector, e.g.: omlx pull {repo_id}:{entries[0].model_id}",
+            file=sys.stderr,
+        )
+        return None, 1
+
+    print(tabulate(rows, headers=headers, tablefmt="plain"))
+    try:
+        choice = input(
+            f"Select a quantization to pull [1-{len(entries)}] (or q to cancel): "
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return None, 0
+
+    if not choice or choice.lower() in ("q", "quit"):
+        print("Aborted.")
+        return None, 0
+
+    try:
+        index = int(choice)
+    except ValueError as exc:
+        raise CLIError(
+            f"Invalid selection '{choice}'. Expected a number between 1 and {len(entries)}."
+        ) from exc
+
+    if not 1 <= index <= len(entries):
+        raise CLIError(
+            f"Selection out of range: {index}. Expected a number between 1 and {len(entries)}."
+        )
+
+    return entries[index - 1], 0
+
+
+@dataclass(frozen=True)
+class _PullSelection:
+    proceed: bool
+    files: list[str] | None = None
+    model_id: str | None = None
+    rc: int = 0
+
+
+def _resolve_hf_pull_files(
+    client: CLIModelClient,
+    repo_id: str,
+    *,
+    source: str,
+    token: str,
+    quant: str | None,
+    requested_files: list[str] | None,
+    all_files: bool,
+    no_mmproj: bool,
+) -> _PullSelection:
+    if source != "hf" or all_files:
+        return _PullSelection(proceed=True)
+
+    explicit_selector = quant is not None or bool(requested_files)
+    extra_headers = {"x-hf-token": token} if token else None
+    try:
+        _, info = client.request_json(
+            "GET",
+            "/admin/api/hf/model-info",
+            params={"repo_id": repo_id},
+            extra_headers=extra_headers,
+        )
+    except CLIError as exc:
+        if not explicit_selector and "HTTP 404" in exc.message:
+            return _PullSelection(proceed=True)
+        raise
+
+    if requested_files:
+        raw_files_obj = info.get("files")
+        raw_files = raw_files_obj if isinstance(raw_files_obj, list) else []
+        known_names = {
+            str(r["name"])
+            for r in raw_files
+            if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]
+        }
+        for path in requested_files:
+            if path not in known_names:
+                raise CLIError(
+                    f"File '{path}' not found in '{repo_id}'. "
+                    f"Run `omlx show {repo_id}` to list available files."
+                )
+        expected_id: str | None = None
+        for path in requested_files:
+            base = path.rsplit("/", 1)[-1]
+            if base.lower().endswith(".gguf") and "mmproj" not in base.lower():
+                expected_id = base[:-5]
+                break
+        return _PullSelection(
+            proceed=True, files=list(requested_files), model_id=expected_id
+        )
+
+    entries = _build_gguf_entries(info)
+    if quant is not None:
+        if not entries:
+            raise CLIError(
+                f"Repository '{repo_id}' does not contain selectable GGUF quantizations."
+            )
+        matches = _match_gguf_entries(entries, quant)
+        if not matches:
+            available = ", ".join(e.label for e in entries)
+            raise CLIError(
+                f"No GGUF quantization matching '{quant}' in '{repo_id}'. "
+                f"Available: {available}"
+            )
+        if len(matches) == 1:
+            entry = matches[0]
+            return _PullSelection(
+                proceed=True,
+                files=_gguf_entry_files(entry, no_mmproj=no_mmproj),
+                model_id=entry.model_id,
+            )
+        picked, rc = _pick_gguf_entry(
+            client, repo_id, matches, quant=quant, no_mmproj=no_mmproj
+        )
+        if picked is None:
+            return _PullSelection(proceed=False, rc=rc)
+        return _PullSelection(
+            proceed=True,
+            files=_gguf_entry_files(picked, no_mmproj=no_mmproj),
+            model_id=picked.model_id,
+        )
+
+    if info.get("layout") != "gguf" or not entries:
+        return _PullSelection(proceed=True)
+    if len(entries) == 1:
+        entry = entries[0]
+        return _PullSelection(
+            proceed=True,
+            files=_gguf_entry_files(entry, no_mmproj=no_mmproj),
+            model_id=entry.model_id,
+        )
+
+    picked, rc = _pick_gguf_entry(client, repo_id, entries, no_mmproj=no_mmproj)
+    if picked is None:
+        return _PullSelection(proceed=False, rc=rc)
+    return _PullSelection(
+        proceed=True,
+        files=_gguf_entry_files(picked, no_mmproj=no_mmproj),
+        model_id=picked.model_id,
+    )
+
+
 def _format_params(params: object) -> str:
     if not isinstance(params, (int, float)) or isinstance(params, bool) or params <= 0:
         return "-"
@@ -831,9 +1211,11 @@ def _pull_model(
     *,
     source: str = "hf",
     token: str = "",
+    files: list[str] | None = None,
     poll_interval: float = 0.5,
 ) -> int:
     prefix = "ms" if source == "ms" else "hf"
+    body: dict[str, object]
     if prefix == "ms":
         body = {"model_id": repo_id}
         if token:
@@ -842,6 +1224,8 @@ def _pull_model(
         body = {"repo_id": repo_id}
         if token:
             body["hf_token"] = token
+        if files is not None:
+            body["files"] = files
 
     _, start_data = client.request_json(
         "POST", f"/admin/api/{prefix}/download", json_body=body
@@ -916,17 +1300,44 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
     if not raw_query:
         raise CLIError("Specify a repository ID or search query.")
 
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    flag_quant = getattr(args, "quant", None)
+    requested_files = getattr(args, "files", None)
+    all_files = bool(getattr(args, "all_files", False))
+    no_mmproj = bool(getattr(args, "no_mmproj", False))
+
+    parsed_repo, repo_quant = _split_repo_quant(raw_query)
+    quant, cleaned_files = _validate_pull_selectors(
+        source=source,
+        repo_quant=repo_quant,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        all_files=all_files,
+    )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    source = getattr(args, "source", "hf") or "hf"
-    token = getattr(args, "token", "") or ""
-    if _is_repo_id(raw_query):
-        return _pull_model(
+    if _is_repo_id(parsed_repo):
+        selection = _resolve_hf_pull_files(
             client,
-            raw_query,
+            parsed_repo,
             source=source,
             token=token,
+            quant=quant,
+            requested_files=cleaned_files,
+            all_files=all_files,
+            no_mmproj=no_mmproj,
+        )
+        if not selection.proceed:
+            return selection.rc
+        return _pull_model(
+            client,
+            parsed_repo,
+            source=source,
+            token=token,
+            files=selection.files,
             poll_interval=poll_interval,
         )
 
@@ -1004,11 +1415,24 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
         )
 
     chosen_repo_id = str(candidates[index - 1]["repo_id"])
+    selection = _resolve_hf_pull_files(
+        client,
+        chosen_repo_id,
+        source=source,
+        token=token,
+        quant=quant,
+        requested_files=cleaned_files,
+        all_files=all_files,
+        no_mmproj=no_mmproj,
+    )
+    if not selection.proceed:
+        return selection.rc
     return _pull_model(
         client,
         chosen_repo_id,
         source=source,
         token=token,
+        files=selection.files,
         poll_interval=poll_interval,
     )
 
@@ -1144,12 +1568,19 @@ _REPL_HELP_TEXT = """Available commands:
 _THINKING_MODES = ("auto", "show", "hide", "off")
 
 
-def _match_local_model(model_id: str, models: list[dict]) -> str | None:
+def _match_local_model(
+    model_id: str,
+    models: list[dict],
+    *,
+    preferred_id: str | None = None,
+) -> str | None:
     local_ids = [
         str(m["id"])
         for m in models
         if isinstance(m, dict) and isinstance(m.get("id"), str)
     ]
+    if preferred_id and preferred_id in local_ids:
+        return preferred_id
     if model_id in local_ids:
         return model_id
     if "/" in model_id:
@@ -1157,6 +1588,25 @@ def _match_local_model(model_id: str, models: list[dict]) -> str | None:
         if leaf and leaf in local_ids:
             return leaf
     return None
+
+
+def _match_local_repo_quant(repo_id: str, quant: str, models: list[dict]) -> str | None:
+    repo_lower = repo_id.lower()
+    needle = quant.strip().lower()
+    if not needle:
+        return None
+    boundary = re.compile(rf"(?:^|[-_./]){re.escape(needle)}(?:[-_./]|$)")
+    matches: list[str] = []
+    for m in models:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+            continue
+        src = m.get("source_repo_id")
+        if not isinstance(src, str) or src.lower() != repo_lower:
+            continue
+        mid = m["id"]
+        if mid.lower() == needle or boundary.search(mid.lower()):
+            matches.append(mid)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _ensure_model_available(
@@ -1167,14 +1617,40 @@ def _ensure_model_available(
     token: str,
     no_pull: bool,
     poll_interval: float,
+    flag_quant: str | None = None,
+    requested_files: list[str] | None = None,
+    no_mmproj: bool = False,
 ) -> tuple[str | None, int]:
+    parsed_repo, repo_quant = _split_repo_quant(model_id)
+    quant, cleaned_files = _validate_pull_selectors(
+        source=source,
+        repo_quant=repo_quant,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        all_files=False,
+    )
+
     _, data = client.request_json("GET", "/admin/api/models")
     models = data.get("models", [])
-    matched = _match_local_model(model_id, models if isinstance(models, list) else [])
-    if matched is not None:
-        return matched, 0
+    model_list = models if isinstance(models, list) else []
+    if quant is None and not cleaned_files:
+        matched = _match_local_model(model_id, model_list)
+        if matched is not None:
+            return matched, 0
+    else:
+        local_ids = {
+            str(m["id"])
+            for m in model_list
+            if isinstance(m, dict) and isinstance(m.get("id"), str)
+        }
+        if model_id in local_ids:
+            return model_id, 0
+        if quant is not None and _is_repo_id(parsed_repo):
+            matched = _match_local_repo_quant(parsed_repo, quant, model_list)
+            if matched is not None:
+                return matched, 0
 
-    if not _is_repo_id(model_id):
+    if not _is_repo_id(parsed_repo):
         raise CLIError(
             f"Model '{model_id}' not found locally. "
             "Run `omlx ls` to see available models or pass a repository ID (e.g. org/model) to pull it."
@@ -1185,11 +1661,25 @@ def _ensure_model_available(
             f"Model '{model_id}' not found locally and --no-pull was specified."
         )
 
-    pull_rc = _pull_model(
+    selection = _resolve_hf_pull_files(
         client,
-        model_id,
+        parsed_repo,
         source=source,
         token=token,
+        quant=quant,
+        requested_files=cleaned_files,
+        all_files=False,
+        no_mmproj=no_mmproj,
+    )
+    if not selection.proceed:
+        return None, selection.rc
+
+    pull_rc = _pull_model(
+        client,
+        parsed_repo,
+        source=source,
+        token=token,
+        files=selection.files,
         poll_interval=poll_interval,
     )
     if pull_rc != 0:
@@ -1198,7 +1688,9 @@ def _ensure_model_available(
     _, refreshed = client.request_json("GET", "/admin/api/models")
     refreshed_models = refreshed.get("models", [])
     matched = _match_local_model(
-        model_id, refreshed_models if isinstance(refreshed_models, list) else []
+        parsed_repo,
+        refreshed_models if isinstance(refreshed_models, list) else [],
+        preferred_id=selection.model_id,
     )
     if matched is None:
         raise CLIError(
@@ -1265,6 +1757,9 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     source = getattr(args, "source", "hf") or "hf"
     token = getattr(args, "token", "") or ""
     no_pull = bool(getattr(args, "no_pull", False))
+    flag_quant = getattr(args, "quant", None)
+    requested_files = getattr(args, "files", None)
+    no_mmproj = bool(getattr(args, "no_mmproj", False))
     resolved_model_id, rc = _ensure_model_available(
         client,
         args.model_id,
@@ -1272,6 +1767,9 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         token=token,
         no_pull=no_pull,
         poll_interval=poll_interval,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        no_mmproj=no_mmproj,
     )
     if rc != 0 or resolved_model_id is None:
         return rc
@@ -1780,6 +2278,26 @@ def _show_impl(args) -> int:
     if info.get("pipeline_tag"):
         fields.insert(2, ("Pipeline", str(info["pipeline_tag"])))
     print(tabulate(fields, tablefmt="plain"))
+
+    gguf_entries = _build_gguf_entries(info)
+    if gguf_entries:
+        print("\nGGUF quantizations:")
+        gguf_rows = [
+            [
+                entry.label,
+                _format_size_bytes(entry.size),
+                entry.shards,
+                entry.mmproj or "-",
+            ]
+            for entry in gguf_entries
+        ]
+        print(
+            tabulate(
+                gguf_rows,
+                headers=["QUANT", "SIZE", "SHARDS", "MMPROJ"],
+                tablefmt="plain",
+            )
+        )
     return 0
 
 
