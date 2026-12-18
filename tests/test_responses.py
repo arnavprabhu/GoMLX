@@ -3,6 +3,8 @@
 
 import copy
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -2924,3 +2926,146 @@ class TestResponsesStrictBoundaries:
             assert resp.status_code == 422
 
         assert engine_called is False
+
+
+@pytest.mark.asyncio
+async def test_create_response_attaches_native_response_format_before_preflight_and_reuses_in_stream(
+    monkeypatch,
+):
+    from omlx import server
+    from omlx.engine.base import GenerationOutput
+
+    preflight_kwargs: dict = {}
+    stream_chat_kwargs: dict = {}
+    native_rf_calls = 0
+    real_native_rf = server._native_response_format
+
+    def counting_native_rf(engine, response_format, structured_outputs=None):
+        nonlocal native_rf_calls
+        native_rf_calls += 1
+        return real_native_rf(engine, response_format, structured_outputs)
+
+    class _NativeFormatEngine:
+        supports_native_response_format = True
+        model_type = "qwen"
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def preflight_chat(self, messages, **kwargs):
+            preflight_kwargs.update(kwargs)
+
+        def count_chat_tokens(self, *args, **kwargs):
+            return 4
+
+        async def stream_chat(self, messages, **kwargs):
+            stream_chat_kwargs.update(kwargs)
+            yield GenerationOutput(
+                text='{"ok": true}',
+                new_text='{"ok": true}',
+                prompt_tokens=4,
+                completion_tokens=4,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    engine = _NativeFormatEngine()
+    monkeypatch.setattr(server, "_native_response_format", counting_native_rf)
+    monkeypatch.setattr(
+        server, "get_engine_pool", lambda: SimpleNamespace(get_entry=lambda name: None)
+    )
+    monkeypatch.setattr(server, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(server, "_serving_model_id", lambda lease, m: m)
+    monkeypatch.setattr(server, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(server, "validate_context_window", lambda *a, **kw: None)
+
+    req = ResponsesRequest(
+        model="test-model",
+        input="Return JSON",
+        stream=True,
+        store=False,
+        text={"format": {"type": "json_object"}},
+    )
+    http_req = SimpleNamespace(
+        headers={},
+        scope={"path": "/v1/responses"},
+        is_disconnected=AsyncMock(return_value=False),
+    )
+    response = await server.create_response(req, http_req, True)
+    body = []
+    async for chunk in response.body_iterator:
+        body.append(chunk)
+
+    assert preflight_kwargs["response_format"] == {"type": "json_object"}
+    assert stream_chat_kwargs["response_format"] == {"type": "json_object"}
+    assert "_native_response_format" not in stream_chat_kwargs
+    assert native_rf_calls == 1
+    assert any("response.completed" in str(chunk) for chunk in body)
+
+    # Direct callers that omit _native_response_format still fall back to computing it.
+    direct_kwargs: dict = {}
+
+    class _DirectEngine(_NativeFormatEngine):
+        async def stream_chat(self, messages, **kwargs):
+            direct_kwargs.update(kwargs)
+            yield GenerationOutput(
+                text='{"ok": true}',
+                new_text='{"ok": true}',
+                prompt_tokens=4,
+                completion_tokens=4,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    direct_events = [
+        ev
+        async for ev in server.stream_responses_api(
+            _DirectEngine(),
+            [{"role": "user", "content": "Return JSON"}],
+            req,
+            store_response=False,
+            response_format={"type": "json_object"},
+        )
+    ]
+    assert direct_kwargs["response_format"] == {"type": "json_object"}
+    assert native_rf_calls == 2
+    assert any("response.completed" in ev for ev in direct_events)
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_api_routes_exceptions_through_log_stream_exception(
+    monkeypatch,
+):
+    from omlx import server
+
+    logged: list[tuple[Exception, str]] = []
+    monkeypatch.setattr(
+        server,
+        "_log_stream_exception",
+        lambda exc, context: logged.append((exc, context)),
+    )
+
+    class _FailingEngine:
+        supports_native_response_format = False
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            raise RuntimeError("boom-responses")
+            yield
+
+    req = ResponsesRequest(model="test-model", input="Hi", stream=True, store=False)
+    events = [
+        ev
+        async for ev in server.stream_responses_api(
+            _FailingEngine(),
+            [{"role": "user", "content": "Hi"}],
+            req,
+            store_response=False,
+        )
+    ]
+
+    assert len(logged) == 1
+    assert isinstance(logged[0][0], RuntimeError)
+    assert str(logged[0][0]) == "boom-responses"
+    assert logged[0][1] == "Responses API streaming"
+    assert any("response.failed" in ev and "boom-responses" in ev for ev in events)
+
