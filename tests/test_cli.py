@@ -125,7 +125,7 @@ class TestCLIHelp:
         assert "model-dir" in stdout_lower
 
     def test_lifecycle_commands_in_main_help(self):
-        """Test start/stop/restart lifecycle commands are exposed."""
+        """Test status and start/stop/restart lifecycle commands are exposed."""
         result = subprocess.run(
             [sys.executable, "-m", "omlx.cli", "--help"],
             capture_output=True,
@@ -133,10 +133,35 @@ class TestCLIHelp:
             timeout=10,
         )
         assert result.returncode == 0
-        stdout_lower = result.stdout.lower()
-        assert "start" in stdout_lower
-        assert "stop" in stdout_lower
-        assert "restart" in stdout_lower
+        normalized = " ".join(result.stdout.split()).lower()
+        assert "status" in normalized
+        assert "start" in normalized
+        assert "stop" in normalized
+        assert "restart" in normalized
+        assert (
+            "start gomlx as a managed background server (macos app or homebrew)"
+            in normalized
+        )
+        assert (
+            "stop the managed background gomlx server (macos app or homebrew)"
+            in normalized
+        )
+        assert (
+            "restart the managed background gomlx server (macos app or homebrew)"
+            in normalized
+        )
+
+    def test_status_help(self):
+        """Test status command help exposes expected flags."""
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "status", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        for flag in ("--json", "--timeout", "--host", "--port", "--api-key"):
+            assert flag in result.stdout
 
 
 class TestLifecycleCommand:
@@ -431,6 +456,273 @@ class TestLifecycleCommand:
 
         assert cli.lifecycle_command(self._args("start")) == 0
         run_brew.assert_called_once_with("start")
+
+    def test_app_control_errors_use_product_name(self, monkeypatch, sock_path):
+        """App-control timeout and socket errors name GoMLX instead of oMLX.app."""
+        from omlx import cli
+
+        with pytest.raises(TimeoutError) as timeout_exc:
+            cli._send_app_control("status", timeout=0)
+        assert "GoMLX" in str(timeout_exc.value)
+        assert "oMLX.app" not in str(timeout_exc.value)
+
+        _, close = self._start_unix_control_server(sock_path, lambda _c, _n: ["bad"])
+        try:
+            monkeypatch.setattr(cli, "_app_control_socket_path", lambda: sock_path)
+            with pytest.raises(RuntimeError) as invalid_exc:
+                cli._send_app_control("status", timeout=1.0)
+            assert "GoMLX" in str(invalid_exc.value)
+            assert "oMLX.app" not in str(invalid_exc.value)
+        finally:
+            close()
+
+        missing_sock = sock_path.parent / "missing.sock"
+        monkeypatch.setattr(cli, "_app_control_socket_path", lambda: missing_sock)
+        monkeypatch.setattr(cli, "_open_macos_app", MagicMock())
+        with pytest.raises(RuntimeError) as reach_exc:
+            cli._send_app_control_with_launch("start", timeout=0.05)
+        assert "GoMLX" in str(reach_exc.value)
+        assert "oMLX.app" not in str(reach_exc.value)
+
+
+class TestStatusCommand:
+    """Tests for unified `omlx status` command across installation methods."""
+
+    @staticmethod
+    def _args(**overrides):
+        values = {
+            "command": "status",
+            "json": False,
+            "timeout": 3.0,
+            "host": None,
+            "port": None,
+            "api_key": None,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    @pytest.fixture
+    def sock_path(self):
+        with tempfile.TemporaryDirectory(prefix="omlx-status-", dir="/tmp") as tmpdir:
+            yield Path(tmpdir) / "c.sock"
+
+    def test_status_app_bundle_running_human_and_json(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """App-bundle status queries the control socket without launching the app."""
+        received, close = TestLifecycleCommand._start_unix_control_server(
+            sock_path,
+            lambda _cmd, _n: {
+                "ok": True,
+                "status": "ok",
+                "state": "running",
+                "pid": 4321,
+                "host": "127.0.0.1",
+                "port": 8000,
+                "message": None,
+            },
+        )
+        try:
+            cli, open_app = TestLifecycleCommand._patch_app_bundle(
+                monkeypatch, sock_path
+            )
+            assert cli.status_command(self._args()) == 0
+            out = capsys.readouterr().out
+            assert "GoMLX server: running" in out
+            assert "dmg" in out
+            assert "http://127.0.0.1:8000" in out
+            assert "4321" in out
+
+            assert cli.status_command(self._args(json=True)) == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["status"] == "running"
+            assert payload["install_method"] == "dmg"
+            assert payload["url"] == "http://127.0.0.1:8000"
+            assert payload["pid"] == 4321
+            assert received == ["status", "status"]
+            open_app.assert_not_called()
+        finally:
+            close()
+
+    def test_status_app_bundle_stopped_when_socket_absent(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """Missing app-control socket reports stopped without launching the app."""
+        cli, open_app = TestLifecycleCommand._patch_app_bundle(monkeypatch, sock_path)
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+        )
+        monkeypatch.setattr(GlobalSettings, "load", lambda: settings)
+
+        assert cli.status_command(self._args(json=True)) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "stopped"
+        assert payload["install_method"] == "dmg"
+        assert payload["url"] == "http://127.0.0.1:8000"
+        open_app.assert_not_called()
+
+    def test_status_app_bundle_timeout_reports_unreachable(
+        self, monkeypatch, capsys, sock_path
+    ):
+        """App-control timeout fails cleanly with exit code 1 and GoMLX message."""
+        cli, open_app = TestLifecycleCommand._patch_app_bundle(monkeypatch, sock_path)
+        monkeypatch.setattr(
+            cli,
+            "_send_app_control",
+            MagicMock(side_effect=TimeoutError("Timed out waiting for GoMLX response")),
+        )
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+        )
+        monkeypatch.setattr(GlobalSettings, "load", lambda: settings)
+
+        assert cli.status_command(self._args(json=True)) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "unreachable"
+        assert "GoMLX" in payload["message"]
+        open_app.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("is_brew", "expected_method"),
+        [(True, "homebrew"), (False, "pip")],
+    )
+    def test_status_http_running_reports_health_details(
+        self, monkeypatch, capsys, is_brew, expected_method
+    ):
+        """Homebrew and source/pip installs probe GET /health and report fields."""
+        from omlx import cli
+        from omlx.utils import install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: is_brew)
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_API_KEY", raising=False)
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8123),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+        )
+        monkeypatch.setattr(GlobalSettings, "load", lambda: settings)
+
+        health_resp = MagicMock(status_code=200)
+        health_resp.json.return_value = {
+            "status": "healthy",
+            "pid": 9876,
+            "default_model": "Qwen3-8B-4bit",
+            "engine_pool": {"loaded_count": 2, "model_count": 5},
+        }
+        with patch("requests.get", return_value=health_resp) as mock_get:
+            assert cli.status_command(self._args(timeout=2.5)) == 0
+            out = capsys.readouterr().out
+            assert "GoMLX server: running" in out
+            assert expected_method in out
+            assert "http://127.0.0.1:8123" in out
+            assert "9876" in out
+            assert "Qwen3-8B-4bit" in out
+            assert "2 / 5" in out
+            mock_get.assert_called_once_with(
+                "http://127.0.0.1:8123/health", headers=None, timeout=2.5
+            )
+
+        with patch("requests.get", return_value=health_resp):
+            assert cli.status_command(self._args(json=True)) == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload == {
+                "status": "running",
+                "install_method": expected_method,
+                "url": "http://127.0.0.1:8123",
+                "pid": 9876,
+                "default_model": "Qwen3-8B-4bit",
+                "loaded_models": 2,
+                "model_count": 5,
+            }
+
+    def test_status_http_loading_returns_zero(self, monkeypatch, capsys):
+        """HTTP 503 with status=loading reports loading and exits 0."""
+        from omlx import cli
+        from omlx.utils import install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        settings = SimpleNamespace(
+            server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
+            auth=SimpleNamespace(api_key=""),
+        )
+        monkeypatch.setattr(GlobalSettings, "load", lambda: settings)
+
+        loading_resp = MagicMock(status_code=503)
+        loading_resp.json.return_value = {
+            "status": "loading",
+            "pid": 555,
+            "default_model": "qwen3",
+            "engine_pool": {"loaded_count": 0, "model_count": 1},
+        }
+        with patch("requests.get", return_value=loading_resp):
+            assert cli.status_command(self._args(json=True)) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "loading"
+        assert payload["pid"] == 555
+        assert payload["loaded_models"] == 0
+
+    def test_status_http_stopped_on_connection_error(self, monkeypatch, capsys):
+        """Network error on GET /health reports stopped and exits 1."""
+        import requests
+
+        from omlx import cli
+        from omlx.utils import install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: False)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+
+        with patch(
+            "requests.get", side_effect=requests.ConnectionError("refused")
+        ) as mock_get:
+            rc = cli.status_command(
+                self._args(host="127.0.0.1", port=9001, api_key="secret", json=True)
+            )
+        assert rc == 1
+        mock_get.assert_called_once_with(
+            "http://127.0.0.1:9001/health",
+            headers={"Authorization": "Bearer secret"},
+            timeout=3.0,
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "stopped"
+        assert payload["install_method"] == "pip"
+        assert payload["url"] == "http://127.0.0.1:9001"
+
+
+class TestConnectionErrorHints:
+    """Tests for install-aware CLI connection error messages."""
+
+    def test_pip_install_recommends_only_omlx_serve(self, monkeypatch):
+        import omlx.cli_models as cli_models
+        from omlx.cli_models import CLIModelClient
+
+        monkeypatch.setattr(cli_models, "get_install_method", lambda: "pip")
+        err = CLIModelClient("http://127.0.0.1:8000")._connection_error()
+        assert err.message == (
+            "Cannot connect to GoMLX server at http://127.0.0.1:8000.\n"
+            "Start the server with `omlx serve` and try again."
+        )
+
+    @pytest.mark.parametrize("method", ["dmg", "homebrew"])
+    def test_managed_install_recommends_start_and_serve(self, monkeypatch, method):
+        import omlx.cli_models as cli_models
+        from omlx.cli_models import CLIModelClient
+
+        monkeypatch.setattr(cli_models, "get_install_method", lambda: method)
+        err = CLIModelClient("http://127.0.0.1:8000")._connection_error()
+        assert err.message == (
+            "Cannot connect to GoMLX server at http://127.0.0.1:8000.\n"
+            "Start the server with `omlx start` or `omlx serve` and try again."
+        )
 
 
 class TestCLIEntryPoint:
@@ -1545,7 +1837,7 @@ class TestLaunchCommandFunction:
 
         assert exc.value.code == 1
         captured = capsys.readouterr()
-        assert "Cannot connect to oMLX server" in captured.err
+        assert "Cannot connect to GoMLX server" in captured.err
         assert "No models available" not in captured.out
         assert "No models available" not in captured.err
 
@@ -3346,7 +3638,7 @@ class TestCLIModelCommands:
         rc = ls_command(args)
         captured = capsys.readouterr()
         assert rc == 1
-        assert "omlx start" in captured.err
+        assert "Cannot connect to GoMLX server" in captured.err
         assert "omlx serve" in captured.err
         assert secret not in captured.out
         assert secret not in captured.err

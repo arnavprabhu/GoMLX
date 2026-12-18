@@ -24,9 +24,11 @@ from rich.progress import (
 )
 from tabulate import tabulate
 
+from ._distribution import PRODUCT_NAME
 from .integrations.base import bracket_host
 from .settings import GlobalSettings
 from .utils.formatting import format_bytes
+from .utils.install import get_install_method
 
 readline: ModuleType | None
 try:
@@ -277,9 +279,13 @@ class CLIModelClient:
         return headers
 
     def _connection_error(self) -> CLIError:
+        install_method = get_install_method()
+        if install_method in {"dmg", "homebrew"}:
+            hint = "Start the server with `omlx start` or `omlx serve` and try again."
+        else:
+            hint = "Start the server with `omlx serve` and try again."
         return CLIError(
-            f"Cannot connect to oMLX server at {self.base_url}.\n"
-            "Start the server with `omlx start` or `omlx serve` and try again."
+            f"Cannot connect to {PRODUCT_NAME} server at {self.base_url}.\n{hint}"
         )
 
     def check_health(self) -> dict:
