@@ -27,6 +27,7 @@ from .shared_models import IDPrefix, generate_id
 from .utils import (
     _consolidate_system_messages,
     _extract_text_from_content_list,
+    _flush_pending_tool_images,
     _try_parse_json,
 )
 
@@ -97,20 +98,6 @@ def _extract_tool_output_text(
         else:
             text_parts.append(str(part))
     return "\n".join(p for p in text_parts if p)
-
-
-def _flush_pending_tool_images(
-    messages: List[Dict[str, Any]],
-    pending_images: List[Dict[str, Any]],
-) -> None:
-    """Flush tool-output images as a user message after a tool run.
-
-    Emitted only once the consecutive function_call_output items end so
-    tool messages stay contiguous for strict chat templates.
-    """
-    if pending_images:
-        messages.append({"role": "user", "content": list(pending_images)})
-        pending_images.clear()
 
 
 def _flush_pending_tool_calls(
