@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -5721,6 +5722,331 @@ class TestCLIQuantizeAndHelpOverhaul:
         assert expected_err in captured.err
         if isinstance(exc, KeyboardInterrupt):
             assert str(out_dir) in captured.err
+
+    def test_quantize_help_has_force_flag(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "quantize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0
+        assert "--force" in result.stdout
+
+    @pytest.mark.parametrize("bad_bpw", ["0", "-2", "-4.5", "nan", "inf", "-inf"])
+    def test_quantize_parser_rejects_invalid_target_bpw(
+        self, monkeypatch, capsys, bad_bpw
+    ):
+        from omlx import cli
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["omlx", "quantize", "src", "dst", "--target-bpw", bad_bpw],
+        )
+        with patch.object(cli, "quantize_command") as mock_quant:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code != 0
+            mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "--target-bpw" in err
+
+    @pytest.mark.parametrize("use_force", [False, True])
+    def test_quantize_command_rejects_inplace_and_symlink(
+        self, tmp_path, capsys, use_force
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        src_link = tmp_path / "src-link"
+        src_link.symlink_to(src)
+
+        for dst in (src, src_link):
+            args = argparse.Namespace(
+                model_path=str(src),
+                output_dir=str(dst),
+                preset="w6s",
+                no_hadamard=False,
+                no_mse_clip=False,
+                include_quantized=False,
+                quantize_experts=False,
+                hessian_refine=False,
+                target_bpw=None,
+                streaming=False,
+                no_preserve_mtp=False,
+                allow_low_memory=False,
+                force=use_force,
+            )
+            with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+                rc = quantize_command(args)
+            assert rc == 1
+            mock_quant.assert_not_called()
+            err = capsys.readouterr().err
+            assert "Traceback" not in err
+            assert "must differ" in err
+
+    @pytest.mark.parametrize("use_force", [False, True])
+    def test_quantize_command_rejects_regular_file_output(
+        self, tmp_path, capsys, use_force
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_file = tmp_path / "not-a-dir"
+        out_file.write_text("existing file\n")
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_file),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+            force=use_force,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "not a directory" in err
+
+    def test_quantize_command_overwrite_guard_empty_nonempty_and_force(
+        self, tmp_path, capsys
+    ):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+
+        empty_out = tmp_path / "empty-out"
+        empty_out.mkdir()
+        nonempty_out = tmp_path / "nonempty-out"
+        nonempty_out.mkdir()
+        (nonempty_out / "model.safetensors").write_bytes(b"stale")
+
+        fake_qcfg = {
+            "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+            "switch_layers": {},
+            "hadamard": True,
+            "mse_clip": True,
+        }
+
+        def _make_args(out_path: Path, *, force: bool) -> argparse.Namespace:
+            return argparse.Namespace(
+                model_path=str(src),
+                output_dir=str(out_path),
+                preset="w6s",
+                no_hadamard=False,
+                no_mse_clip=False,
+                include_quantized=False,
+                quantize_experts=False,
+                hessian_refine=False,
+                target_bpw=None,
+                streaming=False,
+                no_preserve_mtp=False,
+                allow_low_memory=True,
+                force=force,
+            )
+
+        with patch.object(
+            sym_block_int, "quantize_checkpoint", return_value=fake_qcfg
+        ) as mock_quant:
+            rc_empty = quantize_command(_make_args(empty_out, force=False))
+        assert rc_empty == 0
+        mock_quant.assert_called_once()
+
+        with patch.object(
+            sym_block_int, "quantize_checkpoint", return_value=fake_qcfg
+        ) as mock_quant:
+            rc_blocked = quantize_command(_make_args(nonempty_out, force=False))
+        assert rc_blocked == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "--force" in err
+
+        with patch.object(
+            sym_block_int, "quantize_checkpoint", return_value=fake_qcfg
+        ) as mock_quant:
+            rc_forced = quantize_command(_make_args(nonempty_out, force=True))
+        assert rc_forced == 0
+        mock_quant.assert_called_once()
+
+    def test_quantize_command_expands_tilde_paths(self, tmp_path, monkeypatch):
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        src = tmp_path / "models" / "src-model"
+        src.mkdir(parents=True)
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        out_dir = tmp_path / "models" / "out-model"
+
+        fake_qcfg = {
+            "layers": {"layers.0.self_attn.q_proj": {"bits": 6}},
+            "switch_layers": {},
+            "hadamard": True,
+            "mse_clip": True,
+        }
+        args = argparse.Namespace(
+            model_path="~/models/src-model",
+            output_dir="~/models/out-model",
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=True,
+            force=False,
+        )
+        with patch.object(
+            sym_block_int, "quantize_checkpoint", return_value=fake_qcfg
+        ) as mock_quant:
+            rc = quantize_command(args)
+        assert rc == 0
+        mock_quant.assert_called_once()
+        assert mock_quant.call_args[0][0] == str(src.resolve())
+        assert mock_quant.call_args[0][1] == str(out_dir.resolve())
+
+    @pytest.mark.parametrize(
+        "est_exc",
+        [
+            ValueError("bad safetensors header"),
+            KeyError("weight"),
+            OSError("unreadable shard"),
+            struct.error("truncated header"),
+        ],
+    )
+    def test_quantize_command_fallback_preflight_on_estimator_errors(
+        self, tmp_path, capsys, monkeypatch, est_exc
+    ):
+        import shutil
+        from types import SimpleNamespace
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        (src / "model.safetensors").write_bytes(b"\x00" * 10_000)
+        out_dir = tmp_path / "out-model"
+
+        def _fail_estimate(*_a, **_kw):
+            raise est_exc
+
+        monkeypatch.setattr(sym_block_int, "estimate_sym_block_int", _fail_estimate)
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(total=20_000, used=15_000, free=5_000),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=64_000_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=True,
+            force=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Warning:" in err
+        assert "Insufficient free disk space" in err
+
+    def test_quantize_command_fallback_preflight_checks_ram_guardrail(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import shutil
+
+        from omlx import sym_block_int
+        from omlx.cli import quantize_command
+
+        src = tmp_path / "src-model"
+        src.mkdir()
+        (src / "config.json").write_text('{"model_type": "llama"}\n')
+        (src / "model.safetensors").write_bytes(b"\x00" * 10_000)
+        out_dir = tmp_path / "out-model"
+
+        monkeypatch.setattr(
+            sym_block_int,
+            "estimate_sym_block_int",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("corrupt header")),
+        )
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda _p: shutil._ntuple_diskusage(
+                total=100_000_000_000, used=20_000_000_000, free=80_000_000_000
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.utils.psutil_compat.virtual_memory",
+            lambda: SimpleNamespace(available=1_000_000),
+        )
+
+        args = argparse.Namespace(
+            model_path=str(src),
+            output_dir=str(out_dir),
+            preset="w6s",
+            no_hadamard=False,
+            no_mse_clip=False,
+            include_quantized=False,
+            quantize_experts=False,
+            hessian_refine=False,
+            target_bpw=None,
+            streaming=False,
+            no_preserve_mtp=False,
+            allow_low_memory=False,
+            force=False,
+        )
+        with patch.object(sym_block_int, "quantize_checkpoint") as mock_quant:
+            rc = quantize_command(args)
+
+        assert rc == 1
+        mock_quant.assert_not_called()
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Warning:" in err
+        assert "--allow-low-memory" in err
 
 
 class TestCli401GuidanceAndKeylessLoopback:

@@ -2369,6 +2369,27 @@ def convert_model_to_sym_block_int(
     return result
 
 
+def _resolve_distinct_dirs(
+    src_dir: str | Path, out_dir: str | Path
+) -> tuple[Path, Path]:
+    src_path = Path(src_dir).expanduser().resolve()
+    out_path = Path(out_dir).expanduser().resolve()
+    if src_path == out_path:
+        raise ValueError(f"Source and output directories must differ: {src_path}")
+    return src_path, out_path
+
+
+def _clean_output_weight_files(out_dir: Path) -> None:
+    if not out_dir.is_dir():
+        return
+    for item in out_dir.iterdir():
+        if (item.is_file() or item.is_symlink()) and (
+            item.name.endswith(".safetensors")
+            or item.name == "model.safetensors.index.json"
+        ):
+            item.unlink()
+
+
 def _copy_non_weight_files(src_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     for item in src_dir.iterdir():
@@ -2402,8 +2423,7 @@ def save_sym_block_int_checkpoint(
     max_shard_bytes: int = 4_500_000_000,
 ) -> Path:
     """Save a converted model and ``config.json`` to ``out_dir``."""
-    src_path = Path(src_dir)
-    out_path = Path(out_dir)
+    src_path, out_path = _resolve_distinct_dirs(src_dir, out_dir)
     _copy_non_weight_files(src_path, out_path)
 
     config = json.loads((src_path / "config.json").read_text())
@@ -2459,6 +2479,7 @@ def save_sym_block_int_checkpoint(
         shards[-1][key] = arr
         cur_bytes += arr.nbytes
 
+    _clean_output_weight_files(out_path)
     if len(shards) == 1:
         mx.save_safetensors(str(out_path / "model.safetensors"), shards[0])
     else:
@@ -2910,10 +2931,14 @@ class _ShardedSafetensorsWriter:
         self._cur_bytes = 0
         self.weight_map: dict[str, str] = {}
         self.total_size = 0
+        self._cleaned_existing = False
 
     def flush(self, force_single: bool = False) -> None:
         if not self._cur_shard:
             return
+        if not self._cleaned_existing:
+            _clean_output_weight_files(self.out_path)
+            self._cleaned_existing = True
         idx = len(self.out_shards) + 1
         fname = (
             "model.safetensors"
@@ -2981,7 +3006,17 @@ def estimate_sym_block_int(
     target_bpw: float | None = None,
 ) -> dict[str, Any]:
     """Estimate output size and effective BPW from safetensors headers without loading weights."""
-    src_path = Path(model_path)
+    auto_bpw: float | None
+    if target_bpw is not None:
+        parsed_bpw = float(target_bpw)
+        if not math.isfinite(parsed_bpw) or parsed_bpw <= 0:
+            raise ValueError(
+                f"target_bpw must be a finite number greater than 0, got {target_bpw!r}"
+            )
+        auto_bpw = parsed_bpw
+    else:
+        auto_bpw = _AUTO_BUDGET_BPW.get(preset)
+    src_path = Path(model_path).expanduser().resolve()
     config, shards, headers, plans = _load_streaming_plan(
         src_path,
         preset=preset,
@@ -2995,9 +3030,6 @@ def estimate_sym_block_int(
         else None
     )
     default_gs = int(mlx_quant.get("group_size", 64)) if mlx_quant else 64
-    auto_bpw = (
-        float(target_bpw) if target_bpw is not None else _AUTO_BUDGET_BPW.get(preset)
-    )
     source_bytes = sum(s.stat().st_size for s in shards)
     est_bytes = 0
     total_params = 0
@@ -4131,10 +4163,11 @@ def quantize_checkpoint_streaming(
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Stream safetensors shards into a ``gomlx_sym_block_int`` checkpoint without full-model RAM."""
+    src_path, out_path = _resolve_distinct_dirs(src_dir, out_dir)
     if hessian_refine or preset in _AUTO_BUDGET_BPW:
         return quantize_checkpoint(
-            src_dir,
-            out_dir,
+            src_path,
+            out_path,
             preset=preset,
             hadamard=hadamard,
             mse_clip=mse_clip,
@@ -4147,8 +4180,6 @@ def quantize_checkpoint_streaming(
             max_shard_bytes=max_shard_bytes,
         )
 
-    src_path = Path(src_dir)
-    out_path = Path(out_dir)
     config, shards, headers, plans = _load_streaming_plan(
         src_path,
         preset=preset,
@@ -4321,6 +4352,7 @@ def quantize_checkpoint(
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Convert a local checkpoint to ``gomlx_sym_block_int`` and save it."""
+    src_path, out_path = _resolve_distinct_dirs(src_dir, out_dir)
     resolved_bpw = (
         float(target_bpw)
         if target_bpw is not None
@@ -4329,8 +4361,8 @@ def quantize_checkpoint(
     use_auto = resolved_bpw is not None
     if streaming and not hessian_refine and not use_auto:
         return quantize_checkpoint_streaming(
-            src_dir,
-            out_dir,
+            src_path,
+            out_path,
             preset=preset,
             hadamard=hadamard,
             mse_clip=mse_clip,
@@ -4342,7 +4374,6 @@ def quantize_checkpoint(
             max_shard_bytes=max_shard_bytes,
         )
 
-    src_path = Path(src_dir)
     src_cfg = json.loads((src_path / "config.json").read_text())
     has_src_mlx_quant = isinstance(src_cfg.get("quantization"), dict)
 
@@ -4460,7 +4491,7 @@ def quantize_checkpoint(
     save_sym_block_int_checkpoint(
         model,
         src_path,
-        out_dir,
+        out_path,
         quant_config,
         preserve_mtp=preserve_mtp,
         max_shard_bytes=max_shard_bytes,

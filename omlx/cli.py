@@ -1469,9 +1469,21 @@ def _format_quantize_preset_epilog() -> str:
     return "\n".join(lines)
 
 
+def _safetensors_total_bytes(model_dir: Path) -> int:
+    total = 0
+    for shard in model_dir.glob("*.safetensors"):
+        try:
+            if shard.is_file():
+                total += shard.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 def quantize_command(args: argparse.Namespace) -> int:
     """Validate inputs, run GoMLX quantization with live progress, and print a summary."""
-    model_dir = Path(args.model_path)
+    model_dir = Path(args.model_path).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
     if not model_dir.exists() or not model_dir.is_dir():
         print(
             f"Error: Source model directory not found: {model_dir}\n"
@@ -1483,6 +1495,28 @@ def quantize_command(args: argparse.Namespace) -> int:
         print(
             f"Error: Missing config.json in {model_dir}\n"
             "Provide a valid local model directory containing config.json and safetensors weights.",
+            file=sys.stderr,
+        )
+        return 1
+    if output_dir == model_dir:
+        print(
+            f"Error: Source and output directories must differ: {output_dir}\n"
+            "In-place quantization is not supported. Choose a separate output directory.",
+            file=sys.stderr,
+        )
+        return 1
+    if output_dir.exists() and not output_dir.is_dir():
+        print(
+            f"Error: Output path exists and is not a directory: {output_dir}\n"
+            "Choose a directory path for the quantized checkpoint.",
+            file=sys.stderr,
+        )
+        return 1
+    force = bool(getattr(args, "force", False))
+    if output_dir.exists() and not force and any(output_dir.iterdir()):
+        print(
+            f"Error: Output directory already exists and is not empty: {output_dir}\n"
+            "Choose a different output directory or pass --force to overwrite it.",
             file=sys.stderr,
         )
         return 1
@@ -1529,7 +1563,7 @@ def quantize_command(args: argparse.Namespace) -> int:
         est = None
         try:
             est = estimate_sym_block_int(
-                args.model_path,
+                str(model_dir),
                 args.preset,
                 quantize_experts=args.quantize_experts,
                 include_quantized=args.include_quantized,
@@ -1538,8 +1572,12 @@ def quantize_command(args: argparse.Namespace) -> int:
                 streaming=args.streaming,
                 target_bpw=target_bpw,
             )
-        except (ValueError, KeyError, OSError, struct.error):
-            est = None
+        except (ValueError, KeyError, OSError, struct.error) as exc:
+            print(
+                f"Warning: Preflight estimation failed ({exc}); "
+                "falling back to source safetensors size for disk and memory checks.",
+                file=sys.stderr,
+            )
 
         if est is not None:
             est_output_bytes = int(est.get("estimated_size_bytes") or 0)
@@ -1551,19 +1589,38 @@ def quantize_command(args: argparse.Namespace) -> int:
                 f"(~{est['effective_bpw']} bpw), {mode_label} RAM ~{format_size(est_ram_bytes)}",
                 flush=True,
             )
-            validate_quant_preflight(
-                args.output_dir,
-                est_output_bytes,
-                est_ram_bytes,
-                allow_low_memory=allow_low_memory,
-                memory_mode=mem_mode,
-                surface="cli",
-                can_stream=can_stream,
+        else:
+            source_bytes = _safetensors_total_bytes(model_dir)
+            uses_full_model = (
+                args.hessian_refine
+                or target_bpw is not None
+                or preset_uses_auto_budget(args.preset)
+                or not args.streaming
             )
+            mem_mode = "full_model" if uses_full_model else "streaming"
+            est_output_bytes = source_bytes
+            if source_bytes == 0:
+                est_ram_bytes = 0
+            elif args.hessian_refine:
+                est_ram_bytes = int(source_bytes * 1.35) + 512 * 1024 * 1024
+            elif uses_full_model:
+                est_ram_bytes = max(256 * 1024 * 1024, source_bytes)
+            else:
+                est_ram_bytes = max(256 * 1024 * 1024, int(source_bytes * 0.15))
+
+        validate_quant_preflight(
+            str(output_dir),
+            est_output_bytes,
+            est_ram_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode=mem_mode,
+            surface="cli",
+            can_stream=can_stream,
+        )
 
         qcfg = quantize_checkpoint(
-            args.model_path,
-            args.output_dir,
+            str(model_dir),
+            str(output_dir),
             preset=args.preset,
             hadamard=not args.no_hadamard,
             mse_clip=not args.no_mse_clip,
@@ -1582,7 +1639,7 @@ def quantize_command(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         _finish_tty_line()
         print(
-            f"Quantization cancelled. Partial output may remain in {args.output_dir}.",
+            f"Quantization cancelled. Partial output may remain in {output_dir}.",
             file=sys.stderr,
         )
         return 130
@@ -1605,7 +1662,7 @@ def quantize_command(args: argparse.Namespace) -> int:
     print(
         f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
         f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
-        f"-> {args.output_dir}"
+        f"-> {output_dir}"
     )
     return 0
 
@@ -2208,7 +2265,7 @@ Example directory structure:
     )
     quantize_parser.add_argument(
         "--target-bpw",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
@@ -2226,6 +2283,11 @@ Example directory structure:
         "--allow-low-memory",
         action="store_true",
         help="Proceed even when estimated peak RAM exceeds currently available host memory",
+    )
+    quantize_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing non-empty output directory (cannot target the source directory)",
     )
 
     ls_parser = subparsers.add_parser(
