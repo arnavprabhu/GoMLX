@@ -1424,5 +1424,9 @@
   "usage.heatmap_tier_2": "Moyen",
   "usage.heatmap_tier_3": "Élevé",
   "usage.heatmap_tier_4": "Pic",
-  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails."
+  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails.",
+  "bench.progress.cancelling": "Annulation...",
+  "bench.progress.starting_badge": "Démarrage",
+  "ctx_bench.progress.cancelling": "Annulation...",
+  "acc_bench.progress.cancelling": "Annulation..."
 }

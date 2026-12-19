@@ -2443,5 +2443,9 @@
   "usage.heatmap_tier_3": "Vysoké",
   "usage.heatmap_tier_4": "Špička",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokenů · {tier}",
-  "usage.heatmap_hint": "Šipkami procházejte hodiny a dny; klávesou Escape skryjete podrobnosti."
+  "usage.heatmap_hint": "Šipkami procházejte hodiny a dny; klávesou Escape skryjete podrobnosti.",
+  "bench.progress.cancelling": "Rušení...",
+  "bench.progress.starting_badge": "Spouštění",
+  "ctx_bench.progress.cancelling": "Rušení...",
+  "acc_bench.progress.cancelling": "Rušení..."
 }

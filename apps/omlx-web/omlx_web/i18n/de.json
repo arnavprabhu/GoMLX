@@ -2452,5 +2452,9 @@
   "usage.heatmap_tier_3": "Hoch",
   "usage.heatmap_tier_4": "Spitze",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} Token · {tier}",
-  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus."
+  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus.",
+  "bench.progress.cancelling": "Wird abgebrochen...",
+  "bench.progress.starting_badge": "Wird gestartet",
+  "ctx_bench.progress.cancelling": "Wird abgebrochen...",
+  "acc_bench.progress.cancelling": "Wird abgebrochen..."
 }

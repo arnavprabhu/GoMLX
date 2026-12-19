@@ -2599,5 +2599,9 @@
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Picco",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} token · {tier}",
-  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli."
+  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli.",
+  "bench.progress.cancelling": "Annullamento...",
+  "bench.progress.starting_badge": "Avvio",
+  "ctx_bench.progress.cancelling": "Annullamento...",
+  "acc_bench.progress.cancelling": "Annullamento..."
 }

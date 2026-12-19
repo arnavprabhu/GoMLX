@@ -1431,5 +1431,9 @@
   "usage.heatmap_tier_2": "Medio",
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Máximo",
-  "usage.heatmap_hint": "Usa las flechas para inspeccionar horas y días; pulsa Escape para ocultar los detalles."
+  "usage.heatmap_hint": "Usa las flechas para inspeccionar horas y días; pulsa Escape para ocultar los detalles.",
+  "bench.progress.cancelling": "Cancelando...",
+  "bench.progress.starting_badge": "Iniciando",
+  "ctx_bench.progress.cancelling": "Cancelando...",
+  "acc_bench.progress.cancelling": "Cancelando..."
 }

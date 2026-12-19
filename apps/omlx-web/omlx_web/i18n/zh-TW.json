@@ -1611,5 +1611,9 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "峰值",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 個 Token · {tier}",
-  "usage.heatmap_hint": "使用方向鍵檢視各小時與日期；按 Escape 隱藏詳情。"
+  "usage.heatmap_hint": "使用方向鍵檢視各小時與日期；按 Escape 隱藏詳情。",
+  "bench.progress.cancelling": "正在取消...",
+  "bench.progress.starting_badge": "啟動中",
+  "ctx_bench.progress.cancelling": "正在取消...",
+  "acc_bench.progress.cancelling": "正在取消..."
 }
