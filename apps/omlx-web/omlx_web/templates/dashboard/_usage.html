@@ -37,16 +37,16 @@
             {% call ui.status_banner('data.totals.requests === 0', kind='status', cls='text-sm text-neutral-500 mb-3') %}{{ t('usage.empty') }}{% endcall %}
             <div class="border border-neutral-200 rounded-xl overflow-hidden mb-5">
                 {% call ui.scrollable_region(aria_label=t('usage.heading'), cls='overflow-x-auto') %}
-                    <table class="usage-model-table w-full text-sm text-right">
+                    {% call ui.data_table(caption=t('usage.heading'), cls='usage-model-table w-full text-sm text-right') %}
                         <thead class="bg-neutral-50 text-xs text-neutral-500">
                             <tr>
-                                <th class="p-3 text-left">{{ t('usage.model') }}</th>
-                                <th class="p-3">{{ t('usage.requests') }}</th>
-                                <th class="p-3">{{ t('usage.prompt') }}</th>
-                                <th class="p-3">{{ t('usage.output') }}</th>
-                                <th class="p-3">{{ t('usage.cached') }}</th>
-                                <th class="p-3">{{ t('usage.total') }}</th>
-                                <th class="p-3">{{ t('usage.speed') }}</th>
+                                <th scope="col" class="p-3 text-left">{{ t('usage.model') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.requests') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.prompt') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.output') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.cached') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.total') }}</th>
+                                <th scope="col" class="p-3">{{ t('usage.speed') }}</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -73,7 +73,7 @@
                                 </tr>
                             </template>
                         </tbody>
-                    </table>
+                    {% endcall %}
                 {% endcall %}
             </div>
             <div class="border border-neutral-200 rounded-xl p-4">
