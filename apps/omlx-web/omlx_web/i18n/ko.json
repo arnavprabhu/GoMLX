@@ -1655,5 +1655,10 @@
   "usage.heatmap_tier_3": "높음",
   "usage.heatmap_tier_4": "최대",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 토큰 · {tier}",
-  "usage.heatmap_hint": "화살표 키로 시간과 날짜를 확인하고 Escape 키로 세부 정보를 숨깁니다."
+  "usage.heatmap_hint": "화살표 키로 시간과 날짜를 확인하고 Escape 키로 세부 정보를 숨깁니다.",
+  "settings.search.status_one": "일치하는 설정 {count}개.",
+  "settings.search.status_many": "일치하는 설정 {count}개.",
+  "settings.search.status_empty": "\"{query}\"와 일치하는 설정이 없습니다.",
+  "settings.search.status_switched_tab": "{tab} 탭으로 전환되었습니다.",
+  "settings.search.status_cleared": "검색어가 지워졌습니다."
 }

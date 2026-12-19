@@ -1610,6 +1610,9 @@
                 if (tab !== 'global' && this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
                     if (!(await this.confirmLeaveGlobalSettings())) return;
                 }
+                if (tab !== 'global') {
+                    this._globalSettingsSearchAnnouncer?.cancel?.();
+                }
                 this.activeTab = tab;
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
@@ -1683,6 +1686,7 @@
 
             setModelSettingsTab(tab) {
                 if (!['essentials', 'performance', 'experimental'].includes(tab)) return;
+                this._modelSettingsSearchAnnouncer?.cancel?.();
                 this.modelSettingsTab = tab;
                 this.$nextTick(() => {
                     if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
@@ -1820,7 +1824,7 @@
                 if (event.key === 'Escape' && !this.showModelSettingsModal) {
                     if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsSearchActive) {
                         event.preventDefault?.();
-                        this.clearGlobalSettingsSearch();
+                        this.clearGlobalSettingsSearch({ restoreFocus: true, announce: true });
                     }
                 }
             },
@@ -1899,11 +1903,97 @@
                 return extra.join(' ');
             },
 
+            _translateSearchStatus(key, fallback) {
+                if (typeof window !== 'undefined' && typeof window.t === 'function') {
+                    const value = window.t(key);
+                    if (value && value !== key) return value;
+                }
+                return fallback;
+            },
+
+            _getSettingsSearchAnnouncer(scope) {
+                const prop = scope === 'model' ? '_modelSettingsSearchAnnouncer' : '_globalSettingsSearchAnnouncer';
+                if (!this[prop]) {
+                    if (typeof window !== 'undefined' && typeof window.omlxCommon?.createDebouncedAnnouncer === 'function') {
+                        this[prop] = window.omlxCommon.createDebouncedAnnouncer({ delayMs: 350, politeness: 'polite' });
+                    } else {
+                        let timer = null;
+                        const cancel = () => {
+                            if (timer !== null) {
+                                clearTimeout(timer);
+                                timer = null;
+                            }
+                        };
+                        const emit = (msg) => {
+                            const text = msg == null ? '' : String(msg).trim();
+                            if (text && typeof window !== 'undefined' && typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(text, 'polite');
+                            }
+                        };
+                        this[prop] = {
+                            cancel,
+                            schedule(msg) {
+                                cancel();
+                                const text = msg == null ? '' : String(msg).trim();
+                                if (!text) return;
+                                timer = setTimeout(() => {
+                                    timer = null;
+                                    emit(text);
+                                }, 350);
+                            },
+                            announceNow(msg) {
+                                cancel();
+                                emit(msg);
+                            },
+                        };
+                    }
+                }
+                return this[prop];
+            },
+
+            _restoreSettingsSearchFocus(inputId) {
+                const nextTick = typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : null;
+                if (typeof window !== 'undefined' && typeof window.omlxCommon?.restoreFocus === 'function') {
+                    window.omlxCommon.restoreFocus(inputId, { nextTick });
+                    return;
+                }
+                const run = () => {
+                    const el = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+                        ? document.getElementById(inputId)
+                        : null;
+                    el?.focus?.();
+                };
+                if (nextTick) {
+                    nextTick(run);
+                } else {
+                    setTimeout(run, 0);
+                }
+            },
+
+            _formatSettingsSearchStatus(total, query, switchedTab = null) {
+                if (total === 0) {
+                    return this._translateSearchStatus(
+                        'settings.search.status_empty',
+                        'No matching settings for "{query}".',
+                    ).replace('{query}', query);
+                }
+                const countMsg = total === 1
+                    ? this._translateSearchStatus('settings.search.status_one', '{count} matching setting.').replace('{count}', '1')
+                    : this._translateSearchStatus('settings.search.status_many', '{count} matching settings.').replace('{count}', String(total));
+                if (switchedTab) {
+                    const tabLabel = this._translateSearchStatus('modal.model_settings.tab.' + switchedTab, switchedTab);
+                    const tabMsg = this._translateSearchStatus('settings.search.status_switched_tab', 'Switched to {tab}.').replace('{tab}', tabLabel);
+                    return `${countMsg} ${tabMsg}`;
+                }
+                return countMsg;
+            },
+
             applyGlobalSettingsSearch() {
                 const terms = tokenizeSettingsSearchQuery(this.globalSettingsSearch);
                 const hasDom = typeof document !== 'undefined' && typeof document.getElementById === 'function' && Boolean(document.getElementById('settings-server'));
 
                 if (!terms.length) {
+                    this._getSettingsSearchAnnouncer('global').cancel();
                     this.globalSettingsSearchMatches = {};
                     this.globalSettingsSearchTotalMatches = 0;
                     if (this._settingsAdvancedOpenBeforeSearch !== null) {
@@ -1987,11 +2077,24 @@
                     const firstVisible = ALL_GLOBAL_SETTINGS_SECTIONS.find((sid) => (counts[sid] || 0) > 0);
                     if (firstVisible) this.settingsActiveSection = firstVisible;
                 }
+                this._getSettingsSearchAnnouncer('global').schedule(
+                    this._formatSettingsSearchStatus(total, this.globalSettingsSearch.trim()),
+                );
             },
 
-            clearGlobalSettingsSearch() {
+            clearGlobalSettingsSearch(options = {}) {
+                const { restoreFocus = false, announce = false } = options || {};
+                this._getSettingsSearchAnnouncer('global').cancel();
                 this.globalSettingsSearch = '';
                 this.applyGlobalSettingsSearch();
+                if (announce) {
+                    this._getSettingsSearchAnnouncer('global').announceNow(
+                        this._translateSearchStatus('settings.search.status_cleared', 'Search cleared.'),
+                    );
+                }
+                if (restoreFocus) {
+                    this._restoreSettingsSearchFocus('global-settings-search');
+                }
             },
 
             _modelSettingsRowMetadata(tab, sectionId, rowEl) {
@@ -2021,6 +2124,7 @@
                 const tabs = ['essentials', 'performance', 'experimental'];
 
                 if (!terms.length) {
+                    this._getSettingsSearchAnnouncer('model').cancel();
                     this.modelSettingsSearchCounts = { essentials: 0, performance: 0, experimental: 0, presets: 0 };
                     this.modelSettingsSearchTotalMatches = 0;
                     if (hasDom) {
@@ -2100,6 +2204,7 @@
                 this.modelSettingsSearchTotalMatches = counts.essentials + counts.performance + counts.experimental + counts.presets;
 
                 // If the active tab has 0 matches, switch to the first visible tab with matches.
+                let switchedTab = null;
                 if (counts[this.modelSettingsTab] === 0) {
                     const firstMatchingTab = tabs.find((tab) => {
                         if (counts[tab] <= 0) return false;
@@ -2111,13 +2216,31 @@
                     });
                     if (firstMatchingTab) {
                         this.modelSettingsTab = firstMatchingTab;
+                        switchedTab = firstMatchingTab;
                     }
                 }
+                this._getSettingsSearchAnnouncer('model').schedule(
+                    this._formatSettingsSearchStatus(
+                        this.modelSettingsSearchTotalMatches,
+                        this.modelSettingsSearch.trim(),
+                        switchedTab,
+                    ),
+                );
             },
 
-            clearModelSettingsSearch() {
+            clearModelSettingsSearch(options = {}) {
+                const { restoreFocus = false, announce = false } = options || {};
+                this._getSettingsSearchAnnouncer('model').cancel();
                 this.modelSettingsSearch = '';
                 this.applyModelSettingsSearch();
+                if (announce) {
+                    this._getSettingsSearchAnnouncer('model').announceNow(
+                        this._translateSearchStatus('settings.search.status_cleared', 'Search cleared.'),
+                    );
+                }
+                if (restoreFocus) {
+                    this._restoreSettingsSearchFocus('ms-settings-search');
+                }
             },
 
             handleModelSettingsEscape() {
@@ -2131,7 +2254,7 @@
                     return;
                 }
                 if (this.modelSettingsSearchActive) {
-                    this.clearModelSettingsSearch();
+                    this.clearModelSettingsSearch({ restoreFocus: true, announce: true });
                     return;
                 }
                 if (this.presetsDrawerOpen) {

@@ -36,30 +36,19 @@
                 {% set ms_llm_non_diffusion = "(" ~ ms_llm ~ ") && !modelSettings.is_diffusion_model" %}
 
                 <!-- Model Settings Live Search Bar -->
-                <div class="ms-search-bar flex-shrink-0">
-                    <div class="ms-search-bar__wrap">
-                        <i data-lucide="search" class="settings-rail__search-icon w-4 h-4" aria-hidden="true"></i>
-                        <input id="ms-settings-search"
-                               type="text"
-                               x-model="modelSettingsSearch"
-                               @input="applyModelSettingsSearch()"
-                               @keydown.escape="if (modelSettingsSearch.trim()) { $event.preventDefault(); $event.stopPropagation(); clearModelSettingsSearch(); }"
-                               placeholder="{{ t('modal.model_settings.search.placeholder') }}"
-                               aria-label="{{ t('modal.model_settings.search.aria_label') }}"
-                               autocomplete="off"
-                               spellcheck="false"
-                               class="settings-rail__search-input">
-                        <button type="button"
-                                x-show="modelSettingsSearch.trim().length > 0"
-                                x-cloak
-                                @click="clearModelSettingsSearch()"
-                                aria-label="{{ t('settings.search.clear') }}"
-                                title="{{ t('settings.search.clear') }}"
-                                class="settings-rail__search-clear">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
-                        </button>
-                    </div>
-                </div>
+                {{ ui.settings_search_field(
+                    'ms-settings-search',
+                    'modelSettingsSearch',
+                    'applyModelSettingsSearch()',
+                    'clearModelSettingsSearch({ restoreFocus: true, announce: true })',
+                    placeholder=t('modal.model_settings.search.placeholder'),
+                    aria_label=t('modal.model_settings.search.aria_label'),
+                    clear_label=t('settings.search.clear'),
+                    outer_cls='ms-search-bar flex-shrink-0',
+                    wrapper_cls='ms-search-bar__wrap'
+                ) }}
+                <!-- Persistent modal-scoped live region for screen reader status updates inside top-layer dialog -->
+                <div id="ms-settings-sr-status" class="sr-only" data-omlx-sr-live="polite" role="status" aria-live="polite" aria-atomic="true"></div>
 
                 <!-- Three-Tab Segmented Bar -->
                 <div class="flex-shrink-0 flex items-center gap-2 px-4 sm:px-6 py-2.5 bg-white border-b border-neutral-200 overflow-x-auto"
@@ -154,19 +143,14 @@
                 {% set ms_rows = "settings-rows rounded-xl border border-neutral-200 bg-neutral-50" %}
 
                 <!-- Model Settings Search Empty State -->
-                <div x-show="modelSettingsSearchActive && modelSettingsSearchCounts[modelSettingsTab] === 0"
-                     x-cloak
-                     class="settings-search-empty my-4">
-                    <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
-                    <p class="text-sm font-semibold text-neutral-900">{{ t('modal.model_settings.search.empty_title') }}</p>
-                    <p class="text-xs text-neutral-500"
-                       x-text="window.t('modal.model_settings.search.empty_hint').replace('{query}', modelSettingsSearch.trim())"></p>
-                    <button type="button"
-                            @click="clearModelSettingsSearch()"
-                            class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
-                        {{ t('settings.search.clear') }}
-                    </button>
-                </div>
+                {{ ui.settings_search_empty(
+                    'modelSettingsSearchActive && modelSettingsSearchCounts[modelSettingsTab] === 0',
+                    t('modal.model_settings.search.empty_title'),
+                    "window.t('modal.model_settings.search.empty_hint').replace('{query}', modelSettingsSearch.trim())",
+                    'clearModelSettingsSearch({ restoreFocus: true, announce: true })',
+                    clear_label=t('settings.search.clear'),
+                    cls='settings-search-empty my-4'
+                ) }}
 
                 <!-- Tab 1: Essentials -->
                 <div id="ms-panel-essentials" role="tabpanel" aria-labelledby="ms-tab-essentials"

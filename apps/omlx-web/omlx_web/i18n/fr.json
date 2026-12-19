@@ -1424,5 +1424,10 @@
   "usage.heatmap_tier_2": "Moyen",
   "usage.heatmap_tier_3": "Élevé",
   "usage.heatmap_tier_4": "Pic",
-  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails."
+  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails.",
+  "settings.search.status_one": "{count} paramètre correspondant.",
+  "settings.search.status_many": "{count} paramètres correspondants.",
+  "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
+  "settings.search.status_switched_tab": "Basculé vers {tab}.",
+  "settings.search.status_cleared": "Recherche effacée."
 }

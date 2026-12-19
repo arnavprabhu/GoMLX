@@ -2599,5 +2599,10 @@
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Picco",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} token · {tier}",
-  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli."
+  "usage.heatmap_hint": "Usa i tasti freccia per ispezionare ore e giorni; premi Esc per nascondere i dettagli.",
+  "settings.search.status_one": "{count} impostazione corrispondente.",
+  "settings.search.status_many": "{count} impostazioni corrispondenti.",
+  "settings.search.status_empty": "Nessuna impostazione corrispondente per \"{query}\".",
+  "settings.search.status_switched_tab": "Passato a {tab}.",
+  "settings.search.status_cleared": "Ricerca azzerata."
 }

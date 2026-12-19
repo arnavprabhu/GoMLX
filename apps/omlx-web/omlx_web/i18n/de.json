@@ -2452,5 +2452,10 @@
   "usage.heatmap_tier_3": "Hoch",
   "usage.heatmap_tier_4": "Spitze",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} Token · {tier}",
-  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus."
+  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus.",
+  "settings.search.status_one": "{count} passende Einstellung.",
+  "settings.search.status_many": "{count} passende Einstellungen.",
+  "settings.search.status_empty": "Keine passenden Einstellungen für „{query}“.",
+  "settings.search.status_switched_tab": "Gewechselt zu {tab}.",
+  "settings.search.status_cleared": "Suche geleert."
 }

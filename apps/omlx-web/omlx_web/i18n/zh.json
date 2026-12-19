@@ -2625,5 +2625,10 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "峰值",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 个 Token · {tier}",
-  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。"
+  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。",
+  "settings.search.status_one": "找到 {count} 项匹配设置。",
+  "settings.search.status_many": "找到 {count} 项匹配设置。",
+  "settings.search.status_empty": "没有匹配“{query}”的设置。",
+  "settings.search.status_switched_tab": "已切换到{tab}。",
+  "settings.search.status_cleared": "已清除搜索。"
 }
