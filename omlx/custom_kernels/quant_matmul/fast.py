@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import platform
 import re
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ from .._loader import native_stream_kwargs as _native_stream_kwargs
 
 logger = logging.getLogger(__name__)
 _ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
+_native_dispatch_bypass = threading.local()
 
 
 def is_native_available() -> bool:
@@ -25,7 +29,29 @@ def import_error() -> Exception | None:
     return _IMPORT_ERROR
 
 
+def is_native_dispatch_bypassed() -> bool:
+    """True when the calling thread has temporarily disabled native matmul dispatch."""
+    return getattr(_native_dispatch_bypass, "depth", 0) > 0
+
+
+@contextlib.contextmanager
+def bypass_native_dispatch() -> Iterator[None]:
+    """Disable native ``has_symbol`` dispatch on the calling thread within a scope.
+
+    Re-entrant and exception-safe: nested contexts restore the exact previous
+    depth on exit or error without affecting other threads serving inference.
+    """
+    prev = getattr(_native_dispatch_bypass, "depth", 0)
+    _native_dispatch_bypass.depth = prev + 1
+    try:
+        yield
+    finally:
+        _native_dispatch_bypass.depth = prev
+
+
 def has_symbol(name: str) -> bool:
+    if getattr(_native_dispatch_bypass, "depth", 0) > 0:
+        return False
     return hasattr(_ext, name)
 
 
@@ -704,9 +730,7 @@ def oq_a8_decode_weights(
     in device memory.
     """
     if _ext is None or not hasattr(_ext, "oq_a8_decode_weights"):
-        raise RuntimeError(
-            "oq_a8_decode_weights native kernel is unavailable"
-        )
+        raise RuntimeError("oq_a8_decode_weights native kernel is unavailable")
     return _ext.oq_a8_decode_weights(
         weight,
         bits,
@@ -781,9 +805,7 @@ def mxfp4_gather_qmm_pair_blocks(
             variant,
             **_native_stream_kwargs(stream),
         )
-    raise RuntimeError(
-        "mxfp4_gather_qmm_pair_blocks native kernel is unavailable"
-    )
+    raise RuntimeError("mxfp4_gather_qmm_pair_blocks native kernel is unavailable")
 
 
 def mxfp4_gather_qmm_pair_concat_blocks(
@@ -798,9 +820,7 @@ def mxfp4_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(
-        _ext, "mxfp4_gather_qmm_pair_concat_blocks"
-    ):
+    if _ext is not None and hasattr(_ext, "mxfp4_gather_qmm_pair_concat_blocks"):
         return _ext.mxfp4_gather_qmm_pair_concat_blocks(
             x,
             weight0,
@@ -881,9 +901,7 @@ def affine_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(
-        _ext, "affine_gather_qmm_pair_concat_blocks"
-    ):
+    if _ext is not None and hasattr(_ext, "affine_gather_qmm_pair_concat_blocks"):
         return _ext.affine_gather_qmm_pair_concat_blocks(
             x,
             weight0,
