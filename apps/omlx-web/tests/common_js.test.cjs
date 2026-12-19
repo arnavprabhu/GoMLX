@@ -399,4 +399,3 @@ test('domId generates deterministic, valid, collision-resistant HTML IDs', () =>
         assert.ok(id.startsWith('mcp-server-tools-'));
     }
 });
-
