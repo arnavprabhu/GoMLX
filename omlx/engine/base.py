@@ -1445,12 +1445,15 @@ class _BatchedEngineBase(BaseEngine):
         is_partial: bool | None = None,
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
+        *,
+        _messages_prepared: bool = False,
     ) -> tuple[str, list[int]]:
         """Render and tokenize a chat prompt for reuse within one request."""
         from ..api.tool_calling import convert_tools_for_template
         from ..utils.prefix_tokens import encode_prompt
 
-        messages = self._prepare_chat_prompt_messages(messages)
+        if not _messages_prepared:
+            messages = self._prepare_chat_prompt_messages(messages)
         template_tools = convert_tools_for_template(tools) if tools else None
         prompt = self._apply_chat_template(
             messages,
