@@ -4821,3 +4821,95 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
         violation=violation,
         mutated_violation=mutated_violation,
     )
+
+
+def test_inv_a28_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A28: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
+    budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")
+    dense_0, dense_1, routed_0, routed_1 = z3.Ints("dense_0 dense_1 routed_0 routed_1")
+    premises = [
+        budget >= 0,
+        delta_0 > 0,
+        delta_1 > 0,
+        delta_0 == delta_1,
+        routed_0 > routed_1,
+        dense_1 > dense_0,
+    ]
+
+    # Exact algorithm: routed targets rank by routed_scores, and upgrades only commit if delta <= remaining.
+    pick_0_first = routed_0 > routed_1
+    first_cost = z3.If(pick_0_first, delta_0, delta_1)
+    second_cost = z3.If(pick_0_first, delta_1, delta_0)
+    take_first = first_cost <= budget
+    rem_after_first = z3.If(take_first, budget - first_cost, budget)
+    take_second = second_cost <= rem_after_first
+    rem_after_second = z3.If(
+        take_second, rem_after_first - second_cost, rem_after_first
+    )
+    used_bytes = budget - rem_after_second
+
+    layer0_upgraded = z3.If(pick_0_first, take_first, take_second)
+    layer1_upgraded = z3.If(pick_0_first, take_second, take_first)
+
+    violation = z3.Or(
+        rem_after_second < 0,
+        used_bytes > budget,
+        z3.And(layer1_upgraded, z3.Not(layer0_upgraded)),
+    )
+
+    # Mutation: rank routed targets by dense layer_scores instead of routed_scores.
+    mut_pick_0_first = dense_0 > dense_1
+    mut_first_cost = z3.If(mut_pick_0_first, delta_0, delta_1)
+    mut_second_cost = z3.If(mut_pick_0_first, delta_1, delta_0)
+    mut_take_first = mut_first_cost <= budget
+    mut_rem_1 = z3.If(mut_take_first, budget - mut_first_cost, budget)
+    mut_take_second = mut_second_cost <= mut_rem_1
+    mut_l0 = z3.If(mut_pick_0_first, mut_take_first, mut_take_second)
+    mut_l1 = z3.If(mut_pick_0_first, mut_take_second, mut_take_first)
+    mutated_violation = z3.Or(
+        z3.And(mut_l1, z3.Not(mut_l0)),
+    )
+
+    assert_proven_invariant(
+        name="INV-A28-bit-allocation-budget-and-routed-tiebreak",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a29_context_scoped_native_dispatch_bypass_restoration():
+    """INV-A29: Re-entrant bypass_native_dispatch restores depth and has_symbol on normal or exception exit."""
+    d0 = z3.Int("d0")
+    raised, ext_has_sym = z3.Bools("raised ext_has_sym")
+    premises = [d0 >= 0]
+
+    # Enter scope: depth = d0 + 1; inside scope has_symbol is False regardless of ext_has_sym.
+    d_in = d0 + 1
+    has_sym_in = z3.If(d_in > 0, z3.BoolVal(False), ext_has_sym)
+    # Finally block always restores exact previous depth d0 whether raised is True or False.
+    d_out = d0
+    has_sym_out = z3.If(d_out > 0, z3.BoolVal(False), ext_has_sym)
+    has_sym_before = z3.If(d0 > 0, z3.BoolVal(False), ext_has_sym)
+
+    violation = z3.Or(
+        d_in <= 0,
+        has_sym_in,
+        d_out != d0,
+        has_sym_out != has_sym_before,
+    )
+
+    # Mutation: forget to restore depth when an exception is raised inside the scope.
+    mut_d_out = z3.If(raised, d_in, d0)
+    mut_has_sym_out = z3.If(mut_d_out > 0, z3.BoolVal(False), ext_has_sym)
+    mutated_violation = z3.Or(
+        mut_d_out != d0,
+        mut_has_sym_out != has_sym_before,
+    )
+
+    assert_proven_invariant(
+        name="INV-A29-bypass-native-dispatch-restoration",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )

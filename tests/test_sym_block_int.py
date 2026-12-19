@@ -2501,3 +2501,79 @@ def test_sym_qmm_t_nax_prefill_dispatch_matches_dequant(bits):
         mx.sqrt(mx.mean((out.astype(mx.float32) - ref) ** 2)) / mx.sqrt(mx.mean(ref**2))
     )
     assert rmse < 0.02
+
+
+def test_plan_sym_bits_by_sensitivity_optional_layer_and_routed_scores():
+    from omlx.sym_block_int import SymSwitchLinear, plan_sym_bits_by_sensitivity
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = nn.Module()
+            w = mx.random.normal((2, 128, 256), key=mx.random.key(7)).astype(mx.float16)
+            experts = [pack_sym_weights(w[e], bits=6, hadamard=False) for e in range(2)]
+            sw = SymSwitchLinear(256, 128, 2, bits=6, hadamard=False)
+            sw.weight = mx.stack([p for p, _ in experts], axis=0)
+            sw.scales = mx.stack([s for _, s in experts], axis=0)
+            self.mlp.switch_mlp.down_proj = sw
+
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = [_Layer(), _Layer()]
+
+    mx.random.seed(11)
+    model = _ToyModel()
+    # Make layer 0 and layer 1 have identical weights & Hessians so only scores break ties.
+    model.model.layers[1].self_attn.q_proj.weight = model.model.layers[
+        0
+    ].self_attn.q_proj.weight
+    model.model.layers[1].mlp.switch_mlp.down_proj.weight = model.model.layers[
+        0
+    ].mlp.switch_mlp.down_proj.weight
+    model.model.layers[1].mlp.switch_mlp.down_proj.scales = model.model.layers[
+        0
+    ].mlp.switch_mlp.down_proj.scales
+    eye = mx.eye(256, dtype=mx.float32)
+    hessians = {
+        "model.layers.0.self_attn.q_proj": eye,
+        "model.layers.1.self_attn.q_proj": eye,
+        "model.layers.0.mlp.switch_mlp.down_proj": eye,
+        "model.layers.1.mlp.switch_mlp.down_proj": eye,
+    }
+
+    # Default YAQA path is identical whether scores are omitted or passed as None.
+    plan_default = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=5.0, hadamard=False
+    )
+    plan_explicit_none = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        target_bpw=5.0,
+        hadamard=False,
+        layer_scores=None,
+        routed_scores=None,
+    )
+    assert plan_default == plan_explicit_none
+
+    # Layer 1 has higher dense score; layer 0 has higher routed score.
+    plan_scored = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        target_bpw=5.0,
+        hadamard=False,
+        layer_scores={"0": 1.0, "1": 10.0},
+        routed_scores={"0": 10.0, "1": 1.0},
+    )
+    assert (
+        plan_scored["model.layers.1.self_attn.q_proj"]
+        >= plan_scored["model.layers.0.self_attn.q_proj"]
+    )
+    assert (
+        plan_scored["model.layers.0.mlp.switch_mlp.down_proj"]
+        >= plan_scored["model.layers.1.mlp.switch_mlp.down_proj"]
+    )
