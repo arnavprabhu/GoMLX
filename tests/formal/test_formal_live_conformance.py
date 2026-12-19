@@ -1835,14 +1835,23 @@ def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
             vlm_image_hash="img-other",
             vlm_cache_key_start=0,
         )
+        waiter_bypass = Request(
+            request_id="w3",
+            prompt=shared + [4],
+            prompt_token_ids=shared + [4],
+            sampling_params=SamplingParams(max_tokens=4),
+            bypass_prefix_cache=True,
+        )
         assert sched._live_prefix_len(waiter_match, producer) == 8
         assert sched._live_prefix_len(waiter_vlm_mismatch, producer) == 0
+        assert sched._live_prefix_len(waiter_bypass, producer) == 0
 
         sched._prefill_states["p1"] = SimpleNamespace(
             request=producer, base_size=0, tokens_processed=4, cache=[object()]
         )
         assert sched._should_defer_for_live_prefix(waiter_match) is True
         assert sched._should_defer_for_live_prefix(waiter_vlm_mismatch) is False
+        assert sched._should_defer_for_live_prefix(waiter_bypass) is False
 
         sched._prefill_states["p1"] = SimpleNamespace(
             request=producer, base_size=0, tokens_processed=8, cache=[object()]
@@ -1853,7 +1862,10 @@ def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
             sched,
             "_prepare_live_cache_store",
             return_value=(shared, [{"state": ()}], None, None),
-        ):
+        ) as mock_prepare:
+            assert sched._publish_live_prefix(waiter_bypass) is False
+            mock_prepare.assert_not_called()
+            assert waiter_bypass.request_id not in sched._cache_freshness_waits
             assert sched._publish_live_prefix(waiter_match) is True
         assert waiter_match.request_id in sched._cache_freshness_waits
         wait = sched._cache_freshness_waits[waiter_match.request_id]
@@ -7477,11 +7489,11 @@ def test_live_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
 
 
 def test_live_inv_sch_14_prefix_cache_bypass_isolation():
-    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, and requeue."""
-    from types import SimpleNamespace
+    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, requeue, and live-prefix paths."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from unittest.mock import MagicMock
 
-    from omlx.request import Request, SamplingParams
-    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+    from omlx.scheduler import _can_reuse_drafter_context
 
     for bypass in (False, True):
         for skip_store in (False, True):
@@ -7498,10 +7510,68 @@ def test_live_inv_sch_14_prefix_cache_bypass_isolation():
                 assert Scheduler._prefix_cache_for(stub, req) is None
                 assert _can_reuse_drafter_context(req) is False
                 assert Scheduler._store_for_memory_requeue(stub, req) == 0
+                assert Scheduler._should_defer_for_cache_freshness(stub, req) is False
             else:
                 assert req.skip_cache_store is skip_store
                 assert Scheduler._prefix_cache_for(stub, req) is stub.block_aware_cache
                 assert _can_reuse_drafter_context(req) is True
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    sched.block_aware_cache = MagicMock()
+    sched._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    sched._store_cache_gate = sched_mod._StoreCacheGate(cap=1)
+    try:
+        shared = list(range(10, 18))
+        producer = Request(
+            request_id="p-bypass-live",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_bypass = Request(
+            request_id="w-bypass-live",
+            prompt=shared + [2],
+            prompt_token_ids=shared + [2],
+            sampling_params=SamplingParams(max_tokens=4),
+            bypass_prefix_cache=True,
+        )
+        sched._prefill_states[producer.request_id] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=4, cache=[object()]
+        )
+        assert sched._live_prefix_len(waiter_bypass, producer) == 0
+        assert sched._should_defer_for_live_prefix(waiter_bypass) is False
+
+        sched._prefill_states[producer.request_id] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=8, cache=[object()]
+        )
+        with patch.object(
+            sched,
+            "_prepare_live_cache_store",
+            return_value=(shared, [{"state": ()}], None, None),
+        ) as mock_prepare:
+            assert sched._publish_live_prefix(waiter_bypass) is False
+            mock_prepare.assert_not_called()
+        assert waiter_bypass.request_id not in sched._cache_freshness_waits
+
+        stale_future: Future[None] = Future()
+        sched._cache_freshness_waits[waiter_bypass.request_id] = (
+            sched_mod._CacheFreshnessWait(
+                store_request_id="p-bypass-live#prefix:8",
+                future=stale_future,
+                common_prefix=8,
+                prompt_len=len(waiter_bypass.prompt_token_ids),
+                deadline_s=1e9,
+            )
+        )
+        assert sched._should_defer_for_cache_freshness(waiter_bypass) is False
+        assert waiter_bypass.request_id not in sched._cache_freshness_waits
+    finally:
+        sched.shutdown()
 
 
 def test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence():
