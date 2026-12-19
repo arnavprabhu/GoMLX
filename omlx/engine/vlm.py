@@ -610,6 +610,9 @@ def _load_text_model_with_tokenizer_fallback(
 
 
 _video_processor_patched = False
+_KEEP_VIDEO_PROCESSORS = frozenset(
+    {"Qwen3OmniMoeProcessor", "EmbeddingGemma2Processor"}
+)
 
 
 def _patch_video_processor_bug():
@@ -626,10 +629,10 @@ def _patch_video_processor_bug():
        own ProcessorMixin.__init__ rejects unexpected kwargs, so it is
        patched to silently drop ``video_processor``.
 
-    mlx-vlm's Qwen3-Omni processor needs its video processor: the modality
-    entry is restored while that processor initializes, because
-    ProcessorMixin derives its attribute list from the mapping. Other
-    processors still drop it.
+    mlx-vlm's Qwen3-Omni and EmbeddingGemma 2 processors need their video
+    processor: the modality entry is restored while those processors
+    initialize, because ProcessorMixin derives its attribute list from the
+    mapping. Other processors still drop it.
     """
     global _video_processor_patched
     if _video_processor_patched:
@@ -660,13 +663,15 @@ def _patch_video_processor_bug():
             if video is None and "video_processor" in params:
                 index = params.index("video_processor")
                 video = args[index] if index < len(args) else None
-            keeps_video = type(self).__name__ == "Qwen3OmniMoeProcessor"
+            keeps_video = type(self).__name__ in _KEEP_VIDEO_PROCESSORS
             if keeps_video and video is not None and video_entry is not None:
+                had_video = "video_processor" in mapping
                 mapping["video_processor"] = video_entry
                 try:
                     return _orig_pm_init(self, *args, **kwargs)
                 finally:
-                    mapping.pop("video_processor", None)
+                    if not had_video:
+                        mapping.pop("video_processor", None)
             kwargs.pop("video_processor", None)
             return _orig_pm_init(self, *args, **kwargs)
 

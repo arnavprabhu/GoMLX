@@ -2658,7 +2658,7 @@ class TestMlxVlmEmbeddingGemma2:
 
         assert "audio_kwargs" not in processor.apply_chat_template.call_args.kwargs
 
-    def test_checkpoint_processor_embeds_audio(self, model_dir):
+    def _write_checkpoint_processor(self, model_dir):
         special = {
             "image_token": "<|image|>",
             "boi_token": "<|image>",
@@ -2695,6 +2695,9 @@ class TestMlxVlmEmbeddingGemma2:
             "{% for c in messages[0]['content'] %}"
             "{{ c['text'] if c['type'] == 'text' else '<|audio|>' }}{% endfor %}"
         )
+
+    def test_checkpoint_processor_embeds_audio(self, model_dir):
+        self._write_checkpoint_processor(model_dir)
         model = MLXEmbeddingModel(str(model_dir), audio_enabled=True)
         model.load()
 
@@ -2703,6 +2706,21 @@ class TestMlxVlmEmbeddingGemma2:
         assert output.total_tokens == 9
         assert len(output.embeddings[0]) == 24
 
+    def test_checkpoint_processor_keeps_video_processor_after_vlm_patch(
+        self, model_dir
+    ):
+        from omlx.engine.vlm import _patch_video_processor_bug
+
+        _patch_video_processor_bug()
+        self._write_checkpoint_processor(model_dir)
+        model = MLXEmbeddingModel(str(model_dir), audio_enabled=True)
+        model.load()
+
+        assert model._video_processor is not None
+        assert model._video_processor.max_frames > 0
+        output = model.embed([{"text": "beep", "audio": AUDIO_DATA_URI}])
+        assert output.total_tokens == 9
+        assert len(output.embeddings[0]) == 24
 
 
 class TestSiglipEmbedding:
