@@ -13,21 +13,72 @@ function usageHistory() {
     return {
         range: 'today', model: '', modelIds: [], data: null, error: '', disabled: false, loading: false, peak: 1, displayedQuery: '',
         timer: null, request: null,
+        _unsubscribePause: null,
+        _unsubscribeRefresh: null,
         activeTrendHour: 0,
         activeRow: 0,
         activeCol: 0,
         inspected: null,
         tooltipDismissed: false,
-        init() {
-            this.$watch('mainTab', tab => {
-                if (tab === 'status') this.load();
-            });
-            if (this.mainTab === 'status') this.load();
+        isTelemetryPaused() {
+            return Boolean(window.omlxCommon?.isTelemetryPaused?.());
+        },
+        startPolling() {
+            this.stopPolling();
+            if (this.isTelemetryPaused()) return;
             this.timer = setInterval(() => {
+                if (this.isTelemetryPaused()) {
+                    this.stopPolling();
+                    return;
+                }
                 if (this.mainTab === 'status' && !document.hidden) this.load();
             }, 15000);
         },
-        destroy() { clearInterval(this.timer); this.request?.abort(); },
+        stopPolling() {
+            if (this.timer) {
+                clearInterval(this.timer);
+                this.timer = null;
+            }
+        },
+        manualRefresh() {
+            return this.load();
+        },
+        init() {
+            this.$watch('mainTab', tab => {
+                if (tab === 'status' && (!this.isTelemetryPaused() || !this.data)) this.load();
+            });
+            if (this.mainTab === 'status') this.load();
+            this.startPolling();
+            if (window.omlxCommon?.onTelemetryPauseChange) {
+                this._unsubscribePause = window.omlxCommon.onTelemetryPauseChange((paused) => {
+                    if (paused) {
+                        this.stopPolling();
+                    } else {
+                        if (this.mainTab === 'status' && !document.hidden) this.load();
+                        this.startPolling();
+                    }
+                });
+            }
+            if (window.omlxCommon?.onTelemetryRefresh) {
+                this._unsubscribeRefresh = window.omlxCommon.onTelemetryRefresh((scope) => {
+                    if (!scope || scope === 'status') {
+                        this.load();
+                    }
+                });
+            }
+        },
+        destroy() {
+            this.stopPolling();
+            if (this._unsubscribePause) {
+                this._unsubscribePause();
+                this._unsubscribePause = null;
+            }
+            if (this._unsubscribeRefresh) {
+                this._unsubscribeRefresh();
+                this._unsubscribeRefresh = null;
+            }
+            this.request?.abort();
+        },
         resetNavigation() {
             this.activeTrendHour = 0;
             this.activeRow = 0;
