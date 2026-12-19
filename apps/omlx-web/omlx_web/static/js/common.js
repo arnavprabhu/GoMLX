@@ -131,6 +131,71 @@
         }
     }
 
+    function resolveFocusTarget(target) {
+        if (!target) return null;
+        if (typeof target === 'string') {
+            const trimmed = target.trim();
+            if (!trimmed || typeof document === 'undefined') return null;
+            if (!/[#.\[\s>+~:]/.test(trimmed) && typeof document.getElementById === 'function') {
+                const byId = document.getElementById(trimmed);
+                if (byId) return byId;
+            }
+            if (typeof document.querySelector === 'function') {
+                try {
+                    const matched = document.querySelector(trimmed);
+                    if (matched) return matched;
+                } catch (_) {
+                    return null;
+                }
+            }
+            if (trimmed.startsWith('#') && !/[.\[\s>+~:]/.test(trimmed.slice(1)) && typeof document.getElementById === 'function') {
+                return document.getElementById(trimmed.slice(1));
+            }
+            return null;
+        }
+        return target;
+    }
+
+    function isFocusableControl(el) {
+        if (!el || typeof el.focus !== 'function') return false;
+        if (el.isConnected === false || el.hidden === true || el.disabled === true) return false;
+        if (typeof el.matches === 'function') {
+            try {
+                if (el.matches(':disabled')) return false;
+            } catch (_) {}
+        }
+        if (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') {
+            return false;
+        }
+        if (typeof el.closest === 'function') {
+            try {
+                if (el.closest('[inert], [hidden], dialog:not([open])')) return false;
+            } catch (_) {}
+        }
+        if (typeof getComputedStyle === 'function') {
+            const style = getComputedStyle(el);
+            if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+                return false;
+            }
+        }
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+            return false;
+        }
+        return true;
+    }
+
+    function focusFirstAvailable(targets) {
+        const list = Array.isArray(targets) ? targets : [targets];
+        for (const candidate of list) {
+            const el = resolveFocusTarget(candidate);
+            if (isFocusableControl(el)) {
+                el.focus();
+                return el;
+            }
+        }
+        return null;
+    }
+
     window.omlxCommon = {
         checkForUpdate,
         startUpdateCheckTimer,
@@ -140,5 +205,6 @@
         setTheme,
         applyTheme,
         makeScrollableRegion,
+        focusFirstAvailable,
     };
 })();
