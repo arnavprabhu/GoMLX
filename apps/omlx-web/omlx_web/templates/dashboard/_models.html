@@ -1707,9 +1707,9 @@
                                 </div>
 
                                 <div>
-                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
+                                    <h4 id="oq-about-oqe-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
-                                    <div class="mt-3 overflow-x-auto">
+                                    {% call ui.scrollable_region(aria_labelledby='oq-about-oqe-heading', cls='mt-3 overflow-x-auto') %}
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
@@ -1740,14 +1740,14 @@
                                                 </tr>
                                             </tbody>
                                         </table>
-                                    </div>
+                                    {% endcall %}
                                 </div>
 
                                 <div>
-                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
+                                    <h4 id="oq-about-sym-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                     <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
-                                    <div class="mt-3 overflow-x-auto">
+                                    {% call ui.scrollable_region(aria_labelledby='oq-about-sym-heading', cls='mt-3 overflow-x-auto') %}
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
@@ -1768,7 +1768,7 @@
                                                 {% endfor %}
                                             </tbody>
                                         </table>
-                                    </div>
+                                    {% endcall %}
                                 </div>
 
                                 <div>
@@ -2073,7 +2073,11 @@
                                         ], 'hfDetailTab', "hfDetailTab = '{value}'", aria_label=t('models.detail.tabs_label'), size='sm', extra_cls='mb-4 shrink-0 w-fit') }}
 
                                         <!-- Model Card content -->
-                                        <div x-show="hfDetailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.model_card'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"hfDetailTab === 'card'\""
+                                        ) %}
                                             <div x-show="hfModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"
                                                      x-html="typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(marked.parse(hfModelDetail.model_card)) : ''"></div>
@@ -2082,7 +2086,7 @@
                                                 <i data-lucide="file-text" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_model_card') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
 
                                         <!-- Files content -->
                                         <div x-show="hfDetailTab === 'files'" class="flex-1 min-h-0 overflow-y-auto">
@@ -2168,7 +2172,11 @@
                                         </div>
 
                                         <!-- Tags content -->
-                                        <div x-show="hfDetailTab === 'tags'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.tags'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"hfDetailTab === 'tags'\""
+                                        ) %}
                                             <div x-show="hfModelDetail.tags && hfModelDetail.tags.length > 0" x-cloak>
                                                 <div class="flex flex-wrap gap-1.5">
                                                     <template x-for="tag in hfModelDetail.tags" :key="tag">
@@ -2180,7 +2188,7 @@
                                             <div x-show="!hfModelDetail.tags || hfModelDetail.tags.length === 0" x-cloak class="py-8 text-center">
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_tags') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <!-- Footer -->
@@ -2275,7 +2283,11 @@
                                                         'detailTab', "detailTab = '{value}'",
                                                         aria_label=t('models.detail.tabs_label'),
                                                         size='sm', extra_cls='mb-4 shrink-0 w-fit') }}
-                                        <div x-show="detailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.model_card'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"detailTab === 'card'\""
+                                        ) %}
                                             <div x-show="msModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"
                                                      x-html="typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(marked.parse(msModelDetail.model_card)) : ''"></div>
@@ -2284,8 +2296,12 @@
                                                 <i data-lucide="file-text" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_model_card') }}</p>
                                             </div>
-                                        </div>
-                                        <div x-show="detailTab === 'tags'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% endcall %}
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.tags'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"detailTab === 'tags'\""
+                                        ) %}
                                             <div x-show="msModelDetail.tags && msModelDetail.tags.length > 0" x-cloak>
                                                 <div class="flex flex-wrap gap-1.5">
                                                     <template x-for="tag in msModelDetail.tags" :key="tag">
@@ -2297,7 +2313,7 @@
                                             <div x-show="!msModelDetail.tags || msModelDetail.tags.length === 0" x-cloak class="py-8 text-center">
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_tags') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <!-- Footer -->
