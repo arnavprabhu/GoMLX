@@ -1147,6 +1147,9 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         for i in range(b):
             self.row_ends[i] += n_new
             self.offsets[i] += n_new
+        phys = max(self.row_ends)
+        assert _state_length(self.cache._unwrap(out_k)) == phys
+        assert _state_length(self.cache._unwrap(out_v)) == phys
 
     @precondition(lambda self: len(self.row_ends) > 0)
     @rule(
@@ -1165,6 +1168,9 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         for i in range(b):
             self.row_ends[i] += n_new
             self.offsets[i] += n_new
+        phys = max(self.row_ends)
+        assert _state_length(self.cache._unwrap(out_k)) == phys
+        assert _state_length(self.cache._unwrap(out_v)) == phys
         self.cache.finalize()
         if max(rp) > 0:
             phys = max(self.row_ends)

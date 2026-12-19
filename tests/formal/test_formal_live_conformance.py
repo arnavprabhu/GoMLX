@@ -586,6 +586,8 @@ def test_live_bug_q2_turboquant_infer_head_dim():
         mx.ones((1, 1, 4, 80), dtype=mx.float32),
     )
     mx.eval(b1_k, b1_v)
+    assert _state_length(b1_padded._unwrap(b1_k)) == 4
+    assert _state_length(b1_padded._unwrap(b1_v)) == 4
     assert b1_padded.offset == 2
     assert b1_padded._phys_end == 4
     assert b1_padded._idx == 4
@@ -606,6 +608,8 @@ def test_live_bug_q2_turboquant_infer_head_dim():
         mx.ones((2, 1, 4, 80), dtype=mx.float32),
     )
     mx.eval(t_k, t_v)
+    assert _state_length(b2_trim._unwrap(t_k)) == 4
+    assert _state_length(b2_trim._unwrap(t_v)) == 4
     assert b2_trim.trim_rows([3, 3]) == 3
     assert [int(b2_trim.offset[i].item()) for i in range(2)] == [1, 0]
     assert b2_trim._ends() == [1, 2]

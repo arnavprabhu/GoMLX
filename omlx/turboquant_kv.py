@@ -733,9 +733,9 @@ def _build_batch_class(tq_base):
             )
             saved_offset = self._offset + T_new
             self._offset = int_offset
+            self._phys_end = int_offset + T_new
             result = super().update_and_fetch(keys, values)
             self._set_offset(saved_offset, new_host)
-            self._phys_end = int_offset + T_new
             return result
 
         # ---- state override for B>1 (offset is mx.array) -------------------
