@@ -2879,5 +2879,9 @@
   "usage.heatmap_tier_3": "High",
   "usage.heatmap_tier_4": "Peak",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokens · {tier}",
-  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details."
+  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details.",
+  "bench.progress.cancelling": "Cancelling...",
+  "bench.progress.starting_badge": "Starting",
+  "ctx_bench.progress.cancelling": "Cancelling...",
+  "acc_bench.progress.cancelling": "Cancelling..."
 }

@@ -1607,5 +1607,9 @@
   "usage.heatmap_tier_3": "Высокий",
   "usage.heatmap_tier_4": "Пик",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} токенов · {tier}",
-  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности."
+  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности.",
+  "bench.progress.cancelling": "Отмена...",
+  "bench.progress.starting_badge": "Запуск",
+  "ctx_bench.progress.cancelling": "Отмена...",
+  "acc_bench.progress.cancelling": "Отмена..."
 }
