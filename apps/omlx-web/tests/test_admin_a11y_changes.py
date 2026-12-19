@@ -2283,3 +2283,265 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+def test_mcp_settings_a11y_markup_macro_and_announcements():
+    import html
+
+    from jinja2 import Environment, FileSystemLoader
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    # Verify ui.disclosure_button supports both static controls and dynamic controls_expr.
+    macro_tpl = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.disclosure_button('openA', 'openA = !openA', controls='static-panel') }}"
+        "{{ ui.disclosure_button('openB', 'openB = !openB', controls_expr=\"window.omlxCommon.domId('p', srv.name)\") }}"
+    )
+    rendered_macro = html.unescape(macro_tpl.render())
+    assert 'aria-controls="static-panel"' in rendered_macro
+    assert ":aria-controls=\"window.omlxCommon.domId('p', srv.name)\"" in rendered_macro
+
+    settings_html = (TEMPLATES / "dashboard" / "_settings.html").read_text(
+        encoding="utf-8"
+    )
+    start = settings_html.index('id="settings-mcp"')
+    end = settings_html.index('id="settings-usage"', start)
+    mcp_section = settings_html[start:end]
+
+    assert "ui.error_attrs('', 'settings-mcp-env-override'" in mcp_section
+    assert "hint_id='settings-mcp-config-path-hint'" in mcp_section
+    assert 'id="settings-mcp-config-path-hint"' in mcp_section
+    assert 'id="settings-mcp-env-override"' in mcp_section
+    assert 'id="settings-mcp-servers-heading"' in mcp_section
+    assert 'role="status"' in mcp_section
+    assert 'aria-live="polite"' in mcp_section
+    assert "<ul " in mcp_section and "<li " in mcp_section
+    assert "ui.disclosure_button(" in mcp_section
+    assert (
+        "controls_expr=\"window.omlxCommon.domId('mcp-server-tools', srv.name)\""
+        in mcp_section
+    )
+    assert ':aria-label="mcpReconnectButtonLabel(srv.name)"' in mcp_section
+    assert "ui.status_banner('mcpError', kind='alert'" in mcp_section
+    assert "ui.status_banner('srv.error', kind='alert'" in mcp_section
+    # Per-server state badges must not declare aria-live directly.
+    badge_idx = mcp_section.index("mcpStateLabel(srv.state)")
+    badge_snippet = mcp_section[badge_idx - 500 : badge_idx + 100]
+    assert "aria-live" not in badge_snippet
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    reconnect_idx = dashboard_js.index("async reconnectMcpServer(serverName)")
+    refresh_idx = dashboard_js.index("async refreshMcpTools()", reconnect_idx)
+    toggle_idx = dashboard_js.index("toggleMcpServerTools(serverName)", refresh_idx)
+    assert "this.announceMcpSuccess(" in dashboard_js[reconnect_idx:refresh_idx]
+    assert "this.announceMcpSuccess(" in dashboard_js[refresh_idx:toggle_idx]
+
+    en_locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    for key in (
+        "settings.mcp.refresh_tools_success",
+        "settings.mcp.reconnect_success",
+        "settings.mcp.tools_toggle_label",
+        "settings.mcp.reconnect_server_label",
+        "settings.mcp.reconnecting_server_label",
+    ):
+        assert en_locale.get(key, "").strip(), f"en.json missing {key}"
+
+
+@pytest.mark.integration
+def test_mcp_settings_accessibility_and_announcements(keyboard_page):
+    page, expect = keyboard_page
+
+    def _mcp_payload(tools_count, second_tools):
+        return json.dumps(
+            {
+                "configured": True,
+                "env_override": "/etc/omlx/mcp.json",
+                "connected_count": 2,
+                "total_count": 2,
+                "tools_count": tools_count,
+                "last_error": None,
+                "servers": [
+                    {
+                        "name": "my.srv",
+                        "transport": "stdio",
+                        "state": "connected",
+                        "tools_count": 2,
+                        "tools": [
+                            {"name": "search_issues", "description": "Search issues"},
+                            {"name": "get_pr", "description": "Fetch PR details"},
+                        ],
+                        "error": None,
+                    },
+                    {
+                        "name": "my-srv",
+                        "transport": "sse",
+                        "state": "connected",
+                        "tools_count": len(second_tools),
+                        "tools": second_tools,
+                        "error": None,
+                    },
+                ],
+                "tools": [],
+            }
+        )
+
+    base_second_tools = [
+        {"name": "list_files", "description": "List workspace files"},
+    ]
+    refreshed_second_tools = [
+        *base_second_tools,
+        {"name": "read_file", "description": "Read file content"},
+    ]
+
+    page.route(
+        "**/admin/api/mcp/reconnect",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_mcp_payload(3, base_second_tools),
+        ),
+    )
+    page.route(
+        "**/admin/api/mcp/refresh-tools",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_mcp_payload(4, refreshed_second_tools),
+        ),
+    )
+
+    page.evaluate("""() => {
+        window.__mcpAnnounceLog = [];
+        const origAnnounce = window.omlxAnnounce;
+        window.omlxAnnounce = function(msg, opts) {
+            window.__mcpAnnounceLog.push({ msg, opts });
+            return origAnnounce ? origAnnounce.call(this, msg, opts) : undefined;
+        };
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'settings';
+        app.activeTab = 'global';
+        app.globalSettingsLoaded = true;
+        app.mcpStatus = {
+            configured: true,
+            config_path: '/tmp/mcp.json',
+            active_config_path: '/tmp/mcp.json',
+            env_override: null,
+            expose_tools: true,
+            connected_count: 1,
+            total_count: 2,
+            tools_count: 3,
+            last_error: null,
+            servers: [
+                {
+                    name: 'my.srv',
+                    transport: 'stdio',
+                    state: 'connected',
+                    tools_count: 2,
+                    tools: [
+                        { name: 'search_issues', description: 'Search issues' },
+                        { name: 'get_pr', description: 'Fetch PR details' },
+                    ],
+                    error: null,
+                },
+                {
+                    name: 'my-srv',
+                    transport: 'sse',
+                    state: 'disconnected',
+                    tools_count: 1,
+                    tools: [
+                        { name: 'list_files', description: 'List workspace files' },
+                    ],
+                    error: null,
+                },
+            ],
+            tools: [],
+        };
+    }""")
+
+    mcp_card = page.locator("#settings-mcp")
+    expect(mcp_card).to_be_visible()
+
+    # 1. Config path aria-describedby links hint and conditional env_override notice.
+    config_input = mcp_card.locator("#settings-mcp-config-path")
+    expect(config_input).to_have_attribute(
+        "aria-describedby", "settings-mcp-config-path-hint"
+    )
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpStatus.env_override = '/etc/omlx/mcp.json';
+    }""")
+    expect(mcp_card.locator("#settings-mcp-env-override")).to_be_visible()
+    expect(config_input).to_have_attribute(
+        "aria-describedby",
+        "settings-mcp-config-path-hint settings-mcp-env-override",
+    )
+
+    # 2. servers_summary sits in a persistent role="status" polite live region.
+    summary = mcp_card.locator("#settings-mcp-servers-heading")
+    expect(summary).to_have_attribute("role", "status")
+    expect(summary).to_have_attribute("aria-live", "polite")
+    expect(summary).to_have_text("Connected Servers · 1 of 2")
+
+    # 3. Semantic ul/li server list with collision-free panel IDs and disclosure controls.
+    server_list = mcp_card.locator('ul[aria-labelledby="settings-mcp-servers-heading"]')
+    expect(server_list).to_be_visible()
+    server_items = server_list.locator("> li")
+    expect(server_items).to_have_count(2)
+
+    toggle_dot = server_items.nth(0).locator("button[aria-expanded]")
+    toggle_dash = server_items.nth(1).locator("button[aria-expanded]")
+    expect(toggle_dot).to_have_attribute("aria-expanded", "false")
+    expect(toggle_dot).to_have_attribute("aria-label", "2 tools for my.srv")
+    expect(toggle_dash).to_have_attribute("aria-label", "1 tools for my-srv")
+
+    panel_id_dot = toggle_dot.get_attribute("aria-controls")
+    panel_id_dash = toggle_dash.get_attribute("aria-controls")
+    assert panel_id_dot and panel_id_dash
+    assert panel_id_dot != panel_id_dash
+
+    # Expand first server tools panel and verify semantic nested ul/li tool list.
+    toggle_dot.click()
+    expect(toggle_dot).to_have_attribute("aria-expanded", "true")
+    panel_dot = mcp_card.locator(f"#{panel_id_dot}")
+    expect(panel_dot).to_be_visible()
+    expect(panel_dot.locator("ul > li")).to_have_count(2)
+
+    # 4. Reconnect buttons expose server name in both idle and reconnecting states.
+    reconnect_dot = server_items.nth(0).locator(
+        'button[\\@click="reconnectMcpServer(srv.name)"]'
+    )
+    reconnect_dash = server_items.nth(1).locator(
+        'button[\\@click="reconnectMcpServer(srv.name)"]'
+    )
+    expect(reconnect_dot).to_have_attribute("aria-label", "Reconnect my.srv")
+    expect(reconnect_dash).to_have_attribute("aria-label", "Reconnect my-srv")
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpReconnecting = { 'my-srv': true };
+    }""")
+    expect(reconnect_dash).to_have_attribute("aria-label", "Reconnecting my-srv…")
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpReconnecting = {};
+    }""")
+
+    # 5. Reconnect and Refresh Tools announce completion once via polite live region.
+    live_polite = page.locator("#omlx-sr-polite")
+    reconnect_dash.click()
+    expect(summary).to_have_text("Connected Servers · 2 of 2")
+    expect(live_polite).to_have_text("Reconnected my-srv (Connected).")
+    expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
+        1
+    )
+    # No extra direct window.omlxAnnounce call on top of omlxToast's built-in announcement.
+    assert page.evaluate("() => window.__mcpAnnounceLog.length") == 0
+
+    refresh_btn = mcp_card.locator('button[\\@click="refreshMcpTools()"]')
+    refresh_btn.click()
+    expect(toggle_dash).to_have_attribute("aria-label", "2 tools for my-srv")
+    expect(live_polite).to_have_text("MCP tools refreshed (4 tools).")
+    expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
+        2
+    )
+    assert page.evaluate("() => window.__mcpAnnounceLog.length") == 0

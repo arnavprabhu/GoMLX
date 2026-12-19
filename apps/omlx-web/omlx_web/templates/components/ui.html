@@ -115,11 +115,11 @@
 {%- endmacro %}
 
 {#- Disclosure toggle button exposing :aria-expanded and optional aria-controls. -#}
-{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
+{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', controls_expr='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
 <button type="button"
         @click="{{ click_expr }}"
         :aria-expanded="({{ expanded_expr }}) ? 'true' : 'false'"
-        {% if controls %}aria-controls="{{ controls }}"{% endif %}
+        {% if controls %}aria-controls="{{ controls }}"{% elif controls_expr %}:aria-controls="{{ controls_expr }}"{% endif %}
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if cls %}class="{{ cls }}"{% endif %}
