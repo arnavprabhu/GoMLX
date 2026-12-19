@@ -1452,13 +1452,14 @@ def test_credential_input_macro_enforces_required_args_and_autocomplete():
 
     rendered = render_macro(
         "{{ ui.credential_input(id='pw', model_expr='secret', autocomplete='new-password', "
-        "invalid_expr='err', error_id='pw_err', hint_id='pw_hint') }}"
+        "invalid_expr='err', error_id='pw_err', hint_id='pw_hint', readonly_expr='busy') }}"
     )
     assert 'id="pw"' in rendered
     assert 'x-model="secret"' in rendered
     assert 'autocomplete="new-password"' in rendered
     assert ":aria-invalid=\"err ? 'true' : 'false'\"" in rendered
     assert ":aria-describedby=\"err ? 'pw_hint pw_err' : 'pw_hint'\"" in rendered
+    assert ':readonly="busy"' in rendered
 
     banner = render_macro(
         "{% call ui.status_banner('err', kind='alert', id_attr='pw_err') %}Bad{% endcall %}"
@@ -1466,6 +1467,24 @@ def test_credential_input_macro_enforces_required_args_and_autocomplete():
     assert 'role="alert" aria-live="assertive" aria-atomic="true"' in banner
     assert 'id="pw_err" x-show="err"' in banner
     assert banner.index("aria-live=") < banner.index('x-show="err"')
+    assert "<button" not in banner
+
+    dismissible_banner = render_macro(
+        "{% call ui.status_banner('err', kind='status', dismiss_expr=\"err = ''\", "
+        "dismiss_label='Dismiss', dismiss_focus_targets=\"['#picker', $refs.input]\") %}"
+        "Notice{% endcall %}"
+    )
+    assert 'role="status" aria-live="polite" aria-atomic="true"' in dismissible_banner
+    assert dismissible_banner.index("aria-live=") < dismissible_banner.index(
+        'x-show="err"'
+    )
+    assert 'aria-label="Dismiss"' in dismissible_banner
+    assert 'title="Dismiss"' in dismissible_banner
+    assert (
+        "window.omlxCommon?.focusFirstAvailable(['#picker', $refs.input])"
+        in dismissible_banner
+    )
+    assert 'aria-hidden="true"' in dismissible_banner
 
     for invalid_call, message in (
         (

@@ -829,7 +829,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2283,3 +2283,156 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+@pytest.mark.integration
+def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
+    """WCAG 2.2 SC 2.4.3: Chat API key verification and banner dismissal never drop focus to body."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+
+    chat_html = _render_template(
+        "chat.html",
+        api_key="",
+        api_key_configured=True,
+        keyless_allowed=False,
+    )
+    models_mode = {"status": 401}
+
+    def route_chat(route):
+        path = urlparse(route.request.url).path
+        if path == "/v1/models":
+            if models_mode["status"] == 401:
+                route.fulfill(
+                    status=401,
+                    json={"error": {"message": "Invalid API key"}},
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    json={"data": [{"id": "Qwen3-32B-4bit", "owned_by": "local"}]},
+                )
+        elif path in ("/v1/models/status", "/admin/api/models"):
+            route.fulfill(
+                status=200,
+                json={"models": [{"id": "Qwen3-32B-4bit", "model_type": "llm"}]},
+            )
+        elif path == "/admin/api/chats":
+            route.fulfill(status=200, json={"chats": []})
+        elif path == "/health":
+            route.fulfill(status=200, json={"status": "ok"})
+        else:
+            _route_static_and_html(chat_html)(route)
+
+    with playwright.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.set_default_timeout(5000)
+        errors: list[str] = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", route_chat)
+        page.goto("http://omlx.test/admin/chat", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
+        )
+
+        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+        chat_key = page.locator("#chat_api_key")
+        chat_error = page.locator("#chat_api_key_error")
+        continue_btn = dialog.locator("button", has_text="Continue")
+        expect(dialog).to_be_visible()
+        expect(chat_key).to_be_focused()
+
+        # 1. Submitting an invalid key via Enter keeps focus inside the modal during
+        # verification (readonly + aria-disabled) and leaves focus on #chat_api_key.
+        chat_key.fill("bad-key-1")
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            const origLoad = app.loadModels.bind(app);
+            window._inFlightActiveTag = null;
+            window._inFlightReadonly = null;
+            window._inFlightAriaDisabled = null;
+            app.loadModels = async (opts) => {
+                await new Promise(r => setTimeout(r, 40));
+                const dlg = document.querySelector('dialog[aria-labelledby="api-key-modal-title"]');
+                window._inFlightInModal = dlg.contains(document.activeElement);
+                window._inFlightActiveId = document.activeElement?.id || document.activeElement?.tagName;
+                window._inFlightReadonly = document.getElementById('chat_api_key')?.readOnly;
+                window._inFlightAriaDisabled = dlg.querySelector('button')?.getAttribute('aria-disabled');
+                return origLoad(opts);
+            };
+        }""")
+        page.keyboard.press("Enter")
+        expect(chat_error).to_be_visible()
+        assert page.evaluate("() => window._inFlightInModal") is True
+        assert page.evaluate("() => window._inFlightReadonly") is True
+        assert page.evaluate("() => window._inFlightAriaDisabled") == "true"
+        expect(chat_key).to_be_focused()
+        expect(chat_key).to_have_attribute("aria-invalid", "true")
+        expect(chat_key).to_have_attribute("aria-describedby", "chat_api_key_error")
+
+        # 2. Activating Continue with Space on a failing key keeps focus inside modal
+        # while verifying and returns focus to #chat_api_key once verification fails.
+        continue_btn.focus()
+        expect(continue_btn).to_be_focused()
+        page.keyboard.press("Space")
+        expect(chat_error).to_be_visible()
+        assert page.evaluate("() => window._inFlightInModal") is True
+        expect(chat_key).to_be_focused()
+
+        # 3. Submitting a valid API key closes the modal and moves focus to messageInput.
+        models_mode["status"] = 200
+        chat_key.fill("valid-key")
+        page.keyboard.press("Enter")
+        expect(dialog).not_to_be_visible()
+        message_input = page.locator('textarea[x-ref="messageInput"]')
+        expect(message_input).to_be_enabled()
+        expect(message_input).to_be_focused()
+
+        # 4. Dismissing modelsRefreshError via Enter moves focus to #chat-model-picker-trigger.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.modelsRefreshError = 'Refresh failed';
+        }""")
+        refresh_banner = page.locator("text=Refresh failed").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(refresh_banner).to_be_visible()
+        refresh_dismiss = refresh_banner.locator('button[aria-label="Dismiss"]')
+        refresh_dismiss.focus()
+        expect(refresh_dismiss).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(refresh_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        # 5. Dismissing modelSwitchError via Space moves focus to #chat-model-picker-trigger,
+        # and falls back to messageInput when earlier triggers are disabled.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.modelSwitchError = 'Model settings failed';
+        }""")
+        switch_banner = page.locator("text=Model settings failed").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(switch_banner).to_be_visible()
+        switch_dismiss = switch_banner.locator('button[aria-label="Dismiss"]')
+        switch_dismiss.focus()
+        page.keyboard.press("Space")
+        expect(switch_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            document.getElementById('chat-model-picker-trigger').disabled = true;
+            document.getElementById('chat-attach-trigger').disabled = true;
+            app.modelSwitchError = 'Model settings failed again';
+        }""")
+        expect(switch_banner).to_be_visible()
+        switch_dismiss.focus()
+        page.keyboard.press("Enter")
+        expect(switch_banner).not_to_be_visible()
+        expect(message_input).to_be_focused()
+
+        page.close()
+        browser.close()
+        assert not errors
