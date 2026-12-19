@@ -44,6 +44,7 @@ from omlx.turboquant_kv import (
     _infer_head_dim,
     _infer_packed_head_dim,
     _rebuild_codecs,
+    _state_length,
 )
 from scripts.repack_ternary_t5 import pack_t5
 
@@ -570,6 +571,71 @@ def test_live_bug_q2_turboquant_infer_head_dim():
         int(merged.left_padding[i].item()) + int(merged.offset[i].item())
         for i in range(3)
     ]
+
+    # B=1 left-padded cache: _idx, state, meta_state, trim(0), and over-trim before extract().
+    b1_padded = BatchTurboQuantKVCache(left_padding=[2], bits=2.0, seed=0)
+    assert b1_padded._idx == 0
+    assert b1_padded.state == (None, None)
+    assert int(b1_padded.meta_state[0]) == 0
+    assert b1_padded.trim(5) == 0
+    assert b1_padded.trim_rows([5]) == 0
+    assert b1_padded.offset == -2 and b1_padded._phys_end == 0
+
+    b1_k, b1_v = b1_padded.update_and_fetch(
+        mx.ones((1, 1, 4, 80), dtype=mx.float32),
+        mx.ones((1, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(b1_k, b1_v)
+    assert _state_length(b1_padded._unwrap(b1_k)) == 4
+    assert _state_length(b1_padded._unwrap(b1_v)) == 4
+    assert b1_padded.offset == 2
+    assert b1_padded._phys_end == 4
+    assert b1_padded._idx == 4
+    assert int(b1_padded.meta_state[0]) == 4
+    b1_ks, b1_vs = b1_padded.state
+    assert _state_length(b1_ks) == 4 and _state_length(b1_vs) == 4
+    assert b1_padded.trim(0) == 0
+    assert b1_padded._phys_end == 4 and b1_padded._idx == 4 and b1_padded.offset == 2
+    assert b1_padded.trim(10) == 2
+    assert b1_padded.offset == 0 and b1_padded._phys_end == 2 and b1_padded._idx == 2
+    b1_ext = b1_padded.extract(0)
+    assert b1_ext.offset == 0
+
+    # B=2 equal raw over-trim counts on unequal left_padding clamp per row before uniform trim().
+    b2_trim = BatchTurboQuantKVCache(left_padding=[0, 2], bits=2.0, seed=0)
+    t_k, t_v = b2_trim.update_and_fetch(
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(t_k, t_v)
+    assert _state_length(b2_trim._unwrap(t_k)) == 4
+    assert _state_length(b2_trim._unwrap(t_v)) == 4
+    assert b2_trim.trim_rows([3, 3]) == 3
+    assert [int(b2_trim.offset[i].item()) for i in range(2)] == [1, 0]
+    assert b2_trim._ends() == [1, 2]
+    assert [b2_trim.extract(i).offset for i in range(2)] == [1, 0]
+    assert b2_trim.trim(10) == 1
+    assert [b2_trim.extract(i).offset for i in range(2)] == [0, 0]
+
+    # Empty-cache filter() with min_left_pad > 0 preserves offset + left_padding == _phys_end.
+    empty_batch = BatchTurboQuantKVCache(left_padding=[2, 5], bits=2.0, seed=0)
+    empty_batch.filter([1])
+    assert int(empty_batch.left_padding[0].item()) == 0
+    assert int(empty_batch.offset[0].item()) == 0
+    assert empty_batch._phys_end == 0
+    assert empty_batch._idx == 0
+    assert empty_batch._ends() == [0]
+    ef_k, ef_v = empty_batch.update_and_fetch(
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+    )
+    mx.eval(ef_k, ef_v)
+    assert int(empty_batch.offset[0].item()) == 3
+    assert empty_batch._phys_end == 3
+    assert empty_batch._idx == 3
+    ef_ks, ef_vs = empty_batch.state
+    assert _state_length(ef_ks) == 3 and _state_length(ef_vs) == 3
+    assert empty_batch.extract(0).offset == 3
 
 
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
