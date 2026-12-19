@@ -15,6 +15,7 @@ import math
 import struct
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageOps
@@ -177,6 +178,7 @@ def validate_image_data_uri(value: str, *, field: str = "image") -> str:
 # decodes and only decode genuinely new images. Bounded by total decoded
 # pixel bytes so the cache cannot grow without limit.
 _IMAGE_DECODE_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
+_SOURCE_SHA256_INFO_KEY = "_omlx_source_sha256"
 
 _image_decode_cache: "OrderedDict[str, Image.Image]" = OrderedDict()
 _image_decode_cache_bytes = 0
@@ -271,8 +273,22 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
     return oriented.convert("RGB")
 
 
+def get_image_source_digest(img: Image.Image) -> str | None:
+    """Return the attached source-byte SHA-256 digest for a decoded data-URI image."""
+    info = getattr(img, "info", None)
+    if isinstance(info, dict):
+        digest = info.get(_SOURCE_SHA256_INFO_KEY)
+        if isinstance(digest, str) and digest:
+            return digest
+    return None
+
+
 def _load_image_bytes(
-    img_bytes: bytes, *, field: str, generation: int | None = None
+    img_bytes: bytes,
+    *,
+    field: str,
+    generation: int | None = None,
+    source_sha256: str | None = None,
 ) -> Image.Image:
     max_bytes = get_max_image_bytes()
     if max_bytes > 0 and len(img_bytes) > max_bytes:
@@ -281,7 +297,11 @@ def _load_image_bytes(
             field=field,
         )
 
-    key = hashlib.sha256(img_bytes).hexdigest()
+    key = (
+        source_sha256
+        if source_sha256 is not None
+        else hashlib.sha256(img_bytes).hexdigest()
+    )
     with _image_decode_cache_lock:
         if generation is None:
             generation = _image_decode_cache_generation
@@ -301,6 +321,8 @@ def _load_image_bytes(
             f"{field} does not contain a decodable image.",
             field=field,
         ) from exc
+
+    rgb.info[_SOURCE_SHA256_INFO_KEY] = key
 
     nbytes = _decoded_pixel_bytes(rgb)
     if nbytes <= _IMAGE_DECODE_CACHE_MAX_BYTES:
@@ -445,7 +467,7 @@ def _extract_media(
                     key = hashlib.sha256(img_bytes).hexdigest()
                     hit = _cached_image(key)
                     if hit is None:
-                        pending_images.append((len(images), img_bytes))
+                        pending_images.append((len(images), img_bytes, key))
                     images.append(hit)
 
             elif part_type == "input_audio":
@@ -488,23 +510,44 @@ def _extract_media(
     # Retain every existing hit before inserting misses. A long chronological
     # history can exceed the cache; decoding its oldest misses first would
     # otherwise evict later hits before this request reaches them.
-    for index, img_bytes in pending_images:
+    for index, img_bytes, key in pending_images:
         images[index] = _load_image_bytes(
-            img_bytes, field="image_url", generation=generation
+            img_bytes, field="image_url", generation=generation, source_sha256=key
         )
 
     return text_messages, images, audio
 
 
-def compute_image_hash(images: List[Image.Image]) -> Optional[str]:
+def _update_image_hasher(
+    hasher: "hashlib._Hash",
+    img: Image.Image,
+    source_digest: str | None = None,
+) -> None:
+    digest = (
+        source_digest if source_digest is not None else get_image_source_digest(img)
+    )
+    if digest is not None:
+        hasher.update(f"{img.size[0]}x{img.size[1]}:{digest}".encode())
+        return
+    hasher.update(f"{img.size[0]}x{img.size[1]}".encode())
+    hasher.update(img.convert("RGB").tobytes())
+
+
+def compute_image_hash(
+    images: list[Image.Image],
+    image_digests: Sequence[str | None] | None = None,
+) -> str | None:
     """
     Compute a SHA256 hash from a list of images for prefix cache deduplication.
 
-    Uses image size and raw pixel data to produce a deterministic hash.
+    Uses image size and attached source-byte digests when available, falling
+    back to raw RGB pixel data for in-memory PIL images without source bytes.
     Returns None if images list is empty.
 
     Args:
         images: List of PIL Image objects
+        image_digests: Optional sequence of source-byte SHA-256 digests aligned
+            with ``images``
 
     Returns:
         Hex-encoded SHA256 hash string, or None if no images
@@ -513,37 +556,51 @@ def compute_image_hash(images: List[Image.Image]) -> Optional[str]:
         return None
 
     hasher = hashlib.sha256()
-    for img in images:
-        # Include image dimensions
-        hasher.update(f"{img.size[0]}x{img.size[1]}".encode())
-        # Include raw pixel data (convert to RGB for consistency)
-        rgb_img = img.convert("RGB")
-        hasher.update(rgb_img.tobytes())
+    for i, img in enumerate(images):
+        digest = (
+            image_digests[i]
+            if image_digests is not None and i < len(image_digests)
+            else None
+        )
+        _update_image_hasher(hasher, img, digest)
 
     return hasher.hexdigest()
 
 
-def compute_per_image_hashes(images: List[Image.Image]) -> List[str]:
+def compute_per_image_hashes(
+    images: list[Image.Image],
+    image_digests: Sequence[str | None] | None = None,
+) -> list[str]:
     """Compute individual SHA256 hashes for each image.
 
     Returns a list of hex-encoded hash strings, one per image.
     """
     hashes = []
-    for img in images:
+    for i, img in enumerate(images):
         hasher = hashlib.sha256()
-        hasher.update(f"{img.size[0]}x{img.size[1]}".encode())
-        rgb_img = img.convert("RGB")
-        hasher.update(rgb_img.tobytes())
+        digest = (
+            image_digests[i]
+            if image_digests is not None and i < len(image_digests)
+            else None
+        )
+        _update_image_hasher(hasher, img, digest)
         hashes.append(hasher.hexdigest())
     return hashes
 
 
-def image_hash_prefixes(images: list[Image.Image]) -> list[str]:
+def image_hash_prefixes(
+    images: list[Image.Image],
+    image_digests: Sequence[str | None] | None = None,
+) -> list[str]:
     """``compute_image_hash(images[:k])`` for every k, in one pass."""
     cumulative = hashlib.sha256()
     prefixes: list[str] = []
-    for img in images:
-        cumulative.update(f"{img.size[0]}x{img.size[1]}".encode())
-        cumulative.update(img.convert("RGB").tobytes())
+    for i, img in enumerate(images):
+        digest = (
+            image_digests[i]
+            if image_digests is not None and i < len(image_digests)
+            else None
+        )
+        _update_image_hasher(cumulative, img, digest)
         prefixes.append(cumulative.copy().hexdigest())
     return prefixes
