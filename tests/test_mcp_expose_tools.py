@@ -472,6 +472,111 @@ class TestMcpHotReloadAndAdminRoutes:
         assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 400
         assert client.post("/admin/api/mcp/refresh-tools").status_code == 400
 
+    def test_admin_mcp_reload_persist_and_rollback(self, tmp_path, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import omlx.mcp as mcp_pkg
+        from omlx.admin import routes as admin_routes
+
+        cfg_old = tmp_path / "old.json"
+        cfg_new = tmp_path / "new.json"
+        cfg_ephemeral = tmp_path / "ephemeral.json"
+        for p in (cfg_old, cfg_new, cfg_ephemeral):
+            p.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+
+        created_managers: list[MagicMock] = []
+
+        def fake_manager_factory(config):
+            mgr = MagicMock()
+            mgr.config = config
+            mgr.start = AsyncMock()
+            mgr.stop = AsyncMock()
+            mgr.get_all_tools.return_value = []
+            mgr.get_server_status.return_value = []
+            created_managers.append(mgr)
+            return mgr
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.mcp.config_path = str(cfg_old)
+        gs.save()
+
+        old_mgr = fake_manager_factory(None)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", fake_manager_factory)
+        monkeypatch.setattr(server._server_state, "mcp_manager", old_mgr)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", str(cfg_old))
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+        monkeypatch.delenv("OMLX_MCP_CONFIG", raising=False)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        # 1. Default (persist omitted) reloads in memory without updating settings.json
+        res_mem = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(cfg_ephemeral)},
+        )
+        assert res_mem.status_code == 200
+        assert res_mem.json()["active_config_path"] == str(cfg_ephemeral)
+        assert gs.mcp.config_path == str(cfg_old)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_old)
+
+        # 2. persist=True with valid path reloads and persists normalized path
+        res_persist = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": f"  {cfg_new}  ", "persist": True},
+        )
+        assert res_persist.status_code == 200
+        body = res_persist.json()
+        assert body["config_path"] == str(cfg_new)
+        assert body["active_config_path"] == str(cfg_new)
+        assert gs.mcp.config_path == str(cfg_new)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_new)
+
+        # 3. persist=True with invalid path returns 400 and does NOT overwrite settings.json
+        active_mgr = server._server_state.mcp_manager
+        res_bad = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(tmp_path / "missing.json"), "persist": True},
+        )
+        assert res_bad.status_code == 400
+        assert gs.mcp.config_path == str(cfg_new)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_new)
+        assert server._server_state.mcp_manager is active_mgr
+
+        # 4. persist=True rolls back on settings save failure
+        async def fail_save(_settings):
+            raise RuntimeError("disk full")
+
+        orig_save = admin_routes._save_global_settings_async
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", fail_save)
+        res_save_err = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(cfg_old), "persist": True},
+        )
+        assert res_save_err.status_code == 500
+        assert gs.mcp.config_path == str(cfg_new)
+        assert server._server_state.mcp_config_path == str(cfg_new)
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", orig_save)
+
+        # 5. persist=True with blank path disables MCP and clears settings.json
+        res_clear = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": "   ", "persist": True},
+        )
+        assert res_clear.status_code == 200
+        assert res_clear.json()["configured"] is False
+        assert res_clear.json()["config_path"] is None
+        assert gs.mcp.config_path is None
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path is None
+        assert server._server_state.mcp_manager is None
+
     def test_admin_mcp_routes_require_admin_auth(self, monkeypatch):
         from fastapi import FastAPI, HTTPException
         from fastapi.testclient import TestClient
