@@ -1766,13 +1766,23 @@ class _BatchedEngineBase(BaseEngine):
             scheduler._turboquant_skip_last = getattr(
                 self._model_settings, "turboquant_skip_last", True
             )
+            inferred = scheduler._infer_live_layer_cache_types()
+            if inferred is not None and inferred[1] is None:
+                logger.warning(
+                    "KV cache compression (%s, %s bits) is not supported "
+                    "for this model's cache layout; using the native cache layout",
+                    scheduler._turboquant_kv_scheme,
+                    tq_bits,
+                )
+                scheduler._turboquant_kv_bits = None
+            else:
+                logger.info(
+                    "%s: %s, %s bits",
+                    tq_log_label,
+                    scheduler._turboquant_kv_scheme,
+                    tq_bits,
+                )
             scheduler._set_model_info_for_monitor()
-            logger.info(
-                "%s: %s, %s bits",
-                tq_log_label,
-                scheduler._turboquant_kv_scheme,
-                tq_bits,
-            )
 
     @staticmethod
     def _release_ane_on_stop(model: Any) -> None:
