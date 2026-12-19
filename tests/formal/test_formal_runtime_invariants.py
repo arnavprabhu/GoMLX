@@ -736,7 +736,7 @@ def test_inv_cac_02_prefix_match_contiguity_and_atomic_acquisition():
 
 
 def test_inv_cac_03_block_refcount_and_pool_conservation():
-    """INV-CAC-03: Pool partition (in_alloc xor in_free) and refcount >= 0 invariants."""
+    """INV-CAC-03: Pool partition (in_alloc xor in_free), refcount >= 0, and allocation liveness."""
     steps = 4
 
     def build_pool(clamp_free_ref: bool):
@@ -749,10 +749,10 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
         for t in range(steps):
             op = ops[t]
             premises.extend([op >= 0, op <= 5])
-            # op == 0: allocate_block
+            # op == 0: allocate_block (pop from free queue OR reclaim idle ref==0 block)
             c0 = z3.And(
                 op == 0,
-                in_free[t],
+                z3.Or(in_free[t], z3.And(in_alloc[t], ref[t] == 0)),
                 ref[t] == 0,
                 in_alloc[t + 1],
                 z3.Not(in_free[t + 1]),
@@ -812,20 +812,68 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
                 z3.Implies(in_free[t], ref[t] == 0),
             )
             bad.append(z3.Not(inv))
-        return premises, z3.Or(*bad), ops
+        return premises, z3.Or(*bad), ops, in_alloc, ref
 
-    premises, violation, ops = build_pool(clamp_free_ref=True)
+    premises, violation, ops, in_alloc, ref = build_pool(clamp_free_ref=True)
+    # Verify an idle allocated block can be reclaimed directly by allocate_block
+    # (op == 0) without calling evict_block_permanently (op == 3).
     reach = z3.Solver()
-    reach.add(*premises, z3.Or(*[ops[t] == 3 for t in range(steps)]))
+    reach.add(
+        *premises,
+        z3.And(*[ops[t] != 3 for t in range(steps)]),
+        z3.Or(*[z3.And(ops[t] == 0, in_alloc[t], ref[t] == 0) for t in range(steps)]),
+    )
     assert reach.check() == z3.sat
 
-    mut_premises, mut_violation, _ = build_pool(clamp_free_ref=False)
+    mut_premises, mut_violation, _, _, _ = build_pool(clamp_free_ref=False)
     assert_proven_invariant(
         name="INV-CAC-03",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
+    )
+
+    # Multi-block allocation liveness at capacity: whenever any non-null block
+    # has ref_count == 0, allocate_block must succeed; when all non-null blocks
+    # have ref_count > 0, allocate_block must not evict an active block.
+    pool_size = 3
+
+    def build_liveness(reclaim_idle: bool):
+        p_alloc = [z3.Bool(f"live_alloc_{reclaim_idle}_{i}") for i in range(pool_size)]
+        p_free = [z3.Bool(f"live_free_{reclaim_idle}_{i}") for i in range(pool_size)]
+        p_ref = [z3.Int(f"live_ref_{reclaim_idle}_{i}") for i in range(pool_size)]
+        l_premises = []
+        for i in range(pool_size):
+            l_premises.extend(
+                [
+                    p_alloc[i] != p_free[i],
+                    p_ref[i] >= 0,
+                    z3.Implies(p_ref[i] > 0, p_alloc[i]),
+                    z3.Implies(p_free[i], p_ref[i] == 0),
+                ]
+            )
+        any_free = z3.Or(*p_free)
+        any_idle_alloc = z3.Or(
+            *[z3.And(p_alloc[i], p_ref[i] == 0) for i in range(pool_size)]
+        )
+        any_zero_ref = z3.Or(*[p_ref[i] == 0 for i in range(pool_size)])
+        all_active = z3.And(*[p_ref[i] > 0 for i in range(pool_size)])
+        alloc_succeeds = z3.Or(any_free, any_idle_alloc) if reclaim_idle else any_free
+        l_violation = z3.Or(
+            z3.And(any_zero_ref, z3.Not(alloc_succeeds)),
+            z3.And(all_active, alloc_succeeds),
+        )
+        return l_premises, l_violation
+
+    live_premises, live_violation = build_liveness(reclaim_idle=True)
+    mut_live_premises, mut_live_violation = build_liveness(reclaim_idle=False)
+    assert_proven_invariant(
+        name="INV-CAC-03-liveness",
+        premises=live_premises,
+        violation=live_violation,
+        mutated_premises=mut_live_premises,
+        mutated_violation=mut_live_violation,
     )
 
 

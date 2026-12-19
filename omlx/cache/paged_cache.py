@@ -611,10 +611,24 @@ class PagedCacheManager(CacheManager):
         with self._lock:
             if self.free_block_queue.num_free_blocks == 0:
                 # Try to grow the block pool dynamically
-                grown = self._grow_blocks(min(256, self.max_blocks - self._current_allocated_count))
+                grown = self._grow_blocks(
+                    min(256, self.max_blocks - self._current_allocated_count)
+                )
                 if grown == 0:
-                    logger.warning("Out of cache blocks (max reached)")
-                    return None
+                    victim = min(
+                        (
+                            b
+                            for b in self.allocated_blocks.values()
+                            if not b.is_null and b.ref_count == 0
+                        ),
+                        key=lambda b: (b.last_access, b.block_id),
+                        default=None,
+                    )
+                    if victim is None or not self.evict_block_permanently(
+                        victim.block_id
+                    ):
+                        logger.warning("Out of cache blocks (max reached)")
+                        return None
 
             block = self.free_block_queue.popleft()
 
@@ -871,78 +885,91 @@ class PagedCacheManager(CacheManager):
             return [], 0
 
         with self._lock:
-            cached_blocks = []
+            cached_blocks: list[CacheBlock] = []
+            pinned_blocks: list[CacheBlock] = []
             parent_hash = None
             num_cached_tokens = 0
 
             num_full_blocks = len(token_ids) // self.block_size
 
-            for i in range(num_full_blocks):
-                start = i * self.block_size
-                end = start + self.block_size
-                block_tokens = token_ids[start:end]
-                block_extra_keys = resolve_block_extra_keys(
-                    end,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                )
+            try:
+                for i in range(num_full_blocks):
+                    start = i * self.block_size
+                    end = start + self.block_size
+                    block_tokens = token_ids[start:end]
+                    block_extra_keys = resolve_block_extra_keys(
+                        end,
+                        extra_keys=extra_keys,
+                        extra_key_token_start=extra_key_token_start,
+                        extra_key_ranges=extra_key_ranges,
+                    )
 
-                # Compute expected hash
-                block_hash = compute_block_hash(
-                    parent_hash, block_tokens,
-                    extra_keys=block_extra_keys, model_name=self.model_name,
-                )
+                    # Compute expected hash
+                    block_hash = compute_block_hash(
+                        parent_hash,
+                        block_tokens,
+                        extra_keys=block_extra_keys,
+                        model_name=self.model_name,
+                    )
 
-                # Look up in cache
-                cached_block = self.cached_block_hash_to_block.get_block(block_hash)
+                    # Look up in cache
+                    cached_block = self.cached_block_hash_to_block.get_block(block_hash)
+                    if cached_block is not None:
+                        # Pin matched blocks so later lazy SSD restores cannot evict them.
+                        cached_block.ref_count += 1
+                        pinned_blocks.append(cached_block)
 
-                # Lazy restore: if not in memory but exists on SSD, register it
-                if cached_block is None and self._paged_ssd_cache_manager is not None:
-                    if self._paged_ssd_cache_manager.has_block(block_hash):
+                    # Lazy restore: if not in memory but exists on SSD, register it
+                    if (
+                        cached_block is None
+                        and self._paged_ssd_cache_manager is not None
+                        and self._paged_ssd_cache_manager.has_block(block_hash)
+                    ):
                         # Use standard allocation path so we handle an empty
                         # free queue gracefully (grow/evict) and keep stats in sync.
                         block = self.allocate_block()
                         if block is not None:
                             block.block_hash = block_hash
                             block.token_count = self.block_size
-                            # Cold-registered blocks are metadata-only until a
-                            # request claims them via increment_ref().
-                            block.ref_count = 0
-                            self.cached_block_hash_to_block.insert(
-                                block_hash, block
-                            )
+                            self.stats.total_tokens_cached += self.block_size
+                            # Hold the temporary ref_count == 1 until lookup finishes
+                            # so later restores in this lookup cannot evict this block.
+                            pinned_blocks.append(block)
+                            self.cached_block_hash_to_block.insert(block_hash, block)
                             cached_block = block
 
-                if cached_block is None:
-                    if record_stats:
-                        self.stats.misses += 1
-                    break  # Cache miss, stop here
+                    if cached_block is None:
+                        if record_stats:
+                            self.stats.misses += 1
+                        break  # Cache miss, stop here
 
-                cached_blocks.append(cached_block)
-                parent_hash = block_hash
-                num_cached_tokens += self.block_size
-                if record_stats:
-                    self.stats.hits += 1
-
-            # A tail under the last matched block (or the root) may still
-            # cover the tokens that follow the grid walk.
-            if num_cached_tokens < len(token_ids):
-                tail_block = self._match_tail_block(
-                    token_ids,
-                    parent_hash,
-                    num_cached_tokens,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                )
-                if tail_block is not None:
-                    cached_blocks.append(tail_block)
-                    num_cached_tokens += tail_block.token_count
+                    cached_blocks.append(cached_block)
+                    parent_hash = block_hash
+                    num_cached_tokens += self.block_size
                     if record_stats:
                         self.stats.hits += 1
 
-            return cached_blocks, num_cached_tokens
+                # A tail under the last matched block (or the root) may still
+                # cover the tokens that follow the grid walk.
+                if num_cached_tokens < len(token_ids):
+                    tail_block = self._match_tail_block(
+                        token_ids,
+                        parent_hash,
+                        num_cached_tokens,
+                        extra_keys=extra_keys,
+                        extra_key_token_start=extra_key_token_start,
+                        extra_key_ranges=extra_key_ranges,
+                    )
+                    if tail_block is not None:
+                        cached_blocks.append(tail_block)
+                        num_cached_tokens += tail_block.token_count
+                        if record_stats:
+                            self.stats.hits += 1
+
+                return cached_blocks, num_cached_tokens
+            finally:
+                for block in pinned_blocks:
+                    block.ref_count = max(0, block.ref_count - 1)
 
     # =========================================================================
     # Legacy hash methods (for backwards compatibility)
@@ -1119,6 +1146,7 @@ class PagedCacheManager(CacheManager):
                     return None
                 block.block_hash = expected
                 block.token_count = length
+                self.stats.total_tokens_cached += length
                 block.ref_count = 0
                 self.cached_block_hash_to_block.insert(expected, block)
             tails.move_to_end(expected)

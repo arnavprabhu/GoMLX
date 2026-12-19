@@ -1789,6 +1789,8 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
     def allocate(self, token_count: int, register_hash: bool) -> None:
         block = self.mgr.allocate_block()
         if block is None:
+            assert len(self.mgr.blocks) == self.mgr.max_blocks
+            assert all(b.ref_count > 0 for b in self.mgr.blocks if not b.is_null)
             return
         block.token_count = token_count
         self.mgr.stats.total_tokens_cached += token_count

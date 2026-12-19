@@ -2147,6 +2147,113 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert len(tails) <= _TAIL_INDEX_PER_PARENT
     assert [h for h in tails if mgr.is_shared_tail(h)] == shared
 
+    # Pool exhaustion via release_for_eviction: allocate_block reclaims idle
+    # ref_count == 0 blocks in (last_access, block_id) LRU order and conserves pool.
+    from omlx.cache.paged_cache import compute_block_hash
+
+    mgr_lru = PagedCacheManager(
+        block_size=4, max_blocks=4, initial_blocks=4, model_name="live-inv-cac-03"
+    )
+    dropped_hashes = []
+    mgr_lru.on_block_hash_dropped = dropped_hashes.append
+
+    a = mgr_lru.allocate_block()
+    b = mgr_lru.allocate_block()
+    c = mgr_lru.allocate_block()
+    assert a is not None and b is not None and c is not None
+    # All non-null blocks have ref_count > 0: allocate_block returns None.
+    assert mgr_lru.allocate_block() is None
+
+    for idx, blk in enumerate((a, b, c), start=1):
+        mgr_lru.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
+        blk.token_count = 4
+        mgr_lru.stats.total_tokens_cached += 4
+    h_a, h_b, h_c = a.block_hash, b.block_hash, c.block_hash
+    a.last_access = 20.0
+    b.last_access = 10.0
+    c.last_access = 10.0
+    assert mgr_lru.release_for_eviction([a.block_id, b.block_id, c.block_id]) == 3
+
+    reclaimed1 = mgr_lru.allocate_block()
+    assert reclaimed1 is not None
+    assert reclaimed1.block_id == b.block_id
+    assert reclaimed1.ref_count == 1
+    assert reclaimed1.block_hash is None
+    assert reclaimed1.token_count == 0
+    assert h_b in dropped_hashes
+    assert mgr_lru.cached_block_hash_to_block.get_block(h_b) is None
+    assert mgr_lru.get_stats().total_tokens_cached == 8
+    assert (
+        mgr_lru.get_stats().allocated_blocks + mgr_lru.get_stats().free_blocks
+        == len(mgr_lru.blocks)
+    )
+
+    reclaimed2 = mgr_lru.allocate_block()
+    assert reclaimed2 is not None and reclaimed2.block_id == c.block_id
+    assert h_c in dropped_hashes
+    reclaimed3 = mgr_lru.allocate_block()
+    assert reclaimed3 is not None and reclaimed3.block_id == a.block_id
+    assert h_a in dropped_hashes
+    assert mgr_lru.get_stats().total_tokens_cached == 0
+    # All non-null blocks active again -> returns None without evicting null_block.
+    assert mgr_lru.allocate_block() is None
+    assert mgr_lru.null_block.block_id in mgr_lru.allocated_blocks
+    assert (
+        mgr_lru.get_stats().allocated_blocks + mgr_lru.get_stats().free_blocks
+        == len(mgr_lru.blocks)
+    )
+
+    # Pool exhaustion via lazy SSD restore: multi-block restore reclaims other
+    # idle blocks without self-evicting earlier matched blocks in the same lookup.
+    mgr_ssd = PagedCacheManager(
+        block_size=4, max_blocks=3, initial_blocks=3, model_name="live-inv-cac-03-ssd"
+    )
+    h1 = compute_block_hash(None, [1, 2, 3, 4], model_name="live-inv-cac-03-ssd")
+    h2 = compute_block_hash(h1, [5, 6, 7, 8], model_name="live-inv-cac-03-ssd")
+    h3 = compute_block_hash(h2, [9, 10, 11, 12], model_name="live-inv-cac-03-ssd")
+    h_tail = compute_block_hash(h2, [9, 10], model_name="live-inv-cac-03-ssd")
+    mgr_ssd.set_paged_ssd_cache_manager(
+        SimpleNamespace(has_block=lambda h: h in {h1, h2, h3, h_tail})
+    )
+    mgr_ssd.register_tail_block(h2, h_tail, 2)
+
+    # Drain free_block_queue into idle allocated blocks via release_for_eviction.
+    init1 = mgr_ssd.allocate_block()
+    init2 = mgr_ssd.allocate_block()
+    assert init1 is not None and init2 is not None
+    assert mgr_ssd.release_for_eviction([init1.block_id, init2.block_id]) == 2
+    assert mgr_ssd.free_block_queue.num_free_blocks == 0
+
+    # Pool has 2 usable blocks: restores h1 and h2, stops before h3 without self-eviction.
+    cached, num_tokens = mgr_ssd.get_computed_blocks(list(range(1, 13)))
+    assert num_tokens == 8
+    assert [blk.block_hash for blk in cached] == [h1, h2]
+    assert all(blk.ref_count == 0 for blk in cached)
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h1) is cached[0]
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h2) is cached[1]
+    assert mgr_ssd.get_stats().total_tokens_cached == 8
+    assert (
+        mgr_ssd.get_stats().allocated_blocks + mgr_ssd.get_stats().free_blocks
+        == len(mgr_ssd.blocks)
+    )
+
+    # Tail lookup at capacity also preserves h1 and h2 without self-evicting them.
+    cached_tail, num_tail_tokens = mgr_ssd.get_computed_blocks(list(range(1, 11)))
+    assert num_tail_tokens == 8
+    assert [blk.block_hash for blk in cached_tail] == [h1, h2]
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h1) is not None
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h2) is not None
+
+    # Subsequent allocate_block reclaims an idle lazy-restored block.
+    reclaimed_ssd = mgr_ssd.allocate_block()
+    assert reclaimed_ssd is not None
+    assert reclaimed_ssd.ref_count == 1
+    assert mgr_ssd.get_stats().total_tokens_cached == 4
+    assert (
+        mgr_ssd.get_stats().allocated_blocks + mgr_ssd.get_stats().free_blocks
+        == len(mgr_ssd.blocks)
+    )
+
 
 def test_live_inv_cac_04_two_generation_tip_lineage_bound(tmp_path):
     """Live conformance for INV-CAC-04: BlockAwarePrefixCache.store_cache prunes two-generation _tip_lineage."""
