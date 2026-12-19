@@ -481,6 +481,7 @@
                 tools: [],
             },
             mcpLoading: false,
+            mcpLoadFailed: false,
             mcpReloading: false,
             mcpRefreshingTools: false,
             mcpReconnecting: {},
@@ -2316,6 +2317,9 @@
                 if (group === 'memory' && key === 'memory_guard_custom_ceiling_gb') {
                     return value === '' || value == null || Number.isNaN(value) ? 0 : Number(value);
                 }
+                if (group === 'mcp' && key === 'config_path') {
+                    return typeof value === 'string' ? value.trim() : '';
+                }
                 return value;
             },
 
@@ -2593,10 +2597,23 @@
                 }
             },
 
+            get mcpConfigPathDirty() {
+                if (!this.globalSettingsSnapshot) return false;
+                const current = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const saved = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path);
+                return current !== saved;
+            },
+
             async loadMcpStatus() {
                 this.mcpLoading = true;
+                this.mcpLoadFailed = false;
+                this.mcpError = '';
                 try {
-                    const res = await this._apiJson('/admin/api/mcp/status');
+                    const res = await this._apiJson('/admin/api/mcp/status', {
+                        errorField: 'mcpError',
+                        fallbackErrorKey: 'settings.mcp.status_load_failed',
+                        formatError: true,
+                    });
                     if (res.ok && res.data) {
                         this.mcpStatus = {
                             configured: Boolean(res.data.configured),
@@ -2612,6 +2629,9 @@
                             tools: Array.isArray(res.data.tools) ? res.data.tools : [],
                         };
                         this.mcpError = this.mcpStatus.last_error || '';
+                        this.mcpLoadFailed = false;
+                    } else if (!res.redirected) {
+                        this.mcpLoadFailed = true;
                     }
                 } finally {
                     this.mcpLoading = false;
@@ -2622,11 +2642,17 @@
                 if (this.mcpReloading) return;
                 this.mcpReloading = true;
                 this.mcpError = '';
+                const currentPath = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const savedPath = this.globalSettingsSnapshot
+                    ? this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path)
+                    : currentPath;
+                const shouldPersist = Boolean(this.globalSettingsSnapshot) && currentPath !== savedPath;
+                const payload = shouldPersist ? { config_path: currentPath, persist: true } : {};
                 try {
                     const response = await fetch('/admin/api/mcp/reload', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({}),
+                        body: JSON.stringify(payload),
                     });
                     if (response.ok) {
                         const data = await response.json();
@@ -2637,7 +2663,23 @@
                             tools: Array.isArray(data.tools) ? data.tools : [],
                         };
                         this.mcpError = data.last_error || '';
-                        window.omlxToast?.('success', window.t('settings.mcp.reload_success'));
+                        this.mcpLoadFailed = false;
+                        if (shouldPersist) {
+                            const persistedPath = typeof data.config_path === 'string'
+                                ? data.config_path.trim()
+                                : currentPath;
+                            if (this.globalSettings.mcp) {
+                                this.globalSettings.mcp.config_path = persistedPath;
+                            }
+                            if (this.globalSettingsSnapshot?.mcp) {
+                                this.globalSettingsSnapshot.mcp.config_path = persistedPath;
+                            }
+                        }
+                        if (!data.last_error) {
+                            window.omlxToast?.('success', window.t(
+                                shouldPersist ? 'settings.mcp.save_reload_success' : 'settings.mcp.reload_success'
+                            ));
+                        }
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
@@ -2671,6 +2713,13 @@
                             tools: Array.isArray(data.tools) ? data.tools : [],
                         };
                         this.mcpError = data.last_error || '';
+                        this.mcpLoadFailed = false;
+                        if (!data.last_error) {
+                            window.omlxToast?.(
+                                'success',
+                                window.t('settings.mcp.reconnect_success').replace('{server}', serverName)
+                            );
+                        }
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
@@ -2705,6 +2754,10 @@
                             tools: Array.isArray(data.tools) ? data.tools : [],
                         };
                         this.mcpError = data.last_error || '';
+                        this.mcpLoadFailed = false;
+                        if (!data.last_error) {
+                            window.omlxToast?.('success', window.t('settings.mcp.refresh_tools_success'));
+                        }
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
