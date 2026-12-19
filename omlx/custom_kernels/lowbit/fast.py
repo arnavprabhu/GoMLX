@@ -109,6 +109,5 @@ def t5_qmm(
     return require_symbol(
         _ext,
         "t5_qmm",
-        "t5_qmm: native extension unavailable. "
-        "Rebuild the bonsai extension.",
+        "t5_qmm: native extension unavailable. Rebuild the bonsai extension.",
     )(x, w, scales, stream=stream)

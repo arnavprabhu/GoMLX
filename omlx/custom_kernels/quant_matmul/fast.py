@@ -554,9 +554,9 @@ def sym_qmv(
     stream=None,
 ) -> mx.array:
     """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
-    return require_symbol(
-        _ext, "sym_qmv", error_factory=_sym_kernel_unavailable_error
-    )(x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream))
+    return require_symbol(_ext, "sym_qmv", error_factory=_sym_kernel_unavailable_error)(
+        x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream)
+    )
 
 
 def sym_dequant(
