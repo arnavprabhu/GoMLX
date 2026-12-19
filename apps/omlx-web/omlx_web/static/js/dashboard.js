@@ -3005,9 +3005,22 @@
                     const targets = recoveredState === 'ready'
                         ? ['#models-manager-search', '#models-manager-refresh-btn']
                         : ['#models-manager-open-downloader-btn', '#models-manager-refresh-btn'];
-                    const restoreFocus = () => window.omlxCommon.focusFirstVisible(targets);
+                    const restoreFocus = () => {
+                        if (seq !== this._managerRefreshSeq) return;
+                        window.omlxCommon.focusFirstVisible(targets);
+                    };
                     if (typeof this.$nextTick === 'function') {
-                        this.$nextTick(restoreFocus);
+                        // Alpine x-show reveals elements via requestAnimationFrame (or setTimeout when hidden).
+                        this.$nextTick(() => {
+                            if (typeof requestAnimationFrame === 'function'
+                                && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+                                requestAnimationFrame(restoreFocus);
+                            } else if (typeof setTimeout === 'function') {
+                                setTimeout(restoreFocus, 0);
+                            } else {
+                                restoreFocus();
+                            }
+                        });
                     } else {
                         restoreFocus();
                     }
