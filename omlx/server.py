@@ -1522,6 +1522,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1613,7 +1614,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1627,14 +1632,77 @@ class ClientDisconnectTrackingMiddleware:
             route_group=classify_route_group(scope.get("path", ""))
         )
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        loop = asyncio.get_running_loop()
+        loop_time = loop.time
+        stall_s = _CLIENT_WRITE_STALL_S
+        stalled = False
+        in_send = False
+        send_deadline = 0.0
+        send_task: asyncio.Task[object] | None = None
+        timed_out_send = False
+        watchdog: asyncio.TimerHandle | None = None
+
+        def check_stall() -> None:
+            nonlocal watchdog, stalled, timed_out_send
+            watchdog = None
+            if stalled:
+                return
+            if in_send:
+                remaining = send_deadline - loop_time()
+                if remaining <= 0.0:
+                    stalled = True
+                    logger.warning(
+                        "Client stopped reading for %.0fs, treating it as disconnected",
+                        stall_s,
+                    )
+                    signal.disconnect()
+                    if send_task is not None and not send_task.done():
+                        timed_out_send = True
+                        send_task.cancel()
+                    return
+                watchdog = loop.call_later(remaining, check_stall)
+            else:
+                watchdog = loop.call_later(stall_s, check_stall)
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal in_send, send_deadline, send_task, timed_out_send, watchdog
+            if stalled:
+                return
+            if watchdog is None:
+                watchdog = loop.call_later(stall_s, check_stall)
+            task = asyncio.current_task()
+            send_task = task
+            send_deadline = loop_time() + stall_s
+            in_send = True
+            try:
+                await send(message)
+            except asyncio.CancelledError:
+                if not timed_out_send:
+                    raise
+                timed_out_send = False
+                if task is not None and task.uncancel() > 0:
+                    raise
+            finally:
+                in_send = False
+                send_task = None
+                if timed_out_send:
+                    timed_out_send = False
+                    if task is not None:
+                        task.uncancel()
+
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
