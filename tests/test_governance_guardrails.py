@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -144,6 +145,64 @@ def test_triage_js_links_point_to_gomlx() -> None:
         "const IDEAS_URL = 'https://github.com/arnavprabhu/GoMLX/discussions/categories/ideas';"
         in triage_text
     )
+
+
+def test_triage_workflows_split_pr_trigger_without_pull_request_target() -> None:
+    workflows_dir = _REPO_ROOT / ".github" / "workflows"
+    triage_yml = (workflows_dir / "triage.yml").read_text(encoding="utf-8")
+    trigger_yml = (workflows_dir / "triage-pr-trigger.yml").read_text(encoding="utf-8")
+    triage_js = (_SCRIPTS_DIR / "triage.js").read_text(encoding="utf-8")
+
+    # triage.yml must not use pull_request_target and must preserve comment/daily jobs.
+    assert "pull_request_target" not in triage_yml
+    assert "issue_comment:" in triage_yml
+    assert "schedule:" in triage_yml
+    assert "workflow_dispatch:" in triage_yml
+    assert "triage-comment:" in triage_yml
+    assert "triage-daily:" in triage_yml
+
+    # triage-pr-trigger.yml must be read-only, avoid checkout, and pair with triage.yml.
+    assert "name: Triage PR Trigger" in trigger_yml
+    assert "pull_request:" in trigger_yml
+    assert "types: [opened, edited, reopened, ready_for_review]" in trigger_yml
+    assert "contents: read" in trigger_yml
+    assert "actions/checkout" not in trigger_yml
+    assert "name: triage-pr-number" in trigger_yml
+
+    # triage.yml must watch the trigger workflow via workflow_run and validate PR number.
+    assert 'workflows: ["Triage PR Trigger"]' in triage_yml
+    assert "types: [completed]" in triage_yml
+    assert "github.event.workflow_run.id" in triage_yml
+    assert (
+        "github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'"
+        in triage_yml
+    )
+    assert "actions: read" in triage_yml
+    assert "run-id: ${{ github.event.workflow_run.id }}" in triage_yml
+    assert "name: triage-pr-number" in triage_yml
+    assert "^[1-9][0-9]*$" in triage_yml
+    assert "TRIAGE_PR_NUMBER: ${{ steps.pr.outputs.number }}" in triage_yml
+    assert "sparse-checkout: .github/scripts" in triage_yml
+
+    # All action references in both workflows must be pinned to 40-char commit SHAs.
+    pinned_action_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    for workflow_name, content in (
+        ("triage.yml", triage_yml),
+        ("triage-pr-trigger.yml", trigger_yml),
+    ):
+        uses_refs = re.findall(
+            r"^\s*-?\s*uses:\s*([^\s#]+)", content, flags=re.MULTILINE
+        )
+        assert uses_refs, f"{workflow_name} should declare at least one action"
+        for ref in uses_refs:
+            assert pinned_action_re.match(
+                ref
+            ), f"{workflow_name} unpinned action: {ref}"
+
+    # triage.js must dispatch workflow_run to onPullRequest and validate TRIAGE_PR_NUMBER.
+    assert "context.eventName === 'workflow_run'" in triage_js
+    assert "process.env.TRIAGE_PR_NUMBER" in triage_js
+    assert "/^[1-9][0-9]*$/" in triage_js
 
 
 def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:

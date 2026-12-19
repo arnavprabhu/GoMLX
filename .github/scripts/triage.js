@@ -193,7 +193,14 @@ module.exports = async ({ github, context, core }) => {
     labelNames(pr).some((l) => PR_EXEMPT_LABELS.includes(l));
 
   async function onPullRequest() {
-    const { number } = context.payload.pull_request;
+    let number = context.payload.pull_request?.number;
+    if (number === undefined) {
+      const raw = (process.env.TRIAGE_PR_NUMBER || '').trim();
+      if (!/^[1-9][0-9]*$/.test(raw)) {
+        throw new Error(`Invalid TRIAGE_PR_NUMBER: ${JSON.stringify(raw)}`);
+      }
+      number = Number(raw);
+    }
     const fetchPr = async () => (await github.graphql(PR_QUERY, { owner, repo, number })).repository.pullRequest;
     const skipped = (pr) => pr.state === 'MERGED' || prExempt(pr) || Date.parse(pr.createdAt) < TLDR_SINCE;
 
@@ -375,6 +382,6 @@ module.exports = async ({ github, context, core }) => {
   }
 
   if (context.eventName === 'issue_comment') return onIssueComment();
-  if (context.eventName === 'pull_request_target') return onPullRequest();
+  if (context.eventName === 'workflow_run' || context.eventName === 'pull_request_target') return onPullRequest();
   return daily();
 };
