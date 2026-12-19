@@ -7,16 +7,11 @@ from typing import Any
 
 import mlx.core as mx
 
-from .._loader import (
-    ext_dir,
-    ext_getattr,
-    ext_has_symbol,
-    load_extension,
-    require_symbol,
-)
+from .. import _loader
 from .._loader import native_stream_kwargs as _native_stream_kwargs
+from .._loader import require_symbol
 
-_ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
+_ext, _IMPORT_ERROR = _loader.load_extension(__package__, Path(__file__).parent)
 
 
 def is_native_available() -> bool:
@@ -28,7 +23,7 @@ def import_error() -> Exception | None:
 
 
 def has_symbol(name: str) -> bool:
-    return ext_has_symbol(_ext, name)
+    return _loader.ext_has_symbol(_ext, name)
 
 
 NATIVE_AVAILABLE = _ext is not None
@@ -237,7 +232,9 @@ def ring_gemm(
 # Extensions built before the chunked-dispatch fix (issue #2225) reject the
 # dispatch_budget kwarg, so only forward it when the rebuilt binding is
 # present; those older builds keep the single-dispatch behavior.
-_EXT_HAS_FA256_DISPATCH_BUDGET = ext_has_symbol(_ext, "FA256_HAS_DISPATCH_BUDGET")
+_EXT_HAS_FA256_DISPATCH_BUDGET = _loader.ext_has_symbol(
+    _ext, "FA256_HAS_DISPATCH_BUDGET"
+)
 
 
 def fa256_supports_dispatch_budget() -> bool:
@@ -303,8 +300,8 @@ def sdpa_decode(
 
 
 def __getattr__(name: str) -> Any:
-    return ext_getattr(_ext, __name__, name)
+    return _loader.ext_getattr(_ext, __name__, name)
 
 
 def __dir__() -> list[str]:
-    return ext_dir(globals(), _ext)
+    return _loader.ext_dir(globals(), _ext)
