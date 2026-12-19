@@ -345,7 +345,7 @@ final class UpdateController {
             }
             let info = AvailableUpdate(
                 version: release.version,
-                sizeText: release.dmgSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
+                sizeText: release.dmgSize.map(ByteFormat.fileSize),
                 notes: release.notes,
                 htmlURL: release.htmlURL,
                 dmgURL: release.dmgURL

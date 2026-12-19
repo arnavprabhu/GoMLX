@@ -148,7 +148,7 @@ private struct Header: View {
                     }
                 }
                 if let m = model {
-                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize)]
+                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? ByteFormat.binary(m.estimatedSize)]
                         .compactMap { $0 }
                         .joined(separator: " · "))
                         .font(.omlxText(DesignTokens.FontSize.subheadline))
@@ -1652,7 +1652,7 @@ private struct PrefillAcceleratorGroup: View {
         guard !vm.prefillHelperNodeID.isEmpty, let status = vm.prefillHelperStatus else { return nil }
         let name = status.name ?? ""
         let size = { (bytes: Int64?) in
-            ByteCountFormatter.string(fromByteCount: bytes ?? 0, countStyle: .file)
+            ByteFormat.fileSize(bytes ?? 0)
         }
         switch status.state {
         case "connecting":
