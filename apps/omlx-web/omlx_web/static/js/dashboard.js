@@ -2283,13 +2283,6 @@
                 window.omlxCommon.startUpdateCheckTimer(this);
             },
 
-            stopUpdateCheckTimer() {
-                if (this._updateCheckTimer) {
-                    clearInterval(this._updateCheckTimer);
-                    this._updateCheckTimer = null;
-                }
-            },
-
             loadingGlobalSettings: false,
             resettingGlobalSettings: false,
             showGlobalResetNotice: false,
@@ -9137,15 +9130,6 @@
                 }
             },
 
-            // Get formatted hot cache size for display
-            getHotCacheDisplay() {
-                if (this.hotCachePercent === 0) return '0GB';
-                const totalBytes = this.globalSettings.system?.total_memory_bytes || 0;
-                const bytes = Math.floor((this.hotCachePercent / 100) * totalBytes);
-                const gb = Math.floor(bytes / (1024 * 1024 * 1024));
-                return `${gb}GB`;
-            },
-
             // ---- Manager (Models > Manager) unified list, filter + sort ----
 
             // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
@@ -11131,14 +11115,6 @@
             immediateSearch() {
                 clearTimeout(this.hfSearchDebounceTimer);
                 this.searchHFModels();
-            },
-
-            formatParamCount(params) {
-                if (!params) return null;
-                if (params >= 1e12) return (params / 1e12).toFixed(1) + 'T';
-                if (params >= 1e9) return (params / 1e9).toFixed(1) + 'B';
-                if (params >= 1e6) return (params / 1e6).toFixed(1) + 'M';
-                return params.toString();
             },
 
             // Search history
