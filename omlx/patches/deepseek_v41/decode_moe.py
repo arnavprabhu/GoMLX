@@ -682,7 +682,6 @@ _DOWN_S_NB_MMA = r"""
 """
 
 
-
 # Batched FP8 GEMVs run on simdgroup matrices from MMA_MIN_BATCH vectors: a request's result
 # then agrees with decoding it alone within fp32 summation rounding (see fp8_mma8), an order
 # the reference leaves free. Fewer vectors run the fp8_rows_nb kernels, bit for bit per
@@ -888,7 +887,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     rot_x, rot_h = _oqh_io(formats)
     lim = _const((config.swiglu_limit,))
     tmpl = [("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)]
-    base_routed = [moe.gate.bias, _const((config.route_scale,)), lim]
+    base_routed = [moe.gate.routing_bias(), _const((config.route_scale,)), lim]
     xr_arg = [e.w1.rotate(x)] if rot_x else []
     if use_nax:
         scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
@@ -973,14 +972,25 @@ def fused_decode_moe(moe, x, config):
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     hq, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.bias, _const((config.route_scale,)),
-                _const((config.swiglu_limit,)), xq,
-                *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)]
+        inputs=[
+            scores,
+            moe.gate.routing_bias(),
+            _const((config.route_scale,)),
+            _const((config.swiglu_limit,)),
+            xq,
+            *_parts(e.w1),
+            *_parts(e.w3),
+            *_parts(s.w1),
+            *_parts(s.w3),
+        ]
         + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
         template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(inter // 32 * 256, topk + 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)] + [(topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        grid=(inter // 32 * 256, topk + 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)]
+        + [(topk * inter,)] * rot_h,
+        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
+    )
     out = down_k(
         inputs=[hq, idx, *_parts(e.w2), *_parts(s.w2)] + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],

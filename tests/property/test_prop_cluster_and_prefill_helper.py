@@ -577,3 +577,60 @@ def test_cluster_shard_planner_and_tensor_split_invariants(
     assert sum(split[1]) == expert_count
     assert all(p >= 1 for parts in split for p in parts)
     assert tensor_split_from_dict(tensor_split_to_dict(split)) == split
+
+
+@given(
+    n_layers=st.sampled_from([4, 6, 8, 12, 40]),
+    chunk_len=st.integers(min_value=1, max_value=64),
+    ced_prefill=st.booleans(),
+    window_size=st.sampled_from([4, 8, 16]),
+)
+def test_deepseek_v41_prefill_helper_run_rest_restores_pending_before_chunk(
+    n_layers: int,
+    chunk_len: int,
+    ced_prefill: bool,
+    window_size: int,
+) -> None:
+    """DeepseekV41Adapter.run_rest invokes lm._restore_pending on the full cache before calling prefill."""
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.prefill_helper.adapters.deepseek_v41 import DeepseekV41Adapter
+
+    cfg = ModelConfig(
+        n_layers=n_layers,
+        window_size=window_size,
+        ced_prefill=ced_prefill,
+        compress_ratios=tuple(1 if i == n_layers // 2 else 0 for i in range(n_layers)),
+    )
+    events: list[tuple] = []
+
+    def restore_pending(cache, mid, length, tail):
+        events.append(("restore", mid, length, tail))
+
+    def fake_prefill(tokens, **kwargs):
+        events.append(("prefill", int(tokens.shape[1])))
+        return mx.zeros((1, 1, 4))
+
+    lm = SimpleNamespace(
+        _config=cfg,
+        _restore_pending=restore_pending,
+        start_idx=0,
+        end_idx=n_layers,
+        _hasher=None,
+    )
+    adapter = DeepseekV41Adapter()
+    cache = [DeepseekV41Cache(0) for _ in range(n_layers)]
+    tokens = mx.zeros((1, chunk_len), mx.int32)
+    boundary = {"h": mx.zeros((1, chunk_len, 4, 8)), "pre": mx.zeros((1, chunk_len, 4))}
+
+    adapter.run_rest(fake_prefill, lm, cache, tokens, 1, boundary, {})
+
+    expected_tail = cfg.ced_tail() if ced_prefill else None
+    assert events == [
+        ("restore", n_layers // 2, chunk_len, expected_tail),
+        ("prefill", chunk_len),
+    ]
