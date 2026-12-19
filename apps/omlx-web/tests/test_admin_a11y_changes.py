@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dashboard zoom and optional Chrome keyboard regression tests."""
 
+import importlib
 import json
 import mimetypes
 import re
@@ -829,7 +830,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2145,6 +2146,21 @@ def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
     expect(settings_popover).to_be_visible()
     expect(settings_popover).to_have_attribute("role", "dialog")
     expect(settings_trigger).to_have_attribute("aria-expanded", "true")
+    edit_profile_btn = settings_popover.get_by_role("button", name="Edit")
+    all_settings_btn = settings_popover.get_by_role("button", name="All settings")
+    _assert_min_target_size(edit_profile_btn)
+    _assert_min_target_size(all_settings_btn)
+    try:
+        axe_mod = importlib.import_module("axe_playwright_python.sync_playwright")
+    except ImportError:
+        axe_mod = None
+    if axe_mod is not None:
+        axe_results = axe_mod.Axe().run(
+            page,
+            context="#chat-settings-popover",
+            options={"runOnly": {"type": "rule", "values": ["target-size"]}},
+        )
+        assert not axe_results.response.get("violations", [])
     profile_select = settings_popover.locator("#chat-active-profile-select")
     profile_select.focus()
     page.keyboard.press("ArrowDown")
