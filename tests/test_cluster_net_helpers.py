@@ -14,6 +14,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,6 +243,7 @@ def test_no_redirect_handler_and_request_json_no_redirect() -> None:
         with pytest.raises(urllib.error.HTTPError) as opener_exc:
             build_no_redirect_opener().open(f"{base}/redirect", timeout=2.0)
         assert opener_exc.value.code == 302
+        assert isinstance(opener_exc.value.headers, HTTPMessage)
         assert (
             NoRedirectHandler().redirect_request(
                 urllib.request.Request(f"{base}/redirect"),
