@@ -72,17 +72,9 @@ private struct APIKeyEditorRow: View {
     @Environment(\.omlxTheme) private var theme
     @Environment(AppServices.self) private var services
 
-    private var isDirty: Bool { !trimmed.isEmpty }
-    private var trimmed: String { draft.trimmingCharacters(in: .whitespaces) }
-    /// Server-side rule: ≥ 4 printable chars, no whitespace. We mirror the
-    /// admin route's `validate_api_key` so the Save button can't enable for
-    /// a key the server will reject.
-    private var canSave: Bool {
-        isDirty
-            && trimmed.count >= 4
-            && !draft.contains(where: { $0.isWhitespace })
-            && !saving
-    }
+    private var validation: APIKeyValidationResult { APIKeyValidator.validate(draft) }
+    private var isDirty: Bool { !draft.isEmpty }
+    private var canSave: Bool { validation.isValid && !saving }
 
     private var fieldText: Binding<String> {
         Binding(
@@ -108,7 +100,9 @@ private struct APIKeyEditorRow: View {
         Row(label: String(localized: "security.api_key.row_label",
                           defaultValue: "API Key",
                           comment: "Row label for the API key editor"),
-            sublabel: sublabel, isLast: true) {
+            sublabel: sublabel,
+            warning: validation.errorMessage,
+            isLast: true) {
             HStack(spacing: 6) {
                 TextInput("security.api_key.row_label", text: fieldText, placeholder: "sk-omlx-…", isSecure: !showKey, mono: true, width: .controlMedium)
                     .onSubmit { Task { await save() } }
@@ -210,10 +204,9 @@ private struct APIKeyEditorRow: View {
     }
 
     private func save() async {
-        guard canSave else { return }
+        guard case .valid(let next) = validation, !saving else { return }
         saving = true
         defer { saving = false }
-        let next = trimmed
         let ok = await vm.applyApiKey(next, client: client)
         if ok {
             // Server state changes reapply `services.config` to the client.
@@ -231,10 +224,11 @@ private struct APIKeyEditorRow: View {
 // MARK: - Authentication
 
 private struct AuthenticationSection: View {
-    @Bindable var vm: SecurityScreenVM
+    var vm: SecurityScreenVM
     let client: OMLXClient
 
     @Environment(\.omlxTheme) private var theme
+    @State private var confirmDisableAuth = false
     @State private var confirmKeylessInference = false
 
     var body: some View {
@@ -249,12 +243,44 @@ private struct AuthenticationSection: View {
                               comment: "Row label for the toggle that disables API key verification"),
                 sublabel: String(localized: "security.auth.disable_verify.sub",
                                  defaultValue: "Allow unauthenticated /v1 and admin requests. Use for development only.",
-                                 comment: "Sublabel for the disable API key verification toggle")
+                                 comment: "Sublabel for the disable API key verification toggle"),
+                warning: vm.isLoopbackBindHost
+                    ? nil
+                    : String(localized: "security.auth.disable_verify.loopback_warning",
+                             defaultValue: "Available only when the server host is loopback (for example, 127.0.0.1 or localhost).",
+                             comment: "Inline warning shown when Disable All Authentication is unavailable because the server is bound to a non-loopback host")
             ) {
-                RowSwitch(isOn: vm.bind($vm.skipApiKeyVerification, save: {
-                    Task { await vm.saveSkipApiKeyVerification(client: client) }
-                }))
+                RowSwitch(isOn: Binding(
+                    get: { vm.skipApiKeyVerification },
+                    set: { enabled in
+                        if enabled {
+                            guard vm.isLoopbackBindHost else { return }
+                            confirmDisableAuth = true
+                        } else {
+                            Task { await vm.setSkipApiKeyVerification(false, client: client) }
+                        }
+                    }
+                ))
                 .tint(theme.redDot)
+                .disabled(!vm.isLoopbackBindHost)
+            }
+            .alert(
+                String(localized: "security.auth.disable_verify.confirm_title",
+                       defaultValue: "Disable all authentication?",
+                       comment: "Title of the warning shown before disabling all authentication"),
+                isPresented: $confirmDisableAuth
+            ) {
+                Button(String(localized: "common.cancel", defaultValue: "Cancel", comment: "Common cancel button label"), role: .cancel) {}
+                Button(String(localized: "security.auth.disable_verify.confirm_button",
+                              defaultValue: "Disable Authentication",
+                              comment: "Destructive confirmation button that disables all authentication"),
+                       role: .destructive) {
+                    Task { await vm.setSkipApiKeyVerification(true, client: client) }
+                }
+            } message: {
+                Text(String(localized: "security.auth.disable_verify.confirm_message",
+                            defaultValue: "Anyone who can reach this local server will be able to call /v1 and /admin endpoints without an API key. Turn this on only for local development.",
+                            comment: "Warning shown before disabling all authentication"))
             }
             Row(
                 label: String(localized: "security.auth.keyless_inference",
@@ -278,24 +304,24 @@ private struct AuthenticationSection: View {
                 ))
                 .tint(theme.redDot)
             }
-        }
-        .alert(
-            String(localized: "security.auth.keyless_inference.confirm_title",
-                   defaultValue: "Allow inference without an API key?",
-                   comment: "Title of the warning shown before enabling keyless inference"),
-            isPresented: $confirmKeylessInference
-        ) {
-            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
-            Button(String(localized: "security.auth.keyless_inference.confirm_button",
-                          defaultValue: "I Understand",
-                          comment: "Button that accepts the keyless inference warning"),
-                   role: .destructive) {
-                Task { await vm.setAllowUnauthenticatedInference(true, client: client) }
+            .alert(
+                String(localized: "security.auth.keyless_inference.confirm_title",
+                       defaultValue: "Allow inference without an API key?",
+                       comment: "Title of the warning shown before enabling keyless inference"),
+                isPresented: $confirmKeylessInference
+            ) {
+                Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+                Button(String(localized: "security.auth.keyless_inference.confirm_button",
+                              defaultValue: "I Understand",
+                              comment: "Button that accepts the keyless inference warning"),
+                       role: .destructive) {
+                    Task { await vm.setAllowUnauthenticatedInference(true, client: client) }
+                }
+            } message: {
+                Text(String(localized: "security.auth.keyless_inference.confirm_message",
+                            defaultValue: "Anyone who can reach this server will be able to use inference APIs, MCP tools, and web search without an API key.\n\nBy turning this on, you acknowledge that the server will be exposed to attacks from the network, that you understand you are removing this security protection, and that you have put appropriate security measures in place.",
+                            comment: "Warning shown before enabling keyless inference"))
             }
-        } message: {
-            Text(String(localized: "security.auth.keyless_inference.confirm_message",
-                        defaultValue: "Anyone who can reach this server will be able to use inference APIs, MCP tools, and web search without an API key.\n\nBy turning this on, you acknowledge that the server will be exposed to attacks from the network, that you understand you are removing this security protection, and that you have put appropriate security measures in place.",
-                        comment: "Warning shown before enabling keyless inference"))
         }
     }
 }
@@ -309,8 +335,11 @@ private struct SubKeysSection: View {
     @State private var newName: String = ""
     @State private var newKey: String = ""
     @State private var showCreate: Bool = false
+    @State private var pendingRevokeSubKey: SubKeyDTO?
 
     @Environment(\.omlxTheme) private var theme
+
+    private var newKeyValidation: APIKeyValidationResult { APIKeyValidator.validate(newKey) }
 
     var body: some View {
         SectionHeader(
@@ -349,7 +378,8 @@ private struct SubKeysSection: View {
                 }
                 Row(label: String(localized: "security.sub_keys.key_label",
                                   defaultValue: "Key",
-                                  comment: "Row label for sub-key value input")) {
+                                  comment: "Row label for sub-key value input"),
+                    warning: newKeyValidation.errorMessage) {
                     HStack(spacing: 6) {
                         TextInput(text: $newKey,
                                   placeholder: String(localized: "security.sub_keys.key_placeholder",
@@ -375,7 +405,7 @@ private struct SubKeysSection: View {
                         .disabled(newKey.isEmpty)
                     }
                 }
-                FreeRow {
+                FreeRow(isLast: vm.subKeys.isEmpty) {
                     HStack(spacing: 6) {
                         Spacer()
                         Button(String(localized: "common.cancel",
@@ -389,9 +419,11 @@ private struct SubKeysSection: View {
                         Button(String(localized: "common.create",
                                       defaultValue: "Create",
                                       comment: "Common create button label")) {
+                            guard case .valid(let trimmedKey) = newKeyValidation else { return }
+                            let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
                             Task {
                                 let ok = await vm.createSubKey(
-                                    key: newKey, name: newName, client: client
+                                    key: trimmedKey, name: trimmedName, client: client
                                 )
                                 if ok {
                                     showCreate = false
@@ -401,7 +433,7 @@ private struct SubKeysSection: View {
                             }
                         }
                         .buttonStyle(.omlx(.primary, size: .small))
-                        .disabled(newKey.count < 4)
+                        .disabled(!newKeyValidation.isValid)
                     }
                 }
             }
@@ -418,7 +450,8 @@ private struct SubKeysSection: View {
                 }
             } else {
                 ForEach(Array(vm.subKeys.enumerated()), id: \.element.id) { idx, sub in
-                    let isLast = idx == vm.subKeys.count - 1 && !showCreate
+                    let isLast = idx == vm.subKeys.count - 1
+                    let isRevoking = vm.revokingSubKeys.contains(sub.key)
                     FreeRow(isLast: isLast) {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -436,15 +469,14 @@ private struct SubKeysSection: View {
                             Spacer(minLength: 8)
                             CodeChip(value: sub.key, maxWidth: 220)
                             Button {
-                                Task {
-                                    await vm.deleteSubKey(key: sub.key, client: client)
-                                }
+                                pendingRevokeSubKey = sub
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 12))
                                     .foregroundStyle(theme.redDot)
                             }
                             .buttonStyle(.omlx(.plain, size: .small))
+                            .disabled(isRevoking)
                             .help(String(localized: "security.sub_keys.revoke",
                                          defaultValue: "Revoke",
                                          comment: "Tooltip on the sub-key delete button"))
@@ -452,6 +484,29 @@ private struct SubKeysSection: View {
                     }
                 }
             }
+        }
+        .alert(
+            String(localized: "security.sub_keys.revoke.confirm_title",
+                   defaultValue: "Revoke sub key?",
+                   comment: "Title of the confirmation alert before revoking a sub-key"),
+            isPresented: Binding(
+                get: { pendingRevokeSubKey != nil },
+                set: { if !$0 { pendingRevokeSubKey = nil } }
+            ),
+            presenting: pendingRevokeSubKey
+        ) { sub in
+            Button(String(localized: "common.cancel", defaultValue: "Cancel", comment: "Common cancel button label"), role: .cancel) {}
+            Button(String(localized: "security.sub_keys.revoke",
+                          defaultValue: "Revoke",
+                          comment: "Tooltip on the sub-key delete button"),
+                   role: .destructive) {
+                Task { await vm.deleteSubKey(key: sub.key, client: client) }
+            }
+        } message: { sub in
+            let label = SecurityScreenVM.subKeyDisplayLabel(sub)
+            Text(String(localized: "security.sub_keys.revoke.confirm_message",
+                        defaultValue: "Revoke \"\(label)\"? Clients using this sub key will immediately lose access.",
+                        comment: "Confirmation message shown before revoking a sub-key; placeholder is the sub-key name or masked key value"))
         }
     }
 
