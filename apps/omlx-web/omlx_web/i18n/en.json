@@ -2879,5 +2879,12 @@
   "usage.heatmap_tier_3": "High",
   "usage.heatmap_tier_4": "Peak",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokens · {tier}",
-  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details."
+  "usage.heatmap_hint": "Use arrow keys to inspect hours and days; press Escape to hide details.",
+  "live_updates.pause": "Pause updates",
+  "live_updates.resume": "Resume updates",
+  "live_updates.pause_aria_label": "Pause live updates",
+  "live_updates.refresh": "Refresh",
+  "live_updates.announced.paused": "Live updates paused.",
+  "live_updates.announced.resumed": "Live updates resumed.",
+  "live_updates.announced.refreshed": "Telemetry refreshed."
 }

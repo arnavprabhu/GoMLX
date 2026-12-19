@@ -2443,5 +2443,12 @@
   "usage.heatmap_tier_3": "Vysoké",
   "usage.heatmap_tier_4": "Špička",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} tokenů · {tier}",
-  "usage.heatmap_hint": "Šipkami procházejte hodiny a dny; klávesou Escape skryjete podrobnosti."
+  "usage.heatmap_hint": "Šipkami procházejte hodiny a dny; klávesou Escape skryjete podrobnosti.",
+  "live_updates.pause": "Pozastavit aktualizace",
+  "live_updates.resume": "Obnovit aktualizace",
+  "live_updates.pause_aria_label": "Pozastavit živé aktualizace",
+  "live_updates.refresh": "Obnovit",
+  "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
+  "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
+  "live_updates.announced.refreshed": "Telemetrie obnovena."
 }

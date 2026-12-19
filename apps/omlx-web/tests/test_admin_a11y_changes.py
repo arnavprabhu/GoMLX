@@ -829,7 +829,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2283,3 +2283,174 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+@pytest.mark.integration
+def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads():
+    from playwright.sync_api import expect, sync_playwright
+
+    dashboard_html = _render_template("dashboard.html")
+    requests_log: list[str] = []
+
+    def route_request(route):
+        path = urlparse(route.request.url).path
+        if path.startswith("/admin/static/"):
+            asset = ADMIN_DIR / "static" / path.removeprefix("/admin/static/")
+            route.fulfill(
+                body=asset.read_bytes(),
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
+            )
+            return
+        if (
+            path.startswith("/admin/api/")
+            or path.startswith("/api/cluster/")
+            or path.startswith("/v1/")
+        ):
+            requests_log.append(path)
+            if path == "/admin/api/global-settings":
+                route.fulfill(
+                    json={
+                        "server": {
+                            "distributed_inference_active": True,
+                        }
+                    }
+                )
+            elif path == "/admin/api/usage":
+                route.fulfill(
+                    json={
+                        "enabled": True,
+                        "available": True,
+                        "dropped_requests": 0,
+                        "models": [],
+                        "totals": {
+                            "requests": 0,
+                            "total_tokens": 0,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "cached_tokens": 0,
+                        },
+                        "heatmap": [],
+                    }
+                )
+            elif path == "/api/cluster/devices":
+                route.fulfill(json={"devices": []})
+            elif path == "/admin/api/cluster/deployments":
+                route.fulfill(json={"deployments": []})
+            elif path == "/admin/api/cluster/runtime":
+                route.fulfill(json={"state": "idle"})
+            elif path.endswith("/parsers"):
+                route.fulfill(json=[])
+            else:
+                route.fulfill(json={})
+            return
+        route.fulfill(body=dashboard_html, content_type="text/html")
+
+    with sync_playwright() as p:
+        browser = launch_chromium(p)
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.route("http://omlx.test/**", route_request)
+        page.goto(
+            "http://omlx.test/admin/dashboard?tab=status", wait_until="domcontentloaded"
+        )
+        page.wait_for_timeout(800)
+
+        status_toggle = page.locator("#status-live-updates-toggle")
+        status_refresh = page.locator("#status-live-updates-refresh")
+        expect(status_toggle).to_be_visible()
+        expect(status_toggle).to_have_attribute("aria-label", "Pause live updates")
+        expect(status_toggle).to_have_attribute("aria-pressed", "false")
+        expect(status_refresh).not_to_be_visible()
+
+        # Keyboard focus and activate pause on Status tab
+        status_toggle.focus()
+        expect(status_toggle).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(status_toggle).to_have_attribute("aria-pressed", "true")
+        expect(status_refresh).to_be_visible()
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates paused.")
+
+        # Wait > 1.2s while paused: zero background stats or usage requests
+        page.wait_for_timeout(200)
+        count_after_pause = len(requests_log)
+        page.wait_for_timeout(1200)
+        background_paths = [
+            p
+            for p in requests_log[count_after_pause:]
+            if p in ("/admin/api/stats", "/admin/api/usage")
+        ]
+        assert (
+            background_paths == []
+        ), f"Unexpected background requests while paused: {background_paths}"
+
+        # Manual refresh fetches stats and usage once without restarting timers
+        before_refresh = len(requests_log)
+        status_refresh.click()
+        page.wait_for_timeout(300)
+        refreshed_paths = requests_log[before_refresh:]
+        assert "/admin/api/stats" in refreshed_paths
+        assert "/admin/api/usage" in refreshed_paths
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Telemetry refreshed.")
+
+        after_refresh = len(requests_log)
+        page.wait_for_timeout(1100)
+        assert [
+            p
+            for p in requests_log[after_refresh:]
+            if p in ("/admin/api/stats", "/admin/api/usage")
+        ] == []
+
+        # Switch to Cluster tab: pause state is shared and 1s tick polling stays paused
+        page.locator("#tab-cluster").click()
+        page.wait_for_timeout(300)
+        cluster_toggle = page.locator("#cluster-live-updates-toggle")
+        cluster_refresh = page.locator("#cluster-live-updates-refresh")
+        expect(cluster_toggle).to_be_visible()
+        expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
+        expect(cluster_refresh).to_be_visible()
+
+        after_cluster_open = len(requests_log)
+        page.wait_for_timeout(1400)
+        cluster_bg = [
+            p
+            for p in requests_log[after_cluster_open:]
+            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+        ]
+        assert (
+            cluster_bg == []
+        ), f"Unexpected cluster polling while paused: {cluster_bg}"
+
+        # Cluster manual refresh fetches one snapshot without restarting 1s timer
+        before_cluster_refresh = len(requests_log)
+        cluster_refresh.click()
+        page.wait_for_timeout(300)
+        cluster_refreshed = requests_log[before_cluster_refresh:]
+        assert "/api/cluster/devices" in cluster_refreshed
+        assert "/admin/api/cluster/runtime" in cluster_refreshed
+
+        # Reload preserves paused state from localStorage and does not start polling
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_timeout(600)
+        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        after_reload = len(requests_log)
+        page.wait_for_timeout(1400)
+        assert [
+            p
+            for p in requests_log[after_reload:]
+            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+        ] == []
+
+        # Resume restores polling and announces politely
+        page.locator("#cluster-live-updates-toggle").click()
+        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+            "aria-pressed", "false"
+        )
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates resumed.")
+        before_resume_poll = len(requests_log)
+        page.wait_for_timeout(1300)
+        assert "/api/cluster/devices" in requests_log[before_resume_poll:]
+
+        browser.close()

@@ -376,3 +376,104 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     scheduled[0].fn();
     assert.deepEqual(revoked, ['blob:delayed']);
 });
+
+test('telemetry pause controller persists state, broadcasts CustomEvent, and announces politely', () => {
+    const events = [];
+    const announced = [];
+    const eventListeners = new Map();
+    const windowObj = {
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        t: (key) => `tr:${key}`,
+        omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        addEventListener(type, fn) {
+            if (!eventListeners.has(type)) eventListeners.set(type, new Set());
+            eventListeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            eventListeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(evt) {
+            events.push(evt);
+            for (const fn of (eventListeners.get(evt.type) || [])) {
+                fn(evt);
+            }
+            return true;
+        },
+    };
+    class FakeCustomEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            this.detail = init.detail;
+        }
+    }
+
+    const { common, storage } = loadCommon({
+        window: windowObj,
+        CustomEvent: FakeCustomEvent,
+    });
+
+    assert.equal(common.isTelemetryPaused(), false);
+    const observed = [];
+    const unsubscribe = common.onTelemetryPauseChange((paused, evt) => {
+        observed.push({ paused, source: evt.detail.source });
+    });
+
+    assert.equal(common.toggleTelemetryPaused({ source: 'status' }), true);
+    assert.equal(common.isTelemetryPaused(), true);
+    assert.equal(storage.get('omlx-telemetry-paused'), 'true');
+    assert.deepEqual(observed, [{ paused: true, source: 'status' }]);
+    assert.deepEqual(announced, [['tr:live_updates.announced.paused', 'polite']]);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, common.TELEMETRY_PAUSE_EVENT);
+
+    // Setting same state is a no-op for events/announcements
+    assert.equal(common.setTelemetryPaused(true, { source: 'cluster' }), true);
+    assert.equal(observed.length, 1);
+    assert.equal(announced.length, 1);
+
+    // Resuming broadcasts and announces
+    assert.equal(common.toggleTelemetryPaused({ source: 'cluster' }), false);
+    assert.equal(common.isTelemetryPaused(), false);
+    assert.equal(storage.get('omlx-telemetry-paused'), 'false');
+    assert.deepEqual(observed, [
+        { paused: true, source: 'status' },
+        { paused: false, source: 'cluster' },
+    ]);
+    assert.deepEqual(announced[1], ['tr:live_updates.announced.resumed', 'polite']);
+
+    // Unsubscribe stops future callbacks
+    unsubscribe();
+    common.setTelemetryPaused(true);
+    assert.equal(observed.length, 2);
+
+    // Manual refresh event broadcast
+    const refreshes = [];
+    const unsubRefresh = common.onTelemetryRefresh((scope) => refreshes.push(scope));
+    common.requestTelemetryRefresh('status');
+    assert.deepEqual(refreshes, ['status']);
+    unsubRefresh();
+    common.requestTelemetryRefresh('status');
+    assert.deepEqual(refreshes, ['status']);
+});
+
+test('telemetry pause controller falls back to in-memory state when localStorage throws', () => {
+    const { common } = loadCommon({
+        localStorage: {
+            getItem() { throw new Error('SecurityError'); },
+            setItem() { throw new Error('QuotaExceededError'); },
+        },
+    });
+
+    assert.equal(common.isTelemetryPaused(), false);
+    const observed = [];
+    const unsubscribe = common.onTelemetryPauseChange((paused) => observed.push(paused));
+
+    assert.equal(common.setTelemetryPaused(true), true);
+    assert.equal(common.isTelemetryPaused(), true);
+    assert.deepEqual(observed, [true]);
+
+    assert.equal(common.toggleTelemetryPaused(), false);
+    assert.equal(common.isTelemetryPaused(), false);
+    assert.deepEqual(observed, [true, false]);
+    unsubscribe();
+});

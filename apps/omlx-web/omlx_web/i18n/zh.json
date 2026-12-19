@@ -2625,5 +2625,12 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "峰值",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 个 Token · {tier}",
-  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。"
+  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。",
+  "live_updates.pause": "暂停更新",
+  "live_updates.resume": "恢复更新",
+  "live_updates.pause_aria_label": "暂停实时更新",
+  "live_updates.refresh": "刷新",
+  "live_updates.announced.paused": "实时更新已暂停。",
+  "live_updates.announced.resumed": "实时更新已恢复。",
+  "live_updates.announced.refreshed": "遥测数据已刷新。"
 }

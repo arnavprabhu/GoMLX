@@ -2452,5 +2452,12 @@
   "usage.heatmap_tier_3": "Hoch",
   "usage.heatmap_tier_4": "Spitze",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} Token · {tier}",
-  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus."
+  "usage.heatmap_hint": "Mit den Pfeiltasten Stunden und Tage prüfen; Escape blendet Details aus.",
+  "live_updates.pause": "Updates pausieren",
+  "live_updates.resume": "Updates fortsetzen",
+  "live_updates.pause_aria_label": "Live-Updates pausieren",
+  "live_updates.refresh": "Aktualisieren",
+  "live_updates.announced.paused": "Live-Updates pausiert.",
+  "live_updates.announced.resumed": "Live-Updates fortgesetzt.",
+  "live_updates.announced.refreshed": "Telemetrie aktualisiert."
 }
