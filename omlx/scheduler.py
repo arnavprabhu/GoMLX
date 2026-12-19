@@ -9595,6 +9595,8 @@ class Scheduler:
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
                     )
+                    if sampling_params.compiled_grammar is not None:
+                        trailing_ids = None
                     parser_trailing_ids = (
                         self._resolve_output_parser_thinking_trailing_ids()
                     )
