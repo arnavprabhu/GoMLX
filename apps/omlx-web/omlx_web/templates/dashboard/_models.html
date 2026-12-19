@@ -60,30 +60,32 @@
                             <!-- Inline Load Error Banner / Recovery Panel -->
                             {% call ui.status_banner('managerModelsError', kind='alert') %}
                                 <!-- Centered error recovery card when no models are loaded -->
-                                <div x-show="unifiedManagerModels.length === 0" class="px-6 py-10">
-                                    <div class="bg-red-50 border border-red-200 rounded-xl p-6 sm:p-8 max-w-lg mx-auto text-center">
-                                        <div class="inline-flex items-center justify-center mb-3 text-red-600">
-                                            <i data-lucide="alert-circle" class="w-6 h-6"></i>
-                                        </div>
-                                        <h3 class="text-base font-semibold text-red-800">{{ t('models.manager.load_error_title') }}</h3>
-                                        <p class="text-sm text-red-700 mt-1.5 break-words" x-text="managerModelsError"></p>
-                                        <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
-                                            <button type="button"
-                                                    @click="refreshManagerModels()"
-                                                    :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
-                                                    :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
-                                                    class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2">
-                                                <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
-                                                <span>{{ t('models.error.retry') }}</span>
-                                            </button>
-                                            <button type="button"
-                                                    @click="setModelsTab('downloader')"
-                                                    class="px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-colors">
-                                                {{ t('models.manager.open_downloader') }}
-                                            </button>
+                                <template x-if="managerModelsError && unifiedManagerModels.length === 0">
+                                    <div class="px-6 py-10">
+                                        <div class="bg-red-50 border border-red-200 rounded-xl p-6 sm:p-8 max-w-lg mx-auto text-center">
+                                            <div class="inline-flex items-center justify-center mb-3 text-red-600">
+                                                <i data-lucide="alert-circle" class="w-6 h-6"></i>
+                                            </div>
+                                            <h3 class="text-base font-semibold text-red-800">{{ t('models.manager.load_error_title') }}</h3>
+                                            <p class="text-sm text-red-700 mt-1.5 break-words" x-text="managerModelsError"></p>
+                                            <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
+                                                <button type="button"
+                                                        @click="refreshManagerModels()"
+                                                        :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
+                                                        :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
+                                                        class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2">
+                                                    <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                                    <span>{{ t('models.error.retry') }}</span>
+                                                </button>
+                                                <button type="button"
+                                                        @click="setModelsTab('downloader')"
+                                                        class="px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-colors">
+                                                    {{ t('models.manager.open_downloader') }}
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
-                                </div>
+                                </template>
                                 <!-- Compact inline alert banner when partial failure preserves loaded rows -->
                                 <div x-show="unifiedManagerModels.length > 0" class="mx-4 sm:mx-6 mt-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-sm text-red-700">
                                     <div class="flex items-start gap-2 min-w-0">

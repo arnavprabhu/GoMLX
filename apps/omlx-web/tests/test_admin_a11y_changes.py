@@ -829,7 +829,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2325,24 +2325,20 @@ def test_models_manager_retry_preserves_focus_and_live_status(keyboard_page):
         app.loadModels = () => new Promise(resolve => {
             window.__resolveModelsLoad = () => {
                 if (window.__nextRetryMode === 'fail') {
+                    app.hfModels = [];
                     resolve({ ok: false, errorMessage: 'Server unreachable' });
                 } else if (window.__nextRetryMode === 'ready') {
                     app.models = [{ id: 'recovered-model', loaded: false, settings: {} }];
+                    app.hfModels = [{ name: 'recovered-model', model_format: 'mlx', size_bytes: 1024 }];
                     resolve({ ok: true, data: { models: app.models } });
                 } else {
                     app.models = [];
+                    app.hfModels = [];
                     resolve({ ok: true, data: { models: [] } });
                 }
             };
         });
-        app.loadHFModels = async () => {
-            if (window.__nextRetryMode === 'ready') {
-                app.hfModels = [{ name: 'recovered-model', model_format: 'mlx', size_bytes: 1024 }];
-            } else {
-                app.hfModels = [];
-            }
-            return { ok: true, data: { models: app.hfModels } };
-        };
+        app.loadHFModels = async () => ({ ok: true, data: { models: app.hfModels } });
     }""")
 
     retry_btn = page.locator(

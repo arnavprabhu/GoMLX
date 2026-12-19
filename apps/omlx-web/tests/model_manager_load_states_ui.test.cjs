@@ -233,8 +233,7 @@ test('_models.html wires Refresh disabled/spinner, status_banner alert, loading 
     assert.match(modelsHtml, /ui\.status_banner\('managerModelsError', kind='alert'/);
     assert.match(modelsHtml, /models\.manager\.load_error_title/);
     assert.match(modelsHtml, /x-text="managerModelsError"/);
-    assert.doesNotMatch(modelsHtml, /<template x-if="managerModelsError && unifiedManagerModels\.length === 0">/);
-    assert.match(modelsHtml, /<div x-show="unifiedManagerModels\.length === 0" class="px-6 py-10">/);
+    assert.match(modelsHtml, /<template x-if="managerModelsError && unifiedManagerModels\.length === 0">/);
     assert.equal(
         (modelsHtml.match(/:aria-disabled="managerModelsRefreshing \? 'true' : 'false'"/g) || []).length,
         2,
