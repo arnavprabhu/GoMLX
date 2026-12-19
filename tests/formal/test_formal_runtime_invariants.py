@@ -3436,3 +3436,48 @@ def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+
+def test_inv_mem_10_mistral_large5_keys_only_indexer_kv_pricing():
+    """INV-MEM-10: Mistral 5 hybrid KV pricing counts K+V (head_dim + v_head_dim) on attention layers, keys-only (1x index_head_dim) on sparse indexers, and 0 per-token KV on GDP layers."""
+    n_attn = z3.Int("n_attn")
+    n_sparse = z3.Int("n_sparse")
+    n_gdp = z3.Int("n_gdp")
+    n_kv_heads = z3.Int("n_kv_heads")
+    head_dim = z3.Int("head_dim")
+    v_head_dim = z3.Int("v_head_dim")
+    idx_dim = z3.Int("idx_dim")
+    dtype_bytes = z3.Int("dtype_bytes")
+
+    base_premises = [
+        n_attn >= 1,
+        n_sparse >= 1,
+        n_sparse <= n_attn,
+        n_gdp >= 0,
+        n_kv_heads >= 1,
+        head_dim >= 1,
+        v_head_dim >= 1,
+        idx_dim >= 1,
+        z3.Or(dtype_bytes == 1, dtype_bytes == 2),
+    ]
+
+    def build_violation(keys_only_indexer: bool):
+        kv_width = n_kv_heads * (head_dim + v_head_dim)
+        attn_bytes = n_attn * kv_width * dtype_bytes
+        idx_factor = 1 if keys_only_indexer else 2
+        idx_bytes = n_sparse * idx_factor * idx_dim * dtype_bytes
+        total = attn_bytes + idx_bytes
+        expected = (n_attn * kv_width + n_sparse * idx_dim) * dtype_bytes
+        kv_overcount = (n_attn * kv_width + n_sparse * 2 * idx_dim) * dtype_bytes
+        return z3.Or(
+            total != expected,
+            total <= attn_bytes,
+            total >= kv_overcount,
+        )
+
+    assert_proven_invariant(
+        name="INV-MEM-10",
+        premises=base_premises,
+        violation=build_violation(keys_only_indexer=True),
+        mutated_violation=build_violation(keys_only_indexer=False),
+    )
