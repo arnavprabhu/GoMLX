@@ -829,7 +829,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2283,3 +2283,120 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+@pytest.mark.integration
+def test_models_manager_retry_preserves_focus_and_live_status(keyboard_page):
+    page, expect = keyboard_page
+
+    # 1. Initial loading block lives inside a persistent role="status" live region
+    # with aria-hidden="true" on the decorative spinner.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [];
+        app.hfModels = [];
+        app.managerModelsError = '';
+        app.managerModelsLoadState = 'loading';
+    }""")
+    loading_text = (
+        page.locator("#panel-models", has_text="Loading local models...")
+        .locator('[role="status"][aria-live="polite"]')
+        .filter(has_text="Loading local models...")
+        .first
+    )
+    expect(loading_text).to_be_visible()
+    expect(loading_text.locator('[aria-hidden="true"].animate-spin')).to_be_visible()
+
+    # 2. Centered error card: activating Retry with Enter keeps focus on Retry
+    # while the request is in flight and if the retry fails with the same error.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [];
+        app.hfModels = [];
+        app.managerModelsError = 'Server unreachable';
+        app.managerModelsLoadState = 'error';
+        window.__announcements = [];
+        const origAnnounce = window.omlxAnnounce;
+        window.omlxAnnounce = (msg, politeness) => {
+            window.__announcements.push({ msg, politeness });
+            if (typeof origAnnounce === 'function') origAnnounce(msg, politeness);
+        };
+        window.__nextRetryMode = 'fail';
+        app.loadModels = () => new Promise(resolve => {
+            window.__resolveModelsLoad = () => {
+                if (window.__nextRetryMode === 'fail') {
+                    app.hfModels = [];
+                    resolve({ ok: false, errorMessage: 'Server unreachable' });
+                } else if (window.__nextRetryMode === 'ready') {
+                    app.models = [{ id: 'recovered-model', loaded: false, settings: {} }];
+                    app.hfModels = [{ name: 'recovered-model', model_format: 'mlx', size_bytes: 1024 }];
+                    resolve({ ok: true, data: { models: app.models } });
+                } else {
+                    app.models = [];
+                    app.hfModels = [];
+                    resolve({ ok: true, data: { models: [] } });
+                }
+            };
+        });
+        app.loadHFModels = async () => ({ ok: true, data: { models: app.hfModels } });
+    }""")
+
+    retry_btn = page.locator(
+        "#panel-models [role='alert'] button", has_text="Retry"
+    ).first
+    local_models_card = page.locator("#panel-models [aria-busy]").first
+    expect(retry_btn).to_be_visible()
+    expect(retry_btn).to_have_attribute("aria-disabled", "false")
+    expect(local_models_card).to_have_attribute("aria-busy", "false")
+
+    retry_btn.focus()
+    expect(retry_btn).to_be_focused()
+    page.keyboard.press("Enter")
+
+    expect(retry_btn).to_be_focused()
+    expect(retry_btn).to_have_attribute("aria-disabled", "true")
+    expect(local_models_card).to_have_attribute("aria-busy", "true")
+    assert page.evaluate("() => document.activeElement !== document.body")
+
+    page.evaluate("() => window.__resolveModelsLoad()")
+    expect(retry_btn).to_be_focused()
+    expect(retry_btn).to_have_attribute("aria-disabled", "false")
+    expect(local_models_card).to_have_attribute("aria-busy", "false")
+    announcements = page.evaluate("() => window.__announcements")
+    assert any(
+        a["politeness"] == "polite" and "Loading local models" in a["msg"]
+        for a in announcements
+    )
+    assert any(
+        a["politeness"] == "assertive" and "Server unreachable" in a["msg"]
+        for a in announcements
+    )
+
+    # 3. Retry with Space recovers with models -> focus moves to search input.
+    page.evaluate("() => { window.__nextRetryMode = 'ready'; }")
+    page.keyboard.press("Space")
+    expect(retry_btn).to_be_focused()
+    expect(retry_btn).to_have_attribute("aria-disabled", "true")
+    page.evaluate("() => window.__resolveModelsLoad()")
+    search_input = page.locator("#models-manager-search")
+    expect(search_input).to_be_visible()
+    expect(search_input).to_be_focused()
+
+    # 4. Error -> Retry with Enter recovers with zero models -> focus moves to Open Downloader.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [];
+        app.hfModels = [];
+        app.managerModelsError = 'Temporary outage';
+        app.managerModelsLoadState = 'error';
+        window.__nextRetryMode = 'empty';
+    }""")
+    expect(retry_btn).to_be_visible()
+    retry_btn.focus()
+    page.keyboard.press("Enter")
+    expect(retry_btn).to_be_focused()
+    expect(retry_btn).to_have_attribute("aria-disabled", "true")
+    page.evaluate("() => window.__resolveModelsLoad()")
+    open_downloader = page.locator("#models-manager-open-downloader-btn")
+    expect(open_downloader).to_be_visible()
+    expect(open_downloader).to_be_focused()
