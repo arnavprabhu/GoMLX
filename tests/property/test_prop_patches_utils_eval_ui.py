@@ -76,7 +76,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @given(
     dim=st.sampled_from([32, 64, 128]),
-    base=st.floats(min_value=1000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    base=st.floats(
+        min_value=1000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False
+    ),
     angles=st.sampled_from([1, 2, 4]),
 )
 def test_lfm3_rope_periods_strictly_positive_finite_and_sorted(
@@ -278,7 +280,9 @@ class _FakeExpertCache:
     full_cap=st.integers(min_value=4, max_value=32),
     floor=st.integers(min_value=1, max_value=4),
     expert_bytes=st.integers(min_value=1024, max_value=65536),
-    need_frac=st.floats(min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False),
+    need_frac=st.floats(
+        min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False
+    ),
 )
 def test_moe_offload_release_restore_and_admission_fallback(
     full_cap: int,
@@ -290,7 +294,9 @@ def test_moe_offload_release_restore_and_admission_fallback(
     max_releasable = sum((c.full_capacity - c.floor) * c.expert_bytes for c in caches)
     need = int(max_releasable * need_frac)
     reclaims: list[int] = []
-    freed = release_moe_offload_slots(caches, need_bytes=need, reclaim=lambda: reclaims.append(1))
+    freed = release_moe_offload_slots(
+        caches, need_bytes=need, reclaim=lambda: reclaims.append(1)
+    )
     assert 0 <= freed <= max_releasable
     assert all(c.floor <= c.capacity <= c.full_capacity for c in caches)
     if need > 0 and max_releasable > 0:
@@ -385,7 +391,8 @@ def test_qwen4_global_attention_layer_type_parity(
 
     for global_kind in sorted(GLOBAL_ATTENTION_LAYER_TYPES):
         schedule = [
-            global_kind if is_global else "linear_attention" for is_global in global_mask
+            global_kind if is_global else "linear_attention"
+            for is_global in global_mask
         ]
         params = {
             "model_type": "qwen4_exp_text",
@@ -803,14 +810,18 @@ def test_torch_stub_tensor_isolation_and_teardown(
     attr_name: str,
     dunder_name: str,
 ) -> None:
-    t = _torch_stub._stub_tensor_factory((2, 3), dtype=_torch_stub._StubDtype("float32"))
+    t = _torch_stub._stub_tensor_factory(
+        (2, 3), dtype=_torch_stub._StubDtype("float32")
+    )
     assert isinstance(t, _torch_stub._StubTensor)
     with pytest.raises(RuntimeError):
         getattr(t, attr_name)
     with pytest.raises(AttributeError):
         getattr(t, dunder_name)
     assert isinstance(_torch_stub.install(), bool)
-    if "torch" in sys.modules and getattr(sys.modules["torch"], "__version__", "").endswith("+omlx-stub"):
+    if "torch" in sys.modules and getattr(
+        sys.modules["torch"], "__version__", ""
+    ).endswith("+omlx-stub"):
         assert hasattr(sys.modules["torch"], "Tensor")
 
 
@@ -885,15 +896,25 @@ def test_harness_import_order_and_global_state_isolation(
 
 @given(
     logits_list=st.lists(
-        st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=4,
         max_size=32,
     ),
-    top_p=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
-    min_p=st.floats(min_value=1e-4, max_value=1.0, allow_nan=False, allow_infinity=False),
+    top_p=st.floats(
+        min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    min_p=st.floats(
+        min_value=1e-4, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
     top_k=st.integers(min_value=1, max_value=3),
-    xtc_prob=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
-    xtc_thresh=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
+    xtc_prob=st.floats(
+        min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    xtc_thresh=st.floats(
+        min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False
+    ),
     video_bytes=st.binary(min_size=1, max_size=64),
 )
 def test_sampling_filters_keep_finite_token_and_video_b64_decode(
@@ -950,7 +971,9 @@ def test_apply_min_p_zero_boundary_does_not_crash(logits_list: list[float]) -> N
 
 
 @given(
-    host=st.sampled_from(["127.0.0.1", "::1", "2001:db8::1", "[::1]", "localhost", "my.host.local"]),
+    host=st.sampled_from(
+        ["127.0.0.1", "::1", "2001:db8::1", "[::1]", "localhost", "my.host.local"]
+    ),
     initial=st.text(min_size=1, max_size=64),
     updated=st.text(min_size=1, max_size=64),
 )
@@ -1162,15 +1185,17 @@ def test_macos_update_channel_normalization_and_updater_sources(
     hour=st.integers(min_value=0, max_value=23),
     minute=st.integers(min_value=0, max_value=59),
     second=st.integers(min_value=0, max_value=59),
-    decoy=st.sampled_from([
-        "old",
-        "2025-pre-upgrade",
-        "2026-12-6-143015",
-        "2026-12-06-143015.log",
-        "2026-12-06-14301",
-        "2026-12-06-1430159",
-        "backup-2026-12-06-143015",
-    ]),
+    decoy=st.sampled_from(
+        [
+            "old",
+            "2025-pre-upgrade",
+            "2026-12-6-143015",
+            "2026-12-06-143015.log",
+            "2026-12-06-14301",
+            "2026-12-06-1430159",
+            "backup-2026-12-06-143015",
+        ]
+    ),
 )
 def test_macos_server_log_rotation_sources_and_timestamp_regex_invariants(
     year: int,
@@ -1318,8 +1343,14 @@ def test_sync_bundle_min_macos_version_monotonic_ceiling_invariants(
         )
         expected_str = f"{expected_tuple[0]}.{expected_tuple[1]}"
         assert resolved == expected_str
-        assert plistlib.loads(info_plist.read_bytes())["LSMinimumSystemVersion"] == expected_str
-        assert tuple(int(p) for p in resolved.split(".")) >= (current_major, current_minor)
+        assert (
+            plistlib.loads(info_plist.read_bytes())["LSMinimumSystemVersion"]
+            == expected_str
+        )
+        assert tuple(int(p) for p in resolved.split(".")) >= (
+            current_major,
+            current_minor,
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1372,18 +1403,26 @@ def test_prop_qwen4_batched_verify_plan_and_deferred_rollback(
     mod.value_dim = val_dim
     mod.conv_kernel_size = 4
     mod.conv1d = SimpleNamespace(weight=mx.zeros((c_dim, 4, 1), dtype=dtype), bias=None)
-    mod.norm = SimpleNamespace(weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid")
+    mod.norm = SimpleNamespace(
+        weight=mx.ones((dv,), dtype=dtype), eps=1e-6, activation="sigmoid"
+    )
     mod.A_log = mx.zeros((hv,), dtype=dtype)
     mod.dt_bias = mx.zeros((hv,), dtype=dtype)
 
     if backend == "symblock":
-        mod.in_proj_qkv = SymBlockLinear(hidden, c_dim, bits=6, hadamard=True, dtype=dtype)
-        mod.in_proj_z = SymBlockLinear(hidden, val_dim, bits=6, hadamard=True, dtype=dtype)
+        mod.in_proj_qkv = SymBlockLinear(
+            hidden, c_dim, bits=6, hadamard=True, dtype=dtype
+        )
+        mod.in_proj_z = SymBlockLinear(
+            hidden, val_dim, bits=6, hadamard=True, dtype=dtype
+        )
         mod.in_proj_b = nn.Linear(hidden, hv, bias=False)
         mod.in_proj_b.weight = mx.zeros((hv, hidden), dtype=dtype)
         mod.in_proj_a = nn.Linear(hidden, hv, bias=False)
         mod.in_proj_a.weight = mx.zeros((hv, hidden), dtype=dtype)
-        mod.out_proj = SymBlockLinear(val_dim, hidden, bits=6, hadamard=True, dtype=dtype)
+        mod.out_proj = SymBlockLinear(
+            val_dim, hidden, bits=6, hadamard=True, dtype=dtype
+        )
     elif backend == "dense":
         for name, out_d, in_d in (
             ("in_proj_qkv", c_dim, hidden),
@@ -1523,7 +1562,10 @@ def test_prop_qsa_cache_prefix_compaction_exact_nbytes(
     assert snap._pooled_index_offset == pooled_blocks
     pooled_bytes = 0 if pooled_blocks == 0 else snap._pooled_index_keys.nbytes
     expected_bytes = (
-        kv_bytes + snap._index_keys.nbytes + snap._index_position_ids.nbytes + pooled_bytes
+        kv_bytes
+        + snap._index_keys.nbytes
+        + snap._index_position_ids.nbytes
+        + pooled_bytes
     )
     assert snap.nbytes == expected_bytes
     mx.eval(snap.index_keys)
@@ -1535,8 +1577,12 @@ def test_prop_qsa_cache_prefix_compaction_exact_nbytes(
         st.one_of(
             st.just(0.0),
             st.just(1.0),
-            st.floats(min_value=0.0, max_value=1e-5, allow_nan=False, allow_infinity=False),
-            st.floats(min_value=1e-4, max_value=20.0, allow_nan=False, allow_infinity=False),
+            st.floats(
+                min_value=0.0, max_value=1e-5, allow_nan=False, allow_infinity=False
+            ),
+            st.floats(
+                min_value=1e-4, max_value=20.0, allow_nan=False, allow_infinity=False
+            ),
         ),
         min_size=1,
         max_size=12,
@@ -1811,3 +1857,86 @@ def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
 
     assert not any(in_flight)
     assert max_concurrent <= 2
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    nmax=st.integers(min_value=1, max_value=131072),
+    query_tokens=st.integers(min_value=1, max_value=64),
+    cache_tokens=st.integers(min_value=0, max_value=4096),
+    indexer_budget=st.sampled_from([16, 64, 512, 2048]),
+    head_dim=st.sampled_from([64, 128, 256]),
+    qsa_layers=st.integers(min_value=1, max_value=8),
+)
+def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
+    nmax: int,
+    query_tokens: int,
+    cache_tokens: int,
+    indexer_budget: int,
+    head_dim: int,
+    qsa_layers: int,
+) -> None:
+    """Qwen4 QSA verify-window selector partitions nmax cleanly, pricing is strictly monotone in bit-width, and route pricing matches the shared predicate."""
+    import importlib
+    from types import SimpleNamespace
+
+    from omlx import memory_monitor
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    assert "mlx_vlm.models.qwen4_exp.qsa_verify" in compat._GOMLX_SUBMODULES
+    qsa_verify = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_verify")
+    assert callable(qsa_verify.long_batch_attention)
+
+    threads = qsa_fast._DECODE_SELECT_THREADS
+    max_pt = qsa_fast._DECODE_SELECT_MAX_PER_THREAD
+    pt = qsa_fast._select_per_thread(nmax)
+    if nmax <= threads * max_pt:
+        assert pt is not None
+        assert 1 <= pt <= max_pt
+        assert pt * threads >= nmax
+    else:
+        assert pt is None
+
+    # Shared gathered-prefill route predicate is independent of mRoPE plane equality.
+    expected_route = (
+        query_tokens >= memory_monitor._QWEN4_GATHERED_MIN_QUERY_TOKENS
+        and cache_tokens + query_tokens > indexer_budget
+    )
+    assert (
+        memory_monitor.qwen4_gathered_prefill_route(
+            query_tokens, cache_tokens, indexer_budget
+        )
+        is expected_route
+    )
+
+    # Quantized QSA KV bytes/token pricing is strictly ordered: affine4 < affine8 < bf16.
+    qsa_mod = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    caches = [
+        qsa_mod.QSAQuantizedKVCache(group_size=64, bits=4) for _ in range(qsa_layers)
+    ]
+    cfg = SimpleNamespace(
+        model_type="qwen4_exp_text",
+        num_key_value_heads=2,
+        head_dim=head_dim,
+        indexer_head_dim=32,
+    )
+    base_dtype = 2.0
+    q4_dtype = (
+        (head_dim * 4 + 31) // 32 * 4 + 2 * max(1, head_dim // 64) * base_dtype
+    ) / head_dim
+    q8_dtype = (
+        (head_dim * 8 + 31) // 32 * 4 + 2 * max(1, head_dim // 64) * base_dtype
+    ) / head_dim
+    b_bf16 = memory_monitor.estimate_qwen4_exp_kv_bytes_per_token(
+        cfg, caches, base_dtype
+    )
+    b_q8 = memory_monitor.estimate_qwen4_exp_kv_bytes_per_token(
+        cfg, caches, base_dtype, kv_dtype_size=q8_dtype
+    )
+    b_q4 = memory_monitor.estimate_qwen4_exp_kv_bytes_per_token(
+        cfg, caches, base_dtype, kv_dtype_size=q4_dtype
+    )
+    assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
+    assert b_q4 < b_q8 < b_bf16
