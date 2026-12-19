@@ -1607,5 +1607,10 @@
   "usage.heatmap_tier_3": "Высокий",
   "usage.heatmap_tier_4": "Пик",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} токенов · {tier}",
-  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности."
+  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности.",
+  "settings.search.status_one": "Найдена {count} настройка.",
+  "settings.search.status_many": "Найдено настроек: {count}.",
+  "settings.search.status_empty": "Нет настроек, соответствующих «{query}».",
+  "settings.search.status_switched_tab": "Переключено на «{tab}».",
+  "settings.search.status_cleared": "Поиск очищен."
 }

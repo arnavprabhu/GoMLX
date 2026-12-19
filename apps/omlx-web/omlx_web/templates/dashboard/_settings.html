@@ -44,28 +44,15 @@
                     ] %}
                     <div class="settings-layout" x-init="settingsWatchScroll()">
                         <aside class="settings-rail" aria-label="{{ t('settings.sections.label') }}">
-                            <div class="settings-rail__search">
-                                <i data-lucide="search" class="settings-rail__search-icon w-4 h-4" aria-hidden="true"></i>
-                                <input id="global-settings-search"
-                                       type="text"
-                                       x-model="globalSettingsSearch"
-                                       @input="applyGlobalSettingsSearch()"
-                                       @keydown.escape="if (globalSettingsSearch.trim()) { $event.preventDefault(); $event.stopPropagation(); clearGlobalSettingsSearch(); }"
-                                       placeholder="{{ t('settings.search.placeholder') }}"
-                                       aria-label="{{ t('settings.search.aria_label') }}"
-                                       autocomplete="off"
-                                       spellcheck="false"
-                                       class="settings-rail__search-input">
-                                <button type="button"
-                                        x-show="globalSettingsSearch.trim().length > 0"
-                                        x-cloak
-                                        @click="clearGlobalSettingsSearch()"
-                                        aria-label="{{ t('settings.search.clear') }}"
-                                        title="{{ t('settings.search.clear') }}"
-                                        class="settings-rail__search-clear">
-                                    <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
-                                </button>
-                            </div>
+                            {{ ui.settings_search_field(
+                                'global-settings-search',
+                                'globalSettingsSearch',
+                                'applyGlobalSettingsSearch()',
+                                'clearGlobalSettingsSearch({ restoreFocus: true, announce: true })',
+                                placeholder=t('settings.search.placeholder'),
+                                aria_label=t('settings.search.aria_label'),
+                                clear_label=t('settings.search.clear')
+                            ) }}
                             <nav class="settings-rail__nav" aria-label="{{ t('settings.sections.label') }}">
                                 {%- for sid, title in settings_rail %}
                                 <a href="#{{ sid }}" class="settings-rail__item"
@@ -1033,19 +1020,13 @@
                         </div>
 
                         <!-- Search Empty State -->
-                        <div x-show="globalSettingsSearchActive && globalSettingsSearchTotalMatches === 0"
-                             x-cloak
-                             class="settings-search-empty">
-                            <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
-                            <p class="text-sm font-semibold text-neutral-900">{{ t('settings.search.empty_title') }}</p>
-                            <p class="text-xs text-neutral-500"
-                               x-text="window.t('settings.search.empty_hint').replace('{query}', globalSettingsSearch.trim())"></p>
-                            <button type="button"
-                                    @click="clearGlobalSettingsSearch()"
-                                    class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
-                                {{ t('settings.search.clear') }}
-                            </button>
-                        </div>
+                        {{ ui.settings_search_empty(
+                            'globalSettingsSearchActive && globalSettingsSearchTotalMatches === 0',
+                            t('settings.search.empty_title'),
+                            "window.t('settings.search.empty_hint').replace('{query}', globalSettingsSearch.trim())",
+                            'clearGlobalSettingsSearch({ restoreFocus: true, announce: true })',
+                            clear_label=t('settings.search.clear')
+                        ) }}
 
                         <!-- Persistent live region for unsaved-changes and save-error announcements -->
                         {% call ui.status_banner('globalSettingsDirty || saveError', kind='status', wrapper_cls='sr-only', attrs='x-text="saveError || globalSettingsDirtySummary"') %}{% endcall %}

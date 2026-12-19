@@ -1431,5 +1431,10 @@
   "usage.heatmap_tier_2": "Medio",
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Máximo",
-  "usage.heatmap_hint": "Usa las flechas para inspeccionar horas y días; pulsa Escape para ocultar los detalles."
+  "usage.heatmap_hint": "Usa las flechas para inspeccionar horas y días; pulsa Escape para ocultar los detalles.",
+  "settings.search.status_one": "{count} ajuste coincidente.",
+  "settings.search.status_many": "{count} ajustes coincidentes.",
+  "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
+  "settings.search.status_switched_tab": "Cambiado a {tab}.",
+  "settings.search.status_cleared": "Búsqueda borrada."
 }

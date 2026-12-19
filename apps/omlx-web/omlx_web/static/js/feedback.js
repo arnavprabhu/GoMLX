@@ -44,7 +44,7 @@
     let toastSeq = 0;
     let escapeDismissBound = false;
 
-    const pendingAnnounceFrames = { polite: null, assertive: null };
+    const pendingAnnounceFrames = new WeakMap();
     const scheduleFrame = typeof window.requestAnimationFrame === 'function'
         ? (cb) => window.requestAnimationFrame(cb)
         : (cb) => window.setTimeout(cb, 0);
@@ -66,7 +66,30 @@
         }
     }
 
-    function getLiveRegion(mode) {
+    function resolveActiveDialog() {
+        if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+            return null;
+        }
+        const openDialogs = document.querySelectorAll('dialog[open]');
+        if (!openDialogs || !openDialogs.length) return null;
+        return openDialogs[openDialogs.length - 1];
+    }
+
+    function getLiveRegion(mode, container = null) {
+        const targetContainer = container || resolveActiveDialog();
+        if (targetContainer && targetContainer !== document.body && typeof targetContainer.querySelector === 'function') {
+            let el = targetContainer.querySelector(`[data-omlx-sr-live="${mode}"]`);
+            if (!el && typeof document.createElement === 'function' && typeof targetContainer.appendChild === 'function') {
+                el = document.createElement('div');
+                el.className = 'sr-only';
+                el.setAttribute('data-omlx-sr-live', mode);
+                el.setAttribute('role', mode === 'assertive' ? 'alert' : 'status');
+                el.setAttribute('aria-live', mode);
+                el.setAttribute('aria-atomic', 'true');
+                targetContainer.appendChild(el);
+            }
+            if (el) return el;
+        }
         const id = mode === 'assertive' ? 'omlx-sr-assertive' : 'omlx-sr-polite';
         let el = document.getElementById(id);
         if (!el && document.body) {
@@ -97,17 +120,20 @@
         const text = message == null ? '' : String(message).trim();
         if (!text) return;
         const mode = resolvePoliteness(options);
-        const region = getLiveRegion(mode);
+        const container = options && typeof options === 'object' && options.container ? options.container : null;
+        const region = getLiveRegion(mode, container);
         if (!region) return;
-        if (pendingAnnounceFrames[mode] !== null) {
-            cancelFrame(pendingAnnounceFrames[mode]);
-            pendingAnnounceFrames[mode] = null;
+        const pendingFrame = pendingAnnounceFrames.get(region);
+        if (pendingFrame != null) {
+            cancelFrame(pendingFrame);
+            pendingAnnounceFrames.delete(region);
         }
         region.textContent = '';
-        pendingAnnounceFrames[mode] = scheduleFrame(() => {
-            pendingAnnounceFrames[mode] = null;
+        const frameId = scheduleFrame(() => {
+            pendingAnnounceFrames.delete(region);
             region.textContent = text;
         });
+        pendingAnnounceFrames.set(region, frameId);
     }
 
     function getToastContainer() {

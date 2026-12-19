@@ -376,3 +376,81 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     scheduled[0].fn();
     assert.deepEqual(revoked, ['blob:delayed']);
 });
+
+test('createDebouncedAnnouncer debounces, cancels, and emits immediately on announceNow', () => {
+    const announced = [];
+    const timers = new Map();
+    let nextTimerId = 1;
+    const { common } = loadCommon({
+        window: {
+            omlxAnnounce: (msg, opts) => announced.push({ msg, opts }),
+        },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => {
+            timers.delete(id);
+        },
+    });
+
+    const announcer = common.createDebouncedAnnouncer({ delayMs: 350, politeness: 'polite' });
+    announcer.schedule('1 matching setting.');
+    announcer.schedule('3 matching settings.');
+    assert.equal(timers.size, 1);
+    const [[pendingId, pending]] = Array.from(timers.entries());
+    assert.equal(pending.ms, 350);
+    assert.equal(announced.length, 0);
+
+    timers.delete(pendingId);
+    pending.fn();
+    assert.equal(announced.length, 1);
+    assert.deepEqual(announced[0], { msg: '3 matching settings.', opts: 'polite' });
+
+    // Cancel prevents scheduled message from firing
+    announcer.schedule('Should be cancelled');
+    assert.equal(timers.size, 1);
+    announcer.cancel();
+    assert.equal(timers.size, 0);
+
+    // announceNow cancels pending timer and announces immediately with custom container
+    const container = { tagName: 'DIALOG' };
+    announcer.schedule('Stale message');
+    announcer.announceNow('Search cleared.', { container });
+    assert.equal(timers.size, 0);
+    assert.equal(announced.length, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(announced[1])), {
+        msg: 'Search cleared.',
+        opts: { politeness: 'polite', container },
+    });
+});
+
+test('restoreFocus schedules focus via nextTick, requestAnimationFrame, or setTimeout', () => {
+    const events = [];
+    const targetEl = {
+        focus() { events.push('focus'); },
+        select() { events.push('select'); },
+    };
+    const nextTicks = [];
+    const rafs = [];
+    const { common } = loadCommon({
+        document: {
+            getElementById: (id) => (id === 'search-input' ? targetEl : null),
+        },
+        window: {
+            requestAnimationFrame: (cb) => { rafs.push(cb); return 1; },
+        },
+    });
+
+    common.restoreFocus('search-input', { nextTick: (cb) => nextTicks.push(cb), select: true });
+    assert.equal(events.length, 0);
+    assert.equal(nextTicks.length, 1);
+    nextTicks[0]();
+    assert.deepEqual(events, ['focus', 'select']);
+
+    common.restoreFocus(targetEl);
+    assert.equal(rafs.length, 1);
+    rafs[0]();
+    assert.deepEqual(events, ['focus', 'select', 'focus']);
+});

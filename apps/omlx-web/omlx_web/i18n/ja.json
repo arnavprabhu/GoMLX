@@ -1411,5 +1411,10 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "最大",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} トークン · {tier}",
-  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。"
+  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。",
+  "settings.search.status_one": "{count} 件の設定が一致しました。",
+  "settings.search.status_many": "{count} 件の設定が一致しました。",
+  "settings.search.status_empty": "「{query}」に一致する設定はありません。",
+  "settings.search.status_switched_tab": "{tab}に切り替えました。",
+  "settings.search.status_cleared": "検索をクリアしました。"
 }

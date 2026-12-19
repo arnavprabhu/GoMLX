@@ -1509,5 +1509,10 @@
   "usage.heatmap_tier_2": "Médio",
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Pico",
-  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes."
+  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes.",
+  "settings.search.status_one": "{count} configuração correspondente.",
+  "settings.search.status_many": "{count} configurações correspondentes.",
+  "settings.search.status_empty": "Nenhuma configuração corresponde a \"{query}\".",
+  "settings.search.status_switched_tab": "Alternado para {tab}.",
+  "settings.search.status_cleared": "Pesquisa limpa."
 }

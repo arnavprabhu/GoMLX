@@ -520,3 +520,54 @@
 {%- endif -%}
 <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
 {%- endmacro %}
+
+{#- Reusable settings search input with inline clear button and Escape handling.
+    Requires non-empty `input_id` and `aria_label`. -#}
+{% macro settings_search_field(input_id, model_expr, input_expr, clear_expr, placeholder='', aria_label='', clear_label='', wrapper_cls='settings-rail__search', outer_cls='', input_cls='settings-rail__search-input', clear_cls='settings-rail__search-clear', icon_cls='settings-rail__search-icon w-4 h-4', attrs='') -%}
+{%- if not (input_id | default('', true) | trim) or not (aria_label | default('', true) | trim) -%}
+    {{ missing_required_attr_on_settings_search_field() }}
+{%- endif -%}
+{%- set clear_text = clear_label or t('settings.search.clear') -%}
+{%- if outer_cls %}<div class="{{ outer_cls }}">{% endif %}
+<div class="{{ wrapper_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <i data-lucide="search" class="{{ icon_cls }}" aria-hidden="true"></i>
+    <input id="{{ input_id }}"
+           type="text"
+           x-model="{{ model_expr }}"
+           @input="{{ input_expr }}"
+           @keydown.escape="if (({{ model_expr }} || '').trim()) { $event.preventDefault(); $event.stopPropagation(); {{ clear_expr }}; }"
+           {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}
+           aria-label="{{ aria_label }}"
+           autocomplete="off"
+           spellcheck="false"
+           class="{{ input_cls }}">
+    <button type="button"
+            x-show="({{ model_expr }} || '').trim().length > 0"
+            x-cloak
+            @click="{{ clear_expr }}"
+            aria-label="{{ clear_text }}"
+            title="{{ clear_text }}"
+            class="{{ clear_cls }}">
+        <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+    </button>
+</div>
+{%- if outer_cls %}</div>{% endif %}
+{%- endmacro %}
+
+{#- Reusable zero-match empty state for settings search with Clear button. -#}
+{% macro settings_search_empty(show_expr, title, hint_expr, clear_expr, clear_label='', cls='settings-search-empty', attrs='') -%}
+{%- set clear_text = clear_label or t('settings.search.clear') -%}
+<div x-show="{{ show_expr }}"
+     x-cloak
+     class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
+    <p class="text-sm font-semibold text-neutral-900">{{ title }}</p>
+    <p class="text-xs text-neutral-500"
+       x-text="{{ hint_expr }}"></p>
+    <button type="button"
+            @click="{{ clear_expr }}"
+            class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
+        {{ clear_text }}
+    </button>
+</div>
+{%- endmacro %}
