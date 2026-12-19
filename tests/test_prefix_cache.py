@@ -5885,4 +5885,3 @@ def test_store_cache_chunk_rollback_on_save_and_split_gdn_failure(
         assert len(ssd2._hot_cache) == 1
     finally:
         ssd2.close()
-
