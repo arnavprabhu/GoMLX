@@ -45,7 +45,7 @@ from omlx.cache.paged_ssd_cache import (
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.patches.kv_roll import reserve_append_room
-from omlx.turboquant_kv import BatchTurboQuantKVCache
+from omlx.turboquant_kv import BatchTurboQuantKVCache, _state_length
 
 from .conftest import profile_settings
 
@@ -1103,16 +1103,17 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         self.heads = 1
 
     @initialize(
+        init_lp=st.sampled_from([[0], [2], [0, 2, 1], [2, 4, 1]]),
         bits=st.sampled_from([2.0, 3.0, 4.0]),
         dim=st.sampled_from([32, 72, 80]),
         seed=st.integers(min_value=0, max_value=2**31 - 1),
     )
-    def init_cache(self, bits: float, dim: int, seed: int) -> None:
+    def init_cache(self, init_lp: list[int], bits: float, dim: int, seed: int) -> None:
         self.bits = bits
         self.dim = dim
         self.seed = seed
-        self.left_padding = [0, 2, 1]
-        self.row_ends = [0, 0, 0]
+        self.left_padding = list(init_lp)
+        self.row_ends = [0] * len(init_lp)
         self.offsets = [-p for p in self.left_padding]
         self.has_stepped = False
         self.cache = BatchTurboQuantKVCache(
@@ -1173,20 +1174,40 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
                 self.offsets[i] -= rp[i]
                 self.row_ends[i] = phys
 
-    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
-    @rule(
-        trim_fracs=st.lists(
-            st.integers(min_value=0, max_value=4), min_size=6, max_size=6
-        )
-    )
-    def trim_rows(self, trim_fracs: list[int]) -> None:
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(n=st.integers(min_value=0, max_value=8))
+    def trim_uniform(self, n: int) -> None:
         b = len(self.row_ends)
-        counts = [min(trim_fracs[i], max(0, self.offsets[i])) for i in range(b)]
-        if any(c > 0 for c in counts):
-            self.cache.trim_rows(counts)
+        trimmed = self.cache.trim(n)
+        if len(set(self.row_ends)) > 1:
+            counts = [min(n, max(0, self.offsets[i])) for i in range(b)]
+            assert trimmed == max(counts)
             for i in range(b):
                 self.row_ends[i] -= counts[i]
                 self.offsets[i] -= counts[i]
+        else:
+            expected = max(0, min(n, max(self.row_ends), min(self.offsets)))
+            assert trimmed == expected
+            for i in range(b):
+                self.row_ends[i] -= expected
+                self.offsets[i] -= expected
+
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(
+        trim_fracs=st.lists(
+            st.integers(min_value=0, max_value=6), min_size=6, max_size=6
+        ),
+        uniform_raw=st.booleans(),
+    )
+    def trim_rows(self, trim_fracs: list[int], uniform_raw: bool) -> None:
+        b = len(self.row_ends)
+        raw_counts = [trim_fracs[0]] * b if uniform_raw else trim_fracs[:b]
+        clamped = [min(raw_counts[i], max(0, self.offsets[i])) for i in range(b)]
+        trimmed = self.cache.trim_rows(raw_counts)
+        assert trimmed == max(clamped)
+        for i in range(b):
+            self.row_ends[i] -= clamped[i]
+            self.offsets[i] -= clamped[i]
 
     @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
     @rule()
@@ -1199,9 +1220,8 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
             self.row_ends[i] = phys
 
     @precondition(
-        lambda self: self.has_stepped
-        and len(self.row_ends) > 1
-        and max(self.row_ends) > max(self.left_padding, default=0)
+        lambda self: len(self.row_ends) > 1
+        and (not self.has_stepped or all(o >= 0 for o in self.offsets))
     )
     @rule(keep_mask=st.lists(st.booleans(), min_size=6, max_size=6))
     def filter_rows(self, keep_mask: list[bool]) -> None:
@@ -1210,8 +1230,12 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         assume(len(keep_indices) >= 1)
         old_min = min(self.left_padding[i] for i in keep_indices)
         self.cache.filter(keep_indices)
-        self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
-        self.offsets = [self.offsets[i] for i in keep_indices]
+        if self.has_stepped:
+            self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
+            self.offsets = [self.offsets[i] for i in keep_indices]
+        else:
+            self.row_ends = [0 for _ in keep_indices]
+            self.offsets = [self.offsets[i] + old_min for i in keep_indices]
         self.left_padding = [self.left_padding[i] - old_min for i in keep_indices]
 
     @precondition(lambda self: len(self.row_ends) <= 4)
@@ -1282,8 +1306,17 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         b = len(self.row_ends)
         ends = self.cache._ends()
         assert len(ends) == b
+        phys = max(self.row_ends) if b > 0 else 0
+        assert self.cache._idx == phys
+        assert int(self.cache.meta_state[0]) == phys
         if self.has_stepped:
             assert self.cache._head_dim == self.dim
+            ks, vs = self.cache.state
+            assert ks is not None and vs is not None
+            assert _state_length(ks) == phys
+            assert _state_length(vs) == phys
+        else:
+            assert self.cache.state == (None, None)
         for i in range(b):
             lp_val = int(self.cache.left_padding[i].item())
             assert lp_val == self.left_padding[i]
@@ -1293,9 +1326,8 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
                 else int(self.cache.offset[i].item())
             )
             assert off_val == self.offsets[i]
-            if self.has_stepped:
-                assert ends[i] == self.row_ends[i]
-                assert lp_val + off_val == ends[i]
+            assert ends[i] == self.row_ends[i]
+            assert lp_val + off_val == ends[i]
         if b > 0 and self.has_stepped and max(self.row_ends) > 0:
             mask = self.cache.make_mask(N=1, return_array=True)
             if any(p > 0 for p in self.left_padding) or len(set(ends)) > 1:
@@ -1318,12 +1350,25 @@ def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
     idx = keep_idx % len(pads)
     cache = BatchTurboQuantKVCache(left_padding=pads, bits=4.0, seed=seed)
     cache.filter([idx])
-    assert all(e >= 0 for e in cache._ends())
+    assert cache._ends() == [0]
+    assert cache._idx == 0
+    assert int(cache.left_padding[0].item()) + int(cache.offset[0].item()) == (
+        cache._phys_end
+    )
+    assert cache.state == (None, None)
     out_k, _ = cache.update_and_fetch(
         mx.ones((1, 1, 2, 32), dtype=mx.float32),
         mx.ones((1, 1, 2, 32), dtype=mx.float32),
     )
     mx.eval(out_k)
+    assert cache._ends() == [2]
+    assert cache._idx == 2
+    assert int(cache.left_padding[0].item()) + int(cache.offset[0].item()) == (
+        cache._phys_end
+    )
+    ks, vs = cache.state
+    assert ks is not None and vs is not None
+    assert _state_length(ks) == 2 and _state_length(vs) == 2
 
 
 # ---------------------------------------------------------------------------
