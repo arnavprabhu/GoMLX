@@ -2323,8 +2323,7 @@ def test_data_table_macro_requires_accessible_name_and_sort_th_emits_scope():
     assert "<caption" not in labelledby_html
 
     sort_th_html = env.from_string(
-        '{% import "components/ui.html" as ui %}'
-        "{{ ui.sort_th('name', 'Name') }}"
+        '{% import "components/ui.html" as ui %}' "{{ ui.sort_th('name', 'Name') }}"
     ).render()
     assert '<th scope="col"' in sort_th_html
 
@@ -2453,4 +2452,3 @@ def test_data_table_i18n_keys_exist_in_all_12_locales():
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         for key in required:
             assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
-
