@@ -2948,11 +2948,16 @@
                 if (this.managerModelsRefreshing) return;
                 const seq = (this._managerRefreshSeq || 0) + 1;
                 this._managerRefreshSeq = seq;
+                const prevError = this.managerModelsError;
+                const hadError = Boolean(prevError);
+                let recoveredState = null;
                 if (!silent) {
                     this.managerModelsRefreshing = true;
-                    if (this.unifiedManagerModels.length === 0) {
+                    if (this.unifiedManagerModels.length === 0 && !hadError) {
                         this.managerModelsLoadState = 'loading';
-                        this.managerModelsError = '';
+                    }
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('models.manager.loading'), 'polite');
                     }
                 }
                 try {
@@ -2965,15 +2970,47 @@
                     const failedRes = (modelsRes && modelsRes.ok === false ? modelsRes : null)
                         || (hfRes && hfRes.ok === false ? hfRes : null);
                     if (failedRes) {
-                        this.managerModelsError = failedRes.errorMessage
+                        const nextError = failedRes.errorMessage
                             || window.t('models.manager.load_error_fallback');
+                        this.managerModelsError = nextError;
                         this.managerModelsLoadState = 'error';
+                        if (!silent && prevError && prevError === nextError
+                            && typeof window.omlxAnnounce === 'function') {
+                            window.omlxAnnounce(
+                                `${window.t('models.manager.load_error_title')}. ${nextError}`,
+                                'assertive',
+                            );
+                        }
                     } else {
+                        const count = this.unifiedManagerModels.length;
+                        const nextState = count > 0 ? 'ready' : 'empty';
                         this.managerModelsError = '';
-                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                        this.managerModelsLoadState = nextState;
+                        if (!silent) {
+                            if (typeof window.omlxAnnounce === 'function') {
+                                const msg = nextState === 'ready'
+                                    ? window.t('models.manager.models_count').replace('{count}', count)
+                                    : window.t('models.manager.no_models');
+                                window.omlxAnnounce(msg, 'polite');
+                            }
+                            if (hadError) {
+                                recoveredState = nextState;
+                            }
+                        }
                     }
                 } finally {
                     if (!silent) this.managerModelsRefreshing = false;
+                }
+                if (recoveredState && window.omlxCommon && typeof window.omlxCommon.focusFirstVisible === 'function') {
+                    const targets = recoveredState === 'ready'
+                        ? ['#models-manager-search', '#models-manager-refresh-btn']
+                        : ['#models-manager-open-downloader-btn', '#models-manager-refresh-btn'];
+                    const restoreFocus = () => window.omlxCommon.focusFirstVisible(targets);
+                    if (typeof this.$nextTick === 'function') {
+                        this.$nextTick(restoreFocus);
+                    } else {
+                        restoreFocus();
+                    }
                 }
             },
 

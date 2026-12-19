@@ -233,13 +233,27 @@ test('_models.html wires Refresh disabled/spinner, status_banner alert, loading 
     assert.match(modelsHtml, /ui\.status_banner\('managerModelsError', kind='alert'/);
     assert.match(modelsHtml, /models\.manager\.load_error_title/);
     assert.match(modelsHtml, /x-text="managerModelsError"/);
+    assert.doesNotMatch(modelsHtml, /<template x-if="managerModelsError && unifiedManagerModels\.length === 0">/);
+    assert.match(modelsHtml, /<div x-show="unifiedManagerModels\.length === 0" class="px-6 py-10">/);
+    assert.equal(
+        (modelsHtml.match(/:aria-disabled="managerModelsRefreshing \? 'true' : 'false'"/g) || []).length,
+        2,
+    );
+    assert.match(modelsHtml, /:aria-busy="managerModelsRefreshing \? 'true' : 'false'"/);
 
-    // Loading state guard
-    assert.match(modelsHtml, /managerModelsLoadState === 'loading' && unifiedManagerModels\.length === 0/);
+    // Loading state guard wrapped in persistent status_banner with aria-hidden spinner
+    assert.match(
+        modelsHtml,
+        /ui\.status_banner\("!managerModelsError && managerModelsLoadState === 'loading' && unifiedManagerModels\.length === 0", kind='status'/,
+    );
+    assert.match(modelsHtml, /<div aria-hidden="true" class="inline-block w-5 h-5 border-2/);
     assert.match(modelsHtml, /models\.manager\.loading/);
 
     // Empty state strictly gated on managerModelsLoadState === 'empty' with CTAs
     assert.match(modelsHtml, /managerModelsLoadState === 'empty' && unifiedManagerModels\.length === 0/);
+    assert.match(modelsHtml, /id="models-manager-search"/);
+    assert.match(modelsHtml, /id="models-manager-open-downloader-btn"/);
+    assert.match(modelsHtml, /id="models-manager-refresh-btn"/);
     assert.match(modelsHtml, /@click="setModelsTab\('downloader'\)"/);
     assert.match(modelsHtml, /@click="openRecommendations\(\)"/);
     assert.match(modelsHtml, /models\.manager\.open_downloader/);
@@ -255,4 +269,113 @@ test('_models.html wires Refresh disabled/spinner, status_banner alert, loading 
     ]) {
         assert.ok(EN_STRINGS[key], `Missing i18n key in en.json: ${key}`);
     }
+});
+
+test('refreshManagerModels preserves managerModelsError during retry, announces transitions, and restores focus on recovery', async () => {
+    const { app, context } = loadDashboard();
+    const announcements = [];
+    const focusCalls = [];
+    context.window.omlxAnnounce = (msg, politeness) => {
+        announcements.push({ msg, politeness });
+    };
+    context.window.omlxCommon = {
+        focusFirstVisible(targets) {
+            focusCalls.push(JSON.parse(JSON.stringify(targets)));
+            return targets[0];
+        },
+    };
+
+    // 1. First failure: announces loading, does NOT double-announce fresh error (status_banner handles it)
+    context.fetch = async url => {
+        if (url === '/admin/api/models') {
+            return { ok: false, status: 500, json: async () => ({ detail: 'Server offline' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ models: [] }) };
+    };
+    await app.refreshManagerModels();
+    assert.equal(app.managerModelsLoadState, 'error');
+    assert.equal(app.managerModelsError, 'Server offline');
+    assert.deepEqual(announcements, [
+        { msg: EN_STRINGS['models.manager.loading'], politeness: 'polite' },
+    ]);
+    assert.equal(focusCalls.length, 0);
+
+    // 2. Retry fails with the same error: managerModelsError stays intact while in flight and re-announces assertively
+    let resolveRetry;
+    context.fetch = async url => {
+        if (url === '/admin/api/models') {
+            return new Promise(resolve => {
+                resolveRetry = () => resolve({
+                    ok: false,
+                    status: 500,
+                    json: async () => ({ detail: 'Server offline' }),
+                });
+            });
+        }
+        return { ok: true, status: 200, json: async () => ({ models: [] }) };
+    };
+    const pendingRetry = app.refreshManagerModels();
+    assert.equal(app.managerModelsRefreshing, true);
+    assert.equal(app.managerModelsError, 'Server offline');
+    assert.equal(app.managerModelsLoadState, 'error');
+
+    resolveRetry();
+    await pendingRetry;
+    assert.equal(app.managerModelsRefreshing, false);
+    assert.equal(app.managerModelsError, 'Server offline');
+    assert.deepEqual(announcements.slice(1), [
+        { msg: EN_STRINGS['models.manager.loading'], politeness: 'polite' },
+        { msg: `${EN_STRINGS['models.manager.load_error_title']}. Server offline`, politeness: 'assertive' },
+    ]);
+    assert.equal(focusCalls.length, 0);
+
+    // 3. Retry succeeds with models -> announces ready count and moves focus to search input (or Refresh fallback)
+    context.fetch = async url => {
+        if (url === '/admin/api/models') {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ models: [{ id: 'qwen-4b', loaded: false }] }),
+            };
+        }
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({ models: [{ name: 'qwen-4b', model_format: 'mlx', size_bytes: 1024 }] }),
+        };
+    };
+    await app.refreshManagerModels();
+    assert.equal(app.managerModelsLoadState, 'ready');
+    assert.equal(app.managerModelsError, '');
+    assert.deepEqual(announcements.slice(3), [
+        { msg: EN_STRINGS['models.manager.loading'], politeness: 'polite' },
+        { msg: EN_STRINGS['models.manager.models_count'].replace('{count}', 1), politeness: 'polite' },
+    ]);
+    assert.deepEqual(focusCalls, [['#models-manager-search', '#models-manager-refresh-btn']]);
+
+    // 4. Error -> Retry succeeds with zero models -> announces empty and focuses Open Downloader
+    app.models = [];
+    app.hfModels = [];
+    app.managerModelsError = 'Temporary failure';
+    app.managerModelsLoadState = 'error';
+    context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ models: [] }) });
+    await app.refreshManagerModels();
+    assert.equal(app.managerModelsLoadState, 'empty');
+    assert.equal(app.managerModelsError, '');
+    assert.deepEqual(announcements.slice(5), [
+        { msg: EN_STRINGS['models.manager.loading'], politeness: 'polite' },
+        { msg: EN_STRINGS['models.manager.no_models'], politeness: 'polite' },
+    ]);
+    assert.deepEqual(focusCalls[1], ['#models-manager-open-downloader-btn', '#models-manager-refresh-btn']);
+
+    // 5. Silent refresh never announces and never moves focus, even when exiting error state
+    const countBeforeSilent = announcements.length;
+    const focusBeforeSilent = focusCalls.length;
+    app.managerModelsError = 'Background error';
+    app.managerModelsLoadState = 'error';
+    await app.refreshManagerModels({ silent: true });
+    assert.equal(app.managerModelsLoadState, 'empty');
+    assert.equal(app.managerModelsError, '');
+    assert.equal(announcements.length, countBeforeSilent);
+    assert.equal(focusCalls.length, focusBeforeSilent);
 });
