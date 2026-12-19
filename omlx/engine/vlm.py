@@ -2679,6 +2679,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     if a8_prefill_on(settings)
                     else None
                 ),
+                getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
 
     @property
