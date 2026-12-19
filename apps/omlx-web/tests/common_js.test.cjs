@@ -376,3 +376,62 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     scheduled[0].fn();
     assert.deepEqual(revoked, ['blob:delayed']);
 });
+
+test('focusFirstVisible focuses first visible enabled candidate and skips hidden/disabled/disconnected nodes', () => {
+    const focused = [];
+    const makeEl = (id, opts = {}) => ({
+        id,
+        hidden: Boolean(opts.hidden),
+        disabled: Boolean(opts.disabled),
+        isConnected: opts.isConnected !== undefined ? opts.isConnected : true,
+        style: opts.style || {},
+        parentElement: opts.parentElement || null,
+        getAttribute(name) {
+            return name === 'aria-disabled' ? (opts.ariaDisabled || null) : null;
+        },
+        getClientRects() {
+            return opts.zeroRects ? [] : [{ width: 10, height: 10 }];
+        },
+        focus(arg) {
+            focused.push({ id, arg });
+        },
+    });
+
+    const hiddenParent = { hidden: false, style: { display: 'none' }, parentElement: null };
+    const elements = {
+        '#hidden': makeEl('hidden', { hidden: true }),
+        '#ancestor-hidden': makeEl('ancestor-hidden', { parentElement: hiddenParent }),
+        '#disabled': makeEl('disabled', { disabled: true }),
+        '#aria-disabled': makeEl('aria-disabled', { ariaDisabled: 'true' }),
+        '#disconnected': makeEl('disconnected', { isConnected: false }),
+        '#zero-rects': makeEl('zero-rects', { zeroRects: true }),
+        '#visible': makeEl('visible'),
+    };
+    const { common } = loadCommon({
+        document: {
+            body: {},
+            documentElement: {},
+            querySelector: (sel) => elements[sel] || null,
+        },
+    });
+
+    const target = common.focusFirstVisible([
+        '#missing',
+        '#hidden',
+        '#ancestor-hidden',
+        '#disabled',
+        '#aria-disabled',
+        '#disconnected',
+        '#zero-rects',
+        '#visible',
+    ]);
+    assert.equal(target, elements['#visible']);
+    assert.deepEqual(focused, [{ id: 'visible', arg: undefined }]);
+
+    const directEl = makeEl('direct');
+    const directResult = common.focusFirstVisible(() => directEl, { preventScroll: true });
+    assert.equal(directResult, directEl);
+    assert.deepEqual(JSON.parse(JSON.stringify(focused[1])), { id: 'direct', arg: { preventScroll: true } });
+
+    assert.equal(common.focusFirstVisible(['#missing', '#hidden']), null);
+});

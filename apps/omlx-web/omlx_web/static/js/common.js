@@ -131,6 +131,60 @@
         }
     }
 
+    function isElementVisible(el) {
+        if (!el || typeof el.focus !== 'function') return false;
+        if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) {
+            return false;
+        }
+        if (el.isConnected === false) return false;
+        const body = typeof document !== 'undefined' ? document.body : null;
+        const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+        let node = el;
+        while (node && node !== body && node !== docEl) {
+            if (node.hidden) return false;
+            if (node.style && (node.style.display === 'none' || node.style.visibility === 'hidden')) {
+                return false;
+            }
+            if (typeof getComputedStyle === 'function') {
+                const style = getComputedStyle(node);
+                if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+                    return false;
+                }
+            }
+            node = node.parentElement;
+        }
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+            return false;
+        }
+        return true;
+    }
+
+    function focusFirstVisible(targets, { root = null, preventScroll = false } = {}) {
+        const list = Array.isArray(targets) ? targets : (targets ? [targets] : []);
+        const queryRoot = root || (typeof document !== 'undefined' ? document : null);
+        for (const candidate of list) {
+            let el = null;
+            if (typeof candidate === 'string') {
+                if (queryRoot && typeof queryRoot.querySelector === 'function') {
+                    el = queryRoot.querySelector(candidate);
+                }
+            } else if (typeof candidate === 'function') {
+                el = candidate();
+            } else {
+                el = candidate;
+            }
+            if (isElementVisible(el)) {
+                if (preventScroll) {
+                    el.focus({ preventScroll: true });
+                } else {
+                    el.focus();
+                }
+                return el;
+            }
+        }
+        return null;
+    }
+
     window.omlxCommon = {
         checkForUpdate,
         startUpdateCheckTimer,
@@ -140,5 +194,6 @@
         setTheme,
         applyTheme,
         makeScrollableRegion,
+        focusFirstVisible,
     };
 })();
