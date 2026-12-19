@@ -66,6 +66,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Node 22 LTS
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -91,6 +93,30 @@ jobs:
 
       - name: Check Tailwind CSS freshness
         run: python apps/omlx-web/build_css.py --check
+
+      - name: Cache Biome CLI
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/omlx/biome
+          key: ${{ runner.os }}-biome-${{ hashFiles('scripts/check_js.py') }}
+
+      - name: Test JS static check runner
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_check_js.py
+
+      - name: Check JavaScript syntax and diff-scoped Biome lint/format
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          else
+            BASE_SHA="HEAD~1"
+          fi
+          python scripts/check_js.py --check all --base "$BASE_SHA" --head HEAD
 
       - name: Run web UI Python gate tests
         run: >-
@@ -272,7 +298,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          SKIP: gomlx-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
+          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
