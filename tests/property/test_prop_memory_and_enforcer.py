@@ -416,3 +416,63 @@ def test_memory_monitor_prefill_peak_and_unfused_sdpa_bounds(
     sdpa_large = estimate_unfused_sdpa_call_bytes(num_kv_heads, 256, 2048, head_dim)
     assert sdpa_small >= 0
     assert sdpa_large >= sdpa_small
+
+
+@given(
+    n_attn=st.integers(min_value=1, max_value=24),
+    n_gdp=st.integers(min_value=0, max_value=48),
+    n_sparse=st.integers(min_value=1, max_value=24),
+    n_kv_heads=st.integers(min_value=1, max_value=8),
+    head_dim=st.sampled_from([64, 128, 256]),
+    v_head_dim=st.sampled_from([64, 128, 256]),
+    index_head_dim=st.sampled_from([32, 64, 128]),
+    kv_bytes=st.sampled_from([1.0, 2.0]),
+)
+def test_mistral_large5_keys_only_indexer_kv_pricing_properties(
+    n_attn: int,
+    n_gdp: int,
+    n_sparse: int,
+    n_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    index_head_dim: int,
+    kv_bytes: float,
+) -> None:
+    from omlx.memory_monitor import estimate_mistral_large5_kv_bytes_per_token
+    from omlx.patches.mistral_large5.config import TextConfig
+
+    sparse_count = min(n_sparse, n_attn)
+    total_layers = n_attn + n_gdp
+    cfg = TextConfig(
+        num_hidden_layers=total_layers,
+        layer_types=["full_attention"] * n_attn + ["linear_attention"] * n_gdp,
+        ffn_layer_types=["dense"] * total_layers,
+        index_topk_pattern=["F"] * sparse_count + ["D"] * (total_layers - sparse_count),
+        num_key_value_heads=n_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        index_head_dim=index_head_dim,
+    )
+    got = estimate_mistral_large5_kv_bytes_per_token(cfg, kv_bytes)
+    kv_width = n_kv_heads * (head_dim + v_head_dim)
+    attn_only = float(n_attn * kv_width * kv_bytes)
+    expected = float((n_attn * kv_width + sparse_count * index_head_dim) * kv_bytes)
+    kv_overcount = float(
+        (n_attn * kv_width + sparse_count * 2 * index_head_dim) * kv_bytes
+    )
+    assert got == expected
+    assert attn_only < got < kv_overcount
+
+    # Adding GDP layers does not change per-token KV cost (fixed recurrent state).
+    more_total = total_layers + 8
+    cfg_more_gdp = TextConfig(
+        num_hidden_layers=more_total,
+        layer_types=["full_attention"] * n_attn + ["linear_attention"] * (n_gdp + 8),
+        ffn_layer_types=["dense"] * more_total,
+        index_topk_pattern=["F"] * sparse_count + ["D"] * (more_total - sparse_count),
+        num_key_value_heads=n_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        index_head_dim=index_head_dim,
+    )
+    assert estimate_mistral_large5_kv_bytes_per_token(cfg_more_gdp, kv_bytes) == got

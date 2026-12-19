@@ -35,6 +35,7 @@ from omlx.patches.ernie5_5 import (
     sparse_prefill_available as ernie55_sparse_prefill_available,
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
+from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
 
 logger = logging.getLogger(__name__)
@@ -2068,6 +2069,22 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     return float(qsa_layers * per_layer)
 
 
+def estimate_mistral_large5_kv_bytes_per_token(
+    config: object, dtype_size: float
+) -> float | None:
+    """Price Mistral 5 sparse MQA K/V plus each indexer's keys-only cache."""
+    if not isinstance(config, MistralLarge5TextConfig):
+        return None
+    v_head_dim = config.v_head_dim if config.v_head_dim is not None else config.head_dim
+    kv_width = config.num_key_value_heads * (config.head_dim + v_head_dim)
+    elements = sum(
+        kv_width + config.index_head_dim * spec.has_indexer
+        for spec in config.layer_specs()
+        if not spec.is_linear_attention
+    )
+    return float(elements * dtype_size)
+
+
 # Per-layer caches that hold recurrent state instead of attention KV.
 _STATE_ONLY_CACHE_TYPES = frozenset({"ArraysCache", "MambaCache", "SizedArraysCache"})
 
@@ -2259,9 +2276,11 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
             except Exception:
                 pass
 
-        kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
-            config, cache_list, dtype_size
-        ) or estimate_mla_kv_bytes_per_token(config, cache_list, dtype_size)
+        kv_bytes_per_token = (
+            estimate_qwen4_exp_kv_bytes_per_token(config, cache_list, dtype_size)
+            or estimate_mla_kv_bytes_per_token(config, cache_list, dtype_size)
+            or estimate_mistral_large5_kv_bytes_per_token(config, dtype_size)
+        )
 
         # Truthiness alone isn't enough — MagicMock proxies leaking through the
         # descent (test scaffolds that don't fully spec ``model.config``) are
