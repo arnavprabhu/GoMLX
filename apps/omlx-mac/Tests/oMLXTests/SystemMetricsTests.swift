@@ -94,16 +94,28 @@ final class SystemMetricsTests: XCTestCase {
     func testFormatBytesAsGbRoundsToOneDecimal() {
         // 34.6 GB in decimal bytes = 34_600_000_000.
         let bytes: UInt64 = 34_600_000_000
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGB(bytes), "34.6")
+        XCTAssertEqual(
+            ByteFormat.decimal(bytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "34.6"
+        )
     }
 
     func testFormatBytesAsGbZero() {
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGB(0), "0.0")
+        XCTAssertEqual(
+            ByteFormat.decimal(UInt64(0), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "0.0"
+        )
     }
 
     func testFormatBytesAsGibUsesBinaryUnits() {
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(51_539_607_552), "48.0")
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(2_684_354_560), "2.5")
+        XCTAssertEqual(
+            ByteFormat.binary(UInt64(51_539_607_552), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "48.0"
+        )
+        XCTAssertEqual(
+            ByteFormat.binary(UInt64(2_684_354_560), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "2.5"
+        )
     }
 
     func testFormatBytesAsGbRoundsHalfUp() {
@@ -111,7 +123,7 @@ final class SystemMetricsTests: XCTestCase {
         // Darwin rounds half to even at the binary level — pin whichever
         // string we actually produce so a future libc swap is visible.
         let bytes: UInt64 = 12_550_000_000
-        let out = SystemMetricsPoller.formatBytesAsGB(bytes)
+        let out = ByteFormat.decimal(bytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         XCTAssertTrue(out == "12.5" || out == "12.6",
                       "Unexpected rounding output: \(out)")
     }

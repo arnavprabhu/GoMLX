@@ -585,7 +585,7 @@ private struct ActiveDownloadsSection: View {
                                         .foregroundStyle(theme.blueDot)
                                 }
                                 Text(String(localized: "downloads.progress.bytes",
-                                            defaultValue: "\(Int(task.progress))% · \(formatBytes(task.downloadedSize)) of \(formatBytes(task.totalSize))",
+                                            defaultValue: "\(Int(task.progress))% · \(ByteFormat.binary(task.downloadedSize)) of \(ByteFormat.binary(task.totalSize))",
                                             comment: "Per-row progress line during downloads. Placeholders: percent, bytes downloaded, total bytes"))
                                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
@@ -890,7 +890,7 @@ private struct HardwareRecommendedSection: View {
                     }
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(formatBytes(rec.memory.scenarios.now.usableBytes))
+                        Text(ByteFormat.binary(rec.memory.scenarios.now.usableBytes))
                             .font(.omlxMono(DesignTokens.FontSize.body, weight: .semibold))
                             .foregroundStyle(theme.text)
                         Text(String(localized: "downloads.recommended.usable",
@@ -998,7 +998,7 @@ private struct HardwareRecommendedSection: View {
     }
 
     private func memoryLine(_ rec: HFRecommendationsResponse) -> String {
-        let total = formatBytes(rec.memory.totalBytes)
+        let total = ByteFormat.binary(rec.memory.totalBytes)
         return "\(total) unified · \(rec.device.bandwidthGbps) GB/s · Guard: \(rec.memory.tier)"
     }
 
@@ -1014,7 +1014,7 @@ private struct HardwareRecommendedSection: View {
         let paramsText = paramsB >= 10 ? String(format: "%.0fB", paramsB) : String(format: "%.1fB", paramsB)
         var parts = [
             item.moe ? "MoE \(paramsText)" : "Dense \(paramsText)",
-            formatBytes(item.residentBytes),
+            ByteFormat.binary(item.residentBytes),
             "~\(formatContext(item.maxContext)) ctx",
             String(format: "~%.0f tok/s", item.tokensPerSecond),
         ]

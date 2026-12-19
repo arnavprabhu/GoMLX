@@ -254,13 +254,15 @@ struct ClusterScreen: View {
         }
         parts.append(vm.roleLabel(for: member.role))
         if member.capacityBytes > 0 {
+            let capacity = ByteFormat.binary(member.capacityBytes, units: .gb ... .gb, precision: .compactGB, zeroPolicy: .nonPositive("—"))
             parts.append(String(localized: "cluster.member.unified_memory",
-                                defaultValue: "\(ClusterScreenVM.formatGB(member.capacityBytes)) unified memory",
+                                defaultValue: "\(capacity) unified memory",
                                 comment: "Sublabel fragment showing a Mac's unified memory capacity"))
         }
         if member.usableBytes > 0 {
+            let usable = ByteFormat.binary(member.usableBytes, units: .gb ... .gb, precision: .compactGB, zeroPolicy: .nonPositive("—"))
             parts.append(String(localized: "cluster.member.budget",
-                                defaultValue: "Budget \(ClusterScreenVM.formatGB(member.usableBytes))",
+                                defaultValue: "Budget \(usable)",
                                 comment: "Sublabel fragment showing a Mac's usable memory budget"))
         }
         return parts.joined(separator: " · ")
@@ -438,7 +440,8 @@ struct ClusterScreen: View {
                                     .foregroundStyle(theme.textSecondary)
                             }
                             if let weight = assign.plannedWeightBytes {
-                                Text("· \(ClusterScreenVM.formatGB(weight))")
+                                let formattedWeight = ByteFormat.binary(weight, units: .gb ... .gb, precision: .compactGB, zeroPolicy: .nonPositive("—"))
+                                Text("· \(formattedWeight)")
                                     .font(.omlxMono(11.5))
                                     .foregroundStyle(theme.textSecondary)
                             }

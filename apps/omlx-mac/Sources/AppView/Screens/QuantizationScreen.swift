@@ -710,7 +710,7 @@ private struct EstimateStrip: View {
 
     private func formattedValue(_ formatted: String?, bytes: Int64?, fallback: String = "") -> String {
         if let formatted, !formatted.isEmpty { return formatted }
-        if let bytes { return formatBytes(bytes) }
+        if let bytes { return ByteFormat.binary(bytes) }
         if !fallback.isEmpty { return fallback }
         return "—"
     }
