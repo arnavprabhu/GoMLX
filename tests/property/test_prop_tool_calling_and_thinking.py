@@ -965,7 +965,14 @@ def test_gemma4_leading_thinking_only_preserves_quoted_think_tags(
         max_size=40,
     ),
     family=st.sampled_from(
-        ["gemma4", "minimax_m3", "k2_horizon", "ernie5_5_moe", "inkling", "muse_glimmer"]
+        [
+            "gemma4",
+            "minimax_m3",
+            "k2_horizon",
+            "ernie5_5_moe",
+            "inkling",
+            "muse_glimmer",
+        ]
     ),
 )
 def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
@@ -979,7 +986,10 @@ def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
     from omlx.server import _strip_synthetic_think_prefix
 
     continuation = ("\n" * leading_newlines) + body
-    assert _strip_synthetic_think_prefix(think_tag + continuation, think_tag) == continuation
+    assert (
+        _strip_synthetic_think_prefix(think_tag + continuation, think_tag)
+        == continuation
+    )
     unprefixed = "plain " + body
     assert _strip_synthetic_think_prefix(unprefixed, think_tag) == unprefixed
 
@@ -991,4 +1001,3 @@ def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
     factory = detect_output_parser(family, tok, model_config={"model_type": family})
     assert factory is not None
     assert factory.thinking_start_output_text == "<think>"
-

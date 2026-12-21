@@ -1130,9 +1130,7 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
         max_size=24,
     ),
     mode=st.sampled_from(["omitted", "none", "text"]),
-    payload=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40
-    ),
+    payload=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40),
 )
 def test_anthropic_tool_result_missing_or_none_content_roundtrips_empty(
     tool_use_id: str,
@@ -1249,8 +1247,10 @@ def test_responses_tool_only_omits_empty_message_and_flushes_leading_whitespace(
                 )
 
     async def _collect() -> list[tuple[str, dict]]:
+        from typing import Any
+
         req = ResponsesRequest(model="test-model", input="hi", store=False, stream=True)
-        extra_kwargs: dict[str, object] = {}
+        extra_kwargs: dict[str, Any] = {}
         if with_tool_call:
             extra_kwargs["tools"] = [
                 {
@@ -1353,4 +1353,3 @@ def test_responses_sampling_params_forwarded_to_generation_kwargs(
         )
     for key, expected in sampling.items():
         assert gen_kwargs[key] == expected
-

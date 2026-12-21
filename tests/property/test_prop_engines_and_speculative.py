@@ -1874,20 +1874,28 @@ def test_engine_core_step_burst_error_preserves_outputs_and_drains_waiters(
             return True
 
         try:
-            engine.scheduler.step = MagicMock(side_effect=_step)
-            engine.scheduler.has_requests = _has_requests
-            engine.scheduler.fail_all_requests = lambda: []
-            await engine.start()
-            await asyncio.to_thread(loop_resumed.wait, 3.0)
+            with (
+                patch.object(engine.scheduler, "step", side_effect=_step),
+                patch.object(
+                    engine.scheduler, "has_requests", side_effect=_has_requests
+                ),
+                patch.object(engine.scheduler, "fail_all_requests", return_value=[]),
+            ):
+                await engine.start()
+                await asyncio.to_thread(loop_resumed.wait, 3.0)
 
-            for rid in ok_ids:
-                out = collectors[rid].get_nowait()
-                assert out is not None and out.finish_reason == "stop"
-            for rid in wait_ids:
-                out = collectors[rid].get_nowait()
-                assert out is not None and out.finished is True and out.error == err_msg
-            gc.collect()
-            assert failed_refs and failed_refs[0]() is None
+                for rid in ok_ids:
+                    out = collectors[rid].get_nowait()
+                    assert out is not None and out.finish_reason == "stop"
+                for rid in wait_ids:
+                    out = collectors[rid].get_nowait()
+                    assert (
+                        out is not None
+                        and out.finished is True
+                        and out.error == err_msg
+                    )
+                gc.collect()
+                assert failed_refs and failed_refs[0]() is None
         finally:
             await engine.stop()
             engine.close()
@@ -1897,9 +1905,7 @@ def test_engine_core_step_burst_error_preserves_outputs_and_drains_waiters(
 
 @profile_settings(ci_max_examples=25)
 @given(
-    seq_lens=st.lists(
-        st.integers(min_value=2, max_value=12), min_size=1, max_size=4
-    ),
+    seq_lens=st.lists(st.integers(min_value=2, max_value=12), min_size=1, max_size=4),
     tie_embeddings=st.booleans(),
     yes_logit=st.floats(
         min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False
@@ -1924,8 +1930,6 @@ def test_reranker_causal_lm_projects_only_last_hidden_state(
     reranker._suffix_tokens = [2]
 
     encoded_inputs = [[100 + i for i in range(length)] for length in seq_lens]
-    reranker.processor = MagicMock(return_value={"input_ids": encoded_inputs})
-
     head_shapes: list[tuple[int, ...]] = []
 
     def _backbone(input_ids, cache=None):
@@ -1945,9 +1949,15 @@ def test_reranker_causal_lm_projects_only_last_hidden_state(
         mock_model.model.embed_tokens.as_linear.side_effect = _head
     else:
         mock_model.lm_head.side_effect = _head
-    reranker.model = mock_model
 
     with (
+        patch.object(
+            reranker,
+            "processor",
+            MagicMock(return_value={"input_ids": encoded_inputs}),
+            create=True,
+        ),
+        patch.object(reranker, "model", mock_model, create=True),
         patch("omlx.models.reranker.make_prompt_cache", return_value=[]),
         patch("omlx.models.reranker.trim_prompt_cache"),
     ):
@@ -1964,4 +1974,3 @@ def test_reranker_causal_lm_projects_only_last_hidden_state(
     for score in scores:
         assert 0.0 <= score <= 1.0
         assert abs(score - expected) < 1e-5
-

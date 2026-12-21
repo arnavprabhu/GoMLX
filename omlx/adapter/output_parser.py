@@ -1642,9 +1642,7 @@ def detect_output_parser(
             thinking_start_text=_INKLING_CONTENT_THINKING,
             thinking_start_output_text="<think>",
             thinking_end_text=_INKLING_END_MESSAGE,
-            thinking_end_trailing_text=(
-                _INKLING_MESSAGE_MODEL + _INKLING_CONTENT_TEXT
-            ),
+            thinking_end_trailing_text=(_INKLING_MESSAGE_MODEL + _INKLING_CONTENT_TEXT),
             protocol_marker_texts=_INKLING_MARKERS,
         )
 

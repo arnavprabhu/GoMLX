@@ -39,7 +39,6 @@ from omlx.api.anthropic_models import (
     TokenCountResponse,
     ToolChoice,
 )
-from omlx.api.anthropic_utils import convert_anthropic_to_internal
 
 
 class TestContentBlocks:
@@ -860,6 +859,8 @@ class TestToolResultWithoutContent:
         ],
     )
     def test_tool_result_without_content_converts_to_empty(self, block):
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal
+
         request = MessagesRequest(
             model="m",
             max_tokens=5,

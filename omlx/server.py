@@ -9988,6 +9988,7 @@ async def stream_responses_api(
             for ev in _open_item("message"):
                 yield ev
 
+            assert msg_output_index is not None
             final_part = {"type": "output_text", "text": final_text, "annotations": []}
             completed_message_item = {
                 "type": "message",
