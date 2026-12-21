@@ -111,6 +111,7 @@ struct QuantizationScreen: View {
                     isOpen: $vm.advancedOpen,
                     selectedIsVLM: vm.selectedIsVLM,
                     selectedHasMTP: vm.selectedHasMTP,
+                    selectedHasBundledDspark: vm.selectedHasBundledDspark,
                     selectedHasEngram: vm.selectedHasEngram,
                     textOnly: $vm.textOnly,
                     preserveMtp: $vm.preserveMtp,
@@ -733,6 +734,7 @@ private struct AdvancedSection: View {
     @Binding var isOpen: Bool
     let selectedIsVLM: Bool
     let selectedHasMTP: Bool
+    let selectedHasBundledDspark: Bool
     let selectedHasEngram: Bool
     @Binding var textOnly: Bool
     @Binding var preserveMtp: Bool
@@ -781,20 +783,31 @@ private struct AdvancedSection: View {
                         }
                     }
 
-                    Row(
-                        label: String(localized: "quant.advanced.preserve_mtp.label",
-                                      defaultValue: "Preserve MTP",
-                                      comment: "Toggle row label: keep multi-token prediction heads"),
-                        sublabel: selectedHasMTP
-                            ? String(localized: "quant.advanced.preserve_mtp.sub.available",
-                                     defaultValue: "Keep multi-token prediction heads in the quantized output",
-                                     comment: "Toggle row sublabel when MTP is available")
-                            : String(localized: "quant.advanced.preserve_mtp.sub.unavailable",
-                                     defaultValue: "Unavailable — source model has no MTP heads",
-                                     comment: "Toggle row sublabel when MTP isn't supported by the chosen source")
-                    ) {
-                        RowSwitch(isOn: $preserveMtp)
-                            .disabled(!selectedHasMTP)
+                    if selectedHasBundledDspark {
+                        Row(
+                            label: String(localized: "quant.advanced.bundled_dspark.label",
+                                          defaultValue: "Bundled DSpark drafter",
+                                          comment: "Row label: the source ships a DSpark draft model that quantization keeps"),
+                            sublabel: String(localized: "quant.advanced.bundled_dspark.sub",
+                                             defaultValue: "Automatically preserved during quantization.",
+                                             comment: "Row sublabel: the bundled DSpark draft is always kept")
+                        )
+                    } else {
+                        Row(
+                            label: String(localized: "quant.advanced.preserve_mtp.label",
+                                          defaultValue: "Preserve MTP",
+                                          comment: "Toggle row label: keep multi-token prediction heads"),
+                            sublabel: selectedHasMTP
+                                ? String(localized: "quant.advanced.preserve_mtp.sub.available",
+                                         defaultValue: "Keep multi-token prediction heads in the quantized output",
+                                         comment: "Toggle row sublabel when MTP is available")
+                                : String(localized: "quant.advanced.preserve_mtp.sub.unavailable",
+                                         defaultValue: "Unavailable — source model has no MTP heads",
+                                         comment: "Toggle row sublabel when MTP isn't supported by the chosen source")
+                        ) {
+                            RowSwitch(isOn: $preserveMtp)
+                                .disabled(!selectedHasMTP)
+                        }
                     }
 
                     if selectedHasEngram {
