@@ -1561,7 +1561,9 @@ def test_muse_a8_preserves_sym_block_and_q8_gs128(monkeypatch):
 
     q6_plan = dispatch.classify_linear(_quantized_linear(256, 128, 6, group_size=64))
     assert q6_plan is not None and (q6_plan.bits, q6_plan.group_size) == (6, 64)
-    assert dispatch.classify_linear(_quantized_linear(256, 128, 6, group_size=128)) is None
+    assert (
+        dispatch.classify_linear(_quantized_linear(256, 128, 6, group_size=128)) is None
+    )
 
     q8_gs128_plan = dispatch.classify_linear(
         _quantized_linear(256, 128, 8, group_size=128)
@@ -1592,4 +1594,3 @@ def test_muse_a8_preserves_sym_block_and_q8_gs128(monkeypatch):
     out = patched_mlp(mlp, mx.ones((1, 2, 4)))
     assert shared_calls == [2]
     assert bool(mx.allclose(out, mx.full((1, 2, 4), 2.0)).item())
-

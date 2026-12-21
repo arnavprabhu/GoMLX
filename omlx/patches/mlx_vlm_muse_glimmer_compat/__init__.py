@@ -32,12 +32,8 @@ def apply_mlx_vlm_muse_glimmer_compat_patch() -> bool:
 
             model_cls.encode_image = encode_image
 
-        config_module = importlib.import_module(
-            f"mlx_vlm.models.{_MODEL_TYPE}.config"
-        )
-        vision_module = importlib.import_module(
-            f"mlx_vlm.models.{_MODEL_TYPE}.vision"
-        )
+        config_module = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}.config")
+        vision_module = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}.vision")
         _patch_use_ij_pos_encoding(config_module, vision_module)
 
         _register_prompt_format(prompt_utils)

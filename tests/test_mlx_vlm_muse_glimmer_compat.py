@@ -185,7 +185,13 @@ def test_position_grid_non_square_hypothesis(applied):
     )
     def _check(temporal: int, height: int, width: int):
         xy_cfg = ModelConfig.from_dict(
-            {"vision_config": {"hidden_size": 1, "pos_emb_height": 4, "pos_emb_width": 4}}
+            {
+                "vision_config": {
+                    "hidden_size": 1,
+                    "pos_emb_height": 4,
+                    "pos_emb_width": 4,
+                }
+            }
         )
         ij_cfg = ModelConfig.from_dict(
             {

@@ -635,9 +635,7 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
     return False
 
 
-def _quantization_problem(
-    config: dict, binary: SplashBinary, family: str = ""
-) -> str:
+def _quantization_problem(config: dict, binary: SplashBinary, family: str = "") -> str:
     if is_oqh_config(config):
         return "Splash does not read oQh weights"
     quant = config.get("quantization")
