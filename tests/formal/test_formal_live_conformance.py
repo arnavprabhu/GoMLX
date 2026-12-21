@@ -7691,3 +7691,104 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         qwen35_ane_prefill.run_qwen35_causal_pipeline_layers(
             [], bad_hidden, [], sequence_length=128
         )
+
+
+def test_live_inv_q45_mpp_rows_lane_ownership_bijection_and_bounds():
+    """INV-Q45 live: _rows_lane_ownership and _MPP_ROWS_SOURCE agree and partition matmul2d tiles."""
+    from omlx import affine4
+
+    assert (
+        "int fm = int(((lane >> 2) & 4) | ((lane >> 1) & 3));"
+        in affine4._MPP_ROWS_SOURCE
+    )
+    assert (
+        "int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);"
+        in affine4._MPP_ROWS_SOURCE
+    )
+    for dim in (32, 64, 96, 128):
+        columns = 64 if dim % 64 == 0 else 32
+        seen_s: set[int] = set()
+        seen_o: set[int] = set()
+        pairs: set[tuple[int, int]] = set()
+        for lane in range(32):
+            fm, fn, owned = affine4._rows_lane_ownership(lane, dim)
+            assert 0 <= fm < 8
+            assert fn in (0, 4, 8, 12)
+            pairs.add((fm, fn))
+            seen_s.update(owned[:32])
+            seen_o.update(owned[32:])
+            assert affine4._rows_lane_ownership(lane ^ 1, dim)[0] == fm
+            assert affine4._rows_lane_ownership(lane ^ 8, dim)[0] == fm
+        assert len(pairs) == 32
+        assert len(seen_s) == 16 * 64
+        assert len(seen_o) == 16 * columns
+    assert affine4._use_rows_kernel(256, 16, 1, 1000) is False
+
+
+def test_live_inv_q46_singleton_merge_donor_isolation_and_offset_conservation():
+    """INV-Q46 live: BatchTurboQuantKVCache.merge reuses singleton storage without aliasing donor."""
+    import numpy as np
+
+    from omlx import turboquant_kv
+    from omlx.affine4 import Affine8KVCache
+
+    source = Affine8KVCache(seed=3)
+    k = mx.random.normal((1, 2, 16, 64), key=mx.random.key(3)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 16, 64), key=mx.random.key(4)).astype(mx.float16)
+    source.update_and_fetch(k, v)
+    mx.eval(source.keys, source.values)
+    donor_snapshot = np.asarray(source.keys.indices).copy()
+
+    batch = source.merge([source])
+    assert isinstance(batch, turboquant_kv.BatchTurboQuantKVCache)
+    mx.eval(batch.keys, batch.values)
+    assert np.shares_memory(
+        np.asarray(source.keys.indices), np.asarray(batch.keys.indices)
+    )
+    assert batch._phys_end == 16
+
+    batch.trim(2)
+    step = mx.zeros((1, 2, 3, 64), dtype=mx.float16)
+    batch.update_and_fetch(step, step)
+    mx.eval(batch.keys, batch.values)
+    assert batch.offset.tolist() == [17]
+    assert batch._phys_end == 17
+    np.testing.assert_array_equal(np.asarray(source.keys.indices), donor_snapshot)
+
+
+def test_live_inv_cac_13_rotating_snapshot_skip_bounds_and_terminal_full_read(
+    tmp_path,
+):
+    """INV-CAC-13 live: _rotating_snapshots bounds skips and warm_files reads terminal files in full."""
+    import json
+    import threading
+
+    from omlx.cache import paged_ssd_cache
+
+    files = []
+    sizes = []
+    for i in range(3):
+        path = tmp_path / f"blk_{i}.safetensors"
+        size = paged_ssd_cache._write_safetensors_no_mx(
+            str(path),
+            {
+                "layer_0_state_0": (bytes(4096), "U8", [4096]),
+                "layer_1_state_0": (bytes(1024), "U8", [1024]),
+            },
+            {
+                "layer_cache_types": json.dumps(["RotatingKVCache", "KVCache"]),
+            },
+        )
+        with open(path, "rb") as f:
+            skips = paged_ssd_cache.PagedSSDCacheManager._rotating_snapshots(f, size)
+        assert len(skips) == 1
+        assert skips[0][1] - skips[0][0] == 4096
+        assert 8 < skips[0][0] <= skips[0][1] <= size
+        files.append((path, size))
+        sizes.append(size)
+
+    n_files, n_bytes = paged_ssd_cache.PagedSSDCacheManager.warm_files(
+        files, threading.Event(), skip_superseded_rotating=True, chunk_bytes=512
+    )
+    assert n_files == 3
+    assert n_bytes == sum(sizes) - 2 * 4096
