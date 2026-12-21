@@ -1130,7 +1130,7 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
         max_size=24,
     ),
     mode=st.sampled_from(["omitted", "none", "text"]),
-    payload=st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40),
+    payload=st.text(alphabet=st.characters(codec="utf-8"), max_size=40),
 )
 def test_anthropic_tool_result_missing_or_none_content_roundtrips_empty(
     tool_use_id: str,
@@ -1144,24 +1144,26 @@ def test_anthropic_tool_result_missing_or_none_content_roundtrips_empty(
     elif mode == "text":
         block["content"] = payload
 
-    request = MessagesRequest(
-        model="test-model",
-        max_tokens=16,
-        messages=[
-            {"role": "user", "content": "q"},
-            {
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "tool_use",
-                        "id": tool_use_id,
-                        "name": "f",
-                        "input": {},
-                    }
-                ],
-            },
-            {"role": "user", "content": [block]},
-        ],
+    request = MessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tool_use_id,
+                            "name": "f",
+                            "input": {},
+                        }
+                    ],
+                },
+                {"role": "user", "content": [block]},
+            ],
+        }
     )
     converted = convert_anthropic_to_internal(request)[-1]["content"]
     expected_body = payload if mode == "text" else ""
@@ -1345,7 +1347,9 @@ def test_responses_sampling_params_forwarded_to_generation_kwargs(
         "xtc_probability": xtc_probability,
         "xtc_threshold": xtc_threshold,
     }
-    req = ResponsesRequest(model="test-model", input="Hi", **sampling)
+    req = ResponsesRequest.model_validate(
+        {"model": "test-model", "input": "Hi", **sampling}
+    )
     fake_engine = SimpleNamespace(tokenizer=None, model_config={})
     with patch.object(srv, "get_model_settings_for_request", return_value=None):
         gen_kwargs, _, _, _ = srv._build_sampling_generation_kwargs(

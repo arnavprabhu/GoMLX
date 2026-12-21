@@ -468,4 +468,3 @@ def test_wired_limit_target_and_metal_cap_custom_ceiling_invariants(
         expected_applied = min(cap_bytes, expected_wired)
         assert applied == expected_applied
         mock_mx.set_wired_limit.assert_called_once_with(expected_applied)
-

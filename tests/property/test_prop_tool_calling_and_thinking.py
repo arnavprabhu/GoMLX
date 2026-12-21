@@ -960,7 +960,7 @@ def test_gemma4_leading_thinking_only_preserves_quoted_think_tags(
     think_tag=st.sampled_from(["<think>", "<mm:think>", "<thought>"]),
     leading_newlines=st.integers(min_value=0, max_value=3),
     body=st.text(
-        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="<>"),
+        alphabet=st.characters(codec="utf-8", exclude_characters="<>"),
         min_size=0,
         max_size=40,
     ),
