@@ -167,6 +167,148 @@
 {% endcall %}
 {%- endmacro %}
 
+{#- Scoped inline destructive confirmation control.
+    Opening confirmation moves focus to the safe Cancel button (matching confirm_dialog);
+    cancelling restores focus to the scoped trigger button or caller-provided fallback.
+    Supports both x-show (use_if=False) and <template x-if> (use_if=True) variants. -#}
+{% macro inline_confirm(
+    is_open_expr,
+    open_expr,
+    confirm_expr,
+    cancel_expr,
+    trigger_cls='',
+    confirm_cls='',
+    cancel_cls='',
+    trigger_show_expr='',
+    trigger_label='',
+    trigger_icon='',
+    trigger_icon_cls='w-3.5 h-3.5',
+    trigger_title='',
+    trigger_title_expr='',
+    trigger_aria_label='',
+    trigger_aria_label_expr='',
+    prompt_text='',
+    prompt_expr='',
+    prompt_html='',
+    prompt_cls='text-xs text-red-600',
+    confirm_label='',
+    confirm_icon='',
+    confirm_icon_cls='w-3 h-3',
+    confirm_aria_label='',
+    cancel_label='',
+    cancel_icon='',
+    cancel_icon_cls='w-3 h-3',
+    cancel_aria_label='',
+    container_tag='div',
+    container_cls='flex items-center gap-1.5',
+    confirm_group_tag='div',
+    confirm_group_cls='flex items-center gap-1.5',
+    use_if=False,
+    click_stop=False,
+    fallback_expr=''
+) -%}
+{%- set click_attr = '@click.stop' if click_stop else '@click' -%}
+{%- set effective_trigger_show = trigger_show_expr or ('!(' ~ is_open_expr ~ ')') -%}
+<{{ container_tag }} data-inline-confirm{% if container_cls %} class="{{ container_cls }}"{% endif %}>
+    {%- if use_if %}
+    <template x-if="{{ effective_trigger_show }}">
+        <button type="button" data-inline-confirm-trigger
+                {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ open_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-cancel]'), () => _ic?.querySelector('[data-inline-confirm-yes]')], { nextTick: $nextTick })"
+                {% if trigger_cls %}class="{{ trigger_cls }}"{% endif %}
+                {% if trigger_title %}title="{{ trigger_title }}"{% endif %}
+                {% if trigger_title_expr %}:title="{{ trigger_title_expr }}"{% endif %}
+                {% if trigger_aria_label %}aria-label="{{ trigger_aria_label }}"{% endif %}
+                {% if trigger_aria_label_expr %}:aria-label="{{ trigger_aria_label_expr }}"{% endif %}>
+            {%- if trigger_icon %}<i data-lucide="{{ trigger_icon }}" class="{{ trigger_icon_cls }}" aria-hidden="true"></i>{% endif %}
+            {%- if trigger_label %} {{ trigger_label }}{% endif %}
+        </button>
+    </template>
+    <template x-if="{{ is_open_expr }}">
+        <{{ confirm_group_tag }} class="{{ confirm_group_cls }}">
+            {%- if prompt_html %}{{ prompt_html | safe }}{% elif prompt_expr %}<span class="{{ prompt_cls }}" x-text="{{ prompt_expr }}"></span>{% elif prompt_text %}<span class="{{ prompt_cls }}">{{ prompt_text }}</span>{% endif %}
+            <button type="button" data-inline-confirm-yes
+                    {{ click_attr }}="{{ confirm_expr }}"
+                    {% if confirm_aria_label %}aria-label="{{ confirm_aria_label }}"{% endif %}
+                    {% if confirm_cls %}class="{{ confirm_cls }}"{% endif %}>
+                {%- if confirm_icon %}<i data-lucide="{{ confirm_icon }}" class="{{ confirm_icon_cls }}" aria-hidden="true"></i>{% endif %}
+                {%- if confirm_label %}{{ confirm_label }}{% endif %}
+            </button>
+            <button type="button" data-inline-confirm-cancel
+                    {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ cancel_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-trigger]'){{ (', ' ~ fallback_expr) if fallback_expr else '' }}, '#main-content'], { nextTick: $nextTick })"
+                    {% if cancel_aria_label %}aria-label="{{ cancel_aria_label }}"{% endif %}
+                    {% if cancel_cls %}class="{{ cancel_cls }}"{% endif %}>
+                {%- if cancel_icon %}<i data-lucide="{{ cancel_icon }}" class="{{ cancel_icon_cls }}" aria-hidden="true"></i>{% endif %}
+                {%- if cancel_label %}{{ cancel_label }}{% endif %}
+            </button>
+        </{{ confirm_group_tag }}>
+    </template>
+    {%- else %}
+    <button type="button" data-inline-confirm-trigger
+            x-show="{{ effective_trigger_show }}"
+            {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ open_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-cancel]'), () => _ic?.querySelector('[data-inline-confirm-yes]')], { nextTick: $nextTick })"
+            {% if trigger_cls %}class="{{ trigger_cls }}"{% endif %}
+            {% if trigger_title %}title="{{ trigger_title }}"{% endif %}
+            {% if trigger_title_expr %}:title="{{ trigger_title_expr }}"{% endif %}
+            {% if trigger_aria_label %}aria-label="{{ trigger_aria_label }}"{% endif %}
+            {% if trigger_aria_label_expr %}:aria-label="{{ trigger_aria_label_expr }}"{% endif %}>
+        {%- if trigger_icon %}<i data-lucide="{{ trigger_icon }}" class="{{ trigger_icon_cls }}" aria-hidden="true"></i>{% endif %}
+        {%- if trigger_label %} {{ trigger_label }}{% endif %}
+    </button>
+    <{{ confirm_group_tag }} x-show="{{ is_open_expr }}" x-cloak class="{{ confirm_group_cls }}">
+        {%- if prompt_html %}{{ prompt_html | safe }}{% elif prompt_expr %}<span class="{{ prompt_cls }}" x-text="{{ prompt_expr }}"></span>{% elif prompt_text %}<span class="{{ prompt_cls }}">{{ prompt_text }}</span>{% endif %}
+        <button type="button" data-inline-confirm-yes
+                {{ click_attr }}="{{ confirm_expr }}"
+                {% if confirm_aria_label %}aria-label="{{ confirm_aria_label }}"{% endif %}
+                {% if confirm_cls %}class="{{ confirm_cls }}"{% endif %}>
+            {%- if confirm_icon %}<i data-lucide="{{ confirm_icon }}" class="{{ confirm_icon_cls }}" aria-hidden="true"></i>{% endif %}
+            {%- if confirm_label %}{{ confirm_label }}{% endif %}
+        </button>
+        <button type="button" data-inline-confirm-cancel
+                {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ cancel_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-trigger]'){{ (', ' ~ fallback_expr) if fallback_expr else '' }}, '#main-content'], { nextTick: $nextTick })"
+                {% if cancel_aria_label %}aria-label="{{ cancel_aria_label }}"{% endif %}
+                {% if cancel_cls %}class="{{ cancel_cls }}"{% endif %}>
+            {%- if cancel_icon %}<i data-lucide="{{ cancel_icon }}" class="{{ cancel_icon_cls }}" aria-hidden="true"></i>{% endif %}
+            {%- if cancel_label %}{{ cancel_label }}{% endif %}
+        </button>
+    </{{ confirm_group_tag }}>
+    {%- endif %}
+</{{ container_tag }}>
+{%- endmacro %}
+
+{#- Search input with a self-hiding clear button that restores focus to the sibling input. -#}
+{% macro clearable_search(
+    model_expr,
+    aria_label,
+    placeholder_expr='',
+    placeholder='',
+    wrapper_cls='relative flex-1',
+    show_expr='',
+    input_cls='',
+    input_style='',
+    input_ref='',
+    search_icon_cls='w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none',
+    search_icon_style='',
+    clear_aria_label='',
+    clear_aria_label_expr='',
+    clear_title_expr='',
+    clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all',
+    clear_icon_cls='w-3.5 h-3.5',
+    clear_icon_style=''
+) -%}
+<div data-clearable-search{% if show_expr %} x-show="{{ show_expr }}"{% endif %}
+     @click="if ($event.target.closest('[data-clearable-search-clear]')) window.omlxRestoreFocus?.([$el.querySelector('[data-clearable-search-input]')], { nextTick: $nextTick })"
+     class="{{ wrapper_cls }}">
+    <i data-lucide="search" class="{{ search_icon_cls }}"{% if search_icon_style %} style="{{ search_icon_style }}"{% endif %} aria-hidden="true"></i>
+    <input type="text" data-clearable-search-input x-model="{{ model_expr }}"
+           aria-label="{{ aria_label }}"
+           {% if placeholder_expr %}:placeholder="{{ placeholder_expr }}"{% elif placeholder %}placeholder="{{ placeholder }}"{% endif %}
+           {% if input_ref %}x-ref="{{ input_ref }}"{% endif %}
+           {% if input_cls %}class="{{ input_cls }}"{% endif %}
+           {% if input_style %}style="{{ input_style }}"{% endif %}>
+    {{ icon_button('x', model_expr ~ " = ''", aria_label=clear_aria_label, aria_label_expr=clear_aria_label_expr, title_expr=clear_title_expr, show_expr=model_expr, cls=clear_cls, icon_cls=clear_icon_cls, icon_style=clear_icon_style, attrs='data-clearable-search-clear') }}
+</div>
+{%- endmacro %}
+
 {% macro dropdown_panel(show_expr, extra_cls='left-1/2 -translate-x-1/2 w-44', id_attr='', close_expr='', trigger_id='', aria_labelledby='', attrs='', hover_bridge=False, id_expr='', aria_labelledby_expr='', trigger_ref_expr='', panel_cls='') -%}
 <div
     {% if id_attr %}id="{{ id_attr }}"{% elif id_expr %}:id="{{ id_expr }}"{% endif %}
@@ -327,7 +469,7 @@
 </template>
 {%- endmacro %}
 
-{% macro model_action_error(model_id_expr, wrapper_cls='mx-4 sm:mx-6 mb-3') -%}
+{% macro model_action_error(model_id_expr, wrapper_cls='mx-4 sm:mx-6 mb-3', dismiss_focus_fallback='') -%}
 <template x-if="modelActionError({{ model_id_expr }})">
     <div role="alert"
          class="{{ wrapper_cls }} px-3.5 py-2 rounded-lg bg-red-50 border border-red-200 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs text-red-700">
@@ -341,7 +483,7 @@
                     class="px-2.5 py-1 rounded-md bg-white border border-red-200 text-red-700 font-medium hover:bg-red-100 transition-colors"
                     x-text="window.t('models.error.retry')"></button>
             <button type="button"
-                    @click.stop="clearModelActionError({{ model_id_expr }})"
+                    @click.stop="const _errParent = $el.closest('[role=alert]')?.parentElement; clearModelActionError({{ model_id_expr }}); window.omlxRestoreFocus?.([() => _errParent?.querySelector('button, a[href], input, select, textarea'){{ (', ' ~ dismiss_focus_fallback) if dismiss_focus_fallback else '' }}, '#main-content'], { nextTick: $nextTick })"
                     class="px-2 py-1 rounded-md text-red-600 hover:text-red-800 hover:bg-red-100/60 font-medium transition-colors"
                     x-text="window.t('models.error.dismiss')"></button>
         </div>
@@ -351,9 +493,9 @@
 
 {#- Persistent live-region wrapper around an Alpine x-show status or error banner.
     The outer region stays mounted so screen readers announce updates reliably. -#}
-{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='') -%}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='', dismiss_expr='', dismiss_label='', dismiss_text='', dismiss_cls='flex-shrink-0 p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 hover:bg-black/5 transition-colors', dismiss_focus_fallback="'#main-content'", dismiss_attrs='') -%}
 <{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
-    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}{% if dismiss_expr %}<button type="button" @click="{{ dismiss_expr }}; window.omlxRestoreFocus?.([{{ dismiss_focus_fallback or "'#main-content'" }}, '#main-content'], { nextTick: $nextTick })"{% if dismiss_label %} aria-label="{{ dismiss_label }}"{% endif %}{% if dismiss_cls %} class="{{ dismiss_cls }}"{% endif %}{% if dismiss_attrs %} {{ dismiss_attrs | safe }}{% endif %}>{% if dismiss_text %}{{ dismiss_text }}{% else %}<i data-lucide="x" class="w-4 h-4" aria-hidden="true"></i>{% endif %}</button>{% endif %}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
 

@@ -105,14 +105,16 @@
 
                             <!-- Search + reset sort toolbar -->
                             <div x-show="unifiedManagerModels.length > 0" class="flex flex-col sm:flex-row sm:items-center gap-3 px-4 sm:px-6 py-3 border-b border-neutral-100">
-                                <div class="relative flex-1">
-                                    <i data-lucide="search" class="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                                    <input type="text" x-model="managerSearch"
-                                           aria-label="{{ t('models.manager.search_placeholder') }}"
-                                           :placeholder="window.t('models.manager.search_placeholder')"
-                                           class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
-                                    {{ ui.icon_button('x', "managerSearch = ''", aria_label=t('chat.clear_search'), show_expr='managerSearch', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all', icon_cls='w-3.5 h-3.5') }}
-                                </div>
+                                {{ ui.clearable_search(
+                                    'managerSearch',
+                                    aria_label=t('models.manager.search_placeholder'),
+                                    placeholder_expr="window.t('models.manager.search_placeholder')",
+                                    wrapper_cls='relative flex-1',
+                                    input_cls='w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white',
+                                    clear_aria_label=t('chat.clear_search'),
+                                    clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all',
+                                    clear_icon_cls='w-3.5 h-3.5'
+                                ) }}
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
                                         class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap self-start sm:self-auto">
                                     <i data-lucide="arrow-up-down" class="w-3.5 h-3.5"></i>
@@ -162,11 +164,11 @@
                                 </div>
 
                                 <!-- Body -->
-                                <div class="divide-y divide-neutral-100">
+                                <div data-model-list class="divide-y divide-neutral-100">
                                     <div x-show="sortedManagerModels.length === 0" class="px-6 py-10 text-center text-sm text-neutral-500"
                                          x-text="window.t('models.manager.no_match')"></div>
                                     <template x-for="model in sortedManagerModels" :key="model.name">
-                                        <div class="hover:bg-neutral-50 transition-colors">
+                                        <div data-model-row class="hover:bg-neutral-50 transition-colors">
                                             <!-- Main Row (Desktop) / Card Body (Mobile) -->
                                             <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 px-4 sm:px-6 py-3.5 sm:py-3">
                                                 <!-- Mobile Top Row (Name + Status) / Desktop Contents -->
@@ -462,23 +464,27 @@
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name">
-                                                            {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
-                                                        </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name">
-                                                            <div class="flex items-center gap-1.5 flex-wrap justify-end">
-                                                                <span class="text-xs text-red-600"
-                                                                      x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
-                                                                <button type="button" @click="deleteHFModel(model.name)"
-                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium solid-danger rounded-lg transition-all">
-                                                                    {{ t('models.manager.delete_yes') }}
-                                                                </button>
-                                                                <button type="button" @click="hfDeleteConfirm = null"
-                                                                        class="min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all">
-                                                                    {{ t('models.manager.delete_no') }}
-                                                                </button>
-                                                            </div>
-                                                        </template>
+                                                        {{ ui.inline_confirm(
+                                                            is_open_expr='!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name',
+                                                            trigger_show_expr='!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name',
+                                                            open_expr='hfDeleteConfirm = model.name',
+                                                            confirm_expr='deleteHFModel(model.name, $el)',
+                                                            cancel_expr='hfDeleteConfirm = null',
+                                                            trigger_cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all',
+                                                            trigger_icon='trash-2',
+                                                            trigger_icon_cls='w-4 h-4',
+                                                            trigger_aria_label_expr="window.t('models.manager.delete_tooltip')",
+                                                            trigger_title_expr="window.t('models.manager.delete_tooltip')",
+                                                            prompt_expr="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')",
+                                                            confirm_label=t('models.manager.delete_yes'),
+                                                            confirm_cls='min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium solid-danger rounded-lg transition-all',
+                                                            cancel_label=t('models.manager.delete_no'),
+                                                            cancel_cls='min-h-[36px] sm:min-h-6 px-3 sm:px-2 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all',
+                                                            container_tag='span',
+                                                            container_cls='inline-flex items-center',
+                                                            confirm_group_cls='flex items-center gap-1.5 flex-wrap justify-end',
+                                                            use_if=True
+                                                        ) }}
                                                         <template x-if="model.virtual">
                                                             <span class="hidden sm:inline text-xs text-neutral-300">—</span>
                                                         </template>
