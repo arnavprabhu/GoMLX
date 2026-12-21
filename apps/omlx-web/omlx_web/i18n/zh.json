@@ -1746,6 +1746,8 @@
   "logs.repeat_tooltip": "连续 {count} 行完全相同——展开可查看每次出现。",
   "logs.detail.title": "记录",
   "logs.detail.close": "关闭",
+  "logs.detail.body_label": "日志条目详情",
+  "logs.detail.occurrences_label": "日志条目出现记录",
   "logs.detail.occurrences": "出现次数（{count} 次）",
   "logs.detail.occurrences_more": "…还有 {count} 次",
   "logs.memory.usage": "已用",

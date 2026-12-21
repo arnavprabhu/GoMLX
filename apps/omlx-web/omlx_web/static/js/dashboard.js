@@ -824,6 +824,8 @@
             _logRequestSeq: 0,
             _logEtag: null,
             _logEtagKey: '',
+            _logAnnounceTimer: null,
+            _logDetailFocus: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -8604,12 +8606,75 @@
                 this.restoreLogAnchor(anchor);
             },
 
+            _getLogDetailFocus() {
+                if (!this._logDetailFocus && typeof window.createDisclosureFocusManager === 'function') {
+                    this._logDetailFocus = window.createDisclosureFocusManager({
+                        resolveTrigger: (key) => {
+                            const viewport = this.$refs?.logViewport;
+                            if (!viewport || typeof viewport.querySelector !== 'function') return null;
+                            const escaped = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                                ? CSS.escape(String(key))
+                                : String(key).replace(/["\\]/g, '\\$&');
+                            return viewport.querySelector(`.log-row__trigger[data-log-key="${escaped}"]`);
+                        },
+                        resolveFallback: () => [
+                            this.$refs?.logViewport,
+                            this.$refs?.logSearchInput || document.getElementById('logs-search-input'),
+                        ],
+                    });
+                }
+                return this._logDetailFocus;
+            },
+
+            logFilterAnnouncementText() {
+                if (this.logShownLineCount === 0) {
+                    return this.logTotalLines > 0
+                        ? window.t('logs.empty_filtered')
+                        : window.t('logs.empty_file');
+                }
+                return (this.logIsFiltered ? window.t('logs.showing_lines_filtered') : window.t('logs.showing_lines'))
+                    .replace('{lines}', this.logShownLineCount)
+                    .replace('{total}', this.logTotalLines);
+            },
+
+            announceLogFilterStatus({ debounceMs = 0 } = {}) {
+                if (this._logAnnounceTimer !== null) {
+                    clearTimeout(this._logAnnounceTimer);
+                    this._logAnnounceTimer = null;
+                }
+                const announce = () => {
+                    if (typeof window.omlxAnnounce !== 'function') return;
+                    const message = this.logFilterAnnouncementText();
+                    if (message) {
+                        window.omlxAnnounce(message, 'polite');
+                    }
+                };
+                if (debounceMs > 0) {
+                    this._logAnnounceTimer = setTimeout(() => {
+                        this._logAnnounceTimer = null;
+                        announce();
+                    }, debounceMs);
+                } else {
+                    announce();
+                }
+            },
+
             rebuildLogRows() {
                 this.logRows = window.OmlxLogs.aggregateLogRows(
                     this._logRecords, this.logMinLevel, this.logRows, this.logSearch
                 );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
+                    const panel = this.$refs?.logDetailPanel;
+                    const focusInsidePanel = Boolean(
+                        panel
+                        && typeof panel.contains === 'function'
+                        && document.activeElement
+                        && panel.contains(document.activeElement)
+                    );
                     this.logSelectedKey = '';
+                    if (focusInsidePanel) {
+                        this.$nextTick(() => this._getLogDetailFocus()?.restoreFocus());
+                    }
                 }
             },
 
@@ -8617,11 +8682,21 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus({ debounceMs: 300 });
             },
 
             clearLogSearch() {
                 this.logSearch = '';
-                this.onLogSearchInput();
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
+                const searchInput = this.$refs?.logSearchInput || document.getElementById('logs-search-input');
+                if (typeof window.restoreFocusToTarget === 'function') {
+                    window.restoreFocusToTarget(searchInput);
+                } else if (searchInput && typeof searchInput.focus === 'function') {
+                    searchInput.focus();
+                }
             },
 
             _filenameFromDisposition(header, fallback) {
@@ -8711,6 +8786,7 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
             },
 
             setLogView(view) {
@@ -8730,8 +8806,46 @@
                 this.loadLogs();
             },
 
-            selectLogRow(row) {
-                this.logSelectedKey = row && this.logSelectedKey !== row.key ? row.key : '';
+            selectLogRow(row, triggerEl = null) {
+                const focusMgr = this._getLogDetailFocus();
+                const nextKey = row && this.logSelectedKey !== row.key ? row.key : '';
+                if (nextKey) {
+                    focusMgr?.recordOpener(triggerEl || document.activeElement, nextKey);
+                    this.logSelectedKey = nextKey;
+                    this.$nextTick(() => {
+                        const focused = focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                        if (!focused && typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                if (this.logSelectedKey === nextKey) {
+                                    focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                                }
+                            });
+                        }
+                    });
+                    return;
+                }
+                const wasOpen = Boolean(this.logSelectedKey);
+                this.logSelectedKey = '';
+                if (wasOpen) {
+                    this.$nextTick(() => {
+                        focusMgr?.restoreFocus();
+                    });
+                }
+            },
+
+            closeLogDetail() {
+                this.selectLogRow(null);
+            },
+
+            handleLogDetailEscape(event) {
+                const focusMgr = this._getLogDetailFocus();
+                if (focusMgr) {
+                    focusMgr.handleEscape(event, () => this.closeLogDetail());
+                } else if (event && event.key === 'Escape' && !event.defaultPrevented) {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                    this.closeLogDetail();
+                }
             },
 
             measureLogViewport() {

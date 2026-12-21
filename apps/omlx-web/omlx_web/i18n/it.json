@@ -1733,6 +1733,8 @@
   "logs.repeat_tooltip": "{count} righe consecutive identiche. Fai clic per vedere tutte le occorrenze.",
   "logs.detail.title": "Voce",
   "logs.detail.close": "Chiudi",
+  "logs.detail.body_label": "Dettagli della voce di log",
+  "logs.detail.occurrences_label": "Occorrenze della voce di log",
   "logs.detail.occurrences": "Occorrenze ({count})",
   "logs.detail.occurrences_more": "e altre {count}",
   "logs.memory.usage": "Utilizzo",

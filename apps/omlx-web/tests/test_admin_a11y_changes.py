@@ -2283,3 +2283,212 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+def test_logs_viewer_uses_shared_ui_primitives_and_localized_labels():
+    template_src = (TEMPLATES / "dashboard" / "_logs.html").read_text(encoding="utf-8")
+    assert "ui.scrollable_region(" in template_src
+    assert "ui.disclosure_button(" in template_src
+    assert "ui.status_banner(" in template_src
+    assert 'id="logs-detail-panel"' in template_src
+    assert (
+        "controls='logs-detail-panel'" in template_src
+        or 'controls="logs-detail-panel"' in template_src
+    )
+    assert "clearLogSearch()" in template_src
+    assert "@keydown.escape" in template_src
+
+    required_keys = (
+        "logs.detail.title",
+        "logs.detail.close",
+        "logs.detail.body_label",
+        "logs.detail.occurrences_label",
+        "logs.clear_search",
+        "logs.showing_lines",
+        "logs.showing_lines_filtered",
+        "logs.empty_filtered",
+        "logs.empty_file",
+    )
+    for locale_path in sorted(I18N.glob("*.json")):
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required_keys:
+            if locale_path.name == "en.json" or key in (
+                "logs.detail.body_label",
+                "logs.detail.occurrences_label",
+            ):
+                assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+    rendered = _render_template("dashboard.html")
+    assert 'id="logs-detail-panel"' in rendered
+    assert 'aria-controls="logs-detail-panel"' in rendered
+    assert 'class="log-detail__body"' in rendered
+    assert 'class="log-occurrences__list"' in rendered
+    assert 'role="region"' in rendered
+    assert 'tabindex="0"' in rendered
+
+
+@pytest.mark.integration
+def test_logs_viewer_keyboard_focus_scroll_and_live_announcements(keyboard_page):
+    page, expect = keyboard_page
+
+    # Capture omlxAnnounce calls on the live page
+    page.evaluate("""() => {
+        window.__omlxAnnouncements = [];
+        const origAnnounce = window.omlxAnnounce;
+        window.omlxAnnounce = function(message, options) {
+            window.__omlxAnnouncements.push({ message, options });
+            if (typeof origAnnounce === 'function') {
+                return origAnnounce(message, options);
+            }
+        };
+    }""")
+
+    # Switch to Logs tab and populate multiline + repeated log rows without server polling
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.stopLogRefresh();
+        app.mainTab = 'logs';
+        app.logView = 'table';
+        const lines = [];
+        for (let i = 0; i < 12; i++) {
+            lines.push(`2026-10-08 10:00:${String(i).padStart(2, '0')},000 - omlx.server - WARNING - [-] - repeated warning entry`);
+        }
+        lines.push('2026-10-08 10:01:00,000 - omlx.worker - ERROR - [-] - multiline failure header');
+        for (let i = 1; i <= 30; i++) {
+            lines.push(`  Traceback line ${i}: stack frame detail for overflow scroll testing`);
+        }
+        for (let i = 0; i < 40; i++) {
+            lines.push(`2026-10-08 10:02:${String(i).padStart(2, '0')},000 - omlx.server - INFO - [-] - info line ${i}`);
+        }
+        const raw = lines.join('\\n') + '\\n';
+        app.logContent = raw;
+        app.logTotalLines = lines.length;
+        app.ingestLogText(raw, lines.length);
+    }""")
+
+    expect(page.locator("#panel-logs")).to_be_visible()
+    # Background ingest must not trigger announcements
+    assert page.evaluate("() => window.__omlxAnnouncements.length") == 0
+
+    # 1. Open repeated WARNING row via Enter; verify aria-expanded, aria-controls, and focus move
+    warning_trigger = page.locator("#panel-logs .log-row__trigger").first
+    expect(warning_trigger).to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-controls", "logs-detail-panel")
+    expect(warning_trigger).to_have_attribute("aria-expanded", "false")
+    warning_trigger.focus()
+    page.keyboard.press("Enter")
+
+    detail_panel = page.locator("#logs-detail-panel")
+    expect(detail_panel).to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate(
+        "() => document.getElementById('logs-detail-panel').contains(document.activeElement)"
+    )
+
+    # 2. Verify scrollable regions expose tabindex="0", role="region", non-empty aria-label,
+    #    and .log-occurrences__list scrolls with keyboard ArrowDown
+    body_region = detail_panel.locator(".log-detail__body")
+    occ_region = detail_panel.locator(".log-occurrences__list")
+    expect(body_region).to_have_attribute("tabindex", "0")
+    expect(body_region).to_have_attribute("role", "region")
+    expect(body_region).to_have_attribute("aria-label", re.compile(r".+"))
+    expect(occ_region).to_have_attribute("tabindex", "0")
+    expect(occ_region).to_have_attribute("role", "region")
+    expect(occ_region).to_have_attribute("aria-label", re.compile(r".+"))
+
+    # Make occurrences overflow and scroll via keyboard
+    page.evaluate("""() => {
+        const el = document.querySelector('#logs-detail-panel .log-occurrences__list');
+        el.style.maxHeight = '60px';
+        el.scrollTop = 0;
+    }""")
+    occ_region.focus()
+    expect(occ_region).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("ArrowDown")
+    page.wait_for_function(
+        "() => document.querySelector('#logs-detail-panel .log-occurrences__list').scrollTop > 0"
+    )
+
+    # 3. Press Escape inside #logs-detail-panel -> closes panel and restores focus to opener
+    page.keyboard.press("Escape")
+    expect(detail_panel).not_to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-expanded", "false")
+    expect(warning_trigger).to_be_focused()
+
+    # 4. Open multiline ERROR row via Space -> verify .log-detail__body scrolls with keyboard
+    error_trigger = page.locator("#panel-logs .log-row__trigger").nth(1)
+    error_trigger.focus()
+    page.keyboard.press("Space")
+    expect(detail_panel).to_be_visible()
+    assert page.evaluate(
+        "() => document.getElementById('logs-detail-panel').contains(document.activeElement)"
+    )
+    page.evaluate("""() => {
+        const el = document.querySelector('#logs-detail-panel .log-detail__body');
+        el.style.maxHeight = '120px';
+        el.scrollTop = 0;
+    }""")
+    body_region.focus()
+    expect(body_region).to_be_focused()
+    page.keyboard.press("PageDown")
+    page.wait_for_function(
+        "() => document.querySelector('#logs-detail-panel .log-detail__body').scrollTop > 0"
+    )
+
+    # 5. Simulate virtualized opener removal while panel is open, then click Close ->
+    #    focus restores to fallback (.log-viewport or #logs-search-input), never document.body
+    page.evaluate("""() => {
+        const vp = document.querySelector('#panel-logs .log-viewport');
+        vp.scrollTop = vp.scrollHeight;
+        vp.dispatchEvent(new Event('scroll'));
+    }""")
+    detail_panel.locator("button", has_text="Close").click()
+    expect(detail_panel).not_to_be_visible()
+    active_info = page.evaluate("""() => ({
+        tag: document.activeElement?.tagName,
+        id: document.activeElement?.id || '',
+        cls: document.activeElement?.className || '',
+    })""")
+    assert active_info["tag"] != "BODY"
+    assert (
+        "log-viewport" in active_info["cls"] or active_info["id"] == "logs-search-input"
+    )
+
+    # 6. Search input -> debounced polite announcement, Clear button keeps focus on #logs-search-input,
+    #    Escape clears and keeps focus on #logs-search-input, level filter announces immediately
+    search_input = page.locator("#logs-search-input")
+    search_input.focus()
+    search_input.fill("multiline failure")
+    page.wait_for_timeout(400)
+    announcements = page.evaluate("() => window.__omlxAnnouncements")
+    assert len(announcements) >= 1
+    assert announcements[-1]["options"] == "polite"
+    assert "filtered" in announcements[-1]["message"].lower()
+
+    # Click Clear search button -> clears search, announces, restores focus to #logs-search-input
+    clear_btn = page.locator('#panel-logs button[aria-label="Clear search"]')
+    expect(clear_btn).to_be_visible()
+    clear_btn.click()
+    expect(search_input).to_have_value("")
+    expect(search_input).to_be_focused()
+
+    # Type a non-matching query -> empty status banner visible, then press Escape to clear
+    search_input.fill("zzz_no_match_xyz")
+    page.wait_for_timeout(400)
+    empty_status = page.locator("#panel-logs .log-empty")
+    expect(empty_status).to_be_visible()
+    expect(
+        page.locator('#panel-logs [role="status"]:has(.log-empty)')
+    ).to_have_attribute("aria-live", "polite")
+    page.keyboard.press("Escape")
+    expect(search_input).to_have_value("")
+    expect(search_input).to_be_focused()
+
+    # Level filter change -> immediate polite announcement
+    count_before_level = page.evaluate("() => window.__omlxAnnouncements.length")
+    page.locator('#panel-logs [role="group"] button', has_text="ERROR").click()
+    count_after_level = page.evaluate("() => window.__omlxAnnouncements.length")
+    assert count_after_level == count_before_level + 1
+    last_ann = page.evaluate("() => window.__omlxAnnouncements.at(-1)")
+    assert last_ann["options"] == "polite"

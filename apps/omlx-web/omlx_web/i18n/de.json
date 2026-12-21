@@ -1640,6 +1640,8 @@
   "logs.repeat_tooltip": "{count} identische aufeinanderfolgende Zeilen. Klicken Sie, um jedes Vorkommen anzuzeigen.",
   "logs.detail.title": "Eintrag",
   "logs.detail.close": "Schließen",
+  "logs.detail.body_label": "Protokolleintrag-Details",
+  "logs.detail.occurrences_label": "Vorkommen des Protokolleintrags",
   "logs.detail.occurrences": "Vorkommen ({count})",
   "logs.detail.occurrences_more": "und {count} weitere",
   "logs.memory.usage": "Belegung",
