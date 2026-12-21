@@ -896,3 +896,99 @@ def test_anthropic_thinking_config_rejects_all_negative_budgets(budget: int) -> 
 
     with pytest.raises(ValidationError):
         ThinkingConfig(type="enabled", budget_tokens=budget)
+
+
+@given(
+    variant=st.sampled_from(
+        [
+            "gemma-4-26B-A4B-it",
+            "gemma4-31b-it",
+            "Jundot/gemma-4-26B-A4B-it-oQ6e-mtp",
+            "google/gemma-4-e4b-it",
+        ]
+    ),
+    thought=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" ."
+        ),
+        min_size=1,
+        max_size=30,
+    ).filter(lambda s: bool(s.strip())),
+    prefix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+    quoted=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+    suffix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+)
+def test_gemma4_leading_thinking_only_preserves_quoted_think_tags(
+    variant: str,
+    thought: str,
+    prefix: str,
+    quoted: str,
+    suffix: str,
+) -> None:
+    """Property (#6642): Gemma 4 models use leading_thinking_only and preserve later quoted think tags."""
+    from omlx.api.thinking import leading_thinking_only
+
+    tok = SimpleNamespace(think_start="<think>", name_or_path=variant)
+    assert leading_thinking_only(tok) is True
+    answer = f"{prefix.strip()} <think>{quoted.strip()}</think> {suffix.strip()}"
+    full = f"<think>\n{thought}\n</think>\n\n{answer}"
+    assert extract_thinking(full, leading_only=leading_thinking_only(tok)) == (
+        thought.strip(),
+        answer,
+    )
+
+
+@given(
+    think_tag=st.sampled_from(["<think>", "<mm:think>", "<thought>"]),
+    leading_newlines=st.integers(min_value=0, max_value=3),
+    body=st.text(
+        alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="<>"),
+        min_size=0,
+        max_size=40,
+    ),
+    family=st.sampled_from(
+        ["gemma4", "minimax_m3", "k2_horizon", "ernie5_5_moe", "inkling", "muse_glimmer"]
+    ),
+)
+def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
+    think_tag: str,
+    leading_newlines: int,
+    body: str,
+    family: str,
+) -> None:
+    """Property (#6770): think opener replay adds no synthetic newline and stripping preserves model newlines."""
+    from omlx.adapter.output_parser import detect_output_parser
+    from omlx.server import _strip_synthetic_think_prefix
+
+    continuation = ("\n" * leading_newlines) + body
+    assert _strip_synthetic_think_prefix(think_tag + continuation, think_tag) == continuation
+    unprefixed = "plain " + body
+    assert _strip_synthetic_think_prefix(unprefixed, think_tag) == unprefixed
+
+    tok = SimpleNamespace(
+        convert_tokens_to_ids=lambda t: (abs(hash(t)) % 100000) + 10,
+        unk_token_id=0,
+        get_vocab=lambda: {},
+    )
+    factory = detect_output_parser(family, tok, model_config={"model_type": family})
+    assert factory is not None
+    assert factory.thinking_start_output_text == "<think>"
+
