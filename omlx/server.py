@@ -9525,12 +9525,14 @@ async def create_response(
                 output_items.append(
                     build_reasoning_output_item(reasoning_text, status=item_status)
                 )
-            output_items.append(
-                build_message_output_item(
-                    cleaned_text.strip() if cleaned_text else "",
-                    status=item_status,
+            message_text = cleaned_text.strip() if cleaned_text else ""
+            if message_text or not tool_calls:
+                output_items.append(
+                    build_message_output_item(
+                        message_text,
+                        status=item_status,
+                    )
                 )
-            )
 
             for tc in tool_calls or ():
                 unpacked = _unpack_tool_call(tc, namespace_aliases)
@@ -9657,6 +9659,7 @@ async def stream_responses_api(
         reasoning_opened = False
         reasoning_closed = False
         message_opened = False
+        held_whitespace = ""
         next_output_index = 0
         reasoning_output_index: Optional[int] = None
         msg_output_index: Optional[int] = None
@@ -9813,11 +9816,17 @@ async def stream_responses_api(
             return events
 
         def _emit_message_delta(delta: str, *, force: bool = False):
+            nonlocal held_whitespace
             if not delta:
                 return []
             if buffer_for_json and not force:
                 buffered_message_deltas.append(delta)
                 return []
+            if not message_opened and not delta.strip():
+                held_whitespace += delta
+                return []
+            delta = held_whitespace + delta
+            held_whitespace = ""
             events = []
             if reasoning_opened and not reasoning_closed:
                 events.extend(_close_reasoning())
@@ -9982,45 +9991,46 @@ async def stream_responses_api(
             for ev in _close_reasoning(status=terminal_item_status):
                 yield ev
 
-        # Ensure message item is opened (even if no content was streamed).
-        for ev in _open_item("message"):
-            yield ev
+        has_message = message_opened or not tool_calls
+        if has_message:
+            for ev in _open_item("message"):
+                yield ev
 
-        final_part = {"type": "output_text", "text": final_text, "annotations": []}
-        completed_message_item = {
-            "type": "message",
-            "id": msg_id,
-            "status": terminal_item_status,
-            "role": "assistant",
-            "content": [final_part],
-        }
-        completed_output_items[msg_output_index] = completed_message_item
+            final_part = {"type": "output_text", "text": final_text, "annotations": []}
+            completed_message_item = {
+                "type": "message",
+                "id": msg_id,
+                "status": terminal_item_status,
+                "role": "assistant",
+                "content": [final_part],
+            }
+            completed_output_items[msg_output_index] = completed_message_item
 
-        yield _emit(
-            "response.output_text.done",
-            {
-                "item_id": msg_id,
-                "output_index": msg_output_index,
-                "content_index": 0,
-                "text": final_text,
-            },
-        )
-        yield _emit(
-            "response.content_part.done",
-            {
-                "item_id": msg_id,
-                "output_index": msg_output_index,
-                "content_index": 0,
-                "part": final_part,
-            },
-        )
-        yield _emit(
-            "response.output_item.done",
-            {
-                "output_index": msg_output_index,
-                "item": completed_message_item,
-            },
-        )
+            yield _emit(
+                "response.output_text.done",
+                {
+                    "item_id": msg_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "text": final_text,
+                },
+            )
+            yield _emit(
+                "response.content_part.done",
+                {
+                    "item_id": msg_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "part": final_part,
+                },
+            )
+            yield _emit(
+                "response.output_item.done",
+                {
+                    "output_index": msg_output_index,
+                    "item": completed_message_item,
+                },
+            )
 
         # Emit function call items if present
         for tc in tool_calls or ():
