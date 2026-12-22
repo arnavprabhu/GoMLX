@@ -250,7 +250,7 @@ test('_models.html wires Refresh disabled/spinner, status_banner alert, loading 
 
     // Empty state strictly gated on managerModelsLoadState === 'empty' with CTAs
     assert.match(modelsHtml, /managerModelsLoadState === 'empty' && unifiedManagerModels\.length === 0/);
-    assert.match(modelsHtml, /id="models-manager-search"/);
+    assert.match(modelsHtml, /id="models-manager-search"|input_id='models-manager-search'/);
     assert.match(modelsHtml, /id="models-manager-open-downloader-btn"/);
     assert.match(modelsHtml, /id="models-manager-refresh-btn"/);
     assert.match(modelsHtml, /@click="setModelsTab\('downloader'\)"/);
