@@ -196,11 +196,32 @@
         return null;
     }
 
+    function domId(prefix, value) {
+        const raw = value == null ? '' : String(value);
+        const safePrefix = String(prefix ?? 'id')
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'id';
+        const slug = raw
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48) || 'item';
+        let hash = 0x811c9dc5;
+        for (let i = 0; i < raw.length; i += 1) {
+            hash ^= raw.charCodeAt(i);
+            hash = Math.imul(hash, 0x01000193);
+        }
+        const suffix = (hash >>> 0).toString(36);
+        return `${safePrefix}-${slug}-${suffix}`;
+    }
+
     window.omlxCommon = {
         checkForUpdate,
         startUpdateCheckTimer,
         copyFallback,
         copyText,
+        domId,
         downloadBlob,
         setTheme,
         applyTheme,

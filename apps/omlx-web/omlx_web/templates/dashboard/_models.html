@@ -228,6 +228,16 @@
                                                                       :title="window.t('models.manager.hf_cache_tooltip')"
                                                                       x-text="window.t('models.manager.hf_cache_badge')"></span>
                                                             </template>
+                                                            <template x-if="model.source_type === 'ollama'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.ollama_tooltip')"
+                                                                      x-text="window.t('models.manager.ollama_badge')"></span>
+                                                            </template>
+                                                            <template x-if="model.source_type === 'lmstudio'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.lmstudio_tooltip')"
+                                                                      x-text="window.t('models.manager.lmstudio_badge')"></span>
+                                                            </template>
                                                             <template x-if="model.model_format === 'gguf'">
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                                       tabindex="0"
@@ -448,10 +458,10 @@
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm !== model.name">
                                                             {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm === model.name">
                                                             <div class="flex items-center gap-1.5 flex-wrap justify-end">
                                                                 <span class="text-xs text-red-600"
                                                                       x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>

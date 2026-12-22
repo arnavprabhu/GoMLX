@@ -2077,6 +2077,90 @@ class TestHFDownloaderRoutes:
         assert (target / "snapshots" / "abc123" / "model.safetensors").exists()
 
     @pytest.mark.asyncio
+    async def test_delete_refuses_read_only_ollama_and_lmstudio_models(
+        self, tmp_path, write_gguf, monkeypatch
+    ):
+        """Admin delete refuses to remove files inside Ollama or LM Studio stores."""
+        fake_home = tmp_path / "home"
+        ollama_dir = tmp_path / "ollama-store"
+        lmstudio_dir = fake_home / ".lmstudio" / "models"
+        blobs_dir = ollama_dir / "blobs"
+        blobs_dir.mkdir(parents=True)
+        lmstudio_dir.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("OLLAMA_MODELS", str(ollama_dir))
+
+        digest_hex = "d" * 64
+        blob = write_gguf(
+            blobs_dir / f"sha256-{digest_hex}", {"general.architecture": "llama"}
+        )
+        manifest = (
+            ollama_dir
+            / "manifests"
+            / "registry.ollama.ai"
+            / "library"
+            / "llama3"
+            / "latest"
+        )
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "layers": [
+                        {
+                            "mediaType": "application/vnd.ollama.image.model",
+                            "digest": f"sha256:{digest_hex}",
+                        }
+                    ],
+                }
+            )
+        )
+        lms_file = write_gguf(
+            lmstudio_dir / "bartowski" / "Tiny-GGUF" / "Tiny-Q4_K_M.gguf",
+            {"general.architecture": "llama"},
+        )
+
+        from omlx.settings import GlobalSettings
+
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+        settings.huggingface.hf_cache_enabled = False
+        settings.model.ollama_models_enabled = True
+        settings.model.lmstudio_models_enabled = True
+        (tmp_path / "omlx" / "models").mkdir(parents=True)
+
+        pool = EnginePool()
+        with (
+            patch("omlx.engine_pool.get_global_settings", return_value=settings),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+                _hf_downloader=None,
+            ),
+        ):
+            pool.discover_models([str(d) for d in settings.get_effective_model_dirs()])
+            assert "ollama--llama3--latest" in pool._entries
+            assert "Tiny-Q4_K_M" in pool._entries
+
+            with pytest.raises(HTTPException) as ollama_exc:
+                await admin_routes.delete_hf_model(
+                    model_name="ollama--llama3--latest", is_admin=True
+                )
+            assert ollama_exc.value.status_code == 403
+
+            with pytest.raises(HTTPException) as lms_exc:
+                await admin_routes.delete_hf_model(
+                    model_name="Tiny-Q4_K_M", is_admin=True
+                )
+            assert lms_exc.value.status_code == 403
+
+        assert blob.exists()
+        assert manifest.exists()
+        assert lms_file.exists()
+
+    @pytest.mark.asyncio
     async def test_list_hf_models_runs_fs_scan_off_event_loop_thread(self, tmp_path):
         """list_hf_models offloads filesystem traversal to a worker thread."""
         models_dir = tmp_path / "models"
