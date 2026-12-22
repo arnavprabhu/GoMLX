@@ -32459,6 +32459,114 @@
         }
       }
     },
+    "security.api_key.error.ascii" : {
+      "comment" : "Validation warning when an API key or sub-key contains non-ASCII or non-printable characters",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel darf nur druckbare ASCII-Zeichen enthalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must contain only printable ASCII characters."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API deve contenere solo caratteri ASCII stampabili."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ должен содержать только печатные символы ASCII."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥只能包含可打印的 ASCII 字符。"
+          }
+        }
+      }
+    },
+    "security.api_key.error.too_short" : {
+      "comment" : "Validation warning when an API key or sub-key has fewer than 4 characters",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel muss mindestens 4 Zeichen lang sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must be at least 4 characters."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API deve contenere almeno 4 caratteri."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ должен содержать не менее 4 символов."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥至少需要 4 个字符。"
+          }
+        }
+      }
+    },
+    "security.api_key.error.whitespace" : {
+      "comment" : "Validation warning when an API key or sub-key contains whitespace",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel darf keine Leerzeichen enthalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must not contain whitespace."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API non può contenere spazi."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ не должен содержать пробелы."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥不能包含空白字符。"
+          }
+        }
+      }
+    },
     "security.api_key.generate" : {
       "comment" : "Tooltip on the API key regenerate button",
       "extractionState" : "manual",
@@ -32815,6 +32923,150 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许未经身份验证的 /v1 和管理员请求。仅用于开发。"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_button" : {
+      "comment" : "Destructive confirmation button that disables all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authentifizierung deaktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Authentication"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattiva autenticazione"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отключить аутентификацию"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "禁用身份验证"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_message" : {
+      "comment" : "Warning shown before disabling all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeder, der diesen lokalen Server erreichen kann, kann /v1- und /admin-Endpunkte ohne API-Schlüssel aufrufen. Aktivieren Sie dies nur für die lokale Entwicklung."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anyone who can reach this local server will be able to call /v1 and /admin endpoints without an API key. Turn this on only for local development."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiunque possa raggiungere questo server locale potrà chiamare gli endpoint /v1 e /admin senza una chiave API. Attiva questa opzione solo per lo sviluppo locale."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Любой, кто может подключиться к этому локальному серверу, сможет вызывать конечные точки /v1 и /admin без API-ключа. Включайте это только для локальной разработки."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任何能访问此本地服务器的人都将可以无需 API 密钥调用 /v1 和 /admin 接口。请仅在本地开发时开启。"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_title" : {
+      "comment" : "Title of the warning shown before disabling all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gesamte Authentifizierung deaktivieren?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable all authentication?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivare tutta l'autenticazione?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отключить всю аутентификацию?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "禁用所有身份验证？"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.loopback_warning" : {
+      "comment" : "Inline warning shown when Disable All Authentication is unavailable because the server is bound to a non-loopback host",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur verfügbar, wenn der Server-Host ein Loopback-Host ist (z. B. 127.0.0.1 oder localhost)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Available only when the server host is loopback (for example, 127.0.0.1 or localhost)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disponibile solo quando l'host del server è di loopback (ad esempio, 127.0.0.1 o localhost)."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Доступно только если хост сервера является loopback-адресом (например, 127.0.0.1 или localhost)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅当服务器主机为回环地址（例如 127.0.0.1 或 localhost）时可用。"
           }
         }
       }
@@ -33571,6 +33823,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "撤销"
+          }
+        }
+      }
+    },
+    "security.sub_keys.revoke.confirm_message" : {
+      "comment" : "Confirmation message shown before revoking a sub-key; placeholder is the sub-key name or masked key value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ widerrufen? Clients, die diesen Unterschlüssel verwenden, verlieren sofort den Zugriff."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke \"%@\"? Clients using this sub key will immediately lose access."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revocare \"%@\"? I client che usano questa sottochiave perderanno immediatamente l'accesso."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отозвать «%@»? Клиенты, использующие этот дополнительный ключ, немедленно потеряют доступ."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销“%@”？使用此子密钥的客户端将立即失去访问权限。"
+          }
+        }
+      }
+    },
+    "security.sub_keys.revoke.confirm_title" : {
+      "comment" : "Title of the confirmation alert before revoking a sub-key",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterschlüssel widerrufen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke sub key?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revocare la sottochiave?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отозвать дополнительный ключ?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销子密钥？"
           }
         }
       }
