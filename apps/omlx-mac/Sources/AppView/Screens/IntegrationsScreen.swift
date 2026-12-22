@@ -241,9 +241,9 @@ private struct ExternalEnginesSection: View {
                 Row(label: model.id,
                     sublabel: model.logPath,
                     isLast: index == running.count - 1) {
-                    let used = UInt64(max(0, model.memoryBytes ?? 0))
-                    let budget = UInt64(max(0, model.memoryBudgetBytes ?? 0))
-                    Text("\(SystemMetricsPoller.formatBytesAsGiB(used)) / \(SystemMetricsPoller.formatBytesAsGiB(budget)) GB")
+                    let used = ByteFormat.binary(UInt64(max(0, model.memoryBytes ?? 0)), units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+                    let budget = ByteFormat.binary(UInt64(max(0, model.memoryBudgetBytes ?? 0)), units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+                    Text("\(used) / \(budget) GB")
                         .font(.omlxMono(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
                 }
@@ -277,18 +277,18 @@ private struct TransformersEngineSection: View {
         }
         switch runtime.state {
         case "installing":
-            let done = formatBytes(Int64(runtime.downloadedBytes))
-            let total = formatBytes(Int64(runtime.downloadBytes))
+            let done = ByteFormat.binary(Int64(runtime.downloadedBytes))
+            let total = ByteFormat.binary(Int64(runtime.downloadBytes))
             return String(localized: "integrations.transformers.runtime.downloading",
                           defaultValue: "Downloading \(done) of \(total)…",
                           comment: "PyTorch runtime download progress; placeholders are downloaded and total sizes")
         case "installed":
-            let size = formatBytes(Int64(runtime.sizeBytes ?? 0))
+            let size = ByteFormat.binary(Int64(runtime.sizeBytes ?? 0))
             return String(localized: "integrations.transformers.runtime.installed",
                           defaultValue: "PyTorch \(runtime.version) installed, \(size) on disk.",
                           comment: "PyTorch runtime row when installed; placeholders are the version and disk size")
         default:
-            let size = formatBytes(Int64(runtime.downloadBytes))
+            let size = ByteFormat.binary(Int64(runtime.downloadBytes))
             return String(localized: "integrations.transformers.runtime.not_installed",
                           defaultValue: "PyTorch \(runtime.version) is not included in the app. The download is \(size).",
                           comment: "PyTorch runtime row before download; placeholders are the version and download size")
@@ -389,8 +389,8 @@ private struct LatestTransformersRows: View {
                               defaultValue: "Checking that \(DistributionConfig.productName()) starts with it…",
                               comment: "Latest transformers row while the downloaded packages are import-checked")
             }
-            let done = formatBytes(Int64(latest.downloadedBytes))
-            let total = formatBytes(Int64(latest.downloadBytes))
+            let done = ByteFormat.binary(Int64(latest.downloadedBytes))
+            let total = ByteFormat.binary(Int64(latest.downloadBytes))
             return String(localized: "integrations.transformers.runtime.downloading",
                           defaultValue: "Downloading \(done) of \(total)…",
                           comment: "PyTorch runtime download progress; placeholders are downloaded and total sizes")

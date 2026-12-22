@@ -2,7 +2,6 @@
 // streaming task for the newest answer. The conversation lives on the
 // controller, so an answer keeps streaming while the panel is hidden.
 
-import AppKit
 import Foundation
 import Observation
 
@@ -475,7 +474,7 @@ final class AskAIConversation {
         if profile?.autoCopy == true {
             let answer = turns[index].reply.trimmingCharacters(in: .whitespacesAndNewlines)
             if !answer.isEmpty {
-                AskAIClipboard.copy(answer)
+                Clipboard.copy(answer)
                 autoCopiedTurnID = id
             }
         }
@@ -509,13 +508,5 @@ final class AskAIConversation {
                           comment: "Error when the chat request is rejected with HTTP 401")
         }
         return error.localizedDescription
-    }
-}
-
-enum AskAIClipboard {
-    static func copy(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
     }
 }

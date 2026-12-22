@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 55,
-    "total_math_api_invariants": 72,
+    "total_runtime_invariants": 66,
+    "total_math_api_invariants": 73,
     "total_quantization_invariants": 45,
-    "total_api_invariants": 27,
-    "total_invariants": 143,
+    "total_api_invariants": 28,
+    "total_invariants": 155,
     "total_speculative_invariants": 16
   },
   "invariants": {
@@ -411,6 +411,41 @@
       "production_target": "omlx/cluster/planner.py",
       "production_symbols": [
         "allocate_layers_proportional"
+      ]
+    },
+    "INV-CLU-05": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_05_snapshot_store_budget_eviction_and_clear_generation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_05_snapshot_store_budget_eviction_and_clear_generation",
+      "production_target": "omlx/cluster/prompt_snapshot_cache.py",
+      "production_symbols": [
+        "SSDPromptSnapshotStore",
+        "put",
+        "clear",
+        "_evict_locked"
+      ]
+    },
+    "INV-CLU-06": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_06_rank_monitor_slice_kv_scaling",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_06_rank_monitor_slice_kv_scaling",
+      "production_target": "omlx/cluster/prefill_guard.py",
+      "production_symbols": [
+        "rank_monitor"
+      ]
+    },
+    "INV-CLU-07": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_07_collective_prefill_one_hot_voting_agreement",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_07_collective_prefill_one_hot_voting_agreement",
+      "production_target": "omlx/cluster/prefill_guard.py",
+      "production_symbols": [
+        "RankPrefillGuard",
+        "check",
+        "check_collective"
       ]
     },
     "INV-AUTH-01": {
@@ -1657,6 +1692,116 @@
       "production_symbols": [
         "_detect_qwen35_ane_causal_prefill_floor",
         "_detect_qwen35_prefill_floor"
+      ]
+    },
+    "INV-CAC-13": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "PagedSSDCacheManager",
+        "_file_op_lock_for_hash",
+        "_unlink_block_file_guarded",
+        "_write_block_file"
+      ]
+    },
+    "INV-CAC-14": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_14_vision_ssd_striped_lock_order_and_cleanup_ownership",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_14_vision_ssd_striped_lock_order_and_cleanup_ownership",
+      "production_target": "omlx/cache/vision_feature_cache.py",
+      "production_symbols": [
+        "VisionFeatureSSDCache",
+        "_file_op_lock_for_key",
+        "_unlink_ssd_file_guarded",
+        "_writer_loop"
+      ]
+    },
+    "INV-CAC-15": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_15_disk_usage_generation_staleness_guard",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_15_disk_usage_generation_staleness_guard",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "PagedSSDCacheManager",
+        "_disk_usage_generation",
+        "_get_effective_max_size"
+      ]
+    },
+    "INV-CAC-16": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_16_paged_ssd_index_add_sync_directory_subset",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_16_paged_ssd_index_add_sync_directory_subset",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "PagedSSDCacheIndex",
+        "add"
+      ]
+    },
+    "INV-CAC-17": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_17_safetensors_header_bounds_and_tensor_schema",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_17_safetensors_header_bounds_and_tensor_schema",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "_read_safetensors_metadata_no_mx",
+        "_MAX_SAFETENSORS_HEADER_BYTES"
+      ]
+    },
+    "INV-A28": {
+      "category": "api",
+      "subsystem": "gguf",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a28_gguf_header_alignment_and_stream_seek_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds",
+      "production_target": "omlx/gguf.py",
+      "production_symbols": [
+        "tensor_bytes",
+        "_Reader"
+      ]
+    },
+    "INV-ENG-05": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_05_load_reservation_conservation_and_non_negativity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_05_load_reservation_conservation_and_non_negativity",
+      "production_target": "omlx/engine_pool.py",
+      "production_symbols": [
+        "EnginePool",
+        "EngineEntry",
+        "_begin_loading_locked",
+        "_finish_loading_locked",
+        "_tracked_model_memory"
+      ]
+    },
+    "INV-ENG-06": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_06_pending_unload_unloading_models_mutual_exclusion",
+      "production_target": "omlx/engine_pool.py",
+      "production_symbols": [
+        "EnginePool",
+        "EngineEntry",
+        "_find_pending_unload_ready_locked",
+        "_claim_pending_unload_locked",
+        "_unload_pending_if_idle_locked"
+      ]
+    },
+    "INV-ENG-07": {
+      "category": "runtime",
+      "subsystem": "engine_pool",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_eng_07_pending_unload_liveness_and_abort_recovery",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_eng_07_pending_unload_liveness_and_abort_recovery",
+      "production_target": "omlx/process_memory_enforcer.py",
+      "production_symbols": [
+        "ProcessMemoryEnforcer",
+        "_check_and_enforce"
       ]
     }
   }

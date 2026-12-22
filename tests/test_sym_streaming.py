@@ -531,3 +531,93 @@ def test_batched_experts_v4_cd_accepts_improving_sweep(
     obj_noop = float(mx.sum(e_noop * (e_noop @ h_reg)))
     obj_imp = float(mx.sum(e_imp * (e_imp @ h_reg)))
     assert obj_imp <= obj_noop + 1e-5
+
+
+def test_batched_experts_v4_fp16_scale_clamping_high_magnitude_rotated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High-magnitude FWHT-128 rotated blocks clamp float16 scales to 65504.0 without overflow."""
+
+    def _noop_nu(
+        *,
+        inputs: list[mx.array],
+        template: list[tuple[str, int]],
+        grid: tuple[int, int, int],
+        threadgroup: tuple[int, int, int],
+        output_shapes: list[tuple[int, int]],
+        output_dtypes: list[mx.Dtype],
+    ) -> tuple[mx.array, mx.array]:
+        u_blk = inputs[0]
+        return u_blk, mx.zeros_like(u_blk)
+
+    monkeypatch.setattr(
+        oq, "_code_refine_kernel", lambda: _make_stub_uniform_kernel("noop", qmin=-8.0)
+    )
+    monkeypatch.setattr(sbi, "_nu_code_refine_kernel", lambda: _noop_nu)
+    monkeypatch.setattr(_sym_vq, "_vq_cd_kernel", lambda: _make_stub_vq_kernel("noop"))
+
+    e_cnt, n_out, k_in = 1, 2, 128
+    h_sh = mx.eye(k_in, dtype=mx.float32)
+    h_qq = [mx.eye(k_in, dtype=mx.float32)]
+    counts = [16]
+
+    for mag in (45000.0, 1e6):
+        w_high = mx.full((e_cnt, n_out, k_in), mag, dtype=mx.float32)
+        for bits in (4, 6, 8, 2, 3, 5, 14, 22, 23, 25):
+            for mse_clip in (True, False):
+                pw, sc = streaming._pack_batched_experts_v4(
+                    w_high,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    counts,
+                    h_sh,
+                    hadamard=True,
+                    mse_clip=mse_clip,
+                    alpha=0.0,
+                    scale_dtype=mx.float16,
+                    batch_experts=1,
+                )
+                mx.eval(pw, sc)
+                assert sc.dtype == mx.float16
+                assert bool(
+                    mx.all(mx.isfinite(sc)).item()
+                ), f"mag={mag}, bits={bits}, mse_clip={mse_clip}: non-finite scales {sc}"
+                sc_f32 = sc.astype(mx.float32)
+                assert bool(mx.all(sc_f32 >= 0.0).item())
+                assert float(mx.max(sc_f32)) <= 65504.0
+
+    # Verify float16 clamps at 65504.0 while bfloat16 preserves uncapped finite scales.
+    w_overflow = mx.full((e_cnt, n_out, k_in), 45000.0, dtype=mx.float32)
+    _, sc_f16 = streaming._pack_batched_experts_v4(
+        w_overflow,
+        4,
+        h_qq,
+        h_qq,
+        counts,
+        h_sh,
+        hadamard=True,
+        mse_clip=False,
+        alpha=0.0,
+        scale_dtype=mx.float16,
+        batch_experts=1,
+    )
+    _, sc_bf16 = streaming._pack_batched_experts_v4(
+        w_overflow,
+        4,
+        h_qq,
+        h_qq,
+        counts,
+        h_sh,
+        hadamard=True,
+        mse_clip=False,
+        alpha=0.0,
+        scale_dtype=mx.bfloat16,
+        batch_experts=1,
+    )
+    mx.eval(sc_f16, sc_bf16)
+    assert sc_f16.dtype == mx.float16
+    assert sc_bf16.dtype == mx.bfloat16
+    assert float(mx.max(sc_f16.astype(mx.float32))) == 65504.0
+    assert bool(mx.all(mx.isfinite(sc_bf16)).item())
+    assert float(mx.max(sc_bf16.astype(mx.float32))) > 65504.0

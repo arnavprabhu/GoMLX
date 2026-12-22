@@ -13,7 +13,6 @@ data path used after initialization.
 from __future__ import annotations
 
 import os
-import selectors
 import socket
 import struct
 import subprocess
@@ -21,15 +20,22 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from pathlib import Path
 
+from ._net_helpers import (
+    SYSTEM_PYTHON,
+    accept_one,
+    bind_tcp_listeners,
+    find_system_python,
+    format_helper_error,
+    recv_exact,
+)
 from .coordinator_route import coordinator_addresses, listen_addresses
 
 _RANK_BYTES = struct.Struct("!I")
 _DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS = 20.0
 _DEFAULT_CONNECT_RETRY_SECONDS = 0.05
 _MAX_METADATA_BYTES = 8 * 1024 * 1024
-_SYSTEM_PYTHON = "/usr/bin/python3"
+_SYSTEM_PYTHON = SYSTEM_PYTHON
 
 # The serving interpreter can be denied macOS Local Network access even when
 # Apple's system Python is allowed to use the same direct Thunderbolt IP.  This
@@ -186,28 +192,13 @@ def _coordinator_route(rank: int, size: int) -> tuple[tuple[str, ...], int]:
     return (addresses[rank],), port
 
 
-def _accept(listeners: Sequence[socket.socket], timeout: float) -> socket.socket | None:
-    with selectors.DefaultSelector() as selector:
-        for listener in listeners:
-            selector.register(listener, selectors.EVENT_READ)
-        for key, _events in selector.select(timeout):
-            try:
-                return key.fileobj.accept()[0]
-            except BlockingIOError:
-                continue
-    return None
-
-
 def _recv_exact(sock: socket.socket, n_bytes: int) -> bytes:
-    chunks: list[bytes] = []
-    remaining = n_bytes
-    while remaining:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise RuntimeError("JACCL side channel peer disconnected")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+    return recv_exact(
+        sock,
+        n_bytes,
+        error_cls=RuntimeError,
+        message="JACCL side channel peer disconnected",
+    )
 
 
 def _read_exact_stream(stream: object, n_bytes: int) -> bytes:
@@ -254,13 +245,7 @@ class _SocketAllGather:
     def _accept_peers(self, hosts: Sequence[str], port: int) -> list[socket.socket]:
         servers: list[socket.socket] = []
         try:
-            for host in hosts:
-                server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                servers.append(server)
-                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                server.bind((host, port))
-                server.listen(self.size)
-                server.setblocking(False)
+            bind_tcp_listeners(hosts, port, backlog=self.size, listeners=servers)
             peers: list[socket.socket | None] = [None] * self.size
             deadline = time.monotonic() + self.timeout
             while any(peer is None for peer in peers[1:]):
@@ -269,9 +254,10 @@ class _SocketAllGather:
                     raise RuntimeError(
                         "JACCL side channel timed out waiting for every rank"
                     )
-                peer = _accept(servers, remaining)
-                if peer is None:
+                accepted = accept_one(servers, remaining)
+                if accepted is None:
                     continue
+                peer, _address = accepted
                 try:
                     peer.settimeout(self.timeout)
                     peer_rank = _RANK_BYTES.unpack(_recv_exact(peer, _RANK_BYTES.size))[
@@ -334,10 +320,7 @@ class _SocketAllGather:
 def _sidecar_python() -> str | None:
     """Return Apple's system Python when it is usable as a network carrier."""
 
-    candidate = Path(_SYSTEM_PYTHON)
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return None
+    return find_system_python(_SYSTEM_PYTHON)
 
 
 def _side_channel_transport() -> str:
@@ -383,13 +366,8 @@ class _SidecarAllGather:
         )
 
     def _failure(self) -> RuntimeError:
-        status = self._process.poll()
-        detail = ""
-        if status is not None and self._process.stderr is not None:
-            detail = self._process.stderr.read().decode("utf-8", "replace").strip()
-        suffix = f": {detail[-1000:]}" if detail else ""
         return RuntimeError(
-            f"JACCL side-channel helper stopped (status={status}){suffix}"
+            format_helper_error(self._process, "JACCL side-channel helper")
         )
 
     def __call__(self, src: bytes, n_bytes: int) -> bytes:
