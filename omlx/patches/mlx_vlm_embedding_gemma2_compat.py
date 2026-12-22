@@ -4,9 +4,25 @@
 from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
     EmbeddingGemma2Processor,
 )
-from transformers.processing_utils import ProcessorMixin
+from transformers.processing_utils import (
+    MODALITY_TO_AUTOPROCESSOR_MAPPING,
+    ProcessorMixin,
+)
 
+_from_pretrained = EmbeddingGemma2Processor.from_pretrained.__func__
 _merge_kwargs = EmbeddingGemma2Processor._merge_kwargs
+
+
+# _patch_video_processor_bug strips video_processor from transformers' modality mapping; restore it while EmbeddingGemma 2 loads.
+def _from_pretrained_with_video_modality(cls, *args, **kwargs):
+    mapping = MODALITY_TO_AUTOPROCESSOR_MAPPING._MAPPING_NAMES
+    if "video_processor" in mapping:
+        return _from_pretrained(cls, *args, **kwargs)
+    mapping["video_processor"] = "AutoVideoProcessor"
+    try:
+        return _from_pretrained(cls, *args, **kwargs)
+    finally:
+        mapping.pop("video_processor", None)
 
 
 # transformers 5.25: from_pretrained calls _resolve_subprocessors, not the _get_arguments_from_pretrained mlx-vlm overrides.
@@ -35,6 +51,9 @@ def _merge_kwargs_with_default_class(
 
 def apply_mlx_vlm_embedding_gemma2_compat_patch() -> None:
     """Route the transformers 5.25 processor hooks to mlx-vlm's overrides."""
+    EmbeddingGemma2Processor.from_pretrained = classmethod(
+        _from_pretrained_with_video_modality
+    )
     EmbeddingGemma2Processor._resolve_subprocessors = _resolve_subprocessors
     EmbeddingGemma2Processor._merge_kwargs = _merge_kwargs_with_default_class
     # transformers 5.25: the base validate_inputs counts every media token, and mlx-vlm's override drops audio and videos from that call.
