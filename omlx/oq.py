@@ -71,6 +71,8 @@ from omlx.model_discovery import (
     D3_DECISION_CONFIG,
     DECISION_SIDECAR_FILES,
     DECISION_SIDECAR_WEIGHTS,
+    EMBEDDING_ARCHITECTURES,
+    EMBEDDING_MODEL_TYPES,
     MLX_LM_TEXT_ONLY_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
@@ -1184,7 +1186,11 @@ def _apply_routed_layer_boosts(
 
     from collections import defaultdict
 
-    layer_scores = config.get("_oq_sensitivity_map") or {}
+    layer_scores = (
+        config.get("_oq_routed_sensitivity_map")
+        or config.get("_oq_sensitivity_map")
+        or {}
+    )
     grouped: dict[tuple[int, str], list[tuple[str, tuple]]] = defaultdict(list)
     for path, shape in named_shapes.items():
         if path in fixed_overrides:
@@ -6083,6 +6089,7 @@ def _finalize_quant_config(
     output_config = dict(config)
     for temp_key in (
         "_oq_sensitivity_map",
+        "_oq_routed_sensitivity_map",
         "_oq_boost_map",
         "_oq_use_budget_plan",
         "_oq_non_quantizable",
@@ -6159,14 +6166,14 @@ def _resolve_quant_sensitivity_map(
     static_sensitivity_map: dict | None,
     sensitivity_map_path: Path,
     sensitivity_model_path: str,
-    streamed_sensitivity_map: dict | None,
-    stream_imatrix: bool,
+    streamed: bool,
     model_requires_proxy: bool,
     auto_proxy_sensitivity: bool,
     calibration_bytes: int,
     model_limit_bytes: int,
     ensure_proxy,
     cleanup_proxy,
+    hadamard: bool = False,
 ) -> dict:
     if static_sensitivity_map is not None:
         logger.info(
@@ -6181,24 +6188,27 @@ def _resolve_quant_sensitivity_map(
     if sensitivity_model_path:
         logger.info(f"oQ{oq_level:g}: measuring sensitivity via proxy model")
         return _measure_sensitivity_from_quantized_model(
-            sensitivity_model_path, config, oq_level,
-            num_samples=128, seq_length=256, trust_remote_code=trust_remote_code,
+            sensitivity_model_path,
+            config,
+            oq_level,
+            num_samples=_SENS_NUM_SAMPLES,
+            seq_length=256,
+            trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
         )
-    if streamed_sensitivity_map:
-        logger.info(
-            f"oQ{oq_level:g}: sensitivity measured in the fused streaming "
-            f"calibration sweep ({len(streamed_sensitivity_map)} layers)"
-        )
-        return streamed_sensitivity_map
-    if stream_imatrix:
+    if streamed:
         logger.info(
             f"oQ{oq_level:g}: measuring sensitivity by streaming layers "
-            "from the source checkpoint (no calibration proxy)"
+            "from the source checkpoint"
         )
         return _measure_sensitivity_streaming(
-            model_path, config, oq_level,
-            num_samples=_SENS_NUM_SAMPLES, seq_length=_SENS_SEQ_LENGTH,
+            model_path,
+            config,
+            oq_level,
+            num_samples=_SENS_NUM_SAMPLES,
+            seq_length=_SENS_SEQ_LENGTH,
             trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
         )
     if not model_requires_proxy and _uses_quantized_source_sensitivity(config):
         logger.info(
@@ -6206,8 +6216,13 @@ def _resolve_quant_sensitivity_map(
             "sensitivity on source"
         )
         return _measure_sensitivity_from_quantized_model(
-            model_path, config, oq_level,
-            num_samples=128, seq_length=256, trust_remote_code=trust_remote_code,
+            model_path,
+            config,
+            oq_level,
+            num_samples=_SENS_NUM_SAMPLES,
+            seq_length=256,
+            trust_remote_code=trust_remote_code,
+            hadamard=hadamard,
         )
     if model_requires_proxy and auto_proxy_sensitivity:
         logger.warning(
@@ -6223,8 +6238,13 @@ def _resolve_quant_sensitivity_map(
                 f"oQ{oq_level:g}: proxy ready at {proxy_dir}, measuring sensitivity"
             )
             return _measure_sensitivity_from_quantized_model(
-                str(proxy_dir), config, oq_level,
-                num_samples=128, seq_length=256, trust_remote_code=trust_remote_code,
+                str(proxy_dir),
+                config,
+                oq_level,
+                num_samples=_SENS_NUM_SAMPLES,
+                seq_length=256,
+                trust_remote_code=trust_remote_code,
+                hadamard=hadamard,
             )
         except Exception as e:
             raise RuntimeError(
@@ -6245,8 +6265,13 @@ def _resolve_quant_sensitivity_map(
         )
     logger.info(f"oQ{oq_level:g}: measuring layer sensitivity for streaming path")
     return _measure_sensitivity(
-        model_path, config, oq_level,
-        num_samples=128, seq_length=256, trust_remote_code=trust_remote_code,
+        model_path,
+        config,
+        oq_level,
+        num_samples=_SENS_NUM_SAMPLES,
+        seq_length=256,
+        trust_remote_code=trust_remote_code,
+        hadamard=hadamard,
     )
 
 
@@ -6574,8 +6599,12 @@ def quantize_oq_streaming(
 
     imatrix_data: OQImatrixData | None = None
     imatrix_report: dict[str, Any] | None = None
-    stream_imatrix = False
-    streamed_sensitivity_map: dict | None = None
+    streamed = _resolve_stream_calibration(
+        stream_calibration,
+        model_exceeds_ram=_model_requires_proxy,
+        model_type=str(config.get("model_type", "")),
+        block_fp8=_block_fp8_source(config),
+    )
     if enhanced:
         if imatrix_num_samples < 1:
             raise ValueError("imatrix_num_samples must be >= 1")
@@ -6587,13 +6616,7 @@ def quantize_oq_streaming(
                 / f"{source.name}-oQe-s{int(imatrix_num_samples)}-l{int(imatrix_seq_length)}.npz"
             )
         cb("imatrix", 13.0, "Preparing oQe imatrix calibration")
-        stream_imatrix = _resolve_stream_calibration(
-            stream_calibration,
-            model_exceeds_ram=_model_requires_proxy,
-            model_type=str(config.get("model_type", "")),
-            block_fp8=_block_fp8_source(config),
-        )
-        if stream_imatrix:
+        if streamed:
             logger.info(
                 f"oQ{oq_level:g}: oQe imatrix will stream one layer at a "
                 "time from the source checkpoint (no calibration proxy)"
@@ -6603,12 +6626,6 @@ def quantize_oq_streaming(
                 "oQh needs the original weights during calibration; this source "
                 "only fits in memory through a proxy"
             )
-        fuse_sensitivity = (
-            stream_imatrix
-            and static_sensitivity_map is None
-            and not Path(model_path, "oq_sensitivity_map.json").exists()
-            and not sensitivity_model_path
-        )
 
         def _imatrix_load_path() -> str:
             cb("imatrix", 13.0, "Building RAM-safe proxy for imatrix calibration")
@@ -6616,29 +6633,28 @@ def quantize_oq_streaming(
 
         try:
             imatrix_data = _load_or_collect_imatrix(
-                model_path, config,
-                cache_path=imatrix_cache_path, reuse_cache=imatrix_reuse_cache,
-                num_samples=int(imatrix_num_samples), seq_length=int(imatrix_seq_length),
-                strict=imatrix_strict, trust_remote_code=trust_remote_code,
-                progress_callback=cb, progress_start=13.0, progress_end=18.0,
+                model_path,
+                config,
+                cache_path=imatrix_cache_path,
+                reuse_cache=imatrix_reuse_cache,
+                num_samples=int(imatrix_num_samples),
+                seq_length=int(imatrix_seq_length),
+                strict=imatrix_strict,
+                trust_remote_code=trust_remote_code,
+                progress_callback=cb,
+                progress_start=13.0,
+                progress_end=18.0,
                 load_path_factory=(
-                    _imatrix_load_path if (_model_requires_proxy and not stream_imatrix) else None
+                    _imatrix_load_path
+                    if (_model_requires_proxy and not streamed)
+                    else None
                 ),
-                stream_calibration=stream_imatrix,
-                measure_sensitivity=fuse_sensitivity,
-                sensitivity_oq_level=oq_level,
-                sensitivity_num_samples=_SENS_NUM_SAMPLES,
-                sensitivity_seq_length=_SENS_SEQ_LENGTH,
+                stream_calibration=streamed,
                 require_mtp_entries=preserve_mtp,
             )
         except BaseException:
             _cleanup_ram_safe_proxy()
             raise
-        if fuse_sensitivity and not imatrix_data.reused:
-            streamed_sensitivity_map = (
-                imatrix_data.metadata.get("collection", {}).get("sensitivity_map")
-                or None
-            )
         cb("imatrix", 18.0, "oQe imatrix calibration ready")
         imatrix_report = {
             "enabled": True,
@@ -6652,19 +6668,21 @@ def quantize_oq_streaming(
         }
 
     sensitivity_map = _resolve_quant_sensitivity_map(
-        model_path=model_path, config=config, oq_level=oq_level,
+        model_path=model_path,
+        config=config,
+        oq_level=oq_level,
         trust_remote_code=trust_remote_code,
         static_sensitivity_map=static_sensitivity_map,
         sensitivity_map_path=Path(model_path, "oq_sensitivity_map.json"),
         sensitivity_model_path=sensitivity_model_path,
-        streamed_sensitivity_map=streamed_sensitivity_map,
-        stream_imatrix=stream_imatrix,
+        streamed=streamed,
         model_requires_proxy=_model_requires_proxy,
         auto_proxy_sensitivity=auto_proxy_sensitivity,
         calibration_bytes=_calibration_bytes,
         model_limit_bytes=int(_calibration_budget["model_limit_bytes"]),
         ensure_proxy=_ensure_ram_safe_proxy,
         cleanup_proxy=_cleanup_ram_safe_proxy,
+        hadamard=hadamard,
     )
     if not sensitivity_map:
         _cleanup_ram_safe_proxy()
@@ -6701,6 +6719,10 @@ def quantize_oq_streaming(
     config["_oq_non_quantizable"] = _build_non_quantizable_set(config)
     config["_oq_sensitivity_map"] = {str(k): v for k, v in sensitivity_map.items()}
     logger.info(f"oQ{oq_level:g}: sensitivity applied ({len(sensitivity_map)} layers)")
+    if imatrix_report is not None:
+        imatrix_report["sensitivity"] = config["_oq_sensitivity_map"]
+        if "_oq_routed_sensitivity_map" in config:
+            imatrix_report["routed_sensitivity"] = config["_oq_routed_sensitivity_map"]
 
     named_shapes = _collect_named_weight_shapes_from_weights(all_weights)
     if text_only:
@@ -6831,11 +6853,18 @@ def quantize_oq_streaming(
     oqh_report = None
     if hadamard:
         oqh_report = _write_oqh_output(
-            source, output, config, writer.weight_map,
+            source,
+            output,
+            config,
+            writer.weight_map,
             {**quantization_config, **per_layer_config},
-            oqh_plan, target_dtype, writer.shard_idx,
-            group_size=oqh_group, streamed=stream_imatrix,
-            trust_remote_code=trust_remote_code, progress_callback=cb,
+            oqh_plan,
+            target_dtype,
+            writer.shard_idx,
+            group_size=oqh_group,
+            streamed=streamed,
+            trust_remote_code=trust_remote_code,
+            progress_callback=cb,
         )
         writer.shard_idx = oqh_report.pop("shards")
 
@@ -6844,10 +6873,15 @@ def quantize_oq_streaming(
 
     if enhanced and upstream_writer is None and not hadamard:
         refine_report = _refine_oqe_output(
-            source, output, config, writer.weight_map,
+            source,
+            output,
+            config,
+            writer.weight_map,
             {**quantization_config, **per_layer_config},
-            streamed=stream_imatrix, requires_proxy=_model_requires_proxy,
-            trust_remote_code=trust_remote_code, progress_callback=cb,
+            streamed=streamed,
+            requires_proxy=_model_requires_proxy,
+            trust_remote_code=trust_remote_code,
+            progress_callback=cb,
         )
         if imatrix_report is not None:
             imatrix_report["refine"] = refine_report
@@ -6886,7 +6920,7 @@ def quantize_oq_streaming(
     )
 
 
-_SENS_NUM_SAMPLES = 128
+_SENS_NUM_SAMPLES = 64
 _SENS_SEQ_LENGTH = 256
 # Calibration subsampling uses a fixed key so repeated quants of the same
 # source select the same samples (#2293). Keyed draws leave the global RNG
@@ -6910,8 +6944,8 @@ def _is_oqe_switch_module(module) -> bool:
     )
 
 _OQE_MULTI_LINEAR_CLASSES = {"MultiLinear", "QuantizedMultiLinear"}
-_OQ_CODE_MULTILINGUAL_KEYS = (
-    "code",
+_SENS_CODE_ROW_SHARE = 0.25
+_OQ_MULTILINGUAL_KEYS = (
     "en",
     "ko",
     "zh",
@@ -7049,9 +7083,21 @@ def _load_builtin_calibration(
         for key in _OQE_CODE_MULTILINGUAL_KEYS:
             texts.extend(all_data.get(key, []))
     elif dataset == "code_multilingual":
-        texts = []
-        for key in _OQ_CODE_MULTILINGUAL_KEYS:
-            texts.extend(all_data.get(key, []))
+        code = json.loads(
+            (Path(__file__).parent / "oqe_calibration_data.json").read_text(
+                encoding="utf-8"
+            )
+        )["code"]
+        prose = [t for key in _OQ_MULTILINGUAL_KEYS for t in all_data.get(key, [])]
+        code_rows = round(num_samples * _SENS_CODE_ROW_SHARE)
+        return mx.concatenate(
+            [
+                _calibration_rows(tokenizer, code, code_rows, seq_length),
+                _calibration_rows(
+                    tokenizer, prose, num_samples - code_rows, seq_length
+                ),
+            ]
+        )
     elif dataset == "code":
         texts = all_data.get("code", []) + all_data.get("en", [])
     elif dataset == "multilingual":
@@ -7063,11 +7109,16 @@ def _load_builtin_calibration(
         for v in all_data.values():
             texts.extend(v)
 
+    logger.info(f"Built-in calibration ({dataset})")
+    return _calibration_rows(tokenizer, texts, num_samples, seq_length)
+
+
+def _calibration_rows(tokenizer, texts: list, num_samples: int, seq_length: int):
     if not texts:
         raise ValueError("No calibration text available")
 
     total_kb = sum(len(t) for t in texts) // 1024
-    logger.info(f"Built-in calibration: {len(texts)} texts, {total_kb} KB ({dataset})")
+    logger.info(f"Built-in calibration: {len(texts)} texts, {total_kb} KB")
 
     all_ids = [i for text in texts for i in _encoded_ids(tokenizer, text)]
     tokens = mx.array(all_ids)
@@ -7162,6 +7213,8 @@ def _find_model_layers(model):
         return model.model.language_model.embed, model.layers
     if inkling2_layout.is_inkling2_model(model):
         return inkling2_layout.embed_fn(model), inkling2_layout.walk_layers(model)
+    if mt == "deepseek_v41":
+        return model.language_model.embed, model.language_model.layers
     if mt == "spark2_5":
         return model.model.embedding, model.model.layers
 
@@ -7501,17 +7554,6 @@ def _commit_layer_forward_aux(state, layer_idx: int, aux, fallback=None) -> None
         state.update(aux)
 
 
-def _walk_layer_index(position_ids, step: int) -> int:
-    """The decoder layer that calibration walk step ``step`` runs."""
-    if (
-        isinstance(position_ids, dict)
-        and position_ids.get("kind") == _INKLING2_LAYER_STATE_KIND
-    ):
-        # A looped Inkling 2 layer runs once per pass.
-        return inkling2_layout.walk_layer_index(position_ids, step)
-    return step
-
-
 def _unpack_layer_result(result, *, keep_aux: bool = True):
     if isinstance(result, tuple):
         return result[0], (result[1] if keep_aux and len(result) > 1 else None)
@@ -7708,57 +7750,6 @@ def _native_first_layer_input(text_model, layers, calib_data, inputs):
         type(text_model).__name__,
     )
     return inputs
-
-
-def _qdq_weight_only(weight, bits: int, group_size: int, mode: str):
-    qw, scales, *rest = mx.quantize(weight, group_size=group_size, bits=bits, mode=mode)
-    return mx.dequantize(
-        qw,
-        scales,
-        rest[0] if rest else None,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
-    )
-
-
-def _temporary_quantize_block(
-    block, config, oq_level, group_size: int, layer_idx: int | None = None
-):
-    """Quantize-dequantize a block using the active predicate configuration."""
-    # Muse Spark NVFP4 experts this level passes through are written unchanged.
-    passthrough = _muse_spark_passthrough_capture_skip(config, oq_level, group_size)
-    saved = {}
-    for path, module in tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module):
-        if not hasattr(module, "weight") or not hasattr(module, "to_quantized"):
-            continue
-        if getattr(module.weight, "ndim", 0) < 2:
-            continue
-        if inkling2_layout.is_expert_carrier(module):
-            continue
-        norm_path = _normalize_quant_path(path)
-        if _is_muse_spark(config):
-            # The fused qkvg_proj takes the one format oQ gives its parts.
-            norm_path = muse_spark_layout.oq_names(norm_path)[0]
-            layer_path = f"{muse_spark_layout.LAYER_PREFIX}{layer_idx}.{norm_path}"
-            if layer_path in passthrough:
-                continue
-        bits, gs, mode = _get_predicate_bits(norm_path, config, oq_level, group_size)
-        if bits is None or module.weight.shape[-1] % gs != 0:
-            continue
-        saved[path] = module.weight
-        module.weight = _qdq_weight_only(module.weight, bits, gs, mode)
-    return saved
-
-
-def _restore_saved_weights(block, saved):
-    """Restore temporarily quantized block weights."""
-    modules_by_path = dict(
-        tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module)
-    )
-    for path, weight in saved.items():
-        if path in modules_by_path:
-            modules_by_path[path].weight = weight
 
 
 def _noncausal_attention(config: dict) -> bool:
@@ -8685,7 +8676,7 @@ def _load_streamed_block_weights(block, items, layer_idx: int) -> str:
 
 
 def _iter_streamed_layer_blocks(
-    source, config: dict, *, trust_remote_code: bool = False
+    source, config: dict, *, trust_remote_code: bool = False, reverse: bool = False
 ):
     """Yield (layer_idx, block, is_moe) with each text layer fully resident.
 
@@ -8709,7 +8700,8 @@ def _iter_streamed_layer_blocks(
         if lang_module is not None and lang_module.get_ple_runtime_mode() == "mmap"
         else None
     )
-    for layer_idx in range(args.num_hidden_layers):
+    order = range(args.num_hidden_layers)
+    for layer_idx in reversed(order) if reverse else order:
         items = _streamed_layer_items(dp, layer_idx, skip_key=skip_key)
         if _is_muse_spark(config):
             items = muse_spark_layout.calibration_items(items, layer_idx, config)
@@ -8979,78 +8971,6 @@ def _streamed_layer_mask(walk: dict[str, Any], layer_idx: int, block):
     if _is_recurrent_layer(block):
         return None
     return walk["mask"]
-
-
-def _streamed_sensitivity_state(
-    tokenizer,
-    embed_weight,
-    config: dict,
-    *,
-    calib_dataset: str,
-    num_samples: int,
-    seq_length: int,
-    calib_seed: int,
-) -> dict[str, Any] | None:
-    """Float boundary state for the streamed qdq sensitivity sweep."""
-    mx.random.seed(int(calib_seed))
-    calib_data = _load_calibration_data(
-        tokenizer,
-        dataset=calib_dataset,
-        num_samples=num_samples,
-        seq_length=seq_length,
-    )
-    if calib_data is None:
-        return None
-    inputs = _streamed_embed(embed_weight, calib_data, config)
-    walk = _prepare_streamed_walk_inputs(config, calib_data, inputs, embed_inputs=True)
-    mx.eval(walk["inputs"])
-    walk["scores"] = {}
-    return walk
-
-
-def _streamed_sensitivity_layer(
-    state: dict[str, Any], layer_idx: int, block, config, oq_level
-) -> None:
-    """Measure one layer's qdq sensitivity while its block is resident."""
-    layer_mask = _streamed_layer_mask(state, layer_idx, block)
-    out_float, _ = _forward_layer_result(
-        block, state["inputs"], layer_mask, state["position_ids"], layer_idx=layer_idx
-    )
-    if out_float is None:
-        raise RuntimeError(
-            f"streamed sensitivity: layer {layer_idx} float forward returned "
-            f"no output for {type(block).__name__}"
-        )
-    saved = _temporary_quantize_block(
-        block, config, oq_level, _OQ_DEFAULT_GROUP_SIZE, layer_idx=layer_idx
-    )
-    try:
-        out_quant, _ = _forward_layer_result(
-            block, state["inputs"], layer_mask, state["position_ids"], layer_idx=layer_idx
-        )
-        if out_quant is None:
-            raise RuntimeError(
-                f"streamed sensitivity: layer {layer_idx} quantized forward "
-                f"returned no output for {type(block).__name__}"
-            )
-        raw_mse = ((out_float - out_quant) ** 2).mean()
-        mse_val = raw_mse / mx.maximum((out_float**2).mean(), 1e-10)
-        mx.eval(mse_val)
-        state["scores"][layer_idx] = mse_val.item()
-    finally:
-        _restore_saved_weights(block, saved)
-    mx.eval(out_float)
-    state["inputs"] = out_float
-
-
-def _log_streamed_sensitivity(oq_level, scores: dict[int, float]) -> None:
-    if not scores:
-        return
-    ranked = sorted(scores.items(), key=lambda x: -x[1])
-    logger.info(
-        f"oQ{oq_level:g} streamed: layer sensitivity (descending): "
-        + ", ".join(f"L{i}={s:.4f}" for i, s in ranked)
-    )
 
 
 def _run_streamed_mtp_head(
@@ -9338,17 +9258,9 @@ def _collect_imatrix_streaming(
     trust_remote_code: bool = False,
     calib_data=None,
     calib_seed: int = _OQE_STREAM_CALIB_SEED,
-    measure_sensitivity: bool = False,
-    sensitivity_oq_level=None,
-    sensitivity_calib_dataset: str = "code_multilingual",
-    sensitivity_num_samples: int = 32,
-    sensitivity_seq_length: int = 256,
-    sensitivity_calib_seed: int = _OQE_STREAM_CALIB_SEED,
     require_mtp_entries: bool = True,
 ) -> tuple[dict[str, OQImatrixEntry], dict[str, Any]]:
     """Collect the oQe imatrix with one decoder layer resident at a time."""
-    if measure_sensitivity and sensitivity_oq_level is None:
-        raise ValueError("measure_sensitivity requires sensitivity_oq_level")
     from omlx.utils.model_loading import _checkpoint_has_mtp_weights, _has_mtp_heads
 
     source = Path(source)
@@ -9398,22 +9310,6 @@ def _collect_imatrix_streaming(
     embed_weight = _streamed_embed_weight(source, config)
     embedded = _streamed_embed(embed_weight, calib_data[:1], config)
     mx.eval(embedded)
-    sens_state = None
-    if measure_sensitivity:
-        sens_state = _streamed_sensitivity_state(
-            tokenizer,
-            embed_weight,
-            config,
-            calib_dataset=sensitivity_calib_dataset,
-            num_samples=sensitivity_num_samples,
-            seq_length=sensitivity_seq_length,
-            calib_seed=sensitivity_calib_seed,
-        )
-        if sens_state is None:
-            logger.warning(
-                "oQe imatrix streaming: sensitivity calibration draw failed, "
-                "the sweep will return an empty sensitivity map"
-            )
     del embed_weight
     mx.clear_cache()
 
@@ -9500,10 +9396,6 @@ def _collect_imatrix_streaming(
                     working[slot] = out
             finally:
                 collector.restore(block)
-            if sens_state is not None and round_index == 0:
-                _streamed_sensitivity_layer(
-                    sens_state, layer_idx, block, config, sensitivity_oq_level
-                )
             del block
             mx.synchronize()
             mx.clear_cache()
@@ -9553,8 +9445,6 @@ def _collect_imatrix_streaming(
             require_expert_counts = _imatrix_requires_expert_counts(config, switch_capture_modules)
             if installed == 0:
                 return {}, {"dataset": calib_dataset, "installed_modules": 0, "processed_samples": 0}
-            if sens_state is not None:
-                sens_state["inputs"] = None
 
         del working, slot_states
         mx.clear_cache()
@@ -9582,10 +9472,6 @@ def _collect_imatrix_streaming(
         coverage_sufficient=coverage_sufficient, collection_sufficient=collection_sufficient,
         coverage=coverage, rounds=rounds, extra={"load_kind": "streaming"},
     )
-    if measure_sensitivity:
-        scores = sens_state["scores"] if sens_state is not None else {}
-        _log_streamed_sensitivity(sensitivity_oq_level, scores)
-        metadata["sensitivity_map"] = scores
     return _oq_imatrix_entries(collector.entries, config), metadata
 
 
@@ -10199,6 +10085,8 @@ def _plan_oqh_bits(
 ) -> dict[str, int]:
     """{path: bits} of the oQh targets within the bytes of their affine plan."""
     scheme = oqh_targets.scheme_for(config)
+    if scheme is None:
+        return {}
     planned = {}
     for path, shape in shapes.items():
         if not scheme.is_target(path, shape):
@@ -10209,7 +10097,13 @@ def _plan_oqh_bits(
             continue
         if bits is not None and mode == "affine" and shape[-1] % gs == 0:
             planned[path] = {"bits": bits, "group_size": gs, "mode": mode}
-    return oqh_targets.reinvest(shapes, planned, config.get("_oq_sensitivity_map") or {}, scheme.group_size(oq_level))
+    return oqh_targets.reinvest(
+        shapes,
+        planned,
+        config.get("_oq_sensitivity_map") or {},
+        scheme.group_size(oq_level),
+        routed_scores=config.get("_oq_routed_sensitivity_map"),
+    )
 
 
 def _write_oqh_output(
@@ -10456,10 +10350,6 @@ def _load_or_collect_imatrix(
     progress_end: float = 18.0,
     load_path_factory: Callable[[], str] | None = None,
     stream_calibration: bool = False,
-    measure_sensitivity: bool = False,
-    sensitivity_oq_level=None,
-    sensitivity_num_samples: int = 32,
-    sensitivity_seq_length: int = 256,
     require_mtp_entries: bool = True,
 ) -> OQImatrixData:
     path = Path(cache_path)
@@ -10504,8 +10394,6 @@ def _load_or_collect_imatrix(
             calib_dataset=calib_dataset, num_samples=num_samples, seq_length=seq_length,
             trust_remote_code=trust_remote_code, progress_callback=progress_callback,
             progress_start=progress_start, progress_end=progress_end,
-            measure_sensitivity=measure_sensitivity, sensitivity_oq_level=sensitivity_oq_level,
-            sensitivity_num_samples=sensitivity_num_samples, sensitivity_seq_length=sensitivity_seq_length,
             require_mtp_entries=require_mtp_entries,
         )
     else:
@@ -10536,88 +10424,83 @@ def _load_or_collect_imatrix(
     return OQImatrixData(entries=entries, metadata=metadata, path=str(path), reused=False)
 
 
-def _walk_layer_sensitivity(
-    model,
-    tokenizer,
-    config: dict,
-    oq_level,
-    perturb_fn,
-    *,
-    calib_dataset: str = "code_multilingual",
-    num_samples: int = 32,
-    seq_length: int = 256,
-    log_label: str = "layer sensitivity",
-    eval_baseline: bool = False,
-    cast_fp32: bool = False,
-) -> dict[int, float]:
-    calib_data = _load_calibration_data(
-        tokenizer,
-        dataset=calib_dataset,
-        num_samples=num_samples,
-        seq_length=seq_length,
-    )
-    if calib_data is None:
-        return {}
-    embed_fn, layers = _find_model_layers(model)
-    if embed_fn is None or layers is None:
-        return {}
-
-    inputs = embed_fn(calib_data)
-    inputs, layer_masks, position_ids = _prepare_layer_inputs(
-        model, layers, calib_data, inputs, noncausal=_noncausal_attention(config)
-    )
-    sensitivity: dict[int, float] = {}
-    for layer_idx, block in enumerate(layers):
-        layer_mask = layer_masks[layer_idx] if layer_idx < len(layer_masks) else None
-        is_dsa = isinstance(position_ids, dict) and position_ids.get("kind") == "glm_moe_dsa"
-        prev_aux = position_ids.get("prev_topk_indices") if is_dsa else None
-        out_base, baseline_aux = _forward_layer_result(
-            block, inputs, layer_mask, position_ids, layer_idx=layer_idx
-        )
-        if out_base is None:
+def _block_sensitivity_targets(
+    block, config: dict, oq_level, *, routed: bool
+) -> dict[str, list]:
+    base_bits = _base_bits_for_level(oq_level)
+    routed_high = next((b for b in _VALID_QUANT_BITS if b > base_bits), None)
+    groups: dict[str, list] = {"other": [], "routed": []} if routed else {"other": []}
+    flat_leaves = tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module)
+    if not isinstance(flat_leaves, list):
+        return groups
+    for path, module in flat_leaves:
+        if getattr(getattr(module, "weight", None), "ndim", 0) < 2:
             continue
-        if eval_baseline:
-            mx.eval(out_base)
+        if isinstance(module, (nn.Embedding, nn.QuantizedEmbedding)):
+            continue
+        path = _normalize_quant_path(path)
+        if config.get("model_type") == "deepseek_v41" and (
+            path.startswith("engram.") or path.endswith("wo_a")
+        ):
+            continue
+        if _is_muse_spark(config):
+            path = muse_spark_layout.oq_names(path)[0]
+        low: int | None
+        if _is_routed_expert(path):
+            if not routed or _routed_expert_projection(path) != "down":
+                continue
+            group, low, high = "routed", base_bits, routed_high
+        else:
+            low, _, _ = _get_predicate_bits(
+                path, config, oq_level, _OQ_DEFAULT_GROUP_SIZE
+            )
+            group, high = "other", 8
+        in_dim = module.weight.shape[-1]
+        if hasattr(module, "scales"):
+            in_dim = in_dim * 32 // module.bits
+            high = min(high or 0, module.bits)
+            if low is not None and low >= module.bits:
+                lower = [b for b in _VALID_QUANT_BITS if b < module.bits]
+                low = max(lower, default=None)
+        group_size = _affine_perturb_group_size(_OQ_DEFAULT_GROUP_SIZE, in_dim)
+        if low is None or high is None or low >= high or group_size is None:
+            continue
+        groups[group].append((module, low, high, group_size))
+    return groups
 
-        layer = _walk_layer_index(position_ids, layer_idx)
-        restore_fn = perturb_fn(block, layer)
-        if is_dsa:
-            position_ids["prev_topk_indices"] = prev_aux
-        out_pert, _ = _forward_layer_result(
-            block, inputs, layer_mask, position_ids, layer_idx=layer_idx
-        )
-        restore_fn()
 
-        if out_pert is not None:
-            ob = out_base.astype(mx.float32) if cast_fp32 else out_base
-            op = out_pert.astype(mx.float32) if cast_fp32 else out_pert
-            raw_mse = ((ob - op) ** 2).mean()
-            out_mag = (ob**2).mean()
-            mse_val = raw_mse / mx.maximum(out_mag, 1e-10)
-            mx.eval(mse_val)
-            value = mse_val.item()
-            if layer in sensitivity:
-                value = max(sensitivity[layer], value)
-            sensitivity[layer] = value
+def _sensitivity_targets(model, config: dict, oq_level, *, routed: bool) -> dict:
+    _, layers = _find_model_layers(model)
+    names = {id(module): name for name, module in model.named_modules()}
+    targets = {}
+    for block in layers or []:
+        layer = int(names[id(block)].rsplit(".", 1)[1])
+        if layer not in targets:
+            targets[layer] = (
+                block,
+                _block_sensitivity_targets(block, config, oq_level, routed=routed),
+            )
+    return targets
 
-        if is_dsa:
-            position_ids["prev_topk_indices"] = baseline_aux
-        _commit_layer_forward_aux(
-            position_ids, layer_idx, baseline_aux, fallback=prev_aux
-        )
-        inputs = out_base
-        if eval_baseline:
-            mx.eval(inputs)
-        mx.synchronize()
-        mx.clear_cache()
 
-    if sensitivity:
-        ranked = sorted(sensitivity.items(), key=lambda x: -x[1])
+def _sensitivity_routes(config: dict, oq_level, hadamard: bool) -> bool:
+    return _config_expects_moe_expert_counts(config) and (
+        hadamard or oq_level in _ROUTED_LAYER_BOOST_LEVELS
+    )
+
+
+def _sensitivity_from_maps(maps: dict, config: dict, oq_level) -> dict:
+    for group, scores in maps.items():
+        ranked = sorted(scores.items(), key=lambda x: -x[1])
         logger.info(
-            f"oQ{oq_level:g}: {log_label} (descending): "
-            + ", ".join(f"L{i}={s:.4f}" for i, s in ranked)
+            f"oQ{oq_level:g}: {group} layer sensitivity (descending): "
+            + ", ".join(f"L{i}={s:.4g}" for i, s in ranked)
         )
-    return sensitivity
+    if "routed" in maps:
+        config["_oq_routed_sensitivity_map"] = {
+            str(k): v for k, v in maps["routed"].items()
+        }
+    return dict(maps["other"])
 
 
 def _measure_sensitivity_from_model(
@@ -10628,40 +10511,184 @@ def _measure_sensitivity_from_model(
     calib_dataset="code_multilingual",
     num_samples=32,
     seq_length=256,
+    *,
+    hadamard: bool = False,
 ):
-    """Measure per-layer quantization sensitivity on an already-loaded model.
+    """Measure output-change per-layer sensitivity on an already-loaded model."""
+    from omlx import oq_sensitivity
 
-    Does NOT modify weights — uses temporary quantize→dequantize per layer.
-    """
-    if str(config.get("model_type", "")).replace("-", "_") == "deepseek_v41":
-        from .patches.deepseek_v41.sensitivity import measure_sensitivity
-
-        return measure_sensitivity(
-            model,
-            tokenizer,
-            bits=_base_bits_for_level(oq_level),
-            calib_dataset=calib_dataset,
-            num_samples=num_samples,
-            seq_length=seq_length,
-        )
-
-    def perturb(block, layer):
-        saved = _temporary_quantize_block(
-            block, config, oq_level, _OQ_DEFAULT_GROUP_SIZE, layer_idx=layer
-        )
-        return lambda: _restore_saved_weights(block, saved)
-
-    return _walk_layer_sensitivity(
-        model,
+    calib_data = _load_calibration_data(
         tokenizer,
-        config,
-        oq_level,
-        perturb,
-        calib_dataset=calib_dataset,
+        dataset=calib_dataset,
         num_samples=num_samples,
         seq_length=seq_length,
-        log_label="layer sensitivity",
     )
+    if calib_data is None:
+        return {}
+    targets = _sensitivity_targets(
+        model, config, oq_level, routed=_sensitivity_routes(config, oq_level, hadamard)
+    )
+    if not targets:
+        return {}
+    architectures = config.get("architectures") or []
+    embedding = config.get("model_type") in EMBEDDING_MODEL_TYPES or any(
+        arch in EMBEDDING_ARCHITECTURES for arch in architectures
+    )
+    forward = model if embedding else (getattr(model, "language_model", None) or model)
+    maps = oq_sensitivity.layer_fisher(model, forward, calib_data, targets)
+    return _sensitivity_from_maps(maps, config, oq_level)
+
+
+class _StreamedHead(nn.Module):
+    def __init__(self, parts: dict, tail):
+        super().__init__()
+        self.parts = parts
+        self._tail = tail
+
+    def __call__(self, hidden):
+        return self._tail(hidden)
+
+
+def _streamed_output_head(source, config: dict) -> nn.Module:
+    model_type = _stream_source_model_type(config)
+    if is_qwen4_exp_model_type(model_type):
+        built = _streamed_qwen4_exp_final_modules(source, config)
+        if built is None:
+            raise RuntimeError("qwen4_exp streamed output head missing final modules")
+        mixer, head = built
+        return _StreamedHead(
+            {"mixer": mixer, "head": head}, lambda h: head(mixer._forward(h))
+        )
+    plan = _streamed_source_plan(source, config)
+    base = _STREAM_TEXT_LAYER_PREFIX[: -len("model.layers.")]
+    head_key = f"{base}lm_head.weight"
+    if head_key not in plan:
+        head_key = _STREAM_EMBED_KEY
+    weight = plan.pop(head_key)
+    text = config.get("text_config") or config
+    width = int(weight.shape[1])
+    norm = nn.RMSNorm(width, eps=float(text.get("rms_norm_eps") or 1e-6))
+    norm.weight = plan.pop(f"{base}model.norm.weight")
+    if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
+        norm.weight = 1.0 + norm.weight.astype(mx.float32)
+    head = nn.Linear(width, int(weight.shape[0]), bias=False)
+    head.weight = weight
+    parts: dict[str, nn.Module] = {"norm": norm, "head": head}
+    if _is_hy_v4_config(config):
+        parts["collapse"] = _streamed_hy_v4_hc_head(plan, config)
+
+    def tail(hidden):
+        if "collapse" in parts:
+            hidden = parts["collapse"](hidden)
+        elif hidden.ndim == 4:
+            hidden = hidden.mean(axis=2)
+        if not _is_muse_spark(config):
+            return head(norm(hidden))
+        out = head(norm(hidden).astype(weight.dtype)).astype(mx.float32)
+        cap = float(text["final_logit_softcapping"])
+        return mx.tanh(out * float(text["output_multiplier"]) / cap) * cap
+
+    return _StreamedHead(parts, tail)
+
+
+def _measure_sensitivity_streaming(
+    model_path,
+    config: dict,
+    oq_level,
+    *,
+    calib_dataset: str = "code_multilingual",
+    num_samples: int = _SENS_NUM_SAMPLES,
+    seq_length: int = _SENS_SEQ_LENGTH,
+    trust_remote_code: bool = False,
+    hadamard: bool = False,
+) -> dict[int, float]:
+    """Measure output-change per-layer sensitivity with one decoder layer resident."""
+    from omlx import oq_sensitivity
+
+    source = Path(model_path)
+    model_type = _stream_source_model_type(config)
+    is_qwen4_exp = is_qwen4_exp_model_type(model_type)
+    is_glm5_next = model_type == "glm5_next"
+    is_hy_v4 = _is_hy_v4_config(config)
+    if is_qwen4_exp:
+        _qwen4_exp_apply_compat_patch()
+    tokenizer = load_mlx_lm_tokenizer(source, {"trust_remote_code": trust_remote_code})
+    calib_data = _load_calibration_data(
+        tokenizer,
+        dataset=calib_dataset,
+        num_samples=num_samples,
+        seq_length=seq_length,
+    )
+    if calib_data is None:
+        return {}
+
+    def embed_rows(weight, lo: int, hi: int):
+        rows = _streamed_embed(weight, calib_data[lo:hi], config)
+        if is_qwen4_exp:
+            rows, _, _ = _streamed_qwen4_exp_state(config, calib_data[lo:hi], rows)
+        elif is_glm5_next:
+            rows, _ = _streamed_glm5_next_state(config, rows)
+        elif is_hy_v4:
+            rows, _, _ = _streamed_hy_v4_state(config, calib_data[lo:hi], rows)
+        mx.eval(rows)
+        return rows
+
+    embed_weight = _streamed_embed_weight(source, config)
+    embedded = _streamed_embed(embed_weight, calib_data[:1], config)
+    mx.eval(embedded)
+    walk = _prepare_streamed_walk_inputs(
+        config, calib_data, embedded, embed_inputs=False
+    )
+    del embedded
+    row_ranges = [(row, row + 1) for row in range(int(calib_data.shape[0]))]
+    inputs = [embed_rows(embed_weight, lo, hi) for lo, hi in row_ranges]
+    del embed_weight
+    mx.clear_cache()
+    slot_states = (
+        walk["slot_states"](row_ranges)
+        if walk["slot_states"] is not None
+        else [walk["position_ids"]] * len(row_ranges)
+    )
+    routed = _sensitivity_routes(config, oq_level, hadamard)
+
+    def runner(layer_idx: int, block):
+        mask = _streamed_layer_mask(walk, layer_idx, block)
+
+        def run(row: int, x):
+            out, _ = _forward_layer_result(
+                block, x, mask, slot_states[row], layer_idx=layer_idx
+            )
+            if out is None:
+                raise RuntimeError(
+                    f"streamed layer {layer_idx}: {type(block).__name__} forward "
+                    "failed for every calling convention"
+                )
+            return out
+
+        return run
+
+    def forward_layers():
+        for layer_idx, block, _ in _iter_streamed_layer_blocks(
+            source, config, trust_remote_code=trust_remote_code
+        ):
+            yield layer_idx, block, runner(layer_idx, block)
+            del block
+
+    def reverse_layers():
+        for layer_idx, block, _ in _iter_streamed_layer_blocks(
+            source, config, trust_remote_code=trust_remote_code, reverse=True
+        ):
+            groups = _block_sensitivity_targets(block, config, oq_level, routed=routed)
+            yield layer_idx, block, runner(layer_idx, block), groups
+            del block, groups
+
+    maps = oq_sensitivity.streamed_layer_fisher(
+        inputs,
+        forward_layers(),
+        functools.partial(_streamed_output_head, source, config),
+        reverse_layers(),
+    )
+    return _sensitivity_from_maps(maps, config, oq_level)
 
 
 def _measure_sensitivity(
@@ -10672,6 +10699,7 @@ def _measure_sensitivity(
     num_samples=32,
     seq_length=256,
     trust_remote_code: bool = False,
+    hadamard: bool = False,
 ):
     """Measure sensitivity by loading model temporarily. Used by streaming path."""
     try:
@@ -10689,6 +10717,7 @@ def _measure_sensitivity(
         calib_dataset,
         num_samples,
         seq_length,
+        hadamard=hadamard,
     )
     del model, tokenizer
     mx.synchronize()
@@ -10696,70 +10725,7 @@ def _measure_sensitivity(
     return sensitivity
 
 
-def _measure_sensitivity_streaming(
-    model_path,
-    config: dict,
-    oq_level,
-    *,
-    calib_dataset: str = "code_multilingual",
-    num_samples: int = 32,
-    seq_length: int = 256,
-    trust_remote_code: bool = False,
-    calib_seed: int = _OQE_STREAM_CALIB_SEED,
-) -> dict[int, float]:
-    """Measure per-layer qdq sensitivity with one decoder layer resident.
-
-    Standalone counterpart to the fused pass in _collect_imatrix_streaming,
-    for builds where the imatrix came out of the cache but the sensitivity
-    map still has to be measured. Sources each block straight from the
-    checkpoint, so it needs neither a whole-model load nor the RAM-safe
-    proxy, and it scores the real weights rather than a lossy 4-bit stand-in.
-
-    Returns {layer_idx: relative_mse}, the same metric and walk as
-    _measure_sensitivity_from_model.
-    """
-    source = Path(model_path)
-    from mlx_lm.tokenizer_utils import load as load_tokenizer
-
-    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
-        _qwen4_exp_apply_compat_patch()
-    tokenizer = load_tokenizer(source, {"trust_remote_code": trust_remote_code})
-    embed_weight = _streamed_embed_weight(source, config)
-    state = _streamed_sensitivity_state(
-        tokenizer,
-        embed_weight,
-        config,
-        calib_dataset=calib_dataset,
-        num_samples=num_samples,
-        seq_length=seq_length,
-        calib_seed=calib_seed,
-    )
-    del embed_weight
-    mx.clear_cache()
-    if state is None:
-        return {}
-
-    for layer_idx, block, _is_moe in _iter_streamed_layer_blocks(
-        source, config, trust_remote_code=trust_remote_code
-    ):
-        _streamed_sensitivity_layer(state, layer_idx, block, config, oq_level)
-        del block
-        mx.synchronize()
-        mx.clear_cache()
-        _check_stream_active_memory("streamed sensitivity", layer_idx)
-
-    _log_streamed_sensitivity(oq_level, state["scores"])
-    return state["scores"]
-
-
-_REQUANT_VALID_BITS = {2, 3, 4, 5, 6, 8}
 _AFFINE_GROUP_SIZES = (32, 64, 128)
-
-
-def _perturb_bits_for(bits: int):
-    """Closest valid re-quantization width below ``bits``, or None."""
-    lower = [b for b in _REQUANT_VALID_BITS if b < bits]
-    return max(lower) if lower else None
 
 
 def _affine_perturb_group_size(group_size: int, in_dim: int):
@@ -10891,55 +10857,6 @@ def _build_streaming_proxy_for_sensitivity(
     )
 
 
-def _perturb_quantized_block(block):
-    saved = {}
-    for p, m in tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module):
-        if not hasattr(m, "scales") or not hasattr(m, "weight"):
-            continue
-        bits = getattr(m, "bits", 4)
-        gs = getattr(m, "group_size", 64)
-        mode = getattr(m, "mode", "affine")
-        perturb_bits = _perturb_bits_for(bits)
-        if perturb_bits is None:
-            continue
-        w_float = mx.dequantize(
-            m.weight, m.scales, getattr(m, "biases", None),
-            group_size=gs, bits=bits, mode=mode,
-        )
-        perturb_gs = _affine_perturb_group_size(gs, w_float.shape[-1])
-        if perturb_gs is None:
-            logger.debug(
-                f"Sensitivity perturbation skipped for {p}: no affine group "
-                f"size divides an input dim of {w_float.shape[-1]}"
-            )
-            continue
-        saved[p] = (m.weight, m.scales, getattr(m, "biases", None), bits, mode, gs)
-        qw, sc, *rest = mx.quantize(
-            w_float, group_size=perturb_gs, bits=perturb_bits, mode="affine"
-        )
-        m.weight, m.scales = qw, sc
-        m.biases = rest[0] if rest else None
-        m.bits, m.mode, m.group_size = perturb_bits, "affine", perturb_gs
-        mx.eval(*(x for x in (m.weight, m.scales, m.biases) if x is not None))
-
-    def restore():
-        modules_by_path = dict(
-            tree_flatten(block.leaf_modules(), is_leaf=nn.Module.is_module)
-        )
-        for p, (w, s, b, orig_bits, orig_mode, orig_gs) in saved.items():
-            if p not in modules_by_path:
-                continue
-            mod = modules_by_path[p]
-            mod.weight, mod.scales = w, s
-            if b is not None:
-                mod.biases = b
-            elif hasattr(mod, "biases"):
-                del mod.biases
-            mod.bits, mod.mode, mod.group_size = orig_bits, orig_mode, orig_gs
-
-    return restore
-
-
 def _measure_sensitivity_from_quantized_model(
     model_path: str,
     config: dict,
@@ -10948,8 +10865,9 @@ def _measure_sensitivity_from_quantized_model(
     num_samples=32,
     seq_length=256,
     trust_remote_code: bool = False,
+    hadamard: bool = False,
 ):
-    """Measure sensitivity via re-quantization on a quantized model."""
+    """Measure output-change sensitivity on a quantized model."""
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.measure_sensitivity(
             model_path,
@@ -10979,20 +10897,18 @@ def _measure_sensitivity_from_quantized_model(
             )
         num_samples, seq_length = capped_samples, capped_seq
 
-    sensitivity = _walk_layer_sensitivity(
-        model,
-        tokenizer,
-        config,
-        oq_level,
-        lambda block, _layer: _perturb_quantized_block(block),
-        calib_dataset=calib_dataset,
-        num_samples=num_samples,
-        seq_length=seq_length,
-        log_label="proxy sensitivity",
-        eval_baseline=True,
-        cast_fp32=True,
-    )
-    del model, tokenizer
-    mx.synchronize()
-    mx.clear_cache()
-    return sensitivity
+    try:
+        return _measure_sensitivity_from_model(
+            model,
+            tokenizer,
+            config,
+            oq_level,
+            calib_dataset,
+            num_samples,
+            seq_length,
+            hadamard=hadamard,
+        )
+    finally:
+        del model, tokenizer
+        mx.synchronize()
+        mx.clear_cache()

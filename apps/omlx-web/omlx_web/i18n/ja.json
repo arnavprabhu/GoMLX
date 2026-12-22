@@ -868,6 +868,8 @@
   "logs.repeat_tooltip": "同一の行が {count} 回連続 — 開くと各出現を表示します",
   "logs.detail.title": "記録",
   "logs.detail.close": "閉じる",
+  "logs.detail.body_label": "ログ記録の詳細",
+  "logs.detail.occurrences_label": "ログ記録の出現一覧",
   "logs.detail.occurrences": "出現回数（{count} 回）",
   "logs.detail.occurrences_more": "…ほか {count} 回",
   "logs.memory.usage": "使用量",

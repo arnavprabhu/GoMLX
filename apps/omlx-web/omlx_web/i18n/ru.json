@@ -967,6 +967,8 @@
   "logs.repeat_tooltip": "{count} одинаковых строк подряд — откройте, чтобы увидеть каждую",
   "logs.detail.title": "Запись",
   "logs.detail.close": "Закрыть",
+  "logs.detail.body_label": "Подробности записи журнала",
+  "logs.detail.occurrences_label": "Появления записи журнала",
   "logs.detail.occurrences": "Появления ({count})",
   "logs.detail.occurrences_more": "…и ещё {count}",
   "logs.memory.usage": "Использовано",

@@ -896,3 +896,85 @@ def test_anthropic_thinking_config_rejects_all_negative_budgets(budget: int) -> 
 
     with pytest.raises(ValidationError):
         ThinkingConfig(type="enabled", budget_tokens=budget)
+
+
+@given(
+    prefix=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=126, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=40,
+    ).filter(lambda s: bool(s.strip())),
+    suffix=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=126, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=40,
+    ).filter(lambda s: bool(s.strip())),
+    path=st.from_regex(r"[A-Za-z0-9_./-]{1,24}", fullmatch=True),
+)
+def test_qwen_quoted_parameter_close_preserves_literal_closing_tag(
+    prefix: str,
+    suffix: str,
+    path: str,
+) -> None:
+    from omlx.api.tool_calling import _with_quoted_parameter_closes
+
+    value = f"{prefix}</parameter>{suffix}"
+    block_body = (
+        f"\n<parameter=content>\n{value}\n</parameter>\n"
+        f"<parameter=path>\n{path}\n</parameter>\n"
+    )
+    props: dict[str, object] = {
+        "content": {"type": "string"},
+        "path": {"type": "string"},
+    }
+    truncated: dict[str, object] = {"content": prefix, "path": path}
+
+    restored = _with_quoted_parameter_closes(block_body, props, truncated)
+    assert restored == {"content": value, "path": path}
+
+    # Non-string schema parameters must never be expanded.
+    non_string_props: dict[str, object] = {
+        "content": {"type": "integer"},
+        "path": {"type": "string"},
+    }
+    assert (
+        _with_quoted_parameter_closes(block_body, non_string_props, truncated)
+        == truncated
+    )
+
+@given(
+    blank_name=st.text(alphabet=" \t\r\n", min_size=0, max_size=8),
+    valid_name=st.from_regex(r"[a-zA-Z_][a-zA-Z0-9_]{0,15}", fullmatch=True),
+    arg_val=st.integers(min_value=-1000, max_value=1000),
+)
+def test_deepseek_v41_parse_tool_call_rejects_blank_names_and_accepts_valid(
+    blank_name: str,
+    valid_name: str,
+    arg_val: int,
+) -> None:
+    """DeepSeek V4.1 parse_tool_call raises ValueError for empty/whitespace tool names and parses valid ones."""
+    import json
+
+    import pytest
+
+    from omlx.patches.deepseek_v41.tool_parser import parse_tool_call
+
+    def _invoke(name: str) -> str:
+        return (
+            f'<｜DSML｜ invoke name="{name}">\n'
+            f'<｜DSML｜ parameter name="x" string="false">{arg_val}</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>"
+        )
+
+    with pytest.raises(ValueError, match="no name"):
+        parse_tool_call(_invoke(blank_name))
+
+    parsed = parse_tool_call(_invoke(valid_name))
+    assert len(parsed) == 1
+    assert parsed[0]["name"] == valid_name
+    assert json.loads(parsed[0]["arguments"]) == {"x": arg_val}
+
