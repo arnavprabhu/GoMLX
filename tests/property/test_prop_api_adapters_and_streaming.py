@@ -44,6 +44,7 @@ from omlx.api.responses_utils import (
     convert_responses_tools,
     split_namespace_tool_name,
 )
+from omlx.api.stream_lifecycle import format_openai_sse_error_body
 from omlx.api.utils import (
     _LONE_SURROGATE_RE,
     clean_output_text,
@@ -59,7 +60,6 @@ from omlx.server import (
     _error_body_for,
     _is_anthropic_route,
     _is_api_route,
-    _streaming_error_payload,
     prefill_memory_exceeded_handler,
     scheduler_queue_full_handler,
 )
@@ -204,9 +204,9 @@ def test_server_http_error_envelopes_and_route_classification(
         assert mem_body["estimated_bytes"] == est_bytes
         assert mem_body["limit_bytes"] == lim_bytes
 
-    stream_mem = _streaming_error_payload(mem_exc, "chat")
+    stream_mem = format_openai_sse_error_body(mem_exc)
     assert stream_mem["error"]["code"] == "prefill_memory_exceeded"
-    stream_generic = _streaming_error_payload(RuntimeError(message), "chat")
+    stream_generic = format_openai_sse_error_body(RuntimeError(message))
     assert stream_generic == {"error": {"message": message, "type": "server_error"}}
 
 
@@ -1059,31 +1059,34 @@ def test_prop_logit_bias_validation_and_ban_semantics(
 def test_utf8_text_sniffer_rejects_nul_and_invalid_utf8_bytes(payload: bytes) -> None:
     from omlx.api.markitdown import (
         MarkItDownRequestError,
-        is_utf8_text_bytes,
         validate_utf8_text_bytes,
     )
 
-    accepted = is_utf8_text_bytes(payload)
     if b"\x00" in payload:
-        assert accepted is False
+        try:
+            validate_utf8_text_bytes(payload)
+        except MarkItDownRequestError as exc:
+            assert exc.status_code == 400
+        else:
+            raise AssertionError("Expected MarkItDownRequestError for NUL bytes")
         return
 
     try:
         decoded = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
-        assert accepted is False
-        return
-
-    if accepted:
-        assert validate_utf8_text_bytes(payload) == decoded
-    else:
         try:
             validate_utf8_text_bytes(payload)
         except MarkItDownRequestError as exc:
             assert exc.status_code == 400
-            assert "control" in exc.detail.lower()
         else:
-            raise AssertionError("Expected MarkItDownRequestError for rejected payload")
+            raise AssertionError("Expected MarkItDownRequestError for invalid UTF-8")
+        return
+
+    try:
+        assert validate_utf8_text_bytes(payload) == decoded
+    except MarkItDownRequestError as exc:
+        assert exc.status_code == 400
+        assert "control" in exc.detail.lower()
 
 
 @given(
@@ -1106,11 +1109,11 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
     from omlx.api.markitdown import (
         MarkItDownFile,
         decode_plain_text_attachment,
-        is_utf8_text_bytes,
+        validate_utf8_text_bytes,
     )
 
     raw = text.encode("utf-8")
-    assert is_utf8_text_bytes(raw) is True
+    assert validate_utf8_text_bytes(raw) == raw.decode("utf-8-sig")
     rendered = decode_plain_text_attachment(
         MarkItDownFile(filename=filename, mime_type="text/plain", data=raw)
     )
