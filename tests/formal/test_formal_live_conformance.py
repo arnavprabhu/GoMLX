@@ -4403,6 +4403,11 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     n_rows, n_groups, gs = 8, 2, 32
     in_dim = n_groups * gs
     w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Include a float16 subnormal row that produces -2^-25 candidate scales
+    w_np[-3, : gs // 2] = -(2.0**-24)
+    w_np[-3, gs // 2 : gs] = -8.0 * (2.0**-24)
+    w_np[-3, gs : gs + gs // 2] = -(2.0**-24)
+    w_np[-3, gs + gs // 2 :] = -8.0 * (2.0**-24)
     # Make last two rows constant-value degenerate groups (denom <= 0)
     w_np[-2, :] = 0.0
     w_np[-1, :] = 0.375
@@ -4433,8 +4438,24 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
         assert bool(mx.all(mx.isfinite(s1)).item())
         assert bool(mx.all(mx.isfinite(b1)).item())
+        assert bool(mx.all(mx.isfinite(err1)).item())
         assert float(mx.min(mx.abs(s1)).item()) > 0.0
-        assert bool(mx.all(err1 <= err0 + 1e-6).item())
+        assert bool(
+            mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item()
+        )
+
+    # Direct underflowing initial scale (-2^-25) must stay finite and non-zero
+    sub_grouped = grouped[-3:-2]
+    sub_imp = imp[-3:-2]
+    underflow_s0 = mx.full((1, n_groups, 1), -(2.0**-25), dtype=mx.float32)
+    underflow_b0 = mx.full((1, n_groups, 1), -(2.0**-24), dtype=mx.float32)
+    sub_s1, sub_b1 = oq._weighted_lsq_refit(
+        sub_grouped, sub_imp, underflow_s0, underflow_b0, 4, mx.float16
+    )
+    mx.eval(sub_s1, sub_b1)
+    assert bool(mx.all(mx.isfinite(sub_s1)).item())
+    assert bool(mx.all(mx.isfinite(sub_b1)).item())
+    assert float(mx.min(mx.abs(sub_s1)).item()) > 0.0
 
     # End-to-end _weighted_affine_quantize with non-uniform importance
     packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
@@ -4444,6 +4465,7 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     assert tuple(biases.shape) == (n_rows, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(mx.min(mx.abs(scales)).item()) > 0.0
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
