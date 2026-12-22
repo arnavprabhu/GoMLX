@@ -3,8 +3,9 @@ name: Triage
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened, edited, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["Triage PR Trigger"]
+    types: [completed]
   schedule:
     - cron: "0 19 * * *"
   workflow_dispatch:
@@ -13,7 +14,7 @@ concurrency:
   group: >-
     triage-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     && 'daily'
-    || format('issue-{0}', github.event.issue.number || github.event.pull_request.number) }}
+    || format('issue-{0}', github.event.issue.number || github.event.pull_request.number || github.event.workflow_run.id) }}
 
 permissions:
   contents: read
@@ -46,10 +47,11 @@ jobs:
             await triage({ github, context, core });
 
   triage-pr:
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write # Required by convertPullRequestToDraft.
       issues: write
       pull-requests: write
@@ -59,9 +61,28 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
+      - name: Download PR number artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: triage-pr-number
+          path: ${{ runner.temp }}/triage-pr-number
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Validate PR number artifact
+        id: pr
+        run: |
+          pr_number="$(tr -d '\r\n' < "$RUNNER_TEMP/triage-pr-number/pr-number.txt")"
+          if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid PR number artifact: $pr_number" >&2
+            exit 1
+          fi
+          echo "number=$pr_number" >> "$GITHUB_OUTPUT"
+
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TRIAGE_LIVE: ${{ vars.TRIAGE_LIVE }}
+          TRIAGE_PR_NUMBER: ${{ steps.pr.outputs.number }}
         with:
           script: |
             const triage = require('./.github/scripts/triage.js');

@@ -654,6 +654,67 @@
         opacity: 1;
     }
 
+    /* Structured Output JSON response card */
+    .structured-json-card {
+        border: 1px solid var(--border-normal);
+        border-radius: 0.75rem;
+        background: var(--bg-secondary);
+        overflow: hidden;
+        margin: 0.5em 0;
+    }
+
+    .structured-json-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.5rem 0.75rem;
+        border-bottom: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+    }
+
+    .structured-json-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.2rem 0.55rem;
+        border-radius: 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 600;
+        color: var(--text-success);
+        background: color-mix(in srgb, var(--text-success) 12%, transparent);
+        border: 1px solid color-mix(in srgb, var(--text-success) 30%, transparent);
+    }
+
+    .structured-json-copy-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.25rem 0.55rem;
+        border-radius: 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 500;
+        color: var(--text-secondary);
+        background: transparent;
+        border: 1px solid transparent;
+        cursor: pointer;
+        transition: background-color 0.15s, color 0.15s;
+    }
+
+    .structured-json-copy-btn:hover {
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+    }
+
+    .markdown-content .structured-json-card pre.structured-json-pre {
+        margin: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        padding: 0.85rem 1rem;
+        overflow-x: auto;
+    }
+
     .svg-preview-container {
         margin: 0.5em 0;
         padding: 1em;
@@ -1704,6 +1765,7 @@
             {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
+                 @click="handleMessagesClick($event)"
                  tabindex="0" role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
@@ -2067,7 +2129,7 @@
                             </template>
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg.content)"></div>
+                                x-html="renderMarkdown(msg.content, { responseFormat: msg.meta?.generation?.response_format })"></div>
                         </div>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
@@ -2242,7 +2304,7 @@
                             </template>
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg.content)"></div>
+                                x-html="renderMarkdown(msg.content, { responseFormat: msg.meta?.generation?.response_format })"></div>
                         </div>
 
                         <!-- Inline Error Card -->
@@ -2718,7 +2780,7 @@
                                         <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
                                             style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
                                         <button type="button" @click="closePopover(false); rightSidebarTab = 'profile'; openRightDrawer()"
-                                            class="text-caption hover:underline" style="color: var(--text-tertiary);">
+                                            class="inline-flex items-center justify-center min-w-6 min-h-6 px-1 rounded text-caption hover:underline" style="color: var(--text-tertiary);">
                                             {{ t('chat.composer.edit_profile') }}
                                         </button>
                                     </div>
@@ -2743,7 +2805,7 @@
 
                                 <div class="flex items-center justify-end pt-2 border-t border-line">
                                     <button type="button" @click="closePopover(false); rightSidebarTab = 'chat'; openRightDrawer()"
-                                        class="flex items-center gap-1 text-xs hover:underline" style="color: var(--text-secondary);">
+                                        class="flex items-center gap-1 min-w-6 min-h-6 px-1 rounded text-xs hover:underline" style="color: var(--text-secondary);">
                                         <span>{{ t('chat.composer.all_settings') }}</span>
                                         <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
                                     </button>
@@ -2916,7 +2978,8 @@
 
                         <div class="relative flex-shrink-0">
                             <button type="button" x-show="!isCurrentChatStreaming()" @click="sendMessage()"
-                                :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel"
+                                :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel || isStructuredOutputInvalid()"
+                                :title="isStructuredOutputInvalid() ? window.t('chat.structured_output.send_blocked_hint') : ''"
                                 aria-label="{{ t('chat.shortcut_send') }}"
                                 class="w-9 h-9 ml-1 bg-accent hover:bg-accent-hover disabled:bg-surface-muted rounded-full transition-colors flex items-center justify-center">
                                 <i data-lucide="arrow-up" class="w-4 h-4 text-accent-fg"></i>
@@ -3139,6 +3202,121 @@
                     <h3 class="text-caption font-bold uppercase tracking-wider block"
                         style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</h3>
                     {{ sampling_grid(editable_profile=true, id_prefix='chat-sidebar-sampling-') }}
+                </div>
+
+                <!-- Structured Output -->
+                <div class="space-y-2.5 pt-2 border-t border-line" data-structured-output-section>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.structured_output.title') }}</h3>
+
+                    <!-- Mode segmented selector -->
+                    <div class="grid grid-cols-3 gap-1 p-1 rounded-xl border border-line bg-surface-muted"
+                        role="group" aria-label="{{ t('chat.structured_output.mode_label') }}">
+                        <button type="button" data-structured-mode="text"
+                            @click="setStructuredOutputMode('text')"
+                            :aria-pressed="(modelSettings.response_format_mode || 'text') === 'text' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="(modelSettings.response_format_mode || 'text') === 'text'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_text') }}
+                        </button>
+                        <button type="button" data-structured-mode="json_object"
+                            @click="setStructuredOutputMode('json_object')"
+                            :aria-pressed="modelSettings.response_format_mode === 'json_object' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="modelSettings.response_format_mode === 'json_object'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_json_object') }}
+                        </button>
+                        <button type="button" data-structured-mode="json_schema"
+                            @click="setStructuredOutputMode('json_schema')"
+                            :aria-pressed="modelSettings.response_format_mode === 'json_schema' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="modelSettings.response_format_mode === 'json_schema'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_json_schema') }}
+                        </button>
+                    </div>
+
+                    <!-- JSON Schema options -->
+                    <div x-show="modelSettings.response_format_mode === 'json_schema'" x-cloak class="space-y-2.5">
+                        <!-- Starter Template picker -->
+                        <div class="space-y-1">
+                            <label for="chat-structured-template"
+                                class="text-caption font-bold uppercase tracking-wider block"
+                                style="color: var(--text-secondary);">{{ t('chat.structured_output.template_label') }}</label>
+                            <select id="chat-structured-template"
+                                x-model="structuredOutputTemplateKey"
+                                @change="applyStructuredOutputTemplate($event.target.value)"
+                                class="w-full min-w-0 px-2.5 py-1.5 text-xs border border-line rounded-xl bg-surface-muted focus:border-line-strong"
+                                style="color: var(--text-primary);">
+                                <option value="">{{ t('chat.structured_output.template_custom') }}</option>
+                                <template x-for="tpl in structuredOutputTemplates()" :key="tpl.key">
+                                    <option :value="tpl.key" x-text="tpl.label"></option>
+                                </template>
+                            </select>
+                        </div>
+
+                        <!-- Schema Name + Strict toggle -->
+                        <div class="flex items-end gap-2">
+                            <div class="flex-1 min-w-0 space-y-1">
+                                <label for="chat-structured-schema-name"
+                                    class="text-caption font-bold uppercase tracking-wider block"
+                                    style="color: var(--text-secondary);">{{ t('chat.structured_output.schema_name_label') }}</label>
+                                <input id="chat-structured-schema-name" type="text"
+                                    x-model="modelSettings.response_format_schema_name"
+                                    @input="onStructuredOutputChange()"
+                                    placeholder="{{ t('chat.structured_output.schema_name_placeholder') }}"
+                                    class="w-full min-w-0 px-2.5 py-1.5 text-xs font-mono border border-line rounded-xl bg-surface-muted focus:border-line-strong"
+                                    style="color: var(--text-primary);">
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0 pb-1">
+                                <span id="chat-structured-strict-label" class="text-caption font-semibold"
+                                    style="color: var(--text-primary);">{{ t('chat.structured_output.strict_label') }}</span>
+                                {{ ui.switch(
+                                    "Boolean(modelSettings.response_format_schema_strict)",
+                                    "modelSettings.response_format_schema_strict = !modelSettings.response_format_schema_strict; onStructuredOutputChange()",
+                                    size='sm',
+                                    active_class='bg-accent',
+                                    aria_labelledby='chat-structured-strict-label'
+                                ) }}
+                            </div>
+                        </div>
+
+                        <!-- Monospace JSON Schema editor -->
+                        <div class="space-y-1">
+                            <label for="chat-structured-schema-editor" class="sr-only">{{ t('chat.structured_output.schema_editor_label') }}</label>
+                            <textarea id="chat-structured-schema-editor"
+                                x-model="modelSettings.response_format_schema_text"
+                                @input="onStructuredOutputChange({ editedSchema: true })"
+                                rows="8" spellcheck="false"
+                                :aria-invalid="isStructuredOutputInvalid() ? 'true' : 'false'"
+                                aria-describedby="chat-structured-output-status"
+                                placeholder="{{ t('chat.structured_output.schema_editor_placeholder') }}"
+                                class="w-full min-w-0 px-2.5 py-2 text-xs font-mono border rounded-xl bg-surface-muted focus:border-line-strong resize-y"
+                                :class="isStructuredOutputInvalid() ? 'border-danger' : 'border-line'"
+                                style="color: var(--text-primary);"></textarea>
+
+                            <!-- Live validation status -->
+                            <div id="chat-structured-output-status" class="text-caption leading-snug">
+                                <div x-show="!isStructuredOutputInvalid()" class="flex items-center gap-1.5"
+                                    style="color: var(--text-success);">
+                                    <i data-lucide="check-circle-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
+                                    <span>{{ t('chat.structured_output.valid_schema') }}</span>
+                                </div>
+                                <div x-show="isStructuredOutputInvalid()" x-cloak role="alert"
+                                    data-structured-output-error
+                                    class="flex items-start gap-1.5"
+                                    style="color: var(--text-danger);">
+                                    <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0 mt-0.5"></i>
+                                    <span class="break-words min-w-0" x-text="structuredOutputSchemaError()"></span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Save -->
@@ -3626,7 +3804,13 @@
                 reasoning_effort: null,
                 thinking_budget_enabled: false,
                 thinking_budget_tokens: null,
+                response_format_mode: 'text',
+                response_format_schema_name: 'response',
+                response_format_schema_text: '',
+                response_format_schema_strict: true,
             },
+
+            structuredOutputTemplateKey: '',
 
             defaultModelSettings() {
                 return {
@@ -3641,7 +3825,206 @@
                     reasoning_effort: null,
                     thinking_budget_enabled: false,
                     thinking_budget_tokens: null,
+                    response_format_mode: 'text',
+                    response_format_schema_name: 'response',
+                    response_format_schema_text: '',
+                    response_format_schema_strict: true,
                 };
+            },
+
+            structuredOutputTemplates() {
+                return [
+                    {
+                        key: 'key_value',
+                        label: window.t('chat.structured_output.template_key_value'),
+                        name: 'key_value_extraction',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                title: { type: 'string' },
+                                summary: { type: 'string' },
+                                key_points: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                },
+                            },
+                            required: ['title', 'summary', 'key_points'],
+                            additionalProperties: false,
+                        },
+                    },
+                    {
+                        key: 'classification',
+                        label: window.t('chat.structured_output.template_classification'),
+                        name: 'classification',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                category: { type: 'string' },
+                                confidence: { type: 'number' },
+                                reasoning: { type: 'string' },
+                            },
+                            required: ['category', 'confidence', 'reasoning'],
+                            additionalProperties: false,
+                        },
+                    },
+                    {
+                        key: 'entity_list',
+                        label: window.t('chat.structured_output.template_entity_list'),
+                        name: 'entity_list',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                entities: {
+                                    type: 'array',
+                                    items: {
+                                        type: 'object',
+                                        properties: {
+                                            name: { type: 'string' },
+                                            type: { type: 'string' },
+                                        },
+                                        required: ['name', 'type'],
+                                        additionalProperties: false,
+                                    },
+                                },
+                            },
+                            required: ['entities'],
+                            additionalProperties: false,
+                        },
+                    },
+                ];
+            },
+
+            setStructuredOutputMode(mode) {
+                const normalized = (mode === 'json_object' || mode === 'json_schema') ? mode : 'text';
+                this.modelSettings.response_format_mode = normalized;
+                if (normalized === 'json_schema' && !(this.modelSettings.response_format_schema_text || '').trim()) {
+                    const first = this.structuredOutputTemplates()[0];
+                    if (first) {
+                        this.modelSettings.response_format_schema_text = JSON.stringify(first.schema, null, 2);
+                        if (!this.modelSettings.response_format_schema_name) {
+                            this.modelSettings.response_format_schema_name = 'response';
+                        }
+                        this.structuredOutputTemplateKey = first.key;
+                    }
+                }
+                this.onStructuredOutputChange();
+            },
+
+            applyStructuredOutputTemplate(key) {
+                if (!key) {
+                    this.structuredOutputTemplateKey = '';
+                    return;
+                }
+                const tpl = this.structuredOutputTemplates().find(t => t.key === key);
+                if (!tpl) return;
+                this.structuredOutputTemplateKey = tpl.key;
+                this.modelSettings.response_format_schema_text = JSON.stringify(tpl.schema, null, 2);
+                const currentName = (this.modelSettings.response_format_schema_name || '').trim();
+                const templateNames = new Set(['', 'response', ...this.structuredOutputTemplates().map(t => t.name)]);
+                if (templateNames.has(currentName)) {
+                    this.modelSettings.response_format_schema_name = tpl.name;
+                }
+                this.onStructuredOutputChange();
+            },
+
+            onStructuredOutputChange({ editedSchema = false } = {}) {
+                if (editedSchema) {
+                    this.structuredOutputTemplateKey = '';
+                }
+                this.onModelSettingsChange();
+                this.updateProfileDirty();
+            },
+
+            validateStructuredOutputSchema(text = this.modelSettings.response_format_schema_text) {
+                const raw = typeof text === 'string' ? text.trim() : '';
+                if (!raw) {
+                    return {
+                        valid: false,
+                        schema: null,
+                        error: window.t('chat.structured_output.error_empty'),
+                    };
+                }
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                        return {
+                            valid: false,
+                            schema: null,
+                            error: window.t('chat.structured_output.error_not_object'),
+                        };
+                    }
+                    return { valid: true, schema: parsed, error: '' };
+                } catch (e) {
+                    const detail = e && e.message ? String(e.message) : '';
+                    return {
+                        valid: false,
+                        schema: null,
+                        error: detail
+                            ? window.t('chat.structured_output.error_invalid_json').replace('{detail}', detail)
+                            : window.t('chat.structured_output.error_invalid_json_generic'),
+                    };
+                }
+            },
+
+            isStructuredOutputInvalid() {
+                if (this.modelSettings.response_format_mode !== 'json_schema') return false;
+                return !this.validateStructuredOutputSchema().valid;
+            },
+
+            structuredOutputSchemaError() {
+                if (this.modelSettings.response_format_mode !== 'json_schema') return '';
+                return this.validateStructuredOutputSchema().error;
+            },
+
+            buildResponseFormat() {
+                const mode = this.modelSettings.response_format_mode || 'text';
+                if (mode === 'json_object') {
+                    return { type: 'json_object' };
+                }
+                if (mode === 'json_schema') {
+                    const validation = this.validateStructuredOutputSchema();
+                    if (!validation.valid) return null;
+                    return {
+                        type: 'json_schema',
+                        json_schema: {
+                            name: (this.modelSettings.response_format_schema_name || '').trim() || 'response',
+                            schema: validation.schema,
+                            strict: Boolean(this.modelSettings.response_format_schema_strict),
+                        },
+                    };
+                }
+                return null;
+            },
+
+            normalizeStructuredOutputSettings(cfg) {
+                const mode = (cfg?.mode === 'json_object' || cfg?.mode === 'json_schema') ? cfg.mode : 'text';
+                return {
+                    mode,
+                    name: typeof cfg?.name === 'string' && cfg.name.trim() ? cfg.name : 'response',
+                    schemaText: typeof cfg?.schemaText === 'string' ? cfg.schemaText : '',
+                    strict: cfg?.strict !== undefined ? Boolean(cfg.strict) : true,
+                };
+            },
+
+            captureStructuredOutputSettings() {
+                return this.normalizeStructuredOutputSettings({
+                    mode: this.modelSettings.response_format_mode,
+                    name: this.modelSettings.response_format_schema_name,
+                    schemaText: this.modelSettings.response_format_schema_text,
+                    strict: this.modelSettings.response_format_schema_strict,
+                });
+            },
+
+            applyStructuredOutputSettings(cfg) {
+                const normalized = this.normalizeStructuredOutputSettings(cfg);
+                this.modelSettings.response_format_mode = normalized.mode;
+                this.modelSettings.response_format_schema_name = normalized.name;
+                this.modelSettings.response_format_schema_text = normalized.schemaText;
+                this.modelSettings.response_format_schema_strict = normalized.strict;
+                const matchedTpl = this.structuredOutputTemplates().find(
+                    t => JSON.stringify(t.schema, null, 2) === normalized.schemaText
+                );
+                this.structuredOutputTemplateKey = matchedTpl ? matchedTpl.key : '';
             },
 
             currentModelInfo() {
@@ -4611,6 +4994,10 @@
                 if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
                     gen.reasoning_effort = s.reasoning_effort;
                 }
+                const responseFormat = this.buildResponseFormat();
+                if (responseFormat) {
+                    gen.response_format = responseFormat;
+                }
                 return Object.keys(gen).length ? gen : null;
             },
 
@@ -4855,6 +5242,12 @@
                     ? this.resolveGatewayModelId(context._modelOverride)
                     : this.resolveApiModel(messages, context.model, variantUserIndex);
                 const generation = this.resolveApiGenerationOverrides(messages, variantUserIndex);
+                const responseFormat = this.buildResponseFormat();
+                if (responseFormat) {
+                    generation.response_format = responseFormat;
+                } else {
+                    delete generation.response_format;
+                }
                 return {
                     model,
                     messages: this.buildMessagesForApi(messages, context.systemPrompt, {
@@ -6839,7 +7232,14 @@
             return;
         }
         const params = profile.params || {};
+        const currentStructured = this.captureStructuredOutputSettings();
+        const savedStructured = this.normalizeStructuredOutputSettings(profile.structuredOutput);
+        const structuredDirty = currentStructured.mode !== savedStructured.mode
+            || currentStructured.name !== savedStructured.name
+            || currentStructured.schemaText !== savedStructured.schemaText
+            || currentStructured.strict !== savedStructured.strict;
         this.promptDirty = this.systemPrompt !== profile.content
+            || structuredDirty
             || this.samplingFields().some(({ key }) =>
                 (this.profileParamsDraft[key] ?? null) !== (params[key] ?? null));
     },
@@ -6869,6 +7269,9 @@
                 if (sysDefault) {
                     this.systemPrompt = sysDefault.content;
                     this.activePromptProfile = 'System Default';
+                    if (sysDefault.structuredOutput) {
+                        this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+                    }
                 }
             }
         } catch (e) {
@@ -6892,12 +7295,14 @@
         if (profile) {
             this.systemPrompt = profile.content;
             this.activePromptProfile = name;
+            this.applyStructuredOutputSettings(profile.structuredOutput);
             this.promptDirty = false;
             // Sync to current session
             const session = this.getChatSession(this.currentChatId, true);
             if (session) {
                 session.systemPrompt = profile.content;
                 session.activeProfile = this.activePromptProfile;
+                this.syncSessionModelSettingsFromUi(session);
             }
         }
     },
@@ -6911,6 +7316,12 @@
                 profile.params = Object.fromEntries(
                     Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
                 );
+            }
+            const structured = this.captureStructuredOutputSettings();
+            if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
+                delete profile.structuredOutput;
+            } else {
+                profile.structuredOutput = structured;
             }
             this._persistPromptProfiles();
             this.promptDirty = false;
@@ -6991,6 +7402,7 @@
         this._persistPromptProfiles();
         this.activePromptProfile = name;
         this.systemPrompt = '';
+        this.applyStructuredOutputSettings(null);
         this.promptDirty = false;
         this.newProfileNameDraft = name;
         this.editingPromptProfileName = true;
@@ -7900,6 +8312,7 @@
         if (this.hasPendingUploads()) return;
         if (!userText && images.length === 0 && documents.length === 0) return;
         if (!this.currentModel || this.isCurrentChatStreaming()) return;
+        if (this.isStructuredOutputInvalid()) return;
 
         // Clear input state
         this.inputMessage = '';
@@ -9709,14 +10122,72 @@
                 `;
     },
 
-    renderMarkdown(text) {
+    _renderStructuredJsonCard(cleanText) {
+        const trimmed = (cleanText || '').trim();
+        if (!trimmed) return null;
+        let parsed;
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch {
+            return null;
+        }
+        const prettyJson = JSON.stringify(parsed, null, 2);
+        const highlighted = (typeof hljs !== 'undefined' && typeof hljs.highlight === 'function' && hljs.getLanguage?.('json'))
+            ? hljs.highlight(prettyJson, { language: 'json' }).value
+            : this.escapeHtml(prettyJson);
+        const validLabel = this.escapeHtml(window.t('chat.structured_output.valid_json'));
+        const copyLabel = this.escapeHtml(window.t('chat.structured_output.copy_json'));
+        const checkIcon = '<svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>';
+        const copyIcon = '<svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+        const rawHtml = `
+            <div class="structured-json-card" data-structured-json-card>
+                <div class="structured-json-header">
+                    <span class="structured-json-badge" data-valid-json-badge>${checkIcon}<span>${validLabel}</span></span>
+                    <button type="button" class="structured-json-copy-btn" data-copy-json>${copyIcon}<span data-copy-json-label>${copyLabel}</span></button>
+                </div>
+                <pre class="structured-json-pre"><code class="hljs language-json">${highlighted}</code></pre>
+            </div>
+        `;
+        return DOMPurify.sanitize(rawHtml);
+    },
+
+    handleMessagesClick(event) {
+        const copyBtn = event?.target?.closest?.('.structured-json-copy-btn');
+        if (!copyBtn) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const card = copyBtn.closest('.structured-json-card');
+        const codeEl = card?.querySelector('pre code');
+        if (!codeEl) return;
+        this._copyText(codeEl.textContent || '').then(() => {
+            const labelEl = copyBtn.querySelector('[data-copy-json-label]');
+            const copyLabel = window.t('chat.structured_output.copy_json');
+            const copiedLabel = window.t('chat.structured_output.copied_json');
+            if (labelEl) labelEl.textContent = copiedLabel;
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('cluster.common.copied') || copiedLabel, 'polite');
+            }
+            setTimeout(() => {
+                if (labelEl) labelEl.textContent = copyLabel;
+            }, 2000);
+        });
+    },
+
+    renderMarkdown(text, opts = {}) {
         if (!text) return '';
         try {
             // Extract thinking blocks first
             const { thinkingBlocks, cleanText } = this.extractThinking(text);
 
-            // Parse clean text with marked and sanitize
-            let html = DOMPurify.sanitize(marked.parse(cleanText));
+            const rfType = opts?.responseFormat?.type;
+            let html = null;
+            if (rfType === 'json_object' || rfType === 'json_schema') {
+                html = this._renderStructuredJsonCard(cleanText);
+            }
+            if (html === null) {
+                // Parse clean text with marked and sanitize
+                html = DOMPurify.sanitize(marked.parse(cleanText));
+            }
 
             // Add thinking blocks at the beginning if they exist
             if (thinkingBlocks.length > 0) {
@@ -10305,6 +10776,10 @@
         codeBlocks.forEach(codeBlock => {
             const pre = codeBlock.parentElement;
             if (!pre) return;
+            if (pre.closest?.('.structured-json-card')) {
+                window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
+                return;
+            }
 
             window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
 
