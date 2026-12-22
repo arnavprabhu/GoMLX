@@ -262,7 +262,12 @@ MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
 # mlx-vlm's Gemma4Processor.apply_chat_template renders the messages again. It
 # moves audio markers to the last user turn and prints list system content.
-TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {"gemma4", "gemma4_unified", "diffusion_gemma"}
+TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {
+    "gemma4",
+    "gemma4_unified",
+    "diffusion_gemma",
+    "mistral_large5",
+}
 
 DIFFUSION_PREFILL_STEP_SIZE = 2048
 
@@ -562,6 +567,30 @@ def _apply_qwen4_moe_reasoning_mode(
         template_kwargs["reasoning_effort"] = mapped
 
 
+_MISTRAL_LARGE5_EFFORT_ALIASES: dict[str, str] = {
+    "off": "low",
+    "none": "low",
+    "minimal": "low",
+    "moderate": "high",
+    "medium": "high",
+    "xhigh": "max",
+    "maximum": "max",
+    "ultra": "max",
+}
+
+
+def _apply_mistral_large5_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    effort = template_kwargs.get("reasoning_effort")
+    if model_type != "mistral_large5" or not isinstance(effort, str):
+        return
+    mapped = _MISTRAL_LARGE5_EFFORT_ALIASES.get(effort.strip().lower())
+    if mapped is not None:
+        template_kwargs["reasoning_effort"] = mapped
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -572,6 +601,7 @@ def _apply_template_thinking_mode(
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
     _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
+    _apply_mistral_large5_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
@@ -2262,6 +2292,21 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
                     )
+                if model_type == "mistral_large5":
+                    from ..patches.mistral_large5 import (
+                        loading as mistral_large5_loading,
+                    )
+
+                    return mistral_large5_loading.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        load_vision=not bool(
+                            getattr(self._model_settings, "skip_vision_encoder", False)
+                        ),
+                        trust_remote_code=self._trust_remote_code,
+                    )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
                         self._model_name,
@@ -3073,7 +3118,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 )
             ):
                 formatted_messages.append(msg)
-            elif model_type == "glm5_next" and (
+            elif model_type in {"glm5_next", "mistral_large5"} and (
                 msg_num_images > 0 or msg_num_audios > 0
             ):
                 # mlx-vlm does not register GLM-5 in MODEL_CONFIG. Preserve
@@ -3179,6 +3224,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 formatted_messages.append(
                     {"role": role, "content": "".join(mimo_content)}
                 )
+            elif model_type == "mistral_large5":
+                formatted_messages.append(msg)
             elif msg_num_videos > 0:
                 # Qwen3-VL chat templates render {"type": "video"} as the
                 # vision_start/video_pad/vision_end block the processor expands
@@ -4006,13 +4053,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 field="messages",
             )
         if (
-            is_qwen4_exp_model_type(model_type)
+            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
             raise InvalidRequestError(
-                "This checkpoint is a text-only conversion and does not support "
-                "image or video input.",
+                "This model is loaded without a vision encoder and does not "
+                "support image or video input.",
                 field="messages",
             )
 

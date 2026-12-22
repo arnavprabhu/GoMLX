@@ -1503,8 +1503,8 @@
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
-                    disabled_expr='apiKeyVerifying',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong read-only:opacity-60 read-only:cursor-not-allowed disabled:opacity-60 disabled:cursor-not-allowed',
+                    readonly_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1512,8 +1512,9 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
+                    :disabled="!apiKeyInput.trim()"
+                    :aria-disabled="apiKeyVerifying ? 'true' : null"
                     :aria-busy="apiKeyVerifying ? 'true' : 'false'">
                     <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
@@ -2501,9 +2502,9 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary') %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
-                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
                             <span class="font-semibold flex-shrink-0" style="color: var(--text-primary);">{{ t('chat.recovery.refresh_failed_title') }}</span>
                             <span class="truncate" x-text="modelsRefreshError"></span>
@@ -2514,14 +2515,9 @@
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
                         </button>
-                        <button type="button" @click="modelsRefreshError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                        </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2533,11 +2529,6 @@
                         <button type="button" @click="_adminModelsList = null; selectModel(currentModel)"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
-                        </button>
-                        <button type="button" @click="modelSwitchError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -6750,8 +6741,25 @@
             this.apiKeyError = e?.message || window.t('chat.models_error_description');
         } finally {
             this.apiKeyVerifying = false;
+            if (!this.apiKeySet) {
+                this.$nextTick?.(() => {
+                    const target = this.$refs?.apiKeyInput || '#chat_api_key';
+                    if (window.omlxCommon?.focusFirstAvailable) {
+                        window.omlxCommon.focusFirstAvailable([target, '#chat_api_key']);
+                    } else {
+                        this.$refs?.apiKeyInput?.focus?.();
+                    }
+                });
+            }
         }
         if (this.apiKeySet) {
+            this.$nextTick?.(() => {
+                if (window.omlxCommon?.focusFirstAvailable) {
+                    window.omlxCommon.focusFirstAvailable([this.$refs?.messageInput]);
+                } else if (this.$refs?.messageInput && !this.$refs.messageInput.disabled) {
+                    this.$refs.messageInput.focus?.();
+                }
+            });
             await this.loadChatHistory();
             this.fetchMcpTools();
         }

@@ -1413,5 +1413,9 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "最大",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} トークン · {tier}",
-  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。"
+  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。",
+  "bench.progress.cancelling": "キャンセル中...",
+  "bench.progress.starting_badge": "開始中",
+  "ctx_bench.progress.cancelling": "キャンセル中...",
+  "acc_bench.progress.cancelling": "キャンセル中..."
 }

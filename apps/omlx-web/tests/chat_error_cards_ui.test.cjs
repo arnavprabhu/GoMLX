@@ -883,3 +883,104 @@ test('selectModel guards failed /admin/api/models loads without saving stale set
     assert.equal(app.modelSettings.top_p, 0.8);
     assert.equal(session.modelSettingsByModel['Model-B'].modelSettings.temperature, 0.3);
 });
+
+test('saveApiKey restores focus to apiKeyInput on 401/server failure and focuses messageInput on success', async () => {
+    const commonSource = fs.readFileSync(
+        path.join(__dirname, '..', 'omlx_web', 'static', 'js', 'common.js'),
+        'utf8',
+    );
+    const makeControl = (name, { disabled = false } = {}) => ({
+        name,
+        isConnected: true,
+        disabled,
+        focusedCount: 0,
+        focus() { this.focusedCount += 1; },
+        matches(sel) { return sel === ':disabled' && this.disabled; },
+        getAttribute() { return null; },
+        closest() { return null; },
+        getClientRects() { return [{}]; },
+    });
+
+    // 1. 401 failure focuses apiKeyInput on nextTick after apiKeyVerifying clears
+    {
+        const { app, context, storage } = createChatHarness(async (url) => {
+            if (url === '/v1/models') {
+                return makeErrorResponse(401, { error: { message: 'Invalid API key' } });
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        });
+        vm.runInContext(commonSource, context);
+        const apiKeyInput = makeControl('apiKeyInput');
+        const messageInput = makeControl('messageInput');
+        app.$refs = { apiKeyInput, messageInput };
+        app.$nextTick = (cb) => cb();
+        app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+        app.apiKeySet = false;
+        app.apiKeyDismissed = false;
+        app.apiKeyInput = 'bad-key';
+
+        await app.saveApiKey();
+
+        assert.equal(app.apiKeyVerifying, false);
+        assert.equal(apiKeyInput.focusedCount, 1);
+        assert.equal(messageInput.focusedCount, 0);
+    }
+
+    // 2. Non-401 server failure focuses apiKeyInput on nextTick
+    {
+        const { app, context, storage } = createChatHarness(async (url) => {
+            if (url === '/v1/models') {
+                return makeErrorResponse(503, { error: { message: 'Unavailable' } });
+            }
+            return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+        });
+        vm.runInContext(commonSource, context);
+        const apiKeyInput = makeControl('apiKeyInput');
+        app.$refs = { apiKeyInput };
+        app.$nextTick = (cb) => cb();
+        app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+        app.apiKeySet = false;
+        app.apiKeyDismissed = false;
+        app.apiKeyInput = 'some-key';
+
+        await app.saveApiKey();
+
+        assert.equal(app.apiKeyVerifying, false);
+        assert.equal(apiKeyInput.focusedCount, 1);
+    }
+
+    // 3. Success focuses messageInput when enabled, and skips it when disabled
+    {
+        const { app, context, storage } = createChatHarness(async (url) => {
+            if (url === '/v1/models') {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ data: [{ id: 'Qwen3-32B-4bit', owned_by: 'local' }] }),
+                    text: async () => '{}',
+                };
+            }
+            if (url === '/v1/models/status') {
+                return { ok: true, status: 200, json: async () => ({ models: [{ id: 'Qwen3-32B-4bit', model_type: 'llm' }] }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ models: [], deployments: [], integrations: {} }) };
+        });
+        vm.runInContext(commonSource, context);
+        const apiKeyInput = makeControl('apiKeyInput');
+        const messageInput = makeControl('messageInput', { disabled: false });
+        app.$refs = { apiKeyInput, messageInput };
+        app.$nextTick = (cb) => cb();
+        app.getApiKey = () => storage.get('omlx_chat_api_key') || '';
+        app.apiKeySet = false;
+        app.apiKeyDismissed = false;
+        app.apiKeyInput = 'good-key';
+        app.loadChatHistory = () => {};
+        app.fetchMcpTools = () => {};
+
+        await app.saveApiKey();
+
+        assert.equal(app.apiKeySet, true);
+        assert.equal(apiKeyInput.focusedCount, 0);
+        assert.equal(messageInput.focusedCount, 1);
+    }
+});

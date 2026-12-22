@@ -1,12 +1,12 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 71,
+    "total_runtime_invariants": 72,
     "total_math_api_invariants": 81,
     "total_quantization_invariants": 51,
     "total_api_invariants": 30,
-    "total_invariants": 168,
-    "total_speculative_invariants": 16
+    "total_invariants": 170,
+    "total_speculative_invariants": 17
   },
   "invariants": {
     "INV-SCH-01": {
@@ -1848,6 +1848,27 @@
       "production_symbols": [
         "_swap_modules",
         "require_native"
+      ]
+    },
+    "INV-MEM-10": {
+      "category": "runtime",
+      "subsystem": "memory",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_mem_10_mistral_large5_keys_only_indexer_kv_pricing",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_mem_10_mistral_large5_keys_only_indexer_kv_pricing",
+      "production_target": "omlx/memory_monitor.py",
+      "production_symbols": [
+        "estimate_mistral_large5_kv_bytes_per_token"
+      ]
+    },
+    "INV-SPEC-17": {
+      "category": "speculative",
+      "subsystem": "speculative",
+      "proof_node": "tests/formal/test_formal_speculative_invariants.py::test_inv_spec_17_mistral_large5_gdp_state_history_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback",
+      "production_target": "omlx/patches/mistral_large5/language.py",
+      "production_symbols": [
+        "LanguageModel",
+        "rollback_speculative_cache"
       ]
     },
     "INV-DS41-04": {

@@ -277,6 +277,91 @@
         }
     }
 
+    function resolveFocusTarget(target) {
+        if (!target) return null;
+        if (typeof target === 'string') {
+            const trimmed = target.trim();
+            if (!trimmed || typeof document === 'undefined') return null;
+            if (!/[#.\[\s>+~:]/.test(trimmed) && typeof document.getElementById === 'function') {
+                const byId = document.getElementById(trimmed);
+                if (byId) return byId;
+            }
+            if (typeof document.querySelector === 'function') {
+                try {
+                    const matched = document.querySelector(trimmed);
+                    if (matched) return matched;
+                } catch (_) {
+                    return null;
+                }
+            }
+            if (trimmed.startsWith('#') && !/[.\[\s>+~:]/.test(trimmed.slice(1)) && typeof document.getElementById === 'function') {
+                return document.getElementById(trimmed.slice(1));
+            }
+            return null;
+        }
+        return target;
+    }
+
+    function isFocusableControl(el) {
+        if (!el || typeof el.focus !== 'function') return false;
+        if (el.isConnected === false || el.hidden === true || el.disabled === true) return false;
+        if (typeof el.matches === 'function') {
+            try {
+                if (el.matches(':disabled')) return false;
+            } catch (_) {}
+        }
+        if (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') {
+            return false;
+        }
+        if (typeof el.closest === 'function') {
+            try {
+                if (el.closest('[inert], [hidden], dialog:not([open])')) return false;
+            } catch (_) {}
+        }
+        if (typeof getComputedStyle === 'function') {
+            const style = getComputedStyle(el);
+            if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+                return false;
+            }
+        }
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+            return false;
+        }
+        return true;
+    }
+
+    function focusFirstAvailable(targets) {
+        const list = Array.isArray(targets) ? targets : [targets];
+        for (const candidate of list) {
+            const el = resolveFocusTarget(candidate);
+            if (isFocusableControl(el)) {
+                el.focus();
+                return el;
+            }
+        }
+        return null;
+    }
+
+    function domId(prefix, value) {
+        const raw = value == null ? '' : String(value);
+        const safePrefix = String(prefix ?? 'id')
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'id';
+        const slug = raw
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48) || 'item';
+        let hash = 0x811c9dc5;
+        for (let i = 0; i < raw.length; i += 1) {
+            hash ^= raw.charCodeAt(i);
+            hash = Math.imul(hash, 0x01000193);
+        }
+        const suffix = (hash >>> 0).toString(36);
+        return `${safePrefix}-${slug}-${suffix}`;
+    }
+
     window.omlxCommon = {
         TELEMETRY_PAUSE_STORAGE_KEY,
         TELEMETRY_PAUSE_EVENT,
@@ -291,9 +376,11 @@
         startUpdateCheckTimer,
         copyFallback,
         copyText,
+        domId,
         downloadBlob,
         setTheme,
         applyTheme,
         makeScrollableRegion,
+        focusFirstAvailable,
     };
 })();
