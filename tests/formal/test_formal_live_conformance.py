@@ -2954,6 +2954,171 @@ def test_live_inv_clu_02_per_node_weight_ceiling_and_kv_fit():
         assert a.planned_weight_bytes + a.kv_cache_bytes <= node.usable_bytes
 
 
+def test_live_inv_clu_05_snapshot_store_budget_eviction_and_clear_generation(tmp_path):
+    """Live conformance for INV-CLU-05: SSDPromptSnapshotStore clamping, oversized guard, and clear race."""
+    from omlx.cluster import prompt_snapshot_cache as psc
+    from omlx.cluster.prompt_snapshot_cache import SSDPromptSnapshotStore
+
+    model = ("formal-model", None, None)
+
+    def _fake_wrap(cache, *, boundary=0, segment_start=0):
+        return cache, True
+
+    def _fake_save(path, wrapped):
+        size = int(wrapped[0])
+        with open(path, "wb") as handle:
+            handle.write(b"x" * size)
+
+    with (
+        patch.object(psc, "_register_snapshot_classes", lambda: None),
+        patch.object(psc, "_wrap_for_save", _fake_wrap),
+        patch.object(psc, "_save_prompt_snapshot", _fake_save),
+    ):
+        # 1. Negative max_bytes clamps to 0 and _evict_locked never raises KeyError
+        neg_store = SSDPromptSnapshotStore(tmp_path / "neg", step=4, max_bytes=-1)
+        assert neg_store.max_bytes == 0
+        assert neg_store.put(model, [0, 1, 2, 3], [64]) is False
+        neg_store._evict_locked()
+        assert len(neg_store) == 0
+        assert neg_store.nbytes == 0
+
+        # 2. Oversized write preserves existing valid entries and unlinks temp file
+        capped = SSDPromptSnapshotStore(tmp_path / "capped", step=4, max_bytes=100)
+        assert capped.put(model, [0, 1, 2, 3], [60]) is True
+        assert len(capped) == 1
+        assert capped.nbytes == 60
+        assert capped.put(model, [4, 5, 6, 7], [150]) is False
+        assert len(capped) == 1
+        assert capped.nbytes == 60
+        assert capped.present_boundaries(model, [0, 1, 2, 3]) == (4,)
+        assert len(list((tmp_path / "capped").glob("*.safetensors"))) == 1
+
+        # 3. Concurrent clear() between temp write and commit leaves no ghost entry
+        race_store = SSDPromptSnapshotStore(tmp_path / "race", step=4, max_bytes=512)
+
+        def _save_then_clear(path, wrapped):
+            _fake_save(path, wrapped)
+            race_store.clear()
+
+        with patch.object(psc, "_save_prompt_snapshot", _save_then_clear):
+            assert race_store.put(model, [0, 1, 2, 3], [64]) is False
+        assert len(race_store) == 0
+        assert race_store.nbytes == 0
+        assert list((tmp_path / "race").iterdir()) == []
+
+
+def test_live_inv_clu_06_rank_monitor_slice_kv_scaling():
+    """Live conformance for INV-CLU-06: rank_monitor() scales stage KV layers, rotating layers, and TP heads."""
+    from omlx.cluster.prefill_guard import rank_monitor
+
+    class _Cfg:
+        num_hidden_layers = 32
+        num_key_value_heads = 8
+        num_attention_heads = 32
+        head_dim = 128
+        hidden_size = 4096
+
+    class _Model:
+        args = _Cfg()
+
+    whole = rank_monitor(_Model())
+    stage = rank_monitor(_Model(), layer_count=8)
+    tp_stage = rank_monitor(_Model(), layer_count=8, tensor_parallel_size=2)
+    clamped = rank_monitor(_Model(), layer_count=999, tensor_parallel_size=16)
+
+    assert whole is not None
+    assert stage is not None
+    assert tp_stage is not None
+    assert clamped is not None
+
+    assert stage._num_kv_cache_layers == 8
+    assert clamped._num_kv_cache_layers <= 32
+    assert tp_stage._num_kv_heads == 4
+    assert clamped._num_kv_heads >= 1
+    assert stage.estimate_prompt_kv_bytes(4096) == pytest.approx(
+        whole.estimate_prompt_kv_bytes(4096) / 4, rel=0.01
+    )
+    assert tp_stage.estimate_prompt_kv_bytes(4096) == pytest.approx(
+        stage.estimate_prompt_kv_bytes(4096) / 2, rel=0.01
+    )
+
+
+def test_live_inv_clu_07_collective_prefill_one_hot_voting_agreement():
+    """Live conformance for INV-CLU-07: RankPrefillGuard.check_collective() agrees across all ranks."""
+    from omlx.cluster.prefill_guard import RankPrefillGuard, rank_monitor
+    from omlx.exceptions import PrefillMemoryExceededError
+
+    class _Cfg:
+        num_hidden_layers = 64
+        num_key_value_heads = 8
+        num_attention_heads = 64
+        head_dim = 128
+        hidden_size = 5120
+
+    class _Model:
+        args = _Cfg()
+
+    gib = 1024**3
+    monitor = rank_monitor(_Model(), layer_count=16)
+    g0 = RankPrefillGuard(monitor, rank=0, ceiling_bytes=64 * gib)
+    g1 = RankPrefillGuard(monitor, rank=1, ceiling_bytes=1 * gib)
+
+    # Local check diverges: rank 0 accepts, rank 1 rejects
+    g0.check(100_000, current_usage_bytes=1 * gib)
+    with pytest.raises(PrefillMemoryExceededError):
+        g1.check(100_000, current_usage_bytes=1 * gib)
+
+    class _SumVal:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def tolist(self):
+            return self._vals
+
+    class _CollectiveMX:
+        def __init__(self, rank, world_size, summed):
+            self._rank = rank
+            self._world_size = world_size
+            self._summed = summed
+            self.distributed = self
+
+        def init(self):
+            return self
+
+        def rank(self):
+            return self._rank
+
+        def size(self):
+            return self._world_size
+
+        def array(self, v):
+            return v
+
+        def all_sum(self, _v):
+            return _SumVal(self._summed)
+
+    # Collective one-hot vote [0, 1] makes both ranks reject unanimously
+    with pytest.raises(PrefillMemoryExceededError, match="rejected by rank 1"):
+        g0.check_collective(
+            100_000,
+            current_usage_bytes=1 * gib,
+            mx_module=_CollectiveMX(0, 2, [0, 1]),
+        )
+    with pytest.raises(PrefillMemoryExceededError):
+        g1.check_collective(
+            100_000,
+            current_usage_bytes=1 * gib,
+            mx_module=_CollectiveMX(1, 2, [0, 1]),
+        )
+
+    # Collective vote [0, 0] admits all ranks
+    g0.check_collective(
+        2048,
+        current_usage_bytes=1 * gib,
+        mx_module=_CollectiveMX(0, 2, [0, 0]),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Quantization Live Conformance (INV-Q2, Q3, Q5, Q6..Q8, Q10, Q12, Q15, Q16, Q18, Q19B)
 # ---------------------------------------------------------------------------
@@ -4403,6 +4568,11 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     n_rows, n_groups, gs = 8, 2, 32
     in_dim = n_groups * gs
     w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Include a float16 subnormal row that produces -2^-25 candidate scales
+    w_np[-3, : gs // 2] = -(2.0**-24)
+    w_np[-3, gs // 2 : gs] = -8.0 * (2.0**-24)
+    w_np[-3, gs : gs + gs // 2] = -(2.0**-24)
+    w_np[-3, gs + gs // 2 :] = -8.0 * (2.0**-24)
     # Make last two rows constant-value degenerate groups (denom <= 0)
     w_np[-2, :] = 0.0
     w_np[-1, :] = 0.375
@@ -4433,8 +4603,24 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
         assert bool(mx.all(mx.isfinite(s1)).item())
         assert bool(mx.all(mx.isfinite(b1)).item())
+        assert bool(mx.all(mx.isfinite(err1)).item())
         assert float(mx.min(mx.abs(s1)).item()) > 0.0
-        assert bool(mx.all(err1 <= err0 + 1e-6).item())
+        assert bool(
+            mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item()
+        )
+
+    # Direct underflowing initial scale (-2^-25) must stay finite and non-zero
+    sub_grouped = grouped[-3:-2]
+    sub_imp = imp[-3:-2]
+    underflow_s0 = mx.full((1, n_groups, 1), -(2.0**-25), dtype=mx.float32)
+    underflow_b0 = mx.full((1, n_groups, 1), -(2.0**-24), dtype=mx.float32)
+    sub_s1, sub_b1 = oq._weighted_lsq_refit(
+        sub_grouped, sub_imp, underflow_s0, underflow_b0, 4, mx.float16
+    )
+    mx.eval(sub_s1, sub_b1)
+    assert bool(mx.all(mx.isfinite(sub_s1)).item())
+    assert bool(mx.all(mx.isfinite(sub_b1)).item())
+    assert float(mx.min(mx.abs(sub_s1)).item()) > 0.0
 
     # End-to-end _weighted_affine_quantize with non-uniform importance
     packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
@@ -4444,6 +4630,7 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     assert tuple(biases.shape) == (n_rows, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(mx.min(mx.abs(scales)).item()) > 0.0
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
@@ -4674,6 +4861,35 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
             assert bool(
                 mx.array_equal(pw_fault, pw_base).item()
             ), f"Expected exact rollback for bits={bits}, fault={fault}"
+
+    w_high = mx.full((e_cnt, n_out, k_in), 45000.0, dtype=mx.float32)
+    all_tiers_with_u68 = (4, 6, 8, 2, 3, 5, 14, 22, 23, 25)
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
+    ):
+        for bits in all_tiers_with_u68:
+            for mse_clip in (True, False):
+                pw_hi, sc_hi = streaming._pack_batched_experts_v4(
+                    w_high,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    [16],
+                    h_sh,
+                    hadamard=True,
+                    mse_clip=mse_clip,
+                    alpha=0.0,
+                    scale_dtype=mx.float16,
+                    batch_experts=1,
+                )
+                mx.eval(pw_hi, sc_hi)
+                assert sc_hi.dtype == mx.float16
+                assert bool(mx.all(mx.isfinite(sc_hi)).item())
+                sc_hi_f32 = sc_hi.astype(mx.float32)
+                assert bool(mx.all(sc_hi_f32 >= 0.0).item())
+                assert float(mx.max(sc_hi_f32)) <= 65504.0
 
 
 # ---------------------------------------------------------------------------

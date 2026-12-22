@@ -33,6 +33,17 @@ from omlx._distribution import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 UPSTREAM_REPO_RE = re.compile(r"jundot/omlx", re.IGNORECASE)
+LEGACY_FORMULA_SOURCE_URL = (
+    "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"
+)
+FORBIDDEN_GOMLX_FORMULA_URL = (
+    "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz"
+)
+TOP_LEVEL_FORMULA_URL_RE = re.compile(r'^  url "([^"\n]+)"$')
+GOMLX_RELEASE_TARBALL_URL_RE = re.compile(
+    r"^https://github\.com/arnavprabhu/GoMLX/archive/refs/tags/"
+    r"v[0-9]+\.[0-9]+(?:[0-9A-Za-z._-]*[0-9A-Za-z])?\.tar\.gz$"
+)
 UPSTREAM_TEAM_ID_RE = re.compile(r"PSK5Q5T46L")
 HARDCODED_OMLX_RE = re.compile(r"(?<![A-Za-z])oMLX")
 HARDCODED_BREW_UPGRADE_RE = re.compile(r"\bbrew\s+upgrade\s+omlx\b")
@@ -295,6 +306,33 @@ def find_hardcoded_omlx_in_markdown(rel_path: str, text: str) -> list[str]:
     return violations
 
 
+def extract_top_level_formula_url(formula_text: str) -> str:
+    """Return the single two-space-indented top-level url value from a formula."""
+    matches = [
+        match.group(1)
+        for line in formula_text.splitlines()
+        if (match := TOP_LEVEL_FORMULA_URL_RE.fullmatch(line)) is not None
+    ]
+    assert (
+        len(matches) == 1
+    ), f"Expected exactly 1 top-level formula url line, found {len(matches)}"
+    return matches[0]
+
+
+def assert_valid_formula_source_url(formula_text: str) -> str:
+    """Validate that a formula's top-level url is the legacy upstream or a GoMLX release tarball."""
+    assert "arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz" not in formula_text
+    url = extract_top_level_formula_url(formula_text)
+    assert (
+        url != FORBIDDEN_GOMLX_FORMULA_URL
+    ), f"Nonexistent GoMLX release URL is forbidden: {url}"
+    assert (
+        url == LEGACY_FORMULA_SOURCE_URL
+        or GOMLX_RELEASE_TARBALL_URL_RE.fullmatch(url) is not None
+    ), f"Unexpected top-level formula url: {url!r}"
+    return url
+
+
 def _collect_target_files() -> list[Path]:
     paths: list[Path] = []
     for rel in USER_FACING_FILES:
@@ -395,14 +433,7 @@ class TestReadmeAndPackagingIdentity:
     def test_formula_points_to_gomlx(self):
         formula = (REPO_ROOT / "Formula" / "omlx.rb").read_text(encoding="utf-8")
         assert 'homepage "https://github.com/arnavprabhu/GoMLX"' in formula
-        # No GoMLX release tag exists yet, so the packaged tarball is
-        # upstream's published v0.8.6rc1, matching the formula's sha256;
-        # a GoMLX tarball url for that tag would 404. The release
-        # workflow rewrites url/sha256 on the first GoMLX release.
-        assert (
-            'url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"'
-            in formula
-        )
+        assert_valid_formula_source_url(formula)
         assert (
             'head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"' in formula
         )
