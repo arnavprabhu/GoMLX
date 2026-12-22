@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import re
@@ -15,10 +16,14 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TESTS_ROOT = REPO_ROOT / "tests"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 BUILD_WHEELS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-wheels.yml"
 VERIFY_SCRIPT_PATH = REPO_ROOT / "scripts" / "verify_custom_kernels.py"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+PROPERTY_KERNEL_TESTS_PATH = (
+    TESTS_ROOT / "property" / "test_prop_quantization_and_kernels.py"
+)
 
 EXPECTED_KERNEL_PACKAGES = (
     "attention",
@@ -28,20 +33,237 @@ EXPECTED_KERNEL_PACKAGES = (
     "sparse_index",
 )
 
-EXPECTED_NATIVE_KERNEL_TESTS = (
-    "tests/test_custom_kernel_abi_probe.py",
-    "tests/test_custom_kernel_import_warning.py",
-    "tests/test_oqh.py",
-    "tests/formal/test_formal_live_conformance.py",
-    "tests/test_sym_block_int.py",
-    "tests/test_decode_fast_sdpa.py",
-    "tests/test_qwen4_qsa_native_indexer.py",
-    "tests/test_qwen4_qsa_native_topk.py",
-    "tests/test_qwen4_qsa_sparse_gqa.py",
-    "tests/test_dsa_indexer_scores_mma.py",
-    "tests/test_deepseek_v41_native_attention.py",
-    "tests/property/test_prop_quantization_and_kernels.py",
+NATIVE_KERNEL_MARKER_EXPR = '-m "native_kernel and not slow and not integration"'
+XDIST_GPU_SERIAL_FLAGS = "-n 3 --dist loadgroup --no-loadscope-reorder"
+
+_NON_NAX_NATIVE_GUARD_RE = re.compile(
+    r"(has_symbol|is_native_available|has_native|NATIVE_AVAILABLE|sym_int_available|"
+    r"sparse_prefill_available|STAGING_AVAILABLE|_native_available|"
+    r"_native_indexer_available|_MASK_FOLD_AVAILABLE|_MMA_SCORE_AVAILABLE|"
+    r"indexing\.available|pair_eligible|apply_muse_glimmer_q4_prefill_patch|"
+    r"omlx\.custom_kernels|native extension|native kernel|native build|"
+    r"oQh kernels|native t5|native DSpark|native Qwen4|native MoE staging|"
+    r"native sparse|native fa256|GLM.*native|quant_matmul extension|"
+    r"lowbit native|sym_int native|requires the native extension|"
+    r"sparse_index kernels)",
+    re.IGNORECASE,
 )
+
+_HARDWARE_ONLY_GUARD_RE = re.compile(
+    r"(?:not\s+[^,\)]*(?:is_nax_available|_nax_available|nax_enabled|"
+    r"nax_indexer_available|nax_sparse_mla_available|sym_int_nax_available|"
+    r"_on_nax|_a8_ready|_nax_weighted_sum_ready|_nax_qmm_ready|"
+    r"oq_a8_available|ane_available|_kernel_defective_here)|"
+    r"OMLX_TEST_K2_ANE|needs_nax|_needs_nax|"
+    r"tensor[- ]unit|M5\s*\(NAX\)|M5\s+NAX|NAX\s+GPU|NAX\s+kernel|"
+    r"NAX\s+hosts|split-K\s+decode\s+needs\s+NAX|"
+    r"requires\s+(?:local\s+)?ANE|Live\s+ANE|oQ\s+A8\s+NAX|bundled\s+NAX)",
+    re.IGNORECASE,
+)
+
+
+def _node_has_native_kernel_mark(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr == "native_kernel":
+            return True
+    return False
+
+
+def _expr_is_non_nax_native_guard(text: str) -> bool:
+    if not _NON_NAX_NATIVE_GUARD_RE.search(text):
+        return False
+    # `is_nax_available() or not fast.is_native_available()` targets non-NAX GPUs.
+    if re.search(r"\bnon-NAX\b", text, re.IGNORECASE):
+        return True
+    return not _HARDWARE_ONLY_GUARD_RE.search(text)
+
+
+def _expr_is_hardware_only_guard(text: str) -> bool:
+    if re.search(r"\bnon-NAX\b", text, re.IGNORECASE):
+        return False
+    return bool(_HARDWARE_ONLY_GUARD_RE.search(text))
+
+
+def _decorator_list_has_hardware_guard(
+    decorators: list[ast.expr], skip_vars: dict[str, str]
+) -> bool:
+    for dec in decorators:
+        dec_s = ast.unparse(dec)
+        resolved = skip_vars.get(dec_s, dec_s)
+        if _expr_is_hardware_only_guard(resolved):
+            return True
+    return False
+
+
+def _decorator_list_has_native_mark(decorators: list[ast.expr]) -> bool:
+    return any(_node_has_native_kernel_mark(dec) for dec in decorators)
+
+
+def _find_unmarked_non_nax_native_guards(source: str, label: str) -> list[str]:
+    """Return descriptions of non-NAX native skip guards outside native_kernel scope."""
+    tree = ast.parse(source, filename=label)
+
+    parent: dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+
+    skip_vars: dict[str, str] = {}
+    module_marked = False
+    module_hardware_only = False
+    module_non_nax_guard = False
+
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign):
+            continue
+        value_s = ast.unparse(stmt.value)
+        for target in stmt.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id == "pytestmark":
+                if _node_has_native_kernel_mark(stmt.value):
+                    module_marked = True
+                if _expr_is_hardware_only_guard(value_s):
+                    module_hardware_only = True
+                if _expr_is_non_nax_native_guard(value_s):
+                    module_non_nax_guard = True
+            elif "skipif" in value_s:
+                skip_vars[target.id] = value_s
+
+    if module_marked or module_hardware_only:
+        return []
+
+    violations: list[str] = []
+    if module_non_nax_guard:
+        violations.append(f"{label}: module pytestmark skips on native extension")
+
+    # Collect top-level functions and methods.
+    functions: dict[
+        str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, list[ast.expr]]
+    ] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[stmt.name] = (stmt, [])
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    functions[f"{stmt.name}.{item.name}"] = (item, stmt.decorator_list)
+
+    # Find helper functions and fixtures that contain direct non-NAX native skips.
+    helper_guards: dict[str, list[int]] = {}
+    fixture_native_param_marked: set[str] = set()
+
+    for _qual, (fn, cls_decs) in functions.items():
+        if fn.name.startswith("test_"):
+            continue
+        is_fixture = any("fixture" in ast.unparse(d) for d in fn.decorator_list)
+        if is_fixture:
+            for dec in fn.decorator_list:
+                if isinstance(dec, ast.Call):
+                    for kw in dec.keywords:
+                        if kw.arg == "params" and _node_has_native_kernel_mark(
+                            kw.value
+                        ):
+                            fixture_native_param_marked.add(fn.name)
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Call):
+                continue
+            if ast.unparse(sub.func) not in ("pytest.skip", "skip"):
+                continue
+            cond = ""
+            cur: ast.AST = sub
+            while cur in parent:
+                cur = parent[cur]
+                if isinstance(cur, ast.If):
+                    cond = ast.unparse(cur.test)
+                    break
+                if cur is fn:
+                    break
+            guard_text = f"{cond} {ast.unparse(sub)}"
+            if _expr_is_non_nax_native_guard(
+                guard_text
+            ) and not _decorator_list_has_hardware_guard(
+                [*cls_decs, *fn.decorator_list], skip_vars
+            ):
+                helper_guards.setdefault(fn.name, []).append(sub.lineno)
+
+    for qual, (fn, cls_decs) in functions.items():
+        if not fn.name.startswith("test_"):
+            continue
+        all_decs = [*cls_decs, *fn.decorator_list]
+        if _decorator_list_has_native_mark(all_decs):
+            continue
+        if _decorator_list_has_hardware_guard(all_decs, skip_vars):
+            continue
+
+        # 1. Check skipif decorators on function or enclosing class.
+        for dec in all_decs:
+            dec_s = ast.unparse(dec)
+            resolved = skip_vars.get(dec_s, dec_s)
+            if "skipif" in resolved and _expr_is_non_nax_native_guard(resolved):
+                violations.append(
+                    f"{label}:{fn.lineno} {qual} has unmarked native skipif"
+                )
+                break
+
+        # 2. Check pytest.param(..., marks=...) inside parametrize decorators.
+        for dec in all_decs:
+            for sub in ast.walk(dec):
+                if (
+                    isinstance(sub, ast.Call)
+                    and ast.unparse(sub.func) == "pytest.param"
+                ):
+                    for kw in sub.keywords:
+                        if kw.arg != "marks":
+                            continue
+                        marks_s = ast.unparse(kw.value)
+                        resolved = marks_s
+                        for var_name, var_val in skip_vars.items():
+                            if re.search(rf"\b{re.escape(var_name)}\b", resolved):
+                                resolved = f"{resolved} {var_val}"
+                        if _expr_is_non_nax_native_guard(
+                            resolved
+                        ) and not _node_has_native_kernel_mark(kw.value):
+                            violations.append(
+                                f"{label}:{sub.lineno} {qual} has unmarked native pytest.param"
+                            )
+
+        # 3. Check direct pytest.skip calls inside the test body.
+        for sub in ast.walk(fn):
+            if not isinstance(sub, ast.Call):
+                continue
+            call_fn = ast.unparse(sub.func)
+            if call_fn in ("pytest.skip", "skip"):
+                cond = ""
+                cur = sub
+                while cur in parent:
+                    cur = parent[cur]
+                    if isinstance(cur, ast.If):
+                        cond = ast.unparse(cur.test)
+                        break
+                    if cur is fn:
+                        break
+                guard_text = f"{cond} {ast.unparse(sub)}"
+                if _expr_is_non_nax_native_guard(guard_text):
+                    violations.append(
+                        f"{label}:{sub.lineno} {qual} has unmarked native pytest.skip"
+                    )
+                    break
+            elif isinstance(sub.func, ast.Name) and sub.func.id in helper_guards:
+                violations.append(
+                    f"{label}:{sub.lineno} {qual} calls native-guarded helper {sub.func.id}"
+                )
+                break
+
+        # 4. Check fixtures with native skip guards unless native param is marked.
+        arg_names = {a.arg for a in fn.args.args}
+        for fix_name in arg_names & helper_guards.keys():
+            if fix_name not in fixture_native_param_marked:
+                violations.append(
+                    f"{label}:{fn.lineno} {qual} uses native-guarded fixture {fix_name}"
+                )
+
+    return violations
 
 
 def _load_verify_module() -> types.ModuleType:
@@ -475,11 +697,11 @@ class TestCustomKernelsWorkflow:
             "omlx/scheduler.py",
             "setup.py",
             "pyproject.toml",
+            "pytest.ini",
             "Makefile",
             ".github/workflows/ci.yml",
             ".github/workflows/build-wheels.yml",
             "scripts/verify_custom_kernels.py",
-            *EXPECTED_NATIVE_KERNEL_TESTS,
             "tests/property/conftest.py",
         ],
     )
@@ -502,6 +724,118 @@ class TestCustomKernelsWorkflow:
             == "true"
         )
 
+    @pytest.mark.parametrize(
+        "changed_path",
+        [
+            "tests/test_native_example.py",
+            "tests/formal/test_native_nested.py",
+        ],
+    )
+    def test_path_filter_runs_on_native_kernel_marked_test_edits_and_removals(
+        self, tmp_path: Path, changed_path: str
+    ) -> None:
+        repo, base_sha = _init_temp_repo(tmp_path)
+        target = repo / changed_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Pad past pipe buffer size to ensure base-commit checks never trip SIGPIPE.
+        target.write_text(
+            "import pytest\n\n@pytest.mark.native_kernel\ndef test_ok():\n    pass\n"
+            + ("# padding\n" * 10_000),
+            encoding="utf-8",
+        )
+        _git(repo, "add", changed_path)
+        _git(repo, "commit", "-m", f"add marked {changed_path}")
+
+        assert (
+            _run_change_detector(repo, event_name="pull_request", pr_base_sha=base_sha)
+            == "true"
+        )
+        assert (
+            _run_change_detector(repo, event_name="push", push_before_sha=base_sha)
+            == "true"
+        )
+
+        # Removing the marker or deleting the file must still trigger via base commit.
+        marked_sha = _git(repo, "rev-parse", "HEAD")
+        target.write_text("def test_ok():\n    pass\n", encoding="utf-8")
+        _git(repo, "add", changed_path)
+        _git(repo, "commit", "-m", f"unmark {changed_path}")
+        assert (
+            _run_change_detector(
+                repo, event_name="pull_request", pr_base_sha=marked_sha
+            )
+            == "true"
+        )
+
+        _git(repo, "rm", changed_path)
+        _git(repo, "commit", "-m", f"delete {changed_path}")
+        assert (
+            _run_change_detector(
+                repo, event_name="pull_request", pr_base_sha=marked_sha
+            )
+            == "true"
+        )
+
+    def test_all_non_nax_native_extension_guards_have_native_kernel_marker(
+        self,
+    ) -> None:
+        violations: list[str] = []
+        marked_files = 0
+        for path in sorted(TESTS_ROOT.rglob("test_*.py")):
+            if path.resolve() == Path(__file__).resolve():
+                continue
+            source = path.read_text(encoding="utf-8")
+            if "native_kernel" in source:
+                marked_files += 1
+            rel = str(path.relative_to(REPO_ROOT))
+            violations.extend(_find_unmarked_non_nax_native_guards(source, rel))
+
+        assert (
+            marked_files >= 30
+        ), f"expected >= 30 marked test files, found {marked_files}"
+        assert not violations, (
+            "Non-NAX native extension tests must be tagged with @pytest.mark.native_kernel:\n"
+            + "\n".join(violations)
+        )
+
+    def test_ast_gate_rejects_unmarked_non_nax_native_guard_and_allows_nax_only(
+        self,
+    ) -> None:
+        unmarked_skip = (
+            "import pytest\n"
+            "def test_unmarked():\n"
+            "    if not fast.has_symbol('t5_qmv'):\n"
+            "        pytest.skip('native t5 kernels unavailable')\n"
+        )
+        assert _find_unmarked_non_nax_native_guards(unmarked_skip, "tmp.py")
+
+        unmarked_skipif = (
+            "import pytest\n"
+            "@pytest.mark.skipif(not oqh_fast.has_native(), reason='oQh kernels not built')\n"
+            "def test_unmarked_skipif():\n"
+            "    pass\n"
+        )
+        assert _find_unmarked_non_nax_native_guards(unmarked_skipif, "tmp.py")
+
+        marked_skip = (
+            "import pytest\n"
+            "@pytest.mark.native_kernel\n"
+            "def test_marked():\n"
+            "    if not fast.has_symbol('t5_qmv'):\n"
+            "        pytest.skip('native t5 kernels unavailable')\n"
+        )
+        assert not _find_unmarked_non_nax_native_guards(marked_skip, "tmp.py")
+
+        nax_only = (
+            "import pytest\n"
+            "needs_nax = pytest.mark.skipif(not is_nax_available(), reason='needs an M5 (NAX) GPU')\n"
+            "@needs_nax\n"
+            "def test_nax_only():\n"
+            "    if not fast.has_symbol('moe_weighted_sum'):\n"
+            "        pytest.skip('moe_weighted_sum native kernel unavailable')\n"
+        )
+        assert not _find_unmarked_non_nax_native_guards(nax_only, "tmp.py")
+
     def test_custom_kernels_runs_all_native_suites_and_uploads_results(self) -> None:
         ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
         steps = ci["jobs"]["custom-kernels"]["steps"]
@@ -512,14 +846,11 @@ class TestCustomKernelsWorkflow:
             if step.get("name") == "Run targeted native kernel tests"
         )
         run_cmd = pytest_step["run"]
-        assert '-m "not slow and not integration"' in run_cmd
-        assert "-n 3 --dist loadgroup --no-loadscope-reorder" in run_cmd
+        assert NATIVE_KERNEL_MARKER_EXPR in run_cmd
+        assert XDIST_GPU_SERIAL_FLAGS in run_cmd
         assert "--junitxml=custom-kernels-test-results.xml" in run_cmd
-        for test_path in EXPECTED_NATIVE_KERNEL_TESTS:
-            assert (REPO_ROOT / test_path).is_file(), f"missing test file: {test_path}"
-            assert (
-                test_path in run_cmd
-            ), f"missing from custom-kernels step: {test_path}"
+        assert "native_kernel" in run_cmd
+        assert "tests/" in run_cmd
 
         upload_step = next(
             step
@@ -539,10 +870,14 @@ class TestCustomKernelsWorkflow:
         assert match is not None, "missing test-kernels target in Makefile"
         recipe = match.group(1)
         assert "scripts/verify_custom_kernels.py" in recipe
-        assert '-m "not slow and not integration"' in recipe
-        assert "-n 3 --dist loadgroup --no-loadscope-reorder" in recipe
-        for test_path in EXPECTED_NATIVE_KERNEL_TESTS:
-            assert test_path in recipe, f"missing from make test-kernels: {test_path}"
+        assert NATIVE_KERNEL_MARKER_EXPR in recipe
+        assert XDIST_GPU_SERIAL_FLAGS in recipe
+        assert "--junitxml=custom-kernels-test-results.xml" in recipe
+        assert "tests/" in recipe
+        assert (
+            "scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml"
+            in recipe
+        )
 
     @pytest.mark.parametrize(
         "changed_path",
@@ -550,6 +885,7 @@ class TestCustomKernelsWorkflow:
             "README.md",
             "docs/TESTING.md",
             "apps/omlx-web/README.md",
+            "tests/test_unrelated_pure_python.py",
         ],
     )
     def test_path_filter_skips_unrelated_pr_and_runs_schedule(
@@ -574,6 +910,7 @@ class TestCustomKernelsWorkflow:
         assert _run_change_detector(repo, event_name="workflow_dispatch") == "true"
 
     def test_custom_kernels_runs_and_verifies_native_property_tests(self) -> None:
+        verify = _load_verify_module()
         ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
         steps = ci["jobs"]["custom-kernels"]["steps"]
         verify_idx = next(
@@ -588,20 +925,31 @@ class TestCustomKernelsWorkflow:
         assert "schedule" in profile_expr
         assert "workflow_dispatch" in profile_expr
         assert "'deep'" in profile_expr and "'ci'" in profile_expr
-        assert (
-            "tests/property/test_prop_quantization_and_kernels.py" in prop_step["run"]
-        )
+        assert NATIVE_KERNEL_MARKER_EXPR in prop_step["run"]
         assert "--junitxml=custom-kernels-test-results.xml" in prop_step["run"]
-        property_runs = [
+        pytest_runs = [
             step
             for step in steps
             if "python -m pytest" in step.get("run", "")
-            and "tests/property/test_prop_quantization_and_kernels.py"
-            in step.get("run", "")
+            and NATIVE_KERNEL_MARKER_EXPR in step.get("run", "")
         ]
-        assert property_runs == [prop_step]
+        assert pytest_runs == [prop_step]
 
         assert (
             "scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml"
             in gate_step["run"]
         )
+
+        # Confirm the three required native property tests carry @pytest.mark.native_kernel.
+        tree = ast.parse(PROPERTY_KERNEL_TESTS_PATH.read_text(encoding="utf-8"))
+        marked_props = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _decorator_list_has_native_mark(node.decorator_list)
+        }
+        expected_props = {
+            *verify.REQUIRED_SYM_INT_PROPERTY_TESTS,
+            verify.NAX_PROPERTY_TEST,
+        }
+        assert expected_props <= marked_props, expected_props - marked_props

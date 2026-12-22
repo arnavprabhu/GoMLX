@@ -100,6 +100,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Node 22 LTS
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -194,6 +196,30 @@ jobs:
 
       - name: Check Tailwind CSS freshness
         run: python apps/omlx-web/build_css.py --check
+
+      - name: Cache Biome CLI
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/omlx/biome
+          key: ${{ runner.os }}-biome-${{ hashFiles('scripts/check_js.py') }}
+
+      - name: Test JS static check runner
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_check_js.py
+
+      - name: Check JavaScript syntax and diff-scoped Biome lint/format
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          else
+            BASE_SHA="HEAD~1"
+          fi
+          python scripts/check_js.py --check all --base "$BASE_SHA" --head HEAD
 
       - name: Run web UI Python tests
         run: >-
@@ -454,7 +480,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          SKIP: gomlx-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
+          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
@@ -627,7 +653,69 @@ jobs:
           path: test-results.xml
           retention-days: 14
 
-  mac-app-build:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mac_app: ${{ steps.detect.outputs.mac_app }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect macOS app changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Unconditional run for event: $EVENT_NAME"
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+            DIFF_SPEC="${BASE_REF}...HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          else
+            BASE_REF="HEAD~1"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          fi
+
+          if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" > /dev/null; then
+            echo "Base ref '$BASE_REF' not available; running macOS app build and tests."
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git -c core.quotepath=false diff --name-only "$DIFF_SPEC")"
+          matched=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              apps/omlx-mac/*|.github/workflows/ci.yml)
+                matched=true
+                echo "Matched macOS app-relevant path: $path"
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          if [ "$matched" = "true" ]; then
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No macOS app changes detected; skipping macOS app build and tests."
+            echo "mac_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  mac-app-build-run:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.mac_app == 'true' }}
     runs-on: macos-26
     timeout-minutes: 30
     env:
@@ -657,6 +745,36 @@ jobs:
           -testRegion US
           CODE_SIGNING_ALLOWED=NO
           test
+
+  mac-app-build:
+    needs: [changes, mac-app-build-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify macOS app build gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          MAC_APP_CHANGED: ${{ needs.changes.outputs.mac_app }}
+          BUILD_RESULT: ${{ needs.mac-app-build-run.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Change detection failed or was cancelled (changes=$CHANGES_RESULT)."
+            exit 1
+          fi
+
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "macOS app build and tests succeeded."
+            exit 0
+          fi
+
+          if [ "$MAC_APP_CHANGED" = "false" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "No macOS app changes detected; mac-app-build-run skipped."
+            exit 0
+          fi
+
+          echo "::error::mac-app-build-run did not succeed (mac_app=$MAC_APP_CHANGED, mac-app-build-run=$BUILD_RESULT)."
+          exit 1
 
   custom-kernels:
     runs-on: macos-26
@@ -706,15 +824,19 @@ jobs:
               omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
               omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
               omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
-              setup.py | pyproject.toml | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
-              tests/test_custom_kernel_*.py | tests/test_oqh.py | tests/formal/test_formal_live_conformance.py | \
-              tests/test_sym_block_int.py | tests/test_decode_fast_sdpa.py | \
-              tests/test_qwen4_qsa_native_indexer.py | tests/test_qwen4_qsa_native_topk.py | tests/test_qwen4_qsa_sparse_gqa.py | \
-              tests/test_dsa_indexer_scores_mma.py | tests/test_deepseek_v41_native_attention.py | \
-              tests/property/test_prop_quantization_and_kernels.py | tests/property/conftest.py)
+              setup.py | pyproject.toml | pytest.ini | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
+              tests/property/conftest.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
+                ;;
+              tests/*.py)
+                if { [ -f "$path" ] && grep -q 'native_kernel' "$path"; } || \
+                   git grep -q 'native_kernel' "$BASE_REF" -- "$path"; then
+                  matched=true
+                  echo "Matched native_kernel test path: $path"
+                  break
+                fi
                 ;;
             esac
           done <<< "$changed_files"
@@ -763,21 +885,10 @@ jobs:
             && 'deep' || 'ci' }}
         run: >-
           python -m pytest
-          -m "not slow and not integration"
+          -m "native_kernel and not slow and not integration"
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=custom-kernels-test-results.xml
-          tests/test_custom_kernel_abi_probe.py
-          tests/test_custom_kernel_import_warning.py
-          tests/test_oqh.py
-          tests/formal/test_formal_live_conformance.py
-          tests/test_sym_block_int.py
-          tests/test_decode_fast_sdpa.py
-          tests/test_qwen4_qsa_native_indexer.py
-          tests/test_qwen4_qsa_native_topk.py
-          tests/test_qwen4_qsa_sparse_gqa.py
-          tests/test_dsa_indexer_scores_mma.py
-          tests/test_deepseek_v41_native_attention.py
-          tests/property/test_prop_quantization_and_kernels.py
+          $(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
 
       - name: Verify native kernel property test execution
         if: steps.changes.outputs.run == 'true'

@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck web test-web test-web-py test-web-browser app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck lint-js format-check-js web test-web test-web-py test-web-browser app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -54,20 +54,10 @@ kernels: clean-kernels
 # Verify compiled native custom kernels and run the CI native kernel test suite.
 test-kernels:
 	$(PYTHON) scripts/verify_custom_kernels.py
-	$(PYTHON) -m pytest -m "not slow and not integration" -n 3 --dist loadgroup --no-loadscope-reorder \
+	$(PYTHON) -m pytest -m "native_kernel and not slow and not integration" \
+		-n 3 --dist loadgroup --no-loadscope-reorder \
 		--junitxml=custom-kernels-test-results.xml \
-		tests/test_custom_kernel_abi_probe.py \
-		tests/test_custom_kernel_import_warning.py \
-		tests/test_oqh.py \
-		tests/formal/test_formal_live_conformance.py \
-		tests/test_sym_block_int.py \
-		tests/test_decode_fast_sdpa.py \
-		tests/test_qwen4_qsa_native_indexer.py \
-		tests/test_qwen4_qsa_native_topk.py \
-		tests/test_qwen4_qsa_sparse_gqa.py \
-		tests/test_dsa_indexer_scores_mma.py \
-		tests/test_deepseek_v41_native_attention.py \
-		tests/property/test_prop_quantization_and_kernels.py
+		$$(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
 	$(PYTHON) scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml
 
 # Delete compiled custom kernels and their CMake build trees.
@@ -87,6 +77,14 @@ format-check:
 
 typecheck:
 	$(PYTHON) scripts/check_static.py --check mypy $(STATIC_ARGS)
+
+lint-js:
+	$(PYTHON) scripts/check_js.py --check syntax $(FILES)
+	$(PYTHON) scripts/check_js.py --check lint $(STATIC_ARGS)
+
+format-check-js:
+	$(PYTHON) scripts/check_js.py --check syntax $(FILES)
+	$(PYTHON) scripts/check_js.py --check format $(STATIC_ARGS)
 
 # Rebuild the web UI CSS and normalize its translation files.
 web:

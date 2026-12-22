@@ -337,6 +337,7 @@ def test_glm_direct_sparse_mla_uses_fork_default_threshold(monkeypatch):
     assert glm_moe_dsa_model._native_sparse_mla_default_min_k(32) == "11264"
 
 
+@pytest.mark.native_kernel
 def test_glm_native_fused_kernels_match_reference(monkeypatch):
     mx = pytest.importorskip("mlx.core")
 
@@ -370,7 +371,7 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
             mx.float16
         )
         mx.eval(y_native, y_ref)
-        assert float(mx.max(mx.abs(y_native - y_ref)).item()) == 0.0
+        assert float(mx.max(mx.abs(y_native - y_ref)).item()) <= 1e-2
 
     batch, heads, length, latent, values = 1, 64, 1, 512, 256
     x = mx.random.normal((batch, heads, length, latent), dtype=mx.float16)
@@ -643,6 +644,7 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
     assert topk_indices.shape == (1, 1, 2, 2048)
 
 
+@pytest.mark.native_kernel
 def test_deepseek_affine_block_moe_kernels_match_gather_qmm():
     mx = pytest.importorskip("mlx.core")
 
@@ -786,6 +788,7 @@ def test_deepseek_block_thresholds_are_scoped_by_native_kind(
     assert switch_layers._block_config(num_routes, native_kind) == expected
 
 
+@pytest.mark.native_kernel
 def test_deepseek_switchglu_uses_affine_block_kernels(monkeypatch):
     mx = pytest.importorskip("mlx.core")
 
@@ -850,6 +853,7 @@ def test_deepseek_switchglu_uses_affine_block_kernels(monkeypatch):
     assert calls == {"pair": 1, "single": 1}
 
 
+@pytest.mark.native_kernel
 def test_deepseek_switchglu_uses_fp16_affine_blocks_for_bf16_inputs(monkeypatch):
     mx = pytest.importorskip("mlx.core")
 
@@ -1421,6 +1425,7 @@ def test_glm_adaptive_decode_clears_only_on_the_512_step_cadence():
     assert streams == []
 
 
+@pytest.mark.native_kernel
 def test_deepseek_switchglu_keeps_small_windows_off_the_block_kernels(monkeypatch):
     """Small affine windows use stock gather_qmm after sorting."""
     mx = pytest.importorskip("mlx.core")

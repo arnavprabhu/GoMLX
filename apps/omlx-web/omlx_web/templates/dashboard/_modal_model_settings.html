@@ -567,6 +567,24 @@
                                class="text-xs text-amber-700">{{ t('modal.model_settings.ssd_ngram_offload_forced') }}</p>
                         </div>
 
+                        <!-- Skip Vision Encoder -->
+                        <div class="px-4 py-3.5" x-show="selectedModel?.skip_vision_encoder_supported" x-cloak>
+                            <div class="flex items-start justify-between gap-3">
+                                <div class="min-w-0">
+                                    <span id="mms-skip-vision-encoder-label" class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.skip_vision_encoder') }}</span>
+                                    <p class="text-xs text-neutral-500 mt-0.5"
+                                       x-text="window.t('modal.model_settings.skip_vision_encoder_hint').replace('{size}', formatByteCount(selectedModel?.vision_encoder_bytes))"></p>
+                                </div>
+                                {{ ui.switch(
+                                    'modelSettings.skip_vision_encoder',
+                                    'modelSettings.skip_vision_encoder = !modelSettings.skip_vision_encoder',
+                                    inactive_class='bg-neutral-200',
+                                    extra_cls='flex-shrink-0 mt-0.5 focus:ring-2 focus:ring-offset-2 focus:ring-black',
+                                    aria_labelledby='mms-skip-vision-encoder-label',
+                                ) }}
+                            </div>
+                        </div>
+
                         <!-- MoE Expert Offload -->
                         <template x-if="selectedModel?.moe_expert_offload_supported === true">
                             <div class="px-4 py-3.5 space-y-3">
@@ -754,13 +772,13 @@
                                 <summary class="cursor-pointer select-none text-xs font-medium text-neutral-700">
                                     {{ t('modal.model_settings.gpu_power_limit_guide_title') }}
                                 </summary>
-                                <table class="mt-2 w-full text-xs text-neutral-600 tabular-nums">
+                                {% call ui.data_table(caption=t('modal.model_settings.gpu_power_limit_guide_title'), cls='mt-2 w-full text-xs text-neutral-600 tabular-nums') %}
                                     <thead>
                                         <tr class="text-left text-neutral-500">
-                                            <th class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_limit') }}</th>
-                                            <th class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_answer') }}</th>
-                                            <th class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_energy') }}</th>
-                                            <th class="py-1 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_prompt') }}</th>
+                                            <th scope="col" class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_limit') }}</th>
+                                            <th scope="col" class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_answer') }}</th>
+                                            <th scope="col" class="py-1 pr-2 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_energy') }}</th>
+                                            <th scope="col" class="py-1 font-medium">{{ t('modal.model_settings.gpu_power_limit_guide_prompt') }}</th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -773,10 +791,10 @@
                                             ('5 W', '-36 ~ -48%', '-49 ~ -52%', '-75 ~ -78%'),
                                             ('2 W', '-67 ~ -78%', '-47 ~ -52%', '-90 ~ -91%'),
                                         ] %}
-                                        <tr><td class="py-0.5 pr-2">{{ w }}</td><td class="pr-2">{{ ans }}</td><td class="pr-2">{{ eng }}</td><td>{{ prm }}</td></tr>
+                                        <tr><th scope="row" class="py-0.5 pr-2 text-left font-normal">{{ w }}</th><td class="pr-2">{{ ans }}</td><td class="pr-2">{{ eng }}</td><td>{{ prm }}</td></tr>
                                         {% endfor %}
                                     </tbody>
-                                </table>
+                                {% endcall %}
                                 <p class="mt-2 text-xs text-neutral-500">{{ t('modal.model_settings.gpu_power_limit_guide_note') }}</p>
                             </details>
                         </div>
@@ -1541,7 +1559,7 @@
                                         :title="t('modal.model_settings.profiles.expose_as_model')"
                                         :aria-pressed="!!newProfile.expose_as_model"
                                         :class="newProfile.expose_as_model
-                                            ? 'bg-emerald-600 text-white border-emerald-600'
+                                            ? 'solid-success border'
                                             : 'bg-white text-neutral-500 border-neutral-200 hover:text-neutral-900 hover:border-neutral-400'"
                                         class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 border rounded-full text-caption font-bold transition-colors">
                                     API
@@ -1581,7 +1599,7 @@
                                                 :title="t('modal.model_settings.profiles.expose_as_model')"
                                                 :aria-pressed="!!(p._editExposeAsModel ?? p.expose_as_model)"
                                                 :class="(p._editExposeAsModel ?? p.expose_as_model)
-                                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                                    ? 'solid-success border'
                                                     : 'bg-white text-neutral-500 border-neutral-200 hover:text-neutral-900 hover:border-neutral-400'"
                                                 class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 border rounded-lg text-caption font-bold transition-colors">
                                             API
