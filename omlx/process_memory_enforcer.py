@@ -2048,22 +2048,46 @@ class ProcessMemoryEnforcer:
                 continue
 
             if victim_target is not None:
-                if (
-                    victim_entry
-                    and victim_entry.engine is not None
-                    and hasattr(victim_entry.engine, "abort_all_requests")
-                ):
-                    result = await victim_entry.engine.abort_all_requests()
-                    aborted = max(0, int(result or 0))
-                    if aborted > 0:
-                        logger.warning(
-                            f"Aborted {aborted} requests on "
-                            f"'{victim_target}' before eviction"
-                        )
-                logger.warning(
-                    f"Evicting model '{victim_target}' (pressure={new_level})"
-                )
-                await self._engine_pool._unload_engine(victim_target)
+                unload_completed = False
+                try:
+                    if (
+                        victim_entry
+                        and victim_entry.engine is not None
+                        and hasattr(victim_entry.engine, "abort_all_requests")
+                    ):
+                        try:
+                            result = await victim_entry.engine.abort_all_requests()
+                        except Exception:
+                            logger.warning(
+                                "Failed to abort requests on '%s' before eviction",
+                                victim_target,
+                                exc_info=True,
+                            )
+                        else:
+                            aborted = max(0, int(result or 0))
+                            if aborted > 0:
+                                logger.warning(
+                                    f"Aborted {aborted} requests on "
+                                    f"'{victim_target}' before eviction"
+                                )
+                    logger.warning(
+                        f"Evicting model '{victim_target}' (pressure={new_level})"
+                    )
+                    await self._engine_pool._unload_engine(victim_target)
+                    unload_completed = True
+                finally:
+                    if not unload_completed:
+                        async with self._engine_pool._lock:
+                            entry = self._engine_pool._entries.get(victim_target)
+                            if (
+                                entry is not None
+                                and entry.engine is not None
+                                and entry.pending_unload_reason
+                                == "memory pressure eviction"
+                            ):
+                                entry.pending_unload_reason = None
+                                entry.pending_unload_allow_pinned = False
+                                entry.abort_requested = False
                 continue
 
             if busy_target is not None:

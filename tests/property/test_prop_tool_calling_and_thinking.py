@@ -899,6 +899,55 @@ def test_anthropic_thinking_config_rejects_all_negative_budgets(budget: int) -> 
 
 
 @given(
+    prefix=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=126, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=40,
+    ).filter(lambda s: bool(s.strip())),
+    suffix=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=126, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=40,
+    ).filter(lambda s: bool(s.strip())),
+    path=st.from_regex(r"[A-Za-z0-9_./-]{1,24}", fullmatch=True),
+)
+def test_qwen_quoted_parameter_close_preserves_literal_closing_tag(
+    prefix: str,
+    suffix: str,
+    path: str,
+) -> None:
+    from omlx.api.tool_calling import _with_quoted_parameter_closes
+
+    value = f"{prefix}</parameter>{suffix}"
+    block_body = (
+        f"\n<parameter=content>\n{value}\n</parameter>\n"
+        f"<parameter=path>\n{path}\n</parameter>\n"
+    )
+    props: dict[str, object] = {
+        "content": {"type": "string"},
+        "path": {"type": "string"},
+    }
+    truncated: dict[str, object] = {"content": prefix, "path": path}
+
+    restored = _with_quoted_parameter_closes(block_body, props, truncated)
+    assert restored == {"content": value, "path": path}
+
+    # Non-string schema parameters must never be expanded.
+    non_string_props: dict[str, object] = {
+        "content": {"type": "integer"},
+        "path": {"type": "string"},
+    }
+    assert (
+        _with_quoted_parameter_closes(block_body, non_string_props, truncated)
+        == truncated
+    )
+
+
+@given(
     variant=st.sampled_from(
         [
             "gemma-4-26B-A4B-it",
