@@ -123,7 +123,10 @@ struct DownloadsScreen: View {
 
             ActiveDownloadsSection(
                 tasks: vm.activeTasks,
-                onCancel: { id in vm.cancel(taskId: id, client: services.client) }
+                onPause: { id in vm.pause(taskId: id, client: services.client) },
+                onResume: { id in vm.resume(taskId: id, client: services.client) },
+                onCancel: { id in vm.cancel(taskId: id, client: services.client) },
+                onRemove: { id in vm.remove(taskId: id, client: services.client) }
             )
 
             CompletedTasksSection(
@@ -550,7 +553,10 @@ private struct SearchDropdown: View {
 
 private struct ActiveDownloadsSection: View {
     let tasks: [HFTaskDTO]
+    let onPause: (String) -> Void
+    let onResume: (String) -> Void
     let onCancel: (String) -> Void
+    let onRemove: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
 
@@ -576,43 +582,93 @@ private struct ActiveDownloadsSection: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "icloud.and.arrow.down")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(theme.blueDot)
+                                    .foregroundStyle(task.statusEnum == .paused ? theme.amberDot : theme.blueDot)
                                 Text(task.ggufFilesText.map { "\(task.repoId) · \($0)" } ?? task.repoId)
                                     .font(.omlxMono(DesignTokens.FontSize.callout))
                                     .foregroundStyle(theme.text)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Spacer(minLength: 4)
-                                if let speed = task.speedText {
+                                if task.statusEnum != .paused, let speed = task.speedText {
                                     Text(speed)
                                         .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                         .foregroundStyle(theme.blueDot)
                                 }
                                 Text(String(localized: "downloads.progress.bytes",
-                                            defaultValue: "\(Int(task.progress))% · \(formatBytes(task.downloadedSize)) of \(formatBytes(task.totalSize))",
+                                            defaultValue: "\(Int(task.progress))% · \(ByteFormat.binary(task.downloadedSize)) of \(ByteFormat.binary(task.totalSize))",
                                             comment: "Per-row progress line during downloads. Placeholders: percent, bytes downloaded, total bytes"))
                                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
-                                if let eta = task.etaText {
+                                if task.statusEnum != .paused, let eta = task.etaText {
                                     Text(String(localized: "downloads.progress.eta",
                                                 defaultValue: "\(eta) left",
                                                 comment: "Remaining download time after the progress line. Placeholder: duration such as 2h 30m"))
                                         .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                         .foregroundStyle(theme.textSecondary)
                                 }
-                                Button {
-                                    onCancel(task.taskId)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 11))
+                                if task.statusEnum == .pending || task.statusEnum == .downloading {
+                                    Button {
+                                        onPause(task.taskId)
+                                    } label: {
+                                        Image(systemName: "pause.fill")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "downloads.pause.help",
+                                                 defaultValue: "Pause",
+                                                 comment: "Tooltip on the Pause button for an active or queued download"))
+                                } else if task.statusEnum == .paused {
+                                    Button {
+                                        onResume(task.taskId)
+                                    } label: {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "downloads.resume.help",
+                                                 defaultValue: "Resume",
+                                                 comment: "Tooltip on the Resume button for a paused download"))
                                 }
-                                .buttonStyle(.omlx(.plain, size: .small))
-                                .help(String(localized: "downloads.cancel.help",
-                                             defaultValue: "Cancel",
-                                             comment: "Tooltip on the X button that cancels a download task"))
+                                if task.statusEnum == .pending || task.statusEnum == .downloading || task.statusEnum == .paused {
+                                    Button {
+                                        onCancel(task.taskId)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "downloads.cancel.help",
+                                                 defaultValue: "Cancel",
+                                                 comment: "Tooltip on the X button that cancels a download task"))
+                                }
+                                if task.statusEnum == .paused || (task.statusEnum != .pending && task.statusEnum != .downloading) {
+                                    Button {
+                                        onRemove(task.taskId)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "downloads.remove.help",
+                                                 defaultValue: "Remove",
+                                                 comment: "Tooltip on the trash button that removes a download task from the list"))
+                                }
                             }
-                            ProgressBar(progress: task.progress / 100, colors: [Color(rgb24: 0x0A84FF), Color(rgb24: 0x5E5CE6)])
-                            StatusChip(task: task)
+                            ProgressBar(
+                                progress: task.progress / 100,
+                                colors: task.statusEnum == .paused
+                                    ? [theme.amberDot, theme.amberDot]
+                                    : [Color(rgb24: 0x0A84FF), Color(rgb24: 0x5E5CE6)]
+                            )
+                            HStack(spacing: 12) {
+                                StatusChip(task: task)
+                                if !task.error.isEmpty {
+                                    Text(task.error)
+                                        .font(.omlxMono(10.5))
+                                        .foregroundStyle(theme.redDot)
+                                        .lineLimit(2)
+                                }
+                            }
                         }
                     }
                 }
@@ -1025,7 +1081,7 @@ private struct HardwareRecommendedSection: View {
                     }
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(formatBytes(rec.memory.scenarios.now.usableBytes))
+                        Text(ByteFormat.binary(rec.memory.scenarios.now.usableBytes))
                             .font(.omlxMono(DesignTokens.FontSize.body, weight: .semibold))
                             .foregroundStyle(theme.text)
                         Text(String(localized: "downloads.recommended.usable",
@@ -1133,7 +1189,7 @@ private struct HardwareRecommendedSection: View {
     }
 
     private func memoryLine(_ rec: HFRecommendationsResponse) -> String {
-        let total = formatBytes(rec.memory.totalBytes)
+        let total = ByteFormat.binary(rec.memory.totalBytes)
         return "\(total) unified · \(rec.device.bandwidthGbps) GB/s · Guard: \(rec.memory.tier)"
     }
 
@@ -1149,7 +1205,7 @@ private struct HardwareRecommendedSection: View {
         let paramsText = paramsB >= 10 ? String(format: "%.0fB", paramsB) : String(format: "%.1fB", paramsB)
         var parts = [
             item.moe ? "MoE \(paramsText)" : "Dense \(paramsText)",
-            formatBytes(item.residentBytes),
+            ByteFormat.binary(item.residentBytes),
             "~\(formatContext(item.maxContext)) ctx",
             String(format: "~%.0f tok/s", item.tokensPerSecond),
         ]

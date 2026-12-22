@@ -33,15 +33,18 @@ def app_client():
 
 @pytest.fixture(autouse=True)
 def reset_mcp_manager_getter():
-    """Each test gets a clean ``_get_mcp_manager`` slot.
+    """Each test gets clean module-global MCP route callbacks.
 
-    Routes consult a module-global callback; without this fixture a prior
-    test's getter would leak into the next test's no-manager path.
+    Routes consult module-global callbacks; without this fixture a prior
+    test's getter would leak into the next test.
     """
-    original = mcp_routes._get_mcp_manager
+    original_manager = mcp_routes._get_mcp_manager
+    original_exposed = mcp_routes._get_mcp_tools_exposed
     mcp_routes._get_mcp_manager = None
+    mcp_routes._get_mcp_tools_exposed = None
     yield
-    mcp_routes._get_mcp_manager = original
+    mcp_routes._get_mcp_manager = original_manager
+    mcp_routes._get_mcp_tools_exposed = original_exposed
 
 
 def _make_status(name, state=MCPServerState.CONNECTED, tools_count=0, error=None):
@@ -265,3 +268,57 @@ class TestExecuteMcpTool:
         r = app_client.post("/v1/mcp/execute", json={"arguments": {}})
         assert r.status_code == 422
         mgr.execute_tool.assert_not_awaited()
+
+
+class TestMcpToolsExposedGuard:
+    def test_blocks_all_endpoints_when_not_exposed(self, app_client):
+        mgr = MagicMock()
+        mgr.get_all_tools.return_value = []
+        mgr.get_server_status.return_value = []
+        mgr.execute_tool = AsyncMock()
+        mcp_routes.set_mcp_manager_getter(lambda: mgr)
+        mcp_routes.set_mcp_tools_exposed_getter(lambda: False)
+
+        tools_res = app_client.get("/v1/mcp/tools")
+        assert tools_res.status_code == 403
+        assert tools_res.json()["detail"] == "MCP tools are not exposed to clients"
+
+        servers_res = app_client.get("/v1/mcp/servers")
+        assert servers_res.status_code == 403
+        assert servers_res.json()["detail"] == "MCP tools are not exposed to clients"
+
+        exec_res = app_client.post(
+            "/v1/mcp/execute",
+            json={"tool_name": "srv__add", "arguments": {"a": 1}},
+        )
+        assert exec_res.status_code == 403
+        assert exec_res.json()["detail"] == "MCP tools are not exposed to clients"
+        mgr.get_all_tools.assert_not_called()
+        mgr.get_server_status.assert_not_called()
+        mgr.execute_tool.assert_not_awaited()
+
+    def test_allows_all_endpoints_when_exposed(self, app_client):
+        tool = MCPTool(
+            server_name="srv",
+            name="add",
+            description="Add",
+            input_schema={"type": "object"},
+        )
+        result = MCPToolResult(tool_name="srv__add", content="2", is_error=False)
+        mgr = MagicMock()
+        mgr.get_all_tools.return_value = [tool]
+        mgr.get_server_status.return_value = [
+            _make_status("srv", state=MCPServerState.CONNECTED, tools_count=1)
+        ]
+        mgr.execute_tool = AsyncMock(return_value=result)
+        mcp_routes.set_mcp_manager_getter(lambda: mgr)
+        mcp_routes.set_mcp_tools_exposed_getter(lambda: True)
+
+        assert app_client.get("/v1/mcp/tools").status_code == 200
+        assert app_client.get("/v1/mcp/servers").status_code == 200
+        exec_res = app_client.post(
+            "/v1/mcp/execute",
+            json={"tool_name": "srv__add", "arguments": {"a": 1}},
+        )
+        assert exec_res.status_code == 200
+        mgr.execute_tool.assert_awaited_once_with("srv__add", {"a": 1})

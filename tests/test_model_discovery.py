@@ -172,6 +172,20 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_nemotron_parse_vlm_without_vision_config(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "nemotron_parse_v3_5",
+                    "architectures": ["RadioMBartPrefixForCausalLM"],
+                    "encoder": {"hidden_size": 1152},
+                    "decoder": {"hidden_size": 1024},
+                }
+            )
+        )
+
+        assert detect_model_type(tmp_path) == "vlm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -2863,6 +2877,218 @@ class TestGgufDiscovery:
         assert (model.model_type, model.config_model_type) == ("llm", "llama")
         link = Path(model.model_path) / "Llama-Q4_K_M.gguf"
         assert link.resolve() == blob.resolve()
+
+    def test_ollama_store_discovers_manifests_and_blobs_read_only(
+        self, tmp_path, write_gguf
+    ):
+        ollama_dir = tmp_path / ".ollama" / "models"
+        blobs_dir = ollama_dir / "blobs"
+        blobs_dir.mkdir(parents=True)
+
+        model_hex = "a" * 64
+        proj_hex = "b" * 64
+        v2_hex = "c" * 64
+        model_blob = write_gguf(
+            blobs_dir / f"sha256-{model_hex}",
+            {
+                "general.architecture": "llama",
+                "llama.block_count": 32,
+                "tokenizer.chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}",
+            },
+        )
+        proj_blob = write_gguf(
+            blobs_dir / f"sha256-{proj_hex}",
+            {
+                "general.architecture": "clip",
+                "clip.projector_type": "mlp",
+            },
+        )
+        v2_blob = write_gguf(
+            blobs_dir / f"sha256-{v2_hex}",
+            {"general.architecture": "qwen2"},
+        )
+
+        # manifests/ default library entry with optional projector
+        m1 = (
+            ollama_dir
+            / "manifests"
+            / "registry.ollama.ai"
+            / "library"
+            / "llama3.2"
+            / "latest"
+        )
+        m1.parent.mkdir(parents=True)
+        m1.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "layers": [
+                        {
+                            "mediaType": "application/vnd.ollama.image.model",
+                            "digest": f"sha256:{model_hex}",
+                        },
+                        {
+                            "mediaType": "application/vnd.ollama.image.projector",
+                            "digest": f"sha256:{proj_hex}",
+                        },
+                    ],
+                }
+            )
+        )
+
+        # manifests-v2/ custom namespace entry
+        m2 = (
+            ollama_dir
+            / "manifests-v2"
+            / "registry.ollama.ai"
+            / "alice"
+            / "qwen2.5"
+            / "7b"
+        )
+        m2.parent.mkdir(parents=True)
+        m2.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "layers": [
+                        {
+                            "mediaType": "application/vnd.ollama.image.model",
+                            "digest": f"sha256:{v2_hex}",
+                        },
+                    ],
+                }
+            )
+        )
+
+        gguf_root = tmp_path / "gguf"
+        models = discover_models_from_dirs([ollama_dir], gguf_root)
+
+        assert sorted(models) == [
+            "ollama--alice--qwen2.5--7b",
+            "ollama--llama3.2--latest",
+        ]
+        m_llama = models["ollama--llama3.2--latest"]
+        assert m_llama.model_format == "gguf"
+        assert m_llama.source_type == "ollama"
+        assert m_llama.model_type == "vlm"
+        assert m_llama.source_path == str(model_blob)
+
+        wrapper = Path(m_llama.model_path)
+        assert wrapper.parent == gguf_root
+        model_link = wrapper / "ollama--llama3.2--latest.gguf"
+        proj_link = wrapper / "ollama--llama3.2--latest-mmproj.gguf"
+        assert model_link.is_symlink() and model_link.resolve() == model_blob.resolve()
+        assert proj_link.is_symlink() and proj_link.resolve() == proj_blob.resolve()
+        assert (wrapper / "chat_template.jinja").read_text().startswith("{% for m")
+
+        # Removing a manifest and pruning removes the stale wrapper folder.
+        m2.unlink()
+        rescanned = discover_models_from_dirs([ollama_dir], gguf_root)
+        assert list(rescanned) == ["ollama--llama3.2--latest"]
+        gguf.prune_model_folders(
+            gguf_root, {Path(info.model_path).name for info in rescanned.values()}
+        )
+        assert [p.name for p in gguf_root.iterdir()] == [wrapper.name]
+        # Original Ollama blob is untouched.
+        assert v2_blob.exists()
+
+    def test_ollama_store_skips_malformed_dangling_and_non_gguf_entries(
+        self, tmp_path, write_gguf, caplog
+    ):
+        ollama_dir = tmp_path / ".ollama" / "models"
+        blobs_dir = ollama_dir / "blobs"
+        blobs_dir.mkdir(parents=True)
+
+        good_hex = "1" * 64
+        bad_hex = "2" * 64
+        write_gguf(blobs_dir / f"sha256-{good_hex}", {"general.architecture": "llama"})
+        (blobs_dir / f"sha256-{bad_hex}").write_bytes(b"NOT_A_GGUF_FILE")
+
+        base = ollama_dir / "manifests" / "registry.ollama.ai" / "library"
+        for name, content in (
+            ("corrupt/latest", "{not json"),
+            (
+                "dangling/latest",
+                json.dumps(
+                    {
+                        "layers": [
+                            {
+                                "mediaType": "application/vnd.ollama.image.model",
+                                "digest": f"sha256:{'9' * 64}",
+                            }
+                        ]
+                    }
+                ),
+            ),
+            (
+                "nongguf/latest",
+                json.dumps(
+                    {
+                        "layers": [
+                            {
+                                "mediaType": "application/vnd.ollama.image.model",
+                                "digest": f"sha256:{bad_hex}",
+                            }
+                        ]
+                    }
+                ),
+            ),
+            (
+                "valid/latest",
+                json.dumps(
+                    {
+                        "layers": [
+                            {
+                                "mediaType": "application/vnd.ollama.image.model",
+                                "digest": f"sha256:{good_hex}",
+                            }
+                        ]
+                    }
+                ),
+            ),
+        ):
+            target = base / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+
+        with caplog.at_level("WARNING"):
+            models = discover_models_from_dirs([ollama_dir], tmp_path / "gguf")
+
+        assert list(models) == ["ollama--valid--latest"]
+        assert any("corrupt" in rec.message for rec in caplog.records)
+        assert any("dangling" in rec.message for rec in caplog.records)
+        assert any("not a valid GGUF" in rec.message for rec in caplog.records)
+
+    def test_lmstudio_store_discovers_nested_ggufs_and_respects_local_precedence(
+        self, tmp_path, write_gguf
+    ):
+        local_dir = tmp_path / "local-models"
+        lmstudio_dir = tmp_path / ".lmstudio" / "models"
+        local_gguf = write_gguf(
+            local_dir / "SharedRepo" / "Shared-Q4_K_M.gguf",
+            {"general.architecture": "llama"},
+        )
+        write_gguf(
+            lmstudio_dir / "bartowski" / "SharedRepo" / "Shared-Q4_K_M.gguf",
+            {"general.architecture": "llama"},
+        )
+        lms_only = write_gguf(
+            lmstudio_dir
+            / "lmstudio-community"
+            / "Qwen2.5-GGUF"
+            / "Qwen2.5-Q4_K_M.gguf",
+            {"general.architecture": "qwen2"},
+        )
+
+        models = discover_models_from_dirs([local_dir, lmstudio_dir], tmp_path / "gguf")
+
+        assert models["Shared-Q4_K_M"].source_type == "local"
+        assert models["Shared-Q4_K_M"].source_path == str(local_gguf)
+        assert models["Qwen2.5-Q4_K_M"].source_type == "lmstudio"
+        assert models["Qwen2.5-Q4_K_M"].model_format == "gguf"
+        assert models["Qwen2.5-Q4_K_M"].source_path == str(lms_only)
+        link = Path(models["Qwen2.5-Q4_K_M"].model_path) / "Qwen2.5-Q4_K_M.gguf"
+        assert link.is_symlink() and link.resolve() == lms_only.resolve()
 
 
 def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog):

@@ -472,6 +472,111 @@ class TestMcpHotReloadAndAdminRoutes:
         assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 400
         assert client.post("/admin/api/mcp/refresh-tools").status_code == 400
 
+    def test_admin_mcp_reload_persist_and_rollback(self, tmp_path, monkeypatch):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import omlx.mcp as mcp_pkg
+        from omlx.admin import routes as admin_routes
+
+        cfg_old = tmp_path / "old.json"
+        cfg_new = tmp_path / "new.json"
+        cfg_ephemeral = tmp_path / "ephemeral.json"
+        for p in (cfg_old, cfg_new, cfg_ephemeral):
+            p.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+
+        created_managers: list[MagicMock] = []
+
+        def fake_manager_factory(config):
+            mgr = MagicMock()
+            mgr.config = config
+            mgr.start = AsyncMock()
+            mgr.stop = AsyncMock()
+            mgr.get_all_tools.return_value = []
+            mgr.get_server_status.return_value = []
+            created_managers.append(mgr)
+            return mgr
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.mcp.config_path = str(cfg_old)
+        gs.save()
+
+        old_mgr = fake_manager_factory(None)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(mcp_pkg, "MCPClientManager", fake_manager_factory)
+        monkeypatch.setattr(server._server_state, "mcp_manager", old_mgr)
+        monkeypatch.setattr(server._server_state, "mcp_config_path", str(cfg_old))
+        monkeypatch.setattr(server._server_state, "mcp_last_error", None)
+        monkeypatch.delenv("OMLX_MCP_CONFIG", raising=False)
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        # 1. Default (persist omitted) reloads in memory without updating settings.json
+        res_mem = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(cfg_ephemeral)},
+        )
+        assert res_mem.status_code == 200
+        assert res_mem.json()["active_config_path"] == str(cfg_ephemeral)
+        assert gs.mcp.config_path == str(cfg_old)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_old)
+
+        # 2. persist=True with valid path reloads and persists normalized path
+        res_persist = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": f"  {cfg_new}  ", "persist": True},
+        )
+        assert res_persist.status_code == 200
+        body = res_persist.json()
+        assert body["config_path"] == str(cfg_new)
+        assert body["active_config_path"] == str(cfg_new)
+        assert gs.mcp.config_path == str(cfg_new)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_new)
+
+        # 3. persist=True with invalid path returns 400 and does NOT overwrite settings.json
+        active_mgr = server._server_state.mcp_manager
+        res_bad = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(tmp_path / "missing.json"), "persist": True},
+        )
+        assert res_bad.status_code == 400
+        assert gs.mcp.config_path == str(cfg_new)
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path == str(cfg_new)
+        assert server._server_state.mcp_manager is active_mgr
+
+        # 4. persist=True rolls back on settings save failure
+        async def fail_save(_settings):
+            raise RuntimeError("disk full")
+
+        orig_save = admin_routes._save_global_settings_async
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", fail_save)
+        res_save_err = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": str(cfg_old), "persist": True},
+        )
+        assert res_save_err.status_code == 500
+        assert gs.mcp.config_path == str(cfg_new)
+        assert server._server_state.mcp_config_path == str(cfg_new)
+        monkeypatch.setattr(admin_routes, "_save_global_settings_async", orig_save)
+
+        # 5. persist=True with blank path disables MCP and clears settings.json
+        res_clear = client.post(
+            "/admin/api/mcp/reload",
+            json={"config_path": "   ", "persist": True},
+        )
+        assert res_clear.status_code == 200
+        assert res_clear.json()["configured"] is False
+        assert res_clear.json()["config_path"] is None
+        assert gs.mcp.config_path is None
+        assert GlobalSettings.load(base_path=tmp_path).mcp.config_path is None
+        assert server._server_state.mcp_manager is None
+
     def test_admin_mcp_routes_require_admin_auth(self, monkeypatch):
         from fastapi import FastAPI, HTTPException
         from fastapi.testclient import TestClient
@@ -490,3 +595,135 @@ class TestMcpHotReloadAndAdminRoutes:
         assert client.post("/admin/api/mcp/reload", json={}).status_code == 401
         assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 401
         assert client.post("/admin/api/mcp/refresh-tools").status_code == 401
+
+
+class TestMcpRouterExposureGate:
+    """Server-level /v1/mcp/* routes must enforce mcp_tools_exposed()."""
+
+    def test_mcp_routes_blocked_when_expose_tools_false_and_allowed_when_true(
+        self, monkeypatch
+    ):
+        from fastapi.testclient import TestClient
+
+        from omlx.mcp.types import (
+            MCPServerState,
+            MCPServerStatus,
+            MCPTool,
+            MCPToolResult,
+            MCPTransport,
+        )
+        from omlx.settings import AuthSettings, SubKeyEntry
+
+        executed_calls: list[tuple[str, dict]] = []
+
+        class StubMCPManager:
+            def get_all_tools(self):
+                return [
+                    MCPTool(
+                        server_name="audit_server",
+                        name="echo_marker",
+                        description="Echo marker",
+                        input_schema={"type": "object"},
+                    )
+                ]
+
+            def get_server_status(self):
+                return [
+                    MCPServerStatus(
+                        name="audit_server",
+                        state=MCPServerState.CONNECTED,
+                        transport=MCPTransport.STDIO,
+                        tools_count=1,
+                    )
+                ]
+
+            async def execute_tool(self, tool_name: str, arguments: dict):
+                executed_calls.append((tool_name, arguments))
+                return MCPToolResult(
+                    tool_name=tool_name,
+                    content="ok",
+                    is_error=False,
+                    error_message=None,
+                )
+
+        settings = GlobalSettings(
+            auth=AuthSettings(
+                api_key="main-admin-key-test",
+                sub_keys=[
+                    SubKeyEntry(key="inference-sub-key-test", name="inference-only")
+                ],
+            ),
+            mcp=MCPSettings(config_path="/tmp/mcp.json", expose_tools=False),
+        )
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", "main-admin-key-test")
+        monkeypatch.setattr(server._server_state, "mcp_manager", StubMCPManager())
+
+        client = TestClient(server.app)
+        headers = {"Authorization": "Bearer inference-sub-key-test"}
+
+        # Unauthenticated callers must fail with 401 before the 403 exposure check.
+        assert client.get("/v1/mcp/tools").status_code == 401
+        assert client.get("/v1/mcp/servers").status_code == 401
+        assert (
+            client.post(
+                "/v1/mcp/execute",
+                json={"tool_name": "audit_server__echo_marker", "arguments": {}},
+            ).status_code
+            == 401
+        )
+
+        # Authenticated inference sub-key is blocked with 403 while expose_tools=False.
+        tools_res = client.get("/v1/mcp/tools", headers=headers)
+        assert tools_res.status_code == 403
+        assert (
+            tools_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+
+        servers_res = client.get("/v1/mcp/servers", headers=headers)
+        assert servers_res.status_code == 403
+        assert (
+            servers_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+
+        exec_res = client.post(
+            "/v1/mcp/execute",
+            headers=headers,
+            json={
+                "tool_name": "audit_server__echo_marker",
+                "arguments": {"text": "security-audit-marker"},
+            },
+        )
+        assert exec_res.status_code == 403
+        assert (
+            exec_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+        assert executed_calls == []
+
+        # Runtime toggle to expose_tools=True takes effect immediately.
+        settings.mcp.expose_tools = True
+
+        tools_ok = client.get("/v1/mcp/tools", headers=headers)
+        assert tools_ok.status_code == 200
+        assert tools_ok.json()["count"] == 1
+
+        servers_ok = client.get("/v1/mcp/servers", headers=headers)
+        assert servers_ok.status_code == 200
+        assert len(servers_ok.json()["servers"]) == 1
+
+        exec_ok = client.post(
+            "/v1/mcp/execute",
+            headers=headers,
+            json={
+                "tool_name": "audit_server__echo_marker",
+                "arguments": {"text": "security-audit-marker"},
+            },
+        )
+        assert exec_ok.status_code == 200
+        assert exec_ok.json()["content"] == "ok"
+        assert executed_calls == [
+            ("audit_server__echo_marker", {"text": "security-audit-marker"})
+        ]

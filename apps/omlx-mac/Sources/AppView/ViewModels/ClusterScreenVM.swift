@@ -43,10 +43,18 @@ final class ClusterScreenVM {
     // MARK: - Models & Autoconfigure
 
     var showingAutoconfigure: Bool = false
+    private(set) var needsCatalogueRefresh: Bool = true
+    private(set) var isLoadingCatalogue: Bool = false
     private(set) var inventoryModels: [ClusterModelEntryDTO] = []
     private(set) var catalogueModels: [ClusterCatalogueModelDTO] = []
     var selectedModelPath: String = ""
-    var executionProfile: String = "balanced"
+    var executionProfile: String = "balanced" {
+        didSet {
+            if executionProfile != oldValue {
+                needsCatalogueRefresh = true
+            }
+        }
+    }
     var strategy: String = "auto"
     var targetContextText: String = "8192"
 
@@ -130,6 +138,42 @@ final class ClusterScreenVM {
         catalogueModels.first(where: { $0.modelPath == modelPath })
     }
 
+    func canActivatePreview(_ result: ClusterAutoconfigureResponse) -> Bool {
+        guard !isActivating,
+              !isStaging,
+              result.activation != nil,
+              result.readyToActivate == true,
+              (result.preflightIssues ?? []).isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    func activationBlockerNote(for result: ClusterAutoconfigureResponse) -> String? {
+        guard !isActivating, !canActivatePreview(result) else { return nil }
+        if isStaging {
+            return String(localized: "cluster.activate.blocked_staging_in_progress",
+                          defaultValue: "Wait for weight staging to finish before activating",
+                          comment: "Inline note next to disabled Approve & Activate button while weight staging is running")
+        }
+        if !(result.preflightIssues ?? []).isEmpty {
+            return String(localized: "cluster.activate.blocked_preflight",
+                          defaultValue: "Resolve preflight issues to activate",
+                          comment: "Inline note next to disabled Approve & Activate button when preflight checks fail")
+        }
+        if result.staging?.ready == false {
+            return String(localized: "cluster.activate.blocked_staging_required",
+                          defaultValue: "Complete weight staging to activate",
+                          comment: "Inline note next to disabled Approve & Activate button when weights must be staged first")
+        }
+        if result.fabricReady == false, let blocker = result.fabricBlocker, !blocker.isEmpty {
+            return blocker
+        }
+        return String(localized: "cluster.activate.blocked_not_ready",
+                      defaultValue: "Placement is not ready to activate",
+                      comment: "Fallback inline note next to disabled Approve & Activate button")
+    }
+
     // MARK: - Lifecycle
 
     func load(client: OMLXClient) async {
@@ -149,6 +193,7 @@ final class ClusterScreenVM {
 
         guard distributedInferenceActive else { return }
 
+        needsCatalogueRefresh = true
         await refreshClusterState(client: client)
     }
 
@@ -172,26 +217,42 @@ final class ClusterScreenVM {
             return
         }
 
-        await refreshBudgets(client: client)
-        await refreshModelsAndCatalogue(client: client)
+        needsCatalogueRefresh = true
+        await refreshBudgetsAndCatalogueIfNeeded(client: client, includeCatalogue: showingAutoconfigure)
+    }
+
+    /// Lightweight refresh used after deployment lifecycle actions: fetches only
+    /// local `/deployments` and `/runtime` state concurrently without triggering
+    /// remote SSH-backed budget, model inventory, or catalogue scans.
+    func refreshRuntimeAndDeployments(client: OMLXClient) async {
+        do {
+            async let deploymentsTask = client.clusterListDeployments()
+            async let runtimeTask = client.clusterRuntime()
+
+            let (deploymentsResp, runtimeResp) = try await (deploymentsTask, runtimeTask)
+            deployments = deploymentsResp.deployments
+            runtimeJobs = runtimeResp.jobs
+            runtimeLaunchers = runtimeResp.launchers ?? []
+
+            mergeHostsFromDeployments(deploymentsResp.deployments)
+            lastError = nil
+        } catch {
+            lastError = error.omlxDescription
+        }
     }
 
     /// Lightweight runtime poll invoked from `.task` while `ClusterScreen` is visible.
     func pollRuntime(client: OMLXClient) async {
         while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(4))
+            if Task.isCancelled { return }
             if distributedInferenceActive {
                 if let resp = try? await client.clusterRuntime() {
                     runtimeJobs = resp.jobs
                     runtimeLaunchers = resp.launchers ?? []
                 }
             }
-            try? await Task.sleep(for: .seconds(4))
         }
-    }
-
-    func cancelPolling() {
-        stagePollTask?.cancel()
-        stagePollTask = nil
     }
 
     // MARK: - Settings Toggle & Server Restart
@@ -213,13 +274,29 @@ final class ClusterScreenVM {
     func restartServer(services: AppServices) async {
         isRestarting = true
         defer { isRestarting = false }
+        lastError = nil
         do {
             try await services.restartServer()
-            try? await Task.sleep(for: .seconds(2))
-            await load(client: services.client)
-            lastError = nil
         } catch {
             lastError = error.omlxDescription
+            return
+        }
+        await reloadAfterRestart(client: services.client)
+    }
+
+    func reloadAfterRestart(
+        client: OMLXClient,
+        maxAttempts: Int = 10,
+        retryDelay: Duration = .seconds(1)
+    ) async {
+        let attempts = max(1, maxAttempts)
+        for _ in 0..<attempts {
+            try? await Task.sleep(for: retryDelay)
+            if Task.isCancelled { return }
+            await load(client: client)
+            if lastError == nil {
+                return
+            }
         }
     }
 
@@ -275,8 +352,8 @@ final class ClusterScreenVM {
             statusNotice = String(localized: "cluster.notice.peer_probed",
                                   defaultValue: "Connected to \(member.displayName).",
                                   comment: "Status message after probing a peer Mac")
-            await refreshBudgets(client: client)
-            await refreshModelsAndCatalogue(client: client)
+            needsCatalogueRefresh = true
+            await refreshBudgetsAndCatalogueIfNeeded(client: client, includeCatalogue: showingAutoconfigure)
         } catch {
             lastError = error.omlxDescription
         }
@@ -287,7 +364,8 @@ final class ClusterScreenVM {
         guard members[idx].role != role else { return }
         members[idx].role = role
         autoconfigureResult = nil
-        await refreshBudgets(client: client)
+        needsCatalogueRefresh = true
+        await refreshBudgetsAndCatalogueIfNeeded(client: client, includeCatalogue: showingAutoconfigure)
     }
 
     func refreshBudgets(client: OMLXClient) async {
@@ -321,9 +399,14 @@ final class ClusterScreenVM {
     func forgetMember(nodeId: String, client: OMLXClient) async {
         do {
             _ = try await client.clusterForget(nodeId: nodeId)
+            stagePollTask?.cancel()
+            stagePollTask = nil
+            isStaging = false
+            stageJob = nil
             members.removeAll { $0.nodeId == nodeId && !$0.isLocal }
             autoconfigureResult = nil
             replanPreview = nil
+            needsCatalogueRefresh = true
             lastError = nil
             await refreshClusterState(client: client)
         } catch {
@@ -333,46 +416,106 @@ final class ClusterScreenVM {
 
     // MARK: - Models, Catalogue & Autoconfigure
 
+    /// Coordinates `/node-budgets`, `/models`, and `/catalogue`.
+    /// When `includeCatalogue` is false, only node budgets are refreshed and
+    /// `needsCatalogueRefresh` remains true for deferred loading when Auto-Configure opens.
+    /// When `includeCatalogue` is true, `/node-budgets` and `/models` run concurrently
+    /// via `async let`, and `/catalogue` runs once both complete with refreshed budgets.
+    func refreshBudgetsAndCatalogueIfNeeded(client: OMLXClient, includeCatalogue: Bool) async {
+        guard !members.isEmpty else { return }
+        guard includeCatalogue else {
+            needsCatalogueRefresh = true
+            await refreshBudgets(client: client)
+            return
+        }
+
+        isLoadingCatalogue = true
+        defer { isLoadingCatalogue = false }
+
+        let hosts = makeInventoryHostRequests()
+        async let budgetsTask: Void = refreshBudgets(client: client)
+        async let inventoryTask = client.clusterModels(ClusterModelInventoryRequest(hosts: hosts))
+
+        await budgetsTask
+        let budgetError = lastError
+        do {
+            let inv = try await inventoryTask
+            applyInventoryModels(inv.models)
+            try await fetchCatalogue(for: inv.models, client: client)
+            needsCatalogueRefresh = (budgetError != nil)
+            lastError = budgetError
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    /// Triggers deferred model inventory and catalogue loading when Auto-Configure
+    /// is open and catalogue data is stale or not yet populated.
+    func loadCatalogueIfNeeded(client: OMLXClient) async {
+        guard showingAutoconfigure else { return }
+        guard !isLoadingCatalogue else { return }
+        guard needsCatalogueRefresh || inventoryModels.isEmpty else { return }
+        await refreshModelsAndCatalogue(client: client)
+    }
+
     func refreshModelsAndCatalogue(client: OMLXClient) async {
         guard !members.isEmpty else { return }
-        let hosts = members.map {
+        isLoadingCatalogue = true
+        defer { isLoadingCatalogue = false }
+
+        let hosts = makeInventoryHostRequests()
+        do {
+            let inv = try await client.clusterModels(ClusterModelInventoryRequest(hosts: hosts))
+            applyInventoryModels(inv.models)
+            try await fetchCatalogue(for: inv.models, client: client)
+            needsCatalogueRefresh = false
+            lastError = nil
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    private func makeInventoryHostRequests() -> [ClusterInventoryHostRequest] {
+        members.map {
             ClusterInventoryHostRequest(
                 nodeId: $0.nodeId,
                 ssh: $0.ssh,
                 pythonExecutable: $0.pythonExecutable
             )
         }
-        do {
-            let inv = try await client.clusterModels(ClusterModelInventoryRequest(hosts: hosts))
-            inventoryModels = inv.models
-            if selectedModelPath.isEmpty || !inv.models.contains(where: { $0.resolvedPath == selectedModelPath }) {
-                selectedModelPath = inv.models.first?.resolvedPath ?? ""
-            }
-            let planNodes = makePlanNodes()
-            if !inv.models.isEmpty, !planNodes.isEmpty {
-                let candidates = inv.models.map { m in
-                    ClusterCatalogueModelRequest(
-                        id: m.id,
-                        modelPath: m.resolvedPath,
-                        modelSource: m.modelSource ?? "127.0.0.1",
-                        modelSourcePython: m.modelSourcePython,
-                        sourceNodeId: m.sourceNodeId ?? "",
-                        modelContextLength: m.modelContextLength
-                    )
-                }
-                let cat = try await client.clusterCatalogue(
-                    ClusterCatalogueRequest(
-                        nodes: planNodes,
-                        models: candidates,
-                        executionProfile: executionProfile
-                    )
-                )
-                catalogueModels = cat.models
-            }
-            lastError = nil
-        } catch {
-            lastError = error.omlxDescription
+    }
+
+    private func applyInventoryModels(_ models: [ClusterModelEntryDTO]) {
+        inventoryModels = models
+        if selectedModelPath.isEmpty || !models.contains(where: { $0.resolvedPath == selectedModelPath }) {
+            selectedModelPath = models.first?.resolvedPath ?? ""
         }
+    }
+
+    private func fetchCatalogue(for models: [ClusterModelEntryDTO], client: OMLXClient) async throws {
+        let planNodes = makePlanNodes()
+        guard !models.isEmpty, !planNodes.isEmpty else {
+            catalogueModels = []
+            return
+        }
+        let candidates = models.map { m in
+            ClusterCatalogueModelRequest(
+                id: m.id,
+                modelPath: m.resolvedPath,
+                modelSource: m.modelSource ?? "127.0.0.1",
+                modelSourcePython: m.modelSourcePython,
+                sourceNodeId: m.sourceNodeId ?? "",
+                modelContextLength: m.modelContextLength
+            )
+        }
+        let cat = try await client.clusterCatalogue(
+            ClusterCatalogueRequest(
+                nodes: planNodes,
+                models: candidates,
+                executionProfile: executionProfile
+            )
+        )
+        catalogueModels = cat.models
     }
 
     func runAutoconfigure(client: OMLXClient) async {
@@ -415,21 +558,27 @@ final class ClusterScreenVM {
 
     // MARK: - Weight Staging & Activation
 
-    func startStaging(client: OMLXClient) async {
+    func startStaging(client: OMLXClient, pollInterval: Duration = .seconds(2)) async {
         guard let activation = autoconfigureResult?.activation else { return }
         stagePollTask?.cancel()
+        stagePollTask = nil
         isStaging = true
         do {
             let job = try await client.clusterStartStage(ClusterStageRequest(activation: activation))
             stageJob = job
             lastError = nil
             if job.isTerminal {
+                if job.status == "completed" {
+                    await runAutoconfigure(client: client)
+                } else if job.status == "failed", let err = job.error, !err.isEmpty {
+                    lastError = err
+                }
                 isStaging = false
                 return
             }
             let jobId = job.jobId
             stagePollTask = Task { [weak self] in
-                await self?.pollStageLoop(client: client, jobId: jobId)
+                await self?.pollStageLoop(client: client, jobId: jobId, pollInterval: pollInterval)
             }
         } catch {
             isStaging = false
@@ -437,16 +586,21 @@ final class ClusterScreenVM {
         }
     }
 
-    private func pollStageLoop(client: OMLXClient, jobId: String) async {
-        defer { isStaging = false }
+    private func pollStageLoop(client: OMLXClient, jobId: String, pollInterval: Duration) async {
+        defer {
+            isStaging = false
+            stagePollTask = nil
+        }
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: pollInterval)
             if Task.isCancelled { return }
             do {
                 let updated = try await client.clusterStageStatus(jobId: jobId)
                 stageJob = updated
                 if updated.isTerminal {
-                    if updated.status == "failed", let err = updated.error, !err.isEmpty {
+                    if updated.status == "completed" {
+                        await runAutoconfigure(client: client)
+                    } else if updated.status == "failed", let err = updated.error, !err.isEmpty {
                         lastError = err
                     }
                     return
@@ -471,7 +625,7 @@ final class ClusterScreenVM {
             stageJob = nil
             showingAutoconfigure = false
             lastError = nil
-            await refreshClusterState(client: client)
+            await refreshRuntimeAndDeployments(client: client)
         } catch {
             lastError = error.omlxDescription
         }
@@ -485,7 +639,7 @@ final class ClusterScreenVM {
         do {
             _ = try await client.clusterLoadDeployment(id: id)
             lastError = nil
-            await refreshClusterState(client: client)
+            await refreshRuntimeAndDeployments(client: client)
         } catch {
             lastError = error.omlxDescription
         }
@@ -497,7 +651,7 @@ final class ClusterScreenVM {
         do {
             _ = try await client.clusterUnloadDeployment(id: id)
             lastError = nil
-            await refreshClusterState(client: client)
+            await refreshRuntimeAndDeployments(client: client)
         } catch {
             lastError = error.omlxDescription
         }
@@ -513,7 +667,7 @@ final class ClusterScreenVM {
                 replanPreview = nil
             }
             lastError = nil
-            await refreshClusterState(client: client)
+            await refreshRuntimeAndDeployments(client: client)
         } catch {
             lastError = error.omlxDescription
         }
@@ -563,7 +717,7 @@ final class ClusterScreenVM {
             replanDeploymentId = nil
             replanPreview = nil
             lastError = nil
-            await refreshClusterState(client: client)
+            await refreshRuntimeAndDeployments(client: client)
         } catch {
             lastError = error.omlxDescription
         }
@@ -650,14 +804,5 @@ final class ClusterScreenVM {
                 pythonExecutable: member.pythonExecutable
             )
         }
-    }
-
-    static func formatGB(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "—" }
-        let gb = Double(bytes) / 1_073_741_824.0
-        if gb >= 10 {
-            return String(format: "%.0f GB", gb)
-        }
-        return String(format: "%.1f GB", gb)
     }
 }
