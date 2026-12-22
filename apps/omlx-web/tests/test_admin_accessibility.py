@@ -2278,9 +2278,7 @@ def test_control_border_and_switch_tokens_meet_non_text_contrast():
     assert "var(--border-control)" in reasoning_auto_fill.group(1)
 
     assert "switch-off" in UI_MACROS
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
     assert models.count("switch-off") >= 5
 
     forced_colors_idx = THEME.find("@media (forced-colors: active)")
@@ -2450,9 +2448,7 @@ def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_
     assert "settings.theme.light" in color_input.group(0)
     assert "settings.theme.dark" in color_input.group(0)
 
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
     default_btns = re.findall(
         r"<button[^>]*updateModelSetting\(model\.name, 'is_default', true\)[^>]*>",
         models,
@@ -2843,12 +2839,13 @@ def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
 
 
 def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
+    visible_label = json.loads(
+        (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+    )["settings.models.table.visible"]
 
     mobile_api_switch = re.search(
-        r"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*\{\{\s*t\('settings\.models\.table\.visible'\)\s*\}\}\s*</button>",
+        rf"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*{re.escape(visible_label)}\s*</button>",
         models,
         re.DOTALL,
     )
