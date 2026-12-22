@@ -28,12 +28,7 @@
                         <!-- Local Models Section -->
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden"
                              :aria-busy="managerModelsRefreshing ? 'true' : 'false'">
-                            <div class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                <div class="flex items-center gap-2.5 min-w-0">
-                                    <i data-lucide="hard-drive" class="w-4 h-4 text-neutral-500 flex-shrink-0"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.manager.local_models') }}</span>
-                                    <span class="text-xs text-neutral-400 tabular-nums" x-text="window.t('models.manager.models_count').replace('{count}', sortedManagerModels.length)"></span>
-                                </div>
+                            {% call ui.section_head('hard-drive', 'models.manager.local_models', pad_cls='px-4 sm:px-6 py-4', cls='flex-wrap gap-2', icon_cls='w-4 h-4 text-neutral-500 flex-shrink-0', title_wrap_cls='flex items-center gap-2.5 min-w-0', title_extra='<span class="text-xs text-neutral-400 tabular-nums" x-text="window.t(\'models.manager.models_count\').replace(\'{count}\', sortedManagerModels.length)"></span>') %}
                                 <div class="flex items-center gap-1 flex-wrap">
                                     <span x-show="hfUpdatesStatus" x-cloak class="hidden sm:inline text-xs text-neutral-400 mr-1" x-text="hfUpdatesStatus"></span>
                                     <button x-show="hfUpdateRepoIds.length > 0" x-cloak
@@ -55,35 +50,37 @@
                                         <span>{{ t('models.manager.refresh') }}</span>
                                     </button>
                                 </div>
-                            </div>
+                            {% endcall %}
 
                             <!-- Inline Load Error Banner / Recovery Panel -->
                             {% call ui.status_banner('managerModelsError', kind='alert') %}
                                 <!-- Centered error recovery card when no models are loaded -->
-                                <div x-show="unifiedManagerModels.length === 0" class="px-6 py-10">
-                                    <div class="bg-red-50 border border-red-200 rounded-xl p-6 sm:p-8 max-w-lg mx-auto text-center">
-                                        <div class="inline-flex items-center justify-center mb-3 text-red-600">
-                                            <i data-lucide="alert-circle" class="w-6 h-6"></i>
-                                        </div>
-                                        <h3 class="text-base font-semibold text-red-800">{{ t('models.manager.load_error_title') }}</h3>
-                                        <p class="text-sm text-red-700 mt-1.5 break-words" x-text="managerModelsError"></p>
-                                        <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
-                                            <button type="button"
-                                                    @click="refreshManagerModels()"
-                                                    :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
-                                                    :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
-                                                    class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2">
-                                                <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
-                                                <span>{{ t('models.error.retry') }}</span>
-                                            </button>
-                                            <button type="button"
-                                                    @click="setModelsTab('downloader')"
-                                                    class="px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-colors">
-                                                {{ t('models.manager.open_downloader') }}
-                                            </button>
+                                <template x-if="managerModelsError && unifiedManagerModels.length === 0">
+                                    <div class="px-6 py-10">
+                                        <div class="bg-red-50 border border-red-200 rounded-xl p-6 sm:p-8 max-w-lg mx-auto text-center">
+                                            <div class="inline-flex items-center justify-center mb-3 text-red-600">
+                                                <i data-lucide="alert-circle" class="w-6 h-6"></i>
+                                            </div>
+                                            <h3 class="text-base font-semibold text-red-800">{{ t('models.manager.load_error_title') }}</h3>
+                                            <p class="text-sm text-red-700 mt-1.5 break-words" x-text="managerModelsError"></p>
+                                            <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
+                                                <button type="button"
+                                                        @click="refreshManagerModels()"
+                                                        :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
+                                                        :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
+                                                        class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2">
+                                                    <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                                    <span>{{ t('models.error.retry') }}</span>
+                                                </button>
+                                                <button type="button"
+                                                        @click="setModelsTab('downloader')"
+                                                        class="px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-colors">
+                                                    {{ t('models.manager.open_downloader') }}
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
-                                </div>
+                                </template>
                                 <!-- Compact inline alert banner when partial failure preserves loaded rows -->
                                 <div x-show="unifiedManagerModels.length > 0" class="mx-4 sm:mx-6 mt-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-sm text-red-700">
                                     <div class="flex items-start gap-2 min-w-0">
@@ -413,40 +410,31 @@
                                                             </button>
                                                         </template>
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                            <button
-                                                                type="button"
-                                                                @click.stop="updateModelSetting(model.name, 'is_pinned', !model.pinned)"
-                                                                role="switch"
-                                                                :aria-checked="model.pinned ? 'true' : 'false'"
-                                                                :aria-label="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.pinned ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
-                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
-                                                                {{ t('settings.models.table.pin') }}
-                                                            </button>
+                                                            {{ ui.pill_switch(
+                                                                'model.pinned',
+                                                                "updateModelSetting(model.name, 'is_pinned', !model.pinned)",
+                                                                label_key='settings.models.table.pin',
+                                                                aria_label_expr="(model.pinned ? window.t('settings.models.table.pin_on_tooltip') : window.t('settings.models.table.pin_off_tooltip')) + ' (' + model.name + ')'",
+                                                                click_stop=True,
+                                                            ) }}
                                                         </template>
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
-                                                            <button
-                                                                type="button"
-                                                                @click.stop="updateModelSetting(model.name, 'is_hidden', !model.is_hidden)"
-                                                                role="switch"
-                                                                :aria-checked="!model.is_hidden ? 'true' : 'false'"
-                                                                :aria-label="window.t('settings.models.table.visible') + ': ' + (!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="!model.is_hidden ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
-                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
-                                                                {{ t('settings.models.table.visible') }}
-                                                            </button>
+                                                            {{ ui.pill_switch(
+                                                                '!model.is_hidden',
+                                                                "updateModelSetting(model.name, 'is_hidden', !model.is_hidden)",
+                                                                label_key='settings.models.table.visible',
+                                                                aria_label_expr="window.t('settings.models.table.visible') + ': ' + (!model.is_hidden ? window.t('settings.models.table.visible_on_tooltip') : window.t('settings.models.table.visible_off_tooltip')) + ' (' + model.name + ')'",
+                                                                click_stop=True,
+                                                            ) }}
                                                         </template>
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name) && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm')">
-                                                            <button
-                                                                type="button"
-                                                                @click.stop="updateModelSetting(model.name, 'is_default', true)"
-                                                                role="switch"
-                                                                :aria-checked="model.is_default ? 'true' : 'false'"
-                                                                :aria-label="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'"
-                                                                :class="model.is_default ? 'bg-neutral-900 text-white border-neutral-900' : 'switch-off'"
-                                                                class="min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all">
-                                                                {{ t('settings.models.table.default') }}
-                                                            </button>
+                                                            {{ ui.pill_switch(
+                                                                'model.is_default',
+                                                                "updateModelSetting(model.name, 'is_default', true)",
+                                                                label_key='settings.models.table.default',
+                                                                aria_label_expr="(model.is_default ? window.t('settings.models.table.default_on_tooltip') : window.t('settings.models.table.default_off_tooltip')) + ' (' + model.name + ')'",
+                                                                click_stop=True,
+                                                            ) }}
                                                         </template>
                                                     </div>
 
@@ -988,15 +976,11 @@
                         {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='', disk_free_expr='null', disk_reserved_expr='0') %}
                         <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
-                                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-6 py-4 bg-neutral-100 border-b border-neutral-200 rounded-t-2xl">
-                                    <div class="flex items-center gap-3">
-                                        <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
-                                        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.queue.section_label') }}</span>
-                                    </div>
+                                {% call ui.section_head('list', 'models.queue.section_label', layout_cls='flex flex-col sm:flex-row sm:items-center justify-between', cls='gap-2 rounded-t-2xl') %}
                                     <span x-show="{{ disk_free_expr }} != null" x-cloak
                                           class="text-xs text-neutral-500 tabular-nums"
                                           x-text="formatQueueDiskSummary({{ disk_free_expr }}, {{ disk_reserved_expr }})"></span>
-                                </div>
+                                {% endcall %}
                                 <div class="divide-y divide-neutral-100">
                                     <template x-for="task in {{ tasks_expr }}" :key="task.task_id">
                                         <div class="px-6 py-4">
@@ -1709,9 +1693,9 @@
                                 </div>
 
                                 <div>
-                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
+                                    <h4 id="oq-about-oqe-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
-                                    <div class="mt-3 overflow-x-auto">
+                                    {% call ui.scrollable_region(aria_labelledby='oq-about-oqe-heading', cls='mt-3 overflow-x-auto') %}
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
@@ -1742,14 +1726,14 @@
                                                 </tr>
                                             </tbody>
                                         </table>
-                                    </div>
+                                    {% endcall %}
                                 </div>
 
                                 <div>
-                                    <h4 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
+                                    <h4 id="oq-about-sym-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_sym_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                     <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
-                                    <div class="mt-3 overflow-x-auto">
+                                    {% call ui.scrollable_region(aria_labelledby='oq-about-sym-heading', cls='mt-3 overflow-x-auto') %}
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
@@ -1770,7 +1754,7 @@
                                                 {% endfor %}
                                             </tbody>
                                         </table>
-                                    </div>
+                                    {% endcall %}
                                 </div>
 
                                 <div>
@@ -2075,7 +2059,11 @@
                                         ], 'hfDetailTab', "hfDetailTab = '{value}'", aria_label=t('models.detail.tabs_label'), size='sm', extra_cls='mb-4 shrink-0 w-fit') }}
 
                                         <!-- Model Card content -->
-                                        <div x-show="hfDetailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.model_card'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"hfDetailTab === 'card'\""
+                                        ) %}
                                             <div x-show="hfModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"
                                                      x-html="typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(marked.parse(hfModelDetail.model_card)) : ''"></div>
@@ -2084,7 +2072,7 @@
                                                 <i data-lucide="file-text" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_model_card') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
 
                                         <!-- Files content -->
                                         <div x-show="hfDetailTab === 'files'" class="flex-1 min-h-0 overflow-y-auto">
@@ -2170,7 +2158,11 @@
                                         </div>
 
                                         <!-- Tags content -->
-                                        <div x-show="hfDetailTab === 'tags'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.tags'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"hfDetailTab === 'tags'\""
+                                        ) %}
                                             <div x-show="hfModelDetail.tags && hfModelDetail.tags.length > 0" x-cloak>
                                                 <div class="flex flex-wrap gap-1.5">
                                                     <template x-for="tag in hfModelDetail.tags" :key="tag">
@@ -2182,7 +2174,7 @@
                                             <div x-show="!hfModelDetail.tags || hfModelDetail.tags.length === 0" x-cloak class="py-8 text-center">
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_tags') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <!-- Footer -->
@@ -2277,7 +2269,11 @@
                                                         'detailTab', "detailTab = '{value}'",
                                                         aria_label=t('models.detail.tabs_label'),
                                                         size='sm', extra_cls='mb-4 shrink-0 w-fit') }}
-                                        <div x-show="detailTab === 'card'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.model_card'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"detailTab === 'card'\""
+                                        ) %}
                                             <div x-show="msModelDetail.model_card" x-cloak>
                                                 <div class="model-card-content"
                                                      x-html="typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(marked.parse(msModelDetail.model_card)) : ''"></div>
@@ -2286,8 +2282,12 @@
                                                 <i data-lucide="file-text" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_model_card') }}</p>
                                             </div>
-                                        </div>
-                                        <div x-show="detailTab === 'tags'" class="flex-1 min-h-0 overflow-y-auto">
+                                        {% endcall %}
+                                        {% call ui.scrollable_region(
+                                            aria_label=t('models.detail.tab.tags'),
+                                            cls='flex-1 min-h-0 overflow-y-auto',
+                                            attrs="x-show=\"detailTab === 'tags'\""
+                                        ) %}
                                             <div x-show="msModelDetail.tags && msModelDetail.tags.length > 0" x-cloak>
                                                 <div class="flex flex-wrap gap-1.5">
                                                     <template x-for="tag in msModelDetail.tags" :key="tag">
@@ -2299,7 +2299,7 @@
                                             <div x-show="!msModelDetail.tags || msModelDetail.tags.length === 0" x-cloak class="py-8 text-center">
                                                 <p class="text-sm text-neutral-500">{{ t('models.detail.no_tags') }}</p>
                                             </div>
-                                        </div>
+                                        {% endcall %}
                                     </div>
                                 </div>
                                 <!-- Footer -->
