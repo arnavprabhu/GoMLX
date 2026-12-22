@@ -460,34 +460,13 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert metadata["total_speculative_invariants"] == 16
     assert metadata["total_invariants"] == 159
     assert len(invariants) == 159
-    assert metadata["total_runtime_invariants"] == 66
-    assert metadata["total_math_api_invariants"] == 77
-    assert metadata["total_quantization_invariants"] == 49
-    assert metadata["total_api_invariants"] == 28
-    assert metadata["total_speculative_invariants"] == 16
-    assert metadata["total_invariants"] == 159
-    assert len(invariants) == 159
-    assert metadata["total_runtime_invariants"] == 66
-    assert metadata["total_math_api_invariants"] == 77
-    assert metadata["total_runtime_invariants"] == 66
-    assert metadata["total_math_api_invariants"] == 77
-    assert metadata["total_quantization_invariants"] == 49
-    assert metadata["total_api_invariants"] == 28
-    assert metadata["total_speculative_invariants"] == 16
-    assert metadata["total_invariants"] == 159
-    assert len(invariants) == 159
-    assert metadata["total_invariants"] == 159
-    assert len(invariants) == 159
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
-    assert len(runtime_ids) == 58
+    assert len(runtime_ids) == 66
     assert len(quant_ids) == 49
-    assert len(api_ids) == 27
-    assert len(runtime_ids) == 63
-    assert len(quant_ids) == 45
     assert len(api_ids) == 28
     assert len(spec_ids) == 16
     assert len(runtime_ids) + len(quant_ids) + len(api_ids) + len(spec_ids) == len(
@@ -503,9 +482,6 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 159
-    assert len(discovered_proof_nodes) == 159
-    assert len(discovered_proof_nodes) == 159
     assert len(discovered_proof_nodes) == 159
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
