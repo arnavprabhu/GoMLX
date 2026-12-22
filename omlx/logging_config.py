@@ -49,7 +49,7 @@ class AdminStatsAccessFilter(logging.Filter):
             return False
         if "/admin/api/oq/tasks" in msg:
             return False
-        return True
+        return "/admin/api/logs" not in msg
 
 
 def is_console_handler(handler: logging.Handler) -> bool:

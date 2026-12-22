@@ -104,9 +104,10 @@ struct GPUStatsPanel: View {
                               defaultValue: "GPU memory",
                               comment: "GPU panel row label for accelerator in-use memory"),
                 value: snapshot.gpuMemoryInUseBytes.map {
-                    String(localized: "menubar.system.in_use",
-                           defaultValue: "\(SystemStatsSampler.formatBytes($0)) in use",
-                           comment: "GPU memory value; placeholder is a byte size like 2.60 GB")
+                    let formatted = ByteFormat.decimal($0, units: .mb ... .gb, precision: .twoGBZeroMB)
+                    return String(localized: "menubar.system.in_use",
+                                  defaultValue: "\(formatted) in use",
+                                  comment: "GPU memory value; placeholder is a byte size like 2.60 GB")
                 } ?? "–",
                 fraction: gpuMemoryFraction,
                 color: gpuMemColor
@@ -156,7 +157,9 @@ struct MemoryStatsPanel: View {
                 comment: "Title of the Memory panel in the System Stats submenu"
             ))
             HStack {
-                Text("\(SystemMetricsPoller.formatBytesAsGiB(memory.usedBytes)) / \(StatsFormat.wholeGiB(memory.totalBytes)) GB")
+                let used = ByteFormat.binary(memory.usedBytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+                let total = ByteFormat.binary(memory.totalBytes, units: .gb ... .gb, precision: .roundedWhole, includeUnit: false)
+                Text("\(used) / \(total) GB")
                     .font(.omlxMono(DesignTokens.FontSize.callout, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Spacer()
@@ -207,7 +210,7 @@ struct MemoryStatsPanel: View {
                 .font(.omlxText(11.5))
                 .foregroundStyle(theme.textSecondary)
             Spacer()
-            Text(SystemMetricsPoller.formatBytesAsGiB(bytes) + " GB")
+            Text(ByteFormat.binary(bytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false) + " GB")
                 .font(.omlxMono(11.5))
                 .foregroundStyle(theme.text)
         }
@@ -386,11 +389,6 @@ enum StatsFormat {
     static func percent(_ fraction: Double?) -> String {
         guard let fraction, fraction.isFinite else { return "–" }
         return "\(Int((min(1, max(0, fraction)) * 100).rounded()))%"
-    }
-
-    /// 51_539_607_552 → "48" (whole binary GiB for physical memory totals)
-    static func wholeGiB(_ bytes: UInt64) -> String {
-        "\(Int((Double(bytes) / 1_073_741_824).rounded()))"
     }
 
     /// History window caption: 60 samples at 1 s → "60s"; at 0.5 s → "30s".

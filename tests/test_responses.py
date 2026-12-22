@@ -26,7 +26,6 @@ from omlx.api.responses_utils import (
     build_response_usage,
     convert_responses_input_to_messages,
     convert_responses_tools,
-    convert_stored_response_to_messages,
     format_sse_event,
     normalize_response_output_to_messages,
     split_namespace_tool_name,
@@ -1138,7 +1137,7 @@ class TestResponseStore:
 
         reloaded = ResponseStore(max_size=10, state_dir=state_dir)
         assert reloaded.get("resp_1")["id"] == "resp_1"
-        assert reloaded.get_record("resp_1")["input_messages"][0]["content"] == "Hi"
+        assert reloaded._store.get("resp_1")["input_messages"][0]["content"] == "Hi"
 
     def test_resolve_chain_messages(self, tmp_path):
         state_dir = tmp_path / "response-state"
@@ -1289,7 +1288,7 @@ class TestResponseStore:
             reloaded = ResponseStore(max_size=5, state_dir=state_dir)
             assert set(reloaded._store.keys()) == memory_ids
             for rid in memory_ids:
-                assert reloaded.get_record(rid) == store.get_record(rid)
+                assert reloaded._store.get(rid) == store._store.get(rid)
         finally:
             await store.aclose()
 
@@ -1328,37 +1327,33 @@ class TestResponseStore:
 
 class TestConvertStoredResponse:
     def test_message_output(self):
-        stored = {
-            "output": [
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Hello!"}],
-                }
-            ]
-        }
-        messages = convert_stored_response_to_messages(stored)
+        output = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Hello!"}],
+            }
+        ]
+        messages = normalize_response_output_to_messages(output)
         assert len(messages) == 1
         assert messages[0]["role"] == "assistant"
         assert messages[0]["content"] == "Hello!"
 
     def test_function_call_output(self):
-        stored = {
-            "output": [
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Let me check."}],
-                },
-                {
-                    "type": "function_call",
-                    "call_id": "call_abc",
-                    "name": "get_weather",
-                    "arguments": '{"location": "Paris"}',
-                },
-            ]
-        }
-        messages = convert_stored_response_to_messages(stored)
+        output = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Let me check."}],
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_abc",
+                "name": "get_weather",
+                "arguments": '{"location": "Paris"}',
+            },
+        ]
+        messages = normalize_response_output_to_messages(output)
         assert len(messages) == 1
         assert messages[0]["role"] == "assistant"
         assert messages[0]["content"] == "Let me check."
@@ -1369,18 +1364,8 @@ class TestConvertStoredResponse:
         }
 
     def test_empty_output(self):
-        stored = {"output": []}
-        messages = convert_stored_response_to_messages(stored)
+        messages = normalize_response_output_to_messages([])
         assert messages == []
-
-    def test_state_record_prefers_output_messages(self):
-        stored = {
-            "output_messages": [
-                {"role": "assistant", "content": "Stored"},
-            ]
-        }
-        messages = convert_stored_response_to_messages(stored)
-        assert messages == [{"role": "assistant", "content": "Stored"}]
 
     def test_normalize_response_output_merges_assistant_tool_call_turn(self):
         output_items = [
@@ -2168,7 +2153,7 @@ class TestResponsesMessageNormalization:
         assert "<think>\nprior thought\n</think>" in prompt_msgs_1[1]["content"]
 
         # Stored record must remain model-agnostic (no <think> inlining)
-        stored_1 = store.get_record(resp1["id"])
+        stored_1 = store._store.get(resp1["id"])
         assert stored_1 is not None
         for msg in stored_1["input_messages"]:
             assert "<think>" not in str(msg.get("content", ""))
@@ -2325,44 +2310,9 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         result["output"][0]["content"][0]["text"] = "Mutated"
 
         assert store.get("resp_1") == public
-        record = store.get_record("resp_1")
+        record = store._store.get("resp_1")
         assert record["input_messages"] == input_msgs
         assert record["output_messages"] == output_msgs
-
-    def test_store_response_state_isolated_from_callers_and_reloads_from_disk(
-        self, tmp_path, monkeypatch
-    ):
-        from omlx import server
-
-        state_dir = tmp_path / "response-state"
-        store = ResponseStore(max_size=10, state_dir=state_dir)
-        monkeypatch.setattr(server._server_state, "responses_store", store)
-
-        public = {
-            "id": "resp_1",
-            "created_at": 1,
-            "output": [
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Done"}],
-                }
-            ],
-        }
-        input_messages = [{"role": "user", "content": "Start"}]
-        server._store_response_state(public, input_messages=input_messages)
-
-        # Caller-owned objects are isolated from the persisted record.
-        input_messages[0]["content"] = "Mutated"
-        public["output"][0]["content"][0]["text"] = "Mutated"
-
-        stored = store.get_record("resp_1")
-        assert stored["input_messages"] == [{"role": "user", "content": "Start"}]
-        assert stored["output_messages"] == [{"role": "assistant", "content": "Done"}]
-        assert stored["public_response"]["output"][0]["content"][0]["text"] == "Done"
-
-        reloaded = ResponseStore(max_size=10, state_dir=state_dir)
-        assert reloaded.get_record("resp_1") == stored
 
     @pytest.mark.asyncio
     async def test_store_response_state_async_and_lifespan_shutdown_closes_store(
@@ -2412,7 +2362,7 @@ class TestResponsesDeepCopyIsolationAndRegressions:
         ]
         assert alive == []
         reloaded = ResponseStore(max_size=10, state_dir=state_dir)
-        stored = reloaded.get_record("resp_async_1")
+        stored = reloaded._store.get("resp_async_1")
         assert stored is not None
         assert stored["input_messages"] == [{"role": "user", "content": "Async start"}]
         assert (
@@ -2713,7 +2663,7 @@ class TestResponsesDeepCopyIsolationAndRegressions:
 
         body_json = await server.create_response(req, SimpleNamespace(headers={}), True)
         response_data = json.loads(body_json)
-        stored_record = store.get_record(response_data["id"])
+        stored_record = store._store.get(response_data["id"])
         assert stored_record is not None
         # Verify in-place mutations actually ran on messages sent to the engine:
         # 1) namespace tool call aliased to wire name "fs__read"
