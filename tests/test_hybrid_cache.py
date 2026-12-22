@@ -50,80 +50,6 @@ class MockModel:
         return mock_args
 
 
-class TestModelCacheConfigWindowSize:
-    """Tests for ModelCacheConfig window size functionality."""
-
-    def test_get_max_window_size_default(self):
-        """Test get_max_window_size returns 0 when not set."""
-        config = create_default_kvcache_config(4)
-        assert config.get_max_window_size() == 0
-
-    def test_get_max_window_size_set(self):
-        """Test get_max_window_size returns stored value."""
-        config = create_default_kvcache_config(4)
-        config._max_window_size = 1024
-        assert config.get_max_window_size() == 1024
-
-    def test_from_cache_list_extracts_window_size(self):
-        """Test from_cache_list extracts window_size from RotatingKVCache."""
-        # Create mock cache objects with spec to avoid spurious attributes
-        mock_kv = MagicMock(spec=[])
-        mock_kv.__class__ = type("KVCache", (), {})
-        mock_kv.state = (MagicMock(), MagicMock())
-        mock_kv.offset = 64
-        mock_kv.keys = MagicMock()
-        mock_kv.values = MagicMock()
-
-        mock_rotating = MagicMock(spec=[])
-        mock_rotating.__class__ = type("RotatingKVCache", (), {})
-        mock_rotating.state = (MagicMock(), MagicMock())
-        mock_rotating.max_size = 1024
-        mock_rotating._idx = 0
-        mock_rotating.offset = 0
-
-        cache_list = [mock_kv, mock_rotating, mock_rotating, mock_kv]
-        config = ModelCacheConfig.from_cache_list(cache_list)
-
-        assert config.is_hybrid is True
-        assert config.has_rotating_layers() is True
-        assert config.get_max_window_size() == 1024
-
-    def test_from_cache_list_no_rotating(self):
-        """Test from_cache_list with KVCache-only model."""
-        mock_kv = MagicMock(spec=[])
-        mock_kv.__class__ = type("KVCache", (), {})
-        mock_kv.state = (MagicMock(), MagicMock())
-        mock_kv.offset = 64
-        mock_kv.keys = MagicMock()
-        mock_kv.values = MagicMock()
-
-        cache_list = [mock_kv, mock_kv, mock_kv, mock_kv]
-        config = ModelCacheConfig.from_cache_list(cache_list)
-
-        assert config.is_hybrid is False
-        assert config.has_rotating_layers() is False
-        assert config.get_max_window_size() == 0
-
-    def test_from_cache_list_max_window_size_selected(self):
-        """Test from_cache_list picks the maximum window_size."""
-        mock_rotating_small = MagicMock()
-        mock_rotating_small.__class__ = type("RotatingKVCache", (), {})
-        mock_rotating_small.__class__.__name__ = "RotatingKVCache"
-        mock_rotating_small.max_size = 512
-        mock_rotating_small._idx = 0
-
-        mock_rotating_large = MagicMock()
-        mock_rotating_large.__class__ = type("RotatingKVCache", (), {})
-        mock_rotating_large.__class__.__name__ = "RotatingKVCache"
-        mock_rotating_large.max_size = 2048
-        mock_rotating_large._idx = 0
-
-        cache_list = [mock_rotating_small, mock_rotating_large]
-        config = ModelCacheConfig.from_cache_list(cache_list)
-
-        assert config.get_max_window_size() == 2048
-
-
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestExtractBlockTensorSliceLastBlock:
     """Tests for _extract_block_tensor_slice with is_last_block parameter."""
@@ -735,21 +661,6 @@ class TestModelCacheConfigCacheList:
         assert config.layer_configs[0].cache_type == CacheType.CACHE_LIST
         assert config.layer_configs[1].cache_type == CacheType.KVCACHE
 
-    def test_from_cache_list_cache_list_with_rotating_sub(self):
-        """Test from_cache_list extracts window_size from CacheList sub-caches."""
-        mock_rotating = MagicMock(spec=[])
-        mock_rotating.__class__ = type("RotatingKVCache", (), {})
-        mock_rotating.max_size = 256
-        mock_rotating._idx = 0
-
-        mock_cache_list = MagicMock(spec=[])
-        mock_cache_list.__class__ = type("CacheList", (), {})
-        mock_cache_list.caches = (mock_rotating,)
-
-        config = ModelCacheConfig.from_cache_list([mock_cache_list])
-
-        assert config.get_max_window_size() == 256
-
 
 class TestLayerCacheConfig:
     """Tests for LayerCacheConfig."""
@@ -768,20 +679,6 @@ class TestLayerCacheConfig:
         assert config.supports_block_slicing is True
         assert config.class_name == "KVCache"
 
-    def test_handler_property(self):
-        """Test handler property returns correct handler."""
-        config = LayerCacheConfig(
-            layer_idx=0,
-            cache_type=CacheType.KVCACHE,
-            supports_block_slicing=True,
-            class_name="KVCache",
-        )
-
-        handler = config.handler
-
-        assert handler is not None
-        assert handler.cache_type == CacheType.KVCACHE
-
     def test_arrays_cache_layer(self):
         """Test config for ArraysCache layer."""
         config = LayerCacheConfig(
@@ -792,7 +689,6 @@ class TestLayerCacheConfig:
         )
 
         assert config.supports_block_slicing is False
-        assert config.handler.cache_type == CacheType.ARRAYS_CACHE
 
 
 class TestModelCacheConfig:
@@ -866,51 +762,6 @@ class TestModelCacheConfig:
 
         assert config.num_layers == 0
 
-    def test_get_sliceable_layers(self):
-        """Test get_sliceable_layers."""
-        type_names = ["KVCache", "ArraysCache", "KVCache", "RotatingKVCache"]
-        config = ModelCacheConfig.from_type_list(type_names)
-
-        sliceable = config.get_sliceable_layers()
-
-        # KVCache layers only (indices 0 and 2)
-        assert 0 in sliceable
-        assert 2 in sliceable
-        assert 1 not in sliceable  # ArraysCache
-        assert 3 not in sliceable  # RotatingKVCache
-
-    def test_get_non_sliceable_layers(self):
-        """Test get_non_sliceable_layers."""
-        type_names = ["KVCache", "ArraysCache", "KVCache", "ArraysCache"]
-        config = ModelCacheConfig.from_type_list(type_names)
-
-        non_sliceable = config.get_non_sliceable_layers()
-
-        assert 1 in non_sliceable
-        assert 3 in non_sliceable
-        assert len(non_sliceable) == 2
-
-    def test_get_layer_type(self):
-        """Test get_layer_type."""
-        type_names = ["KVCache", "ArraysCache"]
-        config = ModelCacheConfig.from_type_list(type_names)
-
-        assert config.get_layer_type(0) == CacheType.KVCACHE
-        assert config.get_layer_type(1) == CacheType.ARRAYS_CACHE
-        # Out of bounds returns default
-        assert config.get_layer_type(99) == CacheType.KVCACHE
-
-    def test_get_layer_handler(self):
-        """Test get_layer_handler."""
-        type_names = ["KVCache", "ArraysCache"]
-        config = ModelCacheConfig.from_type_list(type_names)
-
-        handler0 = config.get_layer_handler(0)
-        handler1 = config.get_layer_handler(1)
-
-        assert handler0.cache_type == CacheType.KVCACHE
-        assert handler1.cache_type == CacheType.ARRAYS_CACHE
-
     def test_get_type_names(self):
         """Test get_type_names."""
         type_names = ["KVCache", "ArraysCache", "RotatingKVCache"]
@@ -919,24 +770,6 @@ class TestModelCacheConfig:
         names = config.get_type_names()
 
         assert names == ["KVCache", "ArraysCache", "RotatingKVCache"]
-
-    def test_supports_full_block_slicing(self):
-        """Test supports_full_block_slicing."""
-        # All KVCache
-        config1 = ModelCacheConfig.from_type_list(["KVCache", "KVCache"])
-        assert config1.supports_full_block_slicing() is True
-
-        # Mixed
-        config2 = ModelCacheConfig.from_type_list(["KVCache", "ArraysCache"])
-        assert config2.supports_full_block_slicing() is False
-
-    def test_has_rotating_layers(self):
-        """Test has_rotating_layers."""
-        config1 = ModelCacheConfig.from_type_list(["KVCache", "KVCache"])
-        assert config1.has_rotating_layers() is False
-
-        config2 = ModelCacheConfig.from_type_list(["KVCache", "RotatingKVCache"])
-        assert config2.has_rotating_layers() is True
 
     def test_repr(self):
         """Test string representation."""

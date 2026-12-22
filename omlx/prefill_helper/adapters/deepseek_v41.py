@@ -22,7 +22,13 @@ import numpy as np
 from ...patches.deepseek_v41 import growth
 from ...patches.deepseek_v41.loading import load
 from ...patches.deepseek_v41.storage import decode_rows, dedupe_tuple_ids
-from ..adapter import Arrays, Capture, HostArrays, StageAdapter, language_tensor
+from ..adapter import (
+    Arrays,
+    Capture,
+    HostArrays,
+    StageAdapter,
+    resident_language_tensor,
+)
 
 _SLOTS = 7
 # Compressed KV and index keys grow with the prompt on KV-source layers; the
@@ -118,11 +124,7 @@ class DeepseekV41Adapter(StageAdapter):
 
     def resident(self, tensor: str) -> bool:
         # Engram rows come from this Mac; draft heads and vision never load.
-        return (
-            ".engram.embed." not in tensor
-            and ".mtp." not in tensor
-            and language_tensor(tensor)
-        )
+        return resident_language_tensor(tensor) and ".engram.embed." not in tensor
 
     def keep_first(self, lm: Any, k: int) -> None:
         lm.start_idx, lm.end_idx = 0, k

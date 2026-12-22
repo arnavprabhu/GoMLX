@@ -82,6 +82,7 @@
 		8BB000000000000000000008 /* ProfileViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000008 /* ProfileViews.swift */; };
 		8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000009 /* ProfileWorkingState.swift */; };
 		8BB00000000000000000000B /* SettingsHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000B /* SettingsHelpers.swift */; };
+		8BB00000000000000000000C /* Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000C /* Clipboard.swift */; };
 		8BB00000000000000000000A /* MSTaskDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000A /* MSTaskDTO.swift */; };
 		9BB000000000000000000001 /* SubKeyDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC000000000000000000001 /* SubKeyDTO.swift */; };
 		9BB000000000000000000002 /* OQDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CC000000000000000000002 /* OQDTO.swift */; };
@@ -148,6 +149,7 @@
 		DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */; };
 		DBB000000000000000000118 /* MemoryFitEvaluatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */; };
 		DBB000000000000000000125 /* ClusterDTODecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000125 /* ClusterDTODecodeTests.swift */; };
+		DBB000000000000000000126 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000126 /* ClipboardTests.swift */; };
 		DBB000000000000000000119 /* QuantizationScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000119 /* QuantizationScreenVMTests.swift */; };
 		DBB000000000000000000121 /* ServerLifecycleErrorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000121 /* ServerLifecycleErrorTests.swift */; };
 		DBB000000000000000000120 /* AppControlServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000120 /* AppControlServerTests.swift */; };
@@ -264,6 +266,7 @@
 		8CC000000000000000000008 /* ProfileViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileViews.swift; sourceTree = "<group>"; };
 		8CC000000000000000000009 /* ProfileWorkingState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileWorkingState.swift; sourceTree = "<group>"; };
 		8CC00000000000000000000B /* SettingsHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsHelpers.swift; sourceTree = "<group>"; };
+		8CC00000000000000000000C /* Clipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Clipboard.swift; sourceTree = "<group>"; };
 		8CC00000000000000000000A /* MSTaskDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MSTaskDTO.swift; sourceTree = "<group>"; };
 		9CC000000000000000000001 /* SubKeyDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubKeyDTO.swift; sourceTree = "<group>"; };
 		9CC000000000000000000002 /* OQDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OQDTO.swift; sourceTree = "<group>"; };
@@ -330,6 +333,7 @@
 		DCC000000000000000000116 /* CountFormatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CountFormatTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsScreenVMTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000125 /* ClusterDTODecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClusterDTODecodeTests.swift; sourceTree = "<group>"; };
+		DCC000000000000000000126 /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000F /* MemoryFitBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitBadge.swift; sourceTree = "<group>"; };
 		8CC0000000000000000000F8 /* MemoryFitEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitEvaluator.swift; sourceTree = "<group>"; };
 		DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitEvaluatorTests.swift; sourceTree = "<group>"; };
@@ -439,6 +443,7 @@
 				DCC000000000000000000120 /* AppControlServerTests.swift */,
 				FAC00000000000000000000C /* AskAITests.swift */,
 				DCC000000000000000000125 /* ClusterDTODecodeTests.swift */,
+				DCC000000000000000000126 /* ClipboardTests.swift */,
 			);
 			path = oMLXTests;
 			sourceTree = "<group>";
@@ -655,6 +660,7 @@
 				8CC0000000000000000000F7 /* LogRecords.swift */,
 				8CC0000000000000000000F8 /* MemoryFitEvaluator.swift */,
 				8CC00000000000000000000B /* SettingsHelpers.swift */,
+				8CC00000000000000000000C /* Clipboard.swift */,
 			);
 			path = Utils;
 			sourceTree = "<group>";
@@ -937,6 +943,7 @@
 				8BB000000000000000000008 /* ProfileViews.swift in Sources */,
 				8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */,
 				8BB00000000000000000000B /* SettingsHelpers.swift in Sources */,
+				8BB00000000000000000000C /* Clipboard.swift in Sources */,
 				9BB000000000000000000001 /* SubKeyDTO.swift in Sources */,
 				9BB000000000000000000002 /* OQDTO.swift in Sources */,
 				9BB000000000000000000003 /* HFUploadDTO.swift in Sources */,
@@ -990,6 +997,7 @@
 				DBB000000000000000000120 /* AppControlServerTests.swift in Sources */,
 				FAB00000000000000000000C /* AskAITests.swift in Sources */,
 				DBB000000000000000000125 /* ClusterDTODecodeTests.swift in Sources */,
+				DBB000000000000000000126 /* ClipboardTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

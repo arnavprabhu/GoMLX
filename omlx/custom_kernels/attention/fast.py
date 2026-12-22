@@ -7,10 +7,11 @@ from typing import Any
 
 import mlx.core as mx
 
-from .._loader import load_extension
+from .. import _loader
 from .._loader import native_stream_kwargs as _native_stream_kwargs
+from .._loader import require_symbol
 
-_ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
+_ext, _IMPORT_ERROR = _loader.load_extension(__package__, Path(__file__).parent)
 
 
 def is_native_available() -> bool:
@@ -22,7 +23,7 @@ def import_error() -> Exception | None:
 
 
 def has_symbol(name: str) -> bool:
-    return hasattr(_ext, name)
+    return _loader.ext_has_symbol(_ext, name)
 
 
 NATIVE_AVAILABLE = _ext is not None
@@ -44,24 +45,23 @@ def sparse_mla_attention(
     sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
-    if _ext is not None:
-        extra = {} if sinks is None else {"sinks": sinks}
-        return _ext.sparse_mla_attention(
-            q_latent,
-            q_pe,
-            kv_latent,
-            k_pe,
-            topk_indices,
-            scale,
-            causal=causal,
-            topk_valid_prefix=topk_valid_prefix,
-            causal_prefix_indices=causal_prefix_indices,
-            topk_length=topk_length,
-            causal_prefix_rows=causal_prefix_rows,
-            **extra,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("sparse_mla_attention native kernel is unavailable")
+    fn = require_symbol(_ext, "sparse_mla_attention")
+    extra = {} if sinks is None else {"sinks": sinks}
+    return fn(
+        q_latent,
+        q_pe,
+        kv_latent,
+        k_pe,
+        topk_indices,
+        scale,
+        causal=causal,
+        topk_valid_prefix=topk_valid_prefix,
+        causal_prefix_indices=causal_prefix_indices,
+        topk_length=topk_length,
+        causal_prefix_rows=causal_prefix_rows,
+        **extra,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def block_mask_attention(
@@ -76,20 +76,19 @@ def block_mask_attention(
     sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "block_mask_attention"):
-        extra = {} if sinks is None else {"sinks": sinks}
-        return _ext.block_mask_attention(
-            q,
-            k,
-            v,
-            block_mask,
-            block_token_mask,
-            scale,
-            causal=causal,
-            **extra,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("block_mask_attention native kernel is unavailable")
+    fn = require_symbol(_ext, "block_mask_attention")
+    extra = {} if sinks is None else {"sinks": sinks}
+    return fn(
+        q,
+        k,
+        v,
+        block_mask,
+        block_token_mask,
+        scale,
+        causal=causal,
+        **extra,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def compressed_sparse_attention(
@@ -105,20 +104,18 @@ def compressed_sparse_attention(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "compressed_sparse_attention"):
-        return _ext.compressed_sparse_attention(
-            q,
-            local_kv,
-            pooled,
-            topk_indices,
-            sinks,
-            scale,
-            q_offset,
-            compress_ratio,
-            local_window,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("compressed_sparse_attention native kernel is unavailable")
+    return require_symbol(_ext, "compressed_sparse_attention")(
+        q,
+        local_kv,
+        pooled,
+        topk_indices,
+        sinks,
+        scale,
+        q_offset,
+        compress_ratio,
+        local_window,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def packed_sparse_attention(
@@ -134,20 +131,18 @@ def packed_sparse_attention(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "packed_sparse_attention"):
-        return _ext.packed_sparse_attention(
-            q,
-            local_kv,
-            pooled,
-            topk_indices,
-            sinks,
-            scale,
-            q_offset,
-            compress_ratio,
-            local_window,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("packed_sparse_attention native kernel is unavailable")
+    return require_symbol(_ext, "packed_sparse_attention")(
+        q,
+        local_kv,
+        pooled,
+        topk_indices,
+        sinks,
+        scale,
+        q_offset,
+        compress_ratio,
+        local_window,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def sparse_gqa_attention(
@@ -170,10 +165,7 @@ def sparse_gqa_attention(
     It supports the batch-one ``16q/2kv/D256`` and ``24q/2kv/D256`` Qwen4
     geometries; callers own the portable gathered fallback for every other shape.
     """
-
-    if _ext is None or not hasattr(_ext, "sparse_gqa_attention"):
-        raise RuntimeError("sparse_gqa_attention native kernel is unavailable")
-    return _ext.sparse_gqa_attention(
+    return require_symbol(_ext, "sparse_gqa_attention")(
         queries,
         keys,
         values,
@@ -195,9 +187,7 @@ def roll_rows(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "roll_rows"):
-        raise RuntimeError("roll_rows native kernel is unavailable")
-    return _ext.roll_rows(
+    return require_symbol(_ext, "roll_rows")(
         x,
         shifts,
         axis,
@@ -214,9 +204,7 @@ def rowwise_gemm(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "rowwise_gemm"):
-        raise RuntimeError("rowwise_gemm native kernel is unavailable")
-    return _ext.rowwise_gemm(
+    return require_symbol(_ext, "rowwise_gemm")(
         lhs,
         rhs,
         transpose_rhs,
@@ -232,9 +220,7 @@ def ring_gemm(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "ring_gemm"):
-        raise RuntimeError("ring_gemm native kernel is unavailable")
-    return _ext.ring_gemm(
+    return require_symbol(_ext, "ring_gemm")(
         lhs,
         source,
         indices,
@@ -246,7 +232,7 @@ def ring_gemm(
 # Extensions built before the chunked-dispatch fix (issue #2225) reject the
 # dispatch_budget kwarg, so only forward it when the rebuilt binding is
 # present; those older builds keep the single-dispatch behavior.
-_EXT_HAS_FA256_DISPATCH_BUDGET = _ext is not None and hasattr(
+_EXT_HAS_FA256_DISPATCH_BUDGET = _loader.ext_has_symbol(
     _ext, "FA256_HAS_DISPATCH_BUDGET"
 )
 
@@ -267,22 +253,21 @@ def fa256_attention(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "fa256_attention"):
-        budget_kwargs: dict[str, int] = {}
-        if _EXT_HAS_FA256_DISPATCH_BUDGET:
-            budget_kwargs["dispatch_budget"] = int(dispatch_budget)
-        return _ext.fa256_attention(
-            q,
-            k,
-            v,
-            scale,
-            causal=causal,
-            q_block=q_block,
-            k_block=k_block,
-            **budget_kwargs,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("fa256_attention native kernel is unavailable")
+    fn = require_symbol(_ext, "fa256_attention")
+    budget_kwargs: dict[str, int] = {}
+    if _EXT_HAS_FA256_DISPATCH_BUDGET:
+        budget_kwargs["dispatch_budget"] = int(dispatch_budget)
+    return fn(
+        q,
+        k,
+        v,
+        scale,
+        causal=causal,
+        q_block=q_block,
+        k_block=k_block,
+        **budget_kwargs,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def sdpa_decode(
@@ -315,13 +300,8 @@ def sdpa_decode(
 
 
 def __getattr__(name: str) -> Any:
-    if _ext is not None and hasattr(_ext, name):
-        return getattr(_ext, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _loader.ext_getattr(_ext, __name__, name)
 
 
 def __dir__() -> list[str]:
-    names = set(globals())
-    if _ext is not None:
-        names.update(dir(_ext))
-    return sorted(names)
+    return _loader.ext_dir(globals(), _ext)

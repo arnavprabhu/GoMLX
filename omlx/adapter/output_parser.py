@@ -98,27 +98,38 @@ class OutputParserFactory:
     protocol_marker_texts: tuple[str, ...] = ()
 
 
-class HarmonyOutputParserSession:
-    """Scheduler-facing wrapper around ``HarmonyStreamingParser``."""
-
+class _StreamingDetokenizerSession:
     def __init__(self, tokenizer: Any, model_path: str | None = None):
         self._tokenizer = tokenizer
-        self._parser = HarmonyStreamingParser(tokenizer)
-        self._raw_token_ids: list[int] = []
-
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        self._detokenizer_visible = False
         if self._detokenizer is not None:
             self._detokenizer.reset()
 
-    def _flush(self) -> str:
-        self._detokenizer_visible = False
+    def _decode_token(self, token_id: int) -> str:
+        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
+
+    def _flush_detokenizer(self, *, reset: bool = False) -> str:
         if self._detokenizer is None:
             return ""
         self._detokenizer.finalize()
         text = str(self._detokenizer.last_segment)
-        self._detokenizer.reset()
+        if reset:
+            self._detokenizer.reset()
         return text
+
+
+class HarmonyOutputParserSession(_StreamingDetokenizerSession):
+    """Scheduler-facing wrapper around ``HarmonyStreamingParser``."""
+
+    def __init__(self, tokenizer: Any, model_path: str | None = None):
+        super().__init__(tokenizer, model_path)
+        self._parser = HarmonyStreamingParser(tokenizer)
+        self._raw_token_ids: list[int] = []
+        self._detokenizer_visible = False
+
+    def _flush(self) -> str:
+        self._detokenizer_visible = False
+        return self._flush_detokenizer(reset=True)
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         prev_channel = self._parser.current_channel
@@ -259,17 +270,20 @@ def _thinking_delimiters(tokenizer: Any) -> tuple[str, str]:
     return "<think>", "</think>"
 
 
-class _BaseToolFilterParserSession:
+class _BaseToolFilterParserSession(_StreamingDetokenizerSession):
     """Shared detokenizer and ToolCallStreamFilter plumbing."""
 
     _filter_label: str = "Output"
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
-        self._tokenizer = tokenizer
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        tools: list[dict] | None = None,
+    ):
+        super().__init__(tokenizer, model_path)
         self._raw_text = ""
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
+        self._tools = tools
 
         try:
             from ..api.tool_calling import ToolCallStreamFilter
@@ -279,9 +293,6 @@ class _BaseToolFilterParserSession:
             logger.debug("%s stream filter unavailable: %s", self._filter_label, e)
             self._tool_filter = None
 
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
-
     def _filtered_text(self, text: str) -> str:
         if not text:
             return ""
@@ -290,11 +301,86 @@ class _BaseToolFilterParserSession:
     def _finish_filtered_text(self) -> str:
         return self._tool_filter.finish() if self._tool_filter is not None else ""
 
-    def _finalize_detokenizer_segment(self) -> str:
-        if self._detokenizer is None:
-            return ""
-        self._detokenizer.finalize()
-        return self._detokenizer.last_segment
+    def _flush_tool_stream(
+        self,
+        *,
+        flush_detokenizer: bool = True,
+        on_final_text: Callable[[str], str] | None = None,
+    ) -> str:
+        filtered = ""
+        if flush_detokenizer:
+            final_text = self._flush_detokenizer()
+            if final_text:
+                if on_final_text is not None:
+                    final_text = on_final_text(final_text)
+                else:
+                    self._raw_text += final_text
+                filtered += self._filtered_text(final_text)
+        filtered += self._finish_filtered_text()
+        return filtered
+
+    def _parse_standard_tool_calls(
+        self,
+        raw_text: str,
+        *,
+        require_tools: bool = False,
+        filter_registered_names: bool = False,
+    ) -> list[dict[str, str]]:
+        if require_tools and not self._tools:
+            return []
+        tool_calls: list[dict[str, str]] = []
+        try:
+            from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
+
+            parse_text = _strip_thinking_blocks(raw_text, self._tokenizer)
+            _, parsed_calls = parse_tool_calls(
+                parse_text,
+                self._tokenizer,
+                self._tools,
+            )
+            valid_names: set[str] | None = None
+            if filter_registered_names and self._tools:
+                valid_names = {
+                    function["name"]
+                    for tool in self._tools
+                    if isinstance(tool, dict)
+                    and isinstance((function := tool.get("function")), dict)
+                    and isinstance(function.get("name"), str)
+                    and function["name"]
+                }
+            for call in parsed_calls or []:
+                if valid_names is not None and call.function.name not in valid_names:
+                    logger.warning(
+                        "Dropping unregistered %s tool call %r",
+                        self._filter_label,
+                        call.function.name,
+                    )
+                    continue
+                tool_calls.append(
+                    {
+                        "id": getattr(call, "id", ""),
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    }
+                )
+        except Exception as e:
+            logger.debug("%s tool-call parse failed: %s", self._filter_label, e)
+        return tool_calls
+
+    def _finalize_result(
+        self,
+        filtered: str,
+        tool_calls: list[dict[str, str]],
+        *,
+        tool_call_failed: bool = False,
+    ) -> OutputParserFinalizeResult:
+        return OutputParserFinalizeResult(
+            stream_text=filtered,
+            visible_text=filtered,
+            tool_calls=tool_calls,
+            finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=tool_call_failed,
+        )
 
 
 class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
@@ -309,9 +395,8 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
         model_path: str | None = None,
         tools: list[dict] | None = None,
     ):
-        super().__init__(tokenizer, model_path)
+        super().__init__(tokenizer, model_path, tools=tools)
         self._marker_token_ids = marker_token_ids
-        self._tools = tools
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if token_id in self._marker_token_ids:
@@ -328,56 +413,13 @@ class BailingHybridOutputParserSession(_BaseToolFilterParserSession):
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        filtered = ""
-        final_text = self._finalize_detokenizer_segment()
-        if final_text:
-            self._raw_text += final_text
-            filtered += self._filtered_text(final_text)
-
-        filtered += self._finish_filtered_text()
-
-        tool_calls: list[dict[str, str]] = []
-        if self._tools:
-            try:
-                from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
-
-                parse_text = _strip_thinking_blocks(self._raw_text, self._tokenizer)
-                _, parsed_calls = parse_tool_calls(
-                    parse_text,
-                    self._tokenizer,
-                    self._tools,
-                )
-                valid_names = {
-                    function["name"]
-                    for tool in self._tools
-                    if isinstance(tool, dict)
-                    and isinstance((function := tool.get("function")), dict)
-                    and isinstance(function.get("name"), str)
-                    and function["name"]
-                }
-                for call in parsed_calls or []:
-                    if call.function.name not in valid_names:
-                        logger.warning(
-                            "Dropping unregistered Ling tool call %r",
-                            call.function.name,
-                        )
-                        continue
-                    tool_calls.append(
-                        {
-                            "id": getattr(call, "id", ""),
-                            "name": call.function.name,
-                            "arguments": call.function.arguments,
-                        }
-                    )
-            except Exception as e:
-                logger.debug("Ling tool-call parse failed: %s", e)
-
-        return OutputParserFinalizeResult(
-            stream_text=filtered,
-            visible_text=filtered,
-            tool_calls=tool_calls,
-            finish_reason="tool_calls" if tool_calls else None,
+        filtered = self._flush_tool_stream()
+        tool_calls = self._parse_standard_tool_calls(
+            self._raw_text,
+            require_tools=True,
+            filter_registered_names=True,
         )
+        return self._finalize_result(filtered, tool_calls)
 
 
 def correct_tool_parser_type(parser_type: str | None, template: Any) -> str | None:
@@ -620,8 +662,7 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
         model_path: str | None = None,
         tools: list[dict] | None = None,
     ):
-        super().__init__(tokenizer, model_path)
-        self._tools = tools
+        super().__init__(tokenizer, model_path, tools=tools)
         self._tool_start = (
             getattr(tokenizer, "tool_call_start", None) or _DEEPSEEK_V4_TOOL_CALL_START
         )
@@ -709,41 +750,12 @@ class DeepSeekV4OutputParserSession(_BaseToolFilterParserSession):
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        filtered = ""
-        if not self._stopped:
-            final_text = self._finalize_detokenizer_segment()
-            if final_text:
-                feed_text, _ = self._consume_chunk(final_text)
-                filtered += self._filtered_text(feed_text)
-
-        filtered += self._finish_filtered_text()
-
-        raw_text = "".join(self._raw_chunks)
-        tool_calls: list[dict[str, str]] = []
-        try:
-            from ..api.tool_calling import _strip_thinking_blocks, parse_tool_calls
-
-            parse_text = _strip_thinking_blocks(raw_text, self._tokenizer)
-            _, parsed_calls = parse_tool_calls(
-                parse_text, self._tokenizer, self._tools
-            )
-            for call in parsed_calls or []:
-                tool_calls.append(
-                    {
-                        "id": getattr(call, "id", ""),
-                        "name": call.function.name,
-                        "arguments": call.function.arguments,
-                    }
-                )
-        except Exception as e:
-            logger.debug("DeepSeek V4 tool-call parse failed: %s", e)
-
-        return OutputParserFinalizeResult(
-            stream_text=filtered,
-            visible_text=filtered,
-            tool_calls=tool_calls,
-            finish_reason="tool_calls" if tool_calls else None,
+        filtered = self._flush_tool_stream(
+            flush_detokenizer=not self._stopped,
+            on_final_text=lambda text: self._consume_chunk(text)[0],
         )
+        tool_calls = self._parse_standard_tool_calls("".join(self._raw_chunks))
+        return self._finalize_result(filtered, tool_calls)
 
 
 class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
@@ -757,8 +769,7 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
         model_path: str | None = None,
         tools: list[dict] | None = None,
     ):
-        super().__init__(tokenizer, model_path)
-        self._tools = tools
+        super().__init__(tokenizer, model_path, tools=tools)
         self._normalizer = _MiniMaxM3ProtocolNormalizer()
 
     def _filtered_text(self, text: str) -> str:
@@ -788,13 +799,7 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
         )
 
     def finalize(self) -> OutputParserFinalizeResult:
-        filtered = ""
-        final_text = self._finalize_detokenizer_segment()
-        if final_text:
-            self._raw_text += final_text
-            filtered += self._filtered_text(final_text)
-
-        filtered += self._finish_filtered_text()
+        filtered = self._flush_tool_stream()
 
         tool_calls: list[dict[str, str]] = []
         from ..api.tool_calling import _strip_thinking_blocks
@@ -827,14 +832,12 @@ class MiniMaxM3OutputParserSession(_BaseToolFilterParserSession):
                     for call in parsed_calls
                     if isinstance(call, dict) and call.get("name")
                 ]
-            except Exception as e:  # noqa: BLE001
-                logger.warning("MiniMax M3 tool-call parse failed: %s", e)
+            except Exception as e:
+                logger.warning("%s tool-call parse failed: %s", self._filter_label, e)
 
-        return OutputParserFinalizeResult(
-            stream_text=filtered,
-            visible_text=filtered,
-            tool_calls=tool_calls,
-            finish_reason="tool_calls" if tool_calls else None,
+        return self._finalize_result(
+            filtered,
+            tool_calls,
             tool_call_failed=not tool_calls and has_tool_call,
         )
 
@@ -1006,7 +1009,7 @@ class ChannelProtocolSplitter:
         return stream + s, visible + v
 
 
-class BaseChannelOutputParserSession:
+class BaseChannelOutputParserSession(_StreamingDetokenizerSession):
     """Shared detokenizer and token-loop plumbing for channel-splitter sessions."""
 
     def __init__(
@@ -1015,15 +1018,9 @@ class BaseChannelOutputParserSession:
         splitter: ChannelProtocolSplitter,
         model_path: str | None = None,
     ):
-        self._tokenizer = tokenizer
+        super().__init__(tokenizer, model_path)
         self._raw_text = ""
         self._splitter = splitter
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
-
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
     def process_token(self, token_id: int) -> OutputParserTokenResult:
         if self._splitter.stopped:
@@ -1042,9 +1039,8 @@ class BaseChannelOutputParserSession:
     def _finalize_channel_stream(self) -> tuple[str, str]:
         stream_text = ""
         visible_text = ""
-        if self._detokenizer is not None and not self._splitter.stopped:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
+        if not self._splitter.stopped:
+            final_text = self._flush_detokenizer()
             if final_text:
                 self._raw_text += final_text
                 s, v = self._splitter.feed(final_text)
@@ -1208,25 +1204,19 @@ def _reserialize_cohere_tool_arguments(args: str) -> str:
         return args or "{}"
 
 
-class Cohere2MoeOutputParserSession:
+class Cohere2MoeOutputParserSession(_StreamingDetokenizerSession):
     """Parser session for Cohere2 MoE / Command-style Melody output."""
 
     def __init__(self, tokenizer: Any, model_path: str | None = None):
-        self._tokenizer = tokenizer
         self._melody = _create_cohere2_moe_filter()
         if self._melody is None:
             raise RuntimeError("cohere_melody is not installed")
 
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
+        super().__init__(tokenizer, model_path)
 
         self._thinking_started = False
         self._thinking_closed = False
         self._tool_calls: dict[int, dict[str, str]] = {}
-
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
     def _accumulate_tool_calls(self, tool_calls: list[Any]) -> None:
         for tool_call in tool_calls:
@@ -1281,14 +1271,12 @@ class Cohere2MoeOutputParserSession:
         stream_text = ""
         visible_text = ""
 
-        if self._detokenizer is not None:
-            self._detokenizer.finalize()
-            final_text = self._detokenizer.last_segment
-            if final_text:
-                result = self._melody.write_decoded(final_text)
-                s_text, v_text = self._apply_melody_result(result)
-                stream_text += s_text
-                visible_text += v_text
+        final_text = self._flush_detokenizer()
+        if final_text:
+            result = self._melody.write_decoded(final_text)
+            s_text, v_text = self._apply_melody_result(result)
+            stream_text += s_text
+            visible_text += v_text
 
         result = self._melody.flush_partials()
         s_text, v_text = self._apply_melody_result(result)
@@ -1331,40 +1319,26 @@ _K2_MARKERS = tuple(marker for pair in _K2_THINK_MARKERS for marker in pair) + (
 )
 
 
-class K2HorizonOutputParserSession:
-    """Normalize IFM reasoning markers; leave tool parsing to the shared API path."""
-
+class _BaseThinkMarkerParserSession(_StreamingDetokenizerSession):
     def __init__(
         self,
         tokenizer: Any,
-        marker_ids: dict[str, int],
+        *,
+        open_ids: set[int],
+        close_ids: set[int],
         model_path: str | None = None,
+        literal_texts: dict[int, str] | None = None,
+        close_reasoning_literals: set[str] | frozenset[str] = frozenset(),
     ):
-        self._tokenizer = tokenizer
-        self._open_ids = {marker_ids[start] for start, _ in _K2_THINK_MARKERS}
-        self._close_ids = {marker_ids[end] for _, end in _K2_THINK_MARKERS}
-        self._literal_texts = {
-            marker_ids[_K2_TOOL_CALLS_START]: _K2_TOOL_CALLS_START,
-            marker_ids[_K2_TOOL_CALLS_END]: _K2_TOOL_CALLS_END,
-        }
+        super().__init__(tokenizer, model_path)
+        self._open_ids = open_ids
+        self._close_ids = close_ids
+        self._literal_texts = literal_texts or {}
+        self._close_reasoning_literals = close_reasoning_literals
         self._in_reasoning = False
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
 
     def notify_prefilled_thought(self) -> None:
         self._in_reasoning = True
-
-    def _flush(self) -> str:
-        if self._detokenizer is None:
-            return ""
-        self._detokenizer.finalize()
-        text = str(self._detokenizer.last_segment)
-        self._detokenizer.reset()
-        return text
-
-    def _decode_token(self, token_id: int) -> str:
-        return _decode_output_token(self._tokenizer, self._detokenizer, token_id)
 
     def _emit(self, text: str) -> OutputParserTokenResult:
         return OutputParserTokenResult(
@@ -1376,27 +1350,46 @@ class K2HorizonOutputParserSession:
             if self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = True
-            return self._emit(self._flush() + "<think>\n")
+            return self._emit(self._flush_detokenizer(reset=True) + "<think>\n")
         if token_id in self._close_ids:
             if not self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = False
-            return self._emit(self._flush() + "</think>")
+            return self._emit(self._flush_detokenizer(reset=True) + "</think>")
 
         literal = self._literal_texts.get(token_id)
         if literal is not None:
-            prefix = self._flush()
-            if literal == _K2_TOOL_CALLS_START and self._in_reasoning:
+            prefix = self._flush_detokenizer(reset=True)
+            if literal in self._close_reasoning_literals and self._in_reasoning:
                 self._in_reasoning = False
                 return self._emit(prefix + "</think>" + literal)
             return self._emit(prefix + literal)
         return self._emit(self._decode_token(token_id))
 
     def finalize(self) -> OutputParserFinalizeResult:
-        text = self._flush()
-        return OutputParserFinalizeResult(
-            stream_text=text,
-            visible_text=text,
+        text = self._flush_detokenizer(reset=True)
+        return OutputParserFinalizeResult(stream_text=text, visible_text=text)
+
+
+class K2HorizonOutputParserSession(_BaseThinkMarkerParserSession):
+    """Normalize IFM reasoning markers; leave tool parsing to the shared API path."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        marker_ids: dict[str, int],
+        model_path: str | None = None,
+    ):
+        super().__init__(
+            tokenizer,
+            open_ids={marker_ids[start] for start, _ in _K2_THINK_MARKERS},
+            close_ids={marker_ids[end] for _, end in _K2_THINK_MARKERS},
+            model_path=model_path,
+            literal_texts={
+                marker_ids[_K2_TOOL_CALLS_START]: _K2_TOOL_CALLS_START,
+                marker_ids[_K2_TOOL_CALLS_END]: _K2_TOOL_CALLS_END,
+            },
+            close_reasoning_literals=frozenset({_K2_TOOL_CALLS_START}),
         )
 
 
@@ -1414,48 +1407,18 @@ _ERNIE55_THINK_START = "<ernie:think>"
 _ERNIE55_THINK_END = "</ernie:think>"
 
 
-class Ernie55OutputParserSession:
+class Ernie55OutputParserSession(_BaseThinkMarkerParserSession):
     """Normalize ERNIE 5.5 think markers; leave tool parsing to the shared API path."""
 
     def __init__(self, tokenizer: Any, model_path: str | None = None):
-        self._tokenizer = tokenizer
-        self._open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
-        self._close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
-        self._in_reasoning = False
-        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
-        if self._detokenizer is not None:
-            self._detokenizer.reset()
-
-    def notify_prefilled_thought(self) -> None:
-        self._in_reasoning = True
-
-    def _flush(self) -> str:
-        if self._detokenizer is None:
-            return ""
-        self._detokenizer.finalize()
-        text = self._detokenizer.last_segment
-        self._detokenizer.reset()
-        return text
-
-    def _emit(self, text: str) -> OutputParserTokenResult:
-        return OutputParserTokenResult(
-            stream_text=text, visible_text=text, record_token=True
+        open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
+        close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
+        super().__init__(
+            tokenizer,
+            open_ids={open_id} if open_id is not None else set(),
+            close_ids={close_id} if close_id is not None else set(),
+            model_path=model_path,
         )
-
-    def process_token(self, token_id: int) -> OutputParserTokenResult:
-        if token_id in (self._open_id, self._close_id):
-            opens = token_id == self._open_id
-            if opens == self._in_reasoning:
-                return OutputParserTokenResult(record_token=True)
-            self._in_reasoning = opens
-            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
-        return self._emit(
-            _decode_output_token(self._tokenizer, self._detokenizer, token_id)
-        )
-
-    def finalize(self) -> OutputParserFinalizeResult:
-        text = self._flush()
-        return OutputParserFinalizeResult(stream_text=text, visible_text=text)
 
 
 def detect_output_parser(

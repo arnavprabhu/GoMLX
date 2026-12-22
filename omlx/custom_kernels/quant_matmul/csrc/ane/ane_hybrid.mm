@@ -914,87 +914,11 @@ public:
         @"@model_path/weights/weight_scale.bin" :
             @{@"offset" : @0, @"data" : scale_blob},
       };
-
-      Class descriptor_class =
-          NSClassFromString(@"_ANEInMemoryModelDescriptor");
-      Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-      Class request_class = NSClassFromString(@"_ANERequest");
-      Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
-      if (!descriptor_class || !model_class || !request_class ||
-          !surface_class) {
-        throw std::runtime_error(
-            "Required private ANE classes are unavailable.");
-      }
-
-      id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-          descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-          mil, weights, nil);
-      id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-          model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-      if (!model) {
-        throw std::runtime_error(
-            "Private ANE in-memory model creation failed.");
-      }
-
-      id identifier = ((id (*)(id, SEL))objc_msgSend)(
-          model, @selector(hexStringIdentifier));
-      AneLoadResult load_result = load_or_compile_ane_model(
-          model, identifier, ane_instance, execution_options_, mil, @{
-            @"weight_data.bin" : data_blob,
-            @"weight_scale.bin" : scale_blob,
-          },
-          @"ANE", @"ANE model");
-      directory_ = [load_result.staging_directory copy];
-      cache_lock_entry_ = [load_result.cache_lock_entry copy];
-      model_ = [model retain];
-      fw_execution_options_ = ane_fw_execution_options(execution_options_);
-      async_state_ = std::make_shared<AneAsyncState>();
-
-      auto &mlx_device = metal::device(Device::gpu);
-      id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
-          mlx_device.mtl_device()));
-      event_ = [device newSharedEvent];
-      if (!event_) {
-        throw std::runtime_error("Metal could not create the ANE event.");
-      }
-
-      const size_t input_bytes = static_cast<size_t>(input_dim_) *
-                                 sequence_length_ * sizeof(_Float16);
-      const size_t output_bytes = static_cast<size_t>(output_dim_) *
-                                  sequence_length_ * sizeof(_Float16);
-      for (int slot = 0; slot < kAneAsyncSlots; ++slot) {
-        input_surface_[slot] = make_surface(input_bytes);
-        output_surface_[slot] = make_surface(output_bytes);
-        if (!input_surface_[slot] || !output_surface_[slot]) {
-          throw std::runtime_error("ANE IOSurface allocation failed.");
-        }
-        input_object_[slot] =
-            [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-                surface_class, @selector(objectWithIOSurface:),
-                input_surface_[slot]) retain];
-        output_object_[slot] =
-            [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-                surface_class, @selector(objectWithIOSurface:),
-                output_surface_[slot]) retain];
-        input_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-            device, @selector(newBufferWithIOSurface:), input_surface_[slot]);
-        output_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-            device, @selector(newBufferWithIOSurface:), output_surface_[slot]);
-        if (!input_object_[slot] || !output_object_[slot] ||
-            !input_buffer_[slot] || !output_buffer_[slot]) {
-          throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
-        }
-        request_[slot] =
-            [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
-                request_class,
-                @selector(requestWithInputs:inputIndices:outputs:outputIndices:
-                          weightsBuffer:perfStats:procedureIndex:),
-                @[ input_object_[slot] ], @[ @0 ], @[ output_object_[slot] ],
-                @[ @0 ], nil, nil, @0) retain];
-        if (!request_[slot]) {
-          throw std::runtime_error("ANE request creation failed.");
-        }
-      }
+      NSDictionary *staged_weights = @{
+        @"weight_data.bin" : data_blob,
+        @"weight_scale.bin" : scale_blob,
+      };
+      init_standalone_model(mil, weights, staged_weights, ane_instance);
     }
   }
 
@@ -1029,86 +953,10 @@ public:
         @"@model_path/weights/weight.bin" :
             @{ @"offset" : @0, @"data" : weight_blob },
       };
-
-      Class descriptor_class =
-          NSClassFromString(@"_ANEInMemoryModelDescriptor");
-      Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-      Class request_class = NSClassFromString(@"_ANERequest");
-      Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
-      if (!descriptor_class || !model_class || !request_class ||
-          !surface_class) {
-        throw std::runtime_error(
-            "Required private ANE classes are unavailable.");
-      }
-
-      id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-          descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-          mil, weights, nil);
-      id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-          model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-      if (!model) {
-        throw std::runtime_error(
-            "Private ANE in-memory model creation failed.");
-      }
-
-      id identifier = ((id (*)(id, SEL))objc_msgSend)(
-          model, @selector(hexStringIdentifier));
-      AneLoadResult load_result = load_or_compile_ane_model(
-          model, identifier, ane_instance, @{}, mil, @{
-            @"weight.bin" : weight_blob,
-          },
-          @"ANE", @"ANE model");
-      directory_ = [load_result.staging_directory copy];
-      cache_lock_entry_ = [load_result.cache_lock_entry copy];
-
-      model_ = [model retain];
-      fw_execution_options_ = ane_fw_execution_options(execution_options_);
-      async_state_ = std::make_shared<AneAsyncState>();
-
-      auto &mlx_device = metal::device(Device::gpu);
-      id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
-          mlx_device.mtl_device()));
-      event_ = [device newSharedEvent];
-      if (!event_) {
-        throw std::runtime_error("Metal could not create the ANE event.");
-      }
-      const size_t input_bytes = static_cast<size_t>(input_dim_) *
-                                 sequence_length_ * sizeof(_Float16);
-      const size_t output_bytes = static_cast<size_t>(output_dim_) *
-                                  sequence_length_ * sizeof(_Float16);
-      for (int slot = 0; slot < kAneAsyncSlots; ++slot) {
-        input_surface_[slot] = make_surface(input_bytes);
-        output_surface_[slot] = make_surface(output_bytes);
-        if (!input_surface_[slot] || !output_surface_[slot]) {
-          throw std::runtime_error("ANE IOSurface allocation failed.");
-        }
-        input_object_[slot] =
-            [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-                surface_class, @selector(objectWithIOSurface:),
-                input_surface_[slot]) retain];
-        output_object_[slot] =
-            [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-                surface_class, @selector(objectWithIOSurface:),
-                output_surface_[slot]) retain];
-        input_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-            device, @selector(newBufferWithIOSurface:), input_surface_[slot]);
-        output_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-            device, @selector(newBufferWithIOSurface:), output_surface_[slot]);
-        if (!input_object_[slot] || !output_object_[slot] ||
-            !input_buffer_[slot] || !output_buffer_[slot]) {
-          throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
-        }
-        request_[slot] =
-            [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
-                request_class,
-                @selector(requestWithInputs:inputIndices:outputs:outputIndices:
-                          weightsBuffer:perfStats:procedureIndex:),
-                @[ input_object_[slot] ], @[ @0 ], @[ output_object_[slot] ],
-                @[ @0 ], nil, nil, @0) retain];
-        if (!request_[slot]) {
-          throw std::runtime_error("ANE request creation failed.");
-        }
-      }
+      NSDictionary *staged_weights = @{
+        @"weight.bin" : weight_blob,
+      };
+      init_standalone_model(mil, weights, staged_weights, ane_instance);
     }
   }
 
@@ -1660,6 +1508,88 @@ public:
   std::condition_variable completion_cv_;
   std::shared_ptr<SharedAneProgram> shared_program_;
   std::shared_ptr<AneAsyncState> async_state_;
+
+private:
+  void init_standalone_model(NSData *mil, NSDictionary *weights,
+                             NSDictionary *staged_weights, int ane_instance) {
+    Class descriptor_class =
+        NSClassFromString(@"_ANEInMemoryModelDescriptor");
+    Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+    Class request_class = NSClassFromString(@"_ANERequest");
+    Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
+    if (!descriptor_class || !model_class || !request_class ||
+        !surface_class) {
+      throw std::runtime_error(
+          "Required private ANE classes are unavailable.");
+    }
+
+    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+        descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
+        mil, weights, nil);
+    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+        model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+    if (!model) {
+      throw std::runtime_error(
+          "Private ANE in-memory model creation failed.");
+    }
+
+    id identifier = ((id (*)(id, SEL))objc_msgSend)(
+        model, @selector(hexStringIdentifier));
+    AneLoadResult load_result = load_or_compile_ane_model(
+        model, identifier, ane_instance, execution_options_, mil,
+        staged_weights, @"ANE", @"ANE model");
+    directory_ = [load_result.staging_directory copy];
+    cache_lock_entry_ = [load_result.cache_lock_entry copy];
+    model_ = [model retain];
+    fw_execution_options_ = ane_fw_execution_options(execution_options_);
+    async_state_ = std::make_shared<AneAsyncState>();
+
+    auto &mlx_device = metal::device(Device::gpu);
+    id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
+        mlx_device.mtl_device()));
+    event_ = [device newSharedEvent];
+    if (!event_) {
+      throw std::runtime_error("Metal could not create the ANE event.");
+    }
+
+    const size_t input_bytes = static_cast<size_t>(input_dim_) *
+                               sequence_length_ * sizeof(_Float16);
+    const size_t output_bytes = static_cast<size_t>(output_dim_) *
+                                sequence_length_ * sizeof(_Float16);
+    for (int slot = 0; slot < kAneAsyncSlots; ++slot) {
+      input_surface_[slot] = make_surface(input_bytes);
+      output_surface_[slot] = make_surface(output_bytes);
+      if (!input_surface_[slot] || !output_surface_[slot]) {
+        throw std::runtime_error("ANE IOSurface allocation failed.");
+      }
+      input_object_[slot] =
+          [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+              surface_class, @selector(objectWithIOSurface:),
+              input_surface_[slot]) retain];
+      output_object_[slot] =
+          [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+              surface_class, @selector(objectWithIOSurface:),
+              output_surface_[slot]) retain];
+      input_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+          device, @selector(newBufferWithIOSurface:), input_surface_[slot]);
+      output_buffer_[slot] = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+          device, @selector(newBufferWithIOSurface:), output_surface_[slot]);
+      if (!input_object_[slot] || !output_object_[slot] ||
+          !input_buffer_[slot] || !output_buffer_[slot]) {
+        throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
+      }
+      request_[slot] =
+          [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+              request_class,
+              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                        weightsBuffer:perfStats:procedureIndex:),
+              @[ input_object_[slot] ], @[ @0 ], @[ output_object_[slot] ],
+              @[ @0 ], nil, nil, @0) retain];
+      if (!request_[slot]) {
+        throw std::runtime_error("ANE request creation failed.");
+      }
+    }
+  }
 };
 
 AneLinearModel::AneLinearModel(std::unique_ptr<Impl> impl)
@@ -2096,6 +2026,22 @@ ane_compile_fp16_linear(const array &weight, int sequence_length) {
   return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
 }
 
+namespace {
+
+template <typename Device, typename Encoder, typename Library>
+void ensure_commit_guard(Device &device, Encoder &encoder,
+                         const Library &library) {
+  if (!encoder.needs_commit()) {
+    auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
+    encoder.set_compute_pipeline_state(guard);
+    while (!encoder.needs_commit()) {
+      encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    }
+  }
+}
+
+} // namespace
+
 class AnePlanarPrimitive : public Primitive {
 public:
   AnePlanarPrimitive(Stream stream, std::shared_ptr<AneLinearModel> model)
@@ -2157,11 +2103,7 @@ public:
     encoder.get_command_buffer()->addCompletedHandler(
         MTL::HandlerFunction([model = model_](MTL::CommandBuffer *) {}));
     // As in Qwen, force MLX onto its post-commit path after the input commit.
-    auto commit_guard = device.get_kernel("qwen35_ane_commit_guard", library);
-    encoder.set_compute_pipeline_state(commit_guard);
-    while (!encoder.needs_commit()) {
-      encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-    }
+    ensure_commit_guard(device, encoder, library);
   }
   DEFINE_NAME(AnePlanarPrimitive);
   bool is_equivalent(const Primitive &other) const override {
@@ -2434,7 +2376,7 @@ std::string hybrid_classic_qmm_name(int bits, int group_size,
 template <typename Device, typename Library>
 MTL::ComputePipelineState *hybrid_qmm_kernel(
     Device &device, const Library &classic_library, int bits, int group_size,
-    const std::string &type, int K, int N) {
+    const std::string &type, int K, int N, bool split = false) {
   // The bundled hybrid NAX kernel currently uses the same 64x64x64 tile as
   // variant 0 of the standalone qmm op. Select it per projection: the fused
   // gate/up and down suffixes have different K/N shapes, and either one must
@@ -2445,7 +2387,7 @@ MTL::ComputePipelineState *hybrid_qmm_kernel(
       auto nax_library = device.get_library(
           "omlx_quant_matmul_kernels_nax", binary_dir());
       return device.get_kernel(
-          hybrid_nax_qmm_name(bits, group_size, type), nax_library);
+          hybrid_nax_qmm_name(bits, group_size, type, split), nax_library);
     } catch (const std::exception &) {
       // Keep the fused ANE path usable with an older/incomplete app bundle.
       // This mirrors the established hybrid suffix behavior and avoids
@@ -2454,7 +2396,224 @@ MTL::ComputePipelineState *hybrid_qmm_kernel(
     }
   }
   return device.get_kernel(
-      hybrid_classic_qmm_name(bits, group_size, type), classic_library);
+      hybrid_classic_qmm_name(bits, group_size, type, split), classic_library);
+}
+
+template <typename Device, typename Encoder, typename Library>
+void encode_hybrid_qmm_dispatch(
+    Device &device, Encoder &encoder, const Library &classic_library, int bits,
+    int group_size, const array &weight, const array &scales,
+    const array &biases, const array &x, array &output, int K, int N, int M,
+    const array *up_weight = nullptr, const array *up_scales = nullptr,
+    const array *up_biases = nullptr, int split_n = 0) {
+  const std::string qmm_type = metal_type_name(x.dtype());
+  auto qmm = hybrid_qmm_kernel(device, classic_library, bits, group_size,
+                               qmm_type, K, N, up_weight != nullptr);
+  encoder.set_compute_pipeline_state(qmm);
+  encoder.set_input_array(weight, 0);
+  encoder.set_input_array(scales, 1);
+  encoder.set_input_array(biases, 2);
+  encoder.set_input_array(x, 3);
+  encoder.set_output_array(output, 4);
+  encoder.set_bytes(K, 5);
+  encoder.set_bytes(N, 6);
+  encoder.set_bytes(M, 7);
+  if (up_weight) {
+    encoder.set_input_array(*up_weight, 8);
+    encoder.set_input_array(*up_scales, 9);
+    encoder.set_input_array(*up_biases, 10);
+    encoder.set_bytes(split_n, 11);
+  }
+  encoder.dispatch_threadgroups(MTL::Size((N + 63) / 64, (M + 63) / 64, 1),
+                                MTL::Size(32, 2, 2));
+  encoder.end_encoding();
+}
+
+void attach_gpu_qmm_profiler(id<MTLCommandBuffer> buffer, int profile_category,
+                             uint64_t launch) {
+  [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    const double duration = completed.GPUEndTime - completed.GPUStartTime;
+    if (duration > 0) {
+      profile_add(profile_category, kGpuQmmNs,
+                  static_cast<uint64_t>(duration * 1e9));
+    }
+    profile_add(profile_category, kGpuCompletionNs, profile_now_ns() - launch);
+  }];
+}
+
+void drain_gpu_suffix_buffer(id<MTLCommandBuffer> buffer,
+                             NSString *error_prefix, bool profiling,
+                             int profile_category, uint64_t launch) {
+  const bool gpu_finished_at_ane_done =
+      buffer.status == MTLCommandBufferStatusCompleted;
+  [buffer waitUntilCompleted];
+  if (buffer.status == MTLCommandBufferStatusError) {
+    const std::string error = error_text(error_prefix, buffer.error);
+    [buffer release];
+    throw std::runtime_error(error);
+  }
+  [buffer release];
+  if (profiling) {
+    const uint64_t done = profile_now_ns();
+    profile_add(profile_category, kAneRegionNs, done - launch);
+    g_previous_ane_done_ns.store(done, std::memory_order_relaxed);
+    if (gpu_finished_at_ane_done) {
+      profile_add(profile_category, kAneLast, 1);
+    } else {
+      profile_add(profile_category, kGpuLast, 1);
+    }
+  }
+}
+
+template <typename Encoder>
+void drain_and_check_merge_buffer(Encoder &encoder) {
+  encoder.end_encoding();
+  auto *merge_buffer = encoder.get_command_buffer();
+  merge_buffer->retain();
+  encoder.commit();
+  merge_buffer->waitUntilCompleted();
+  if (merge_buffer->status() == MTL::CommandBufferStatusError) {
+    merge_buffer->release();
+    throw std::runtime_error("ANE hybrid merge command buffer failed");
+  }
+  merge_buffer->release();
+}
+
+template <typename Device, typename Encoder, typename Library>
+void dispatch_dual_ane_pack_async(Device &device, Encoder &encoder,
+                                  const Library &library,
+                                  AneLinearModel &model0,
+                                  AneLinearModel &model1, const array &x, int M,
+                                  int K, int slot, int profile_category) {
+  model0.wait_slot_ready_for_reuse(slot);
+  model1.wait_slot_ready_for_reuse(slot);
+
+  uint64_t ready_val = 0;
+  void *ready_ev = model0.alloc_ready_signal(ready_val);
+
+  if (model0.shares_input_with(model1)) {
+    auto pack = device.get_kernel(
+        std::string("qwen35_ane_pack_input_tiled_") +
+            metal_type_name(x.dtype()),
+        library);
+    encoder.set_compute_pipeline_state(pack);
+    encoder.set_input_array(x, 0);
+    encoder.set_buffer(model0.input_buffer(slot), 1);
+    encoder.set_bytes(M, 2);
+    encoder.set_bytes(K, 3);
+    encoder.dispatch_threadgroups(MTL::Size((K + 31) / 32, (M + 31) / 32, 1),
+                                  MTL::Size(32, 8, 1));
+  } else {
+    auto pack = device.get_kernel(
+        std::string("qwen35_ane_pack_input_dual_") + metal_type_name(x.dtype()),
+        library);
+    encoder.set_compute_pipeline_state(pack);
+    encoder.set_input_array(x, 0);
+    encoder.set_buffer(model0.input_buffer(slot), 1);
+    encoder.set_buffer(model1.input_buffer(slot), 2);
+    encoder.set_bytes(M, 3);
+    encoder.set_bytes(K, 4);
+    encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
+  }
+  encoder.end_encoding();
+  auto *pack_cb = encoder.get_command_buffer();
+  model0.encode_signal_ready(pack_cb, ready_ev, ready_val);
+  model0.attach_pack_error_guard(pack_cb, ready_ev, ready_val);
+  encoder.commit();
+  model0.submit_fw_async(slot, ready_ev, ready_val, profile_category, false);
+  model1.submit_fw_async(slot, ready_ev, ready_val, profile_category, true);
+}
+
+template <typename Device, typename Encoder, typename Library>
+void encode_dual_ane_merge_async(
+    Device &device, Encoder &encoder, const Library &library,
+    AneLinearModel &model0, AneLinearModel &model1, int slot, bool fuse_swiglu,
+    int M, const array *gpu_suffix, array &output,
+    array *temp_gpu_output = nullptr, bool record_region_profile = false,
+    int profile_category = 0, uint64_t operation_start = 0) {
+  if (encoder.get_command_buffer() == nullptr) {
+    auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
+    encoder.set_compute_pipeline_state(guard);
+    encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    encoder.end_encoding();
+  }
+  auto *merge_cb = encoder.get_command_buffer();
+  model0.encode_wait_done(merge_cb, slot);
+  model1.encode_wait_done(merge_cb, slot);
+
+  const int ane0_n = model0.output_dim();
+  const int ane1_n = model1.output_dim();
+  const int n0 = fuse_swiglu ? ane0_n / 2 : ane0_n;
+  const int n1 = fuse_swiglu ? ane1_n / 2 : ane1_n;
+  const std::string dtype_name = metal_type_name(output.dtype());
+  if (gpu_suffix) {
+    const int gpu_n = static_cast<int>(gpu_suffix->shape(-1));
+    const int ng = fuse_swiglu ? gpu_n / 2 : gpu_n;
+    auto merge = device.get_kernel(
+        std::string(fuse_swiglu ? "qwen35_ane_merge_dual_swiglu_output_"
+                                : "qwen35_ane_merge_dual_output_") +
+            dtype_name,
+        library);
+    encoder.set_compute_pipeline_state(merge);
+    encoder.set_buffer(model0.output_buffer(slot), 0);
+    encoder.set_buffer(model1.output_buffer(slot), 1);
+    encoder.set_input_array(*gpu_suffix, 2);
+    encoder.set_output_array(output, 3);
+    encoder.set_bytes(M, 4);
+    encoder.set_bytes(n0, 5);
+    encoder.set_bytes(n1, 6);
+    encoder.set_bytes(ng, 7);
+    encoder.dispatch_threads(MTL::Size(n0 + n1 + ng, M, 1),
+                             MTL::Size(16, 16, 1));
+  } else {
+    auto merge = device.get_kernel(
+        std::string(fuse_swiglu ? "qwen35_ane_merge_dual_swiglu_only_"
+                                : "qwen35_ane_merge_dual_only_") +
+            dtype_name,
+        library);
+    encoder.set_compute_pipeline_state(merge);
+    encoder.set_buffer(model0.output_buffer(slot), 0);
+    encoder.set_buffer(model1.output_buffer(slot), 1);
+    encoder.set_output_array(output, 2);
+    encoder.set_bytes(M, 3);
+    encoder.set_bytes(n0, 4);
+    encoder.set_bytes(n1, 5);
+    encoder.dispatch_threads(MTL::Size(n0 + n1, M, 1), MTL::Size(16, 16, 1));
+  }
+  encoder.end_encoding();
+  model0.encode_signal_merge(merge_cb, slot);
+  model1.encode_signal_merge(merge_cb, slot);
+  if (temp_gpu_output) {
+    encoder.add_temporary(std::move(*temp_gpu_output));
+  }
+  if (record_region_profile) {
+    const uint64_t start_ns = operation_start;
+    id<MTLCommandBuffer> mcb =
+        (__bridge id<MTLCommandBuffer>)(static_cast<void *>(merge_cb));
+    [mcb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+      (void)completed;
+      const uint64_t end_ns = profile_now_ns();
+      if (end_ns > start_ns) {
+        profile_add(profile_category, kAneRegionNs, end_ns - start_ns);
+      }
+      g_previous_ane_done_ns.store(end_ns, std::memory_order_relaxed);
+    }];
+  }
+  encoder.commit();
+  ensure_commit_guard(device, encoder, library);
+}
+
+bool is_valid_q4_weight(const array &weight, const array &scales,
+                        const array &biases, Dtype expected_dtype,
+                        int input_dim) {
+  return weight.dtype() == mlx::core::uint32 &&
+         scales.dtype() == expected_dtype &&
+         biases.dtype() == expected_dtype && weight.ndim() == 2 &&
+         scales.ndim() == 2 && biases.shape() == scales.shape() &&
+         row_contiguous(weight) && row_contiguous(scales) &&
+         row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
+         scales.shape(0) == weight.shape(0) &&
+         scales.shape(1) == input_dim / 128;
 }
 
 BNNSNDArrayDescriptor cpu_matrix_descriptor(void *data, int rows, int cols,
@@ -2760,34 +2919,9 @@ public:
       ready_buffer->release();
     }
 
-    const std::string qmm_type = metal_type_name(x.dtype());
-    auto qmm = [&] {
-      if (hybrid_nax_enabled()) {
-        try {
-          auto nax_library = device.get_library(
-              "omlx_quant_matmul_kernels_nax", binary_dir());
-          return device.get_kernel(
-              hybrid_nax_qmm_name(bits_, group_size_, qmm_type), nax_library);
-        } catch (const std::exception &) {
-          g_hybrid_nax_runtime_ok.store(false, std::memory_order_relaxed);
-        }
-      }
-      return device.get_kernel(
-          hybrid_classic_qmm_name(bits_, group_size_, qmm_type), library);
-    }();
-    encoder.set_compute_pipeline_state(qmm);
-    encoder.set_input_array(gpu_weight, 0);
-    encoder.set_input_array(gpu_scales, 1);
-    encoder.set_input_array(gpu_biases, 2);
-    encoder.set_input_array(x, 3);
-    encoder.set_output_array(gpu_output, 4);
-    encoder.set_bytes(K, 5);
-    encoder.set_bytes(gpu_n, 6);
-    encoder.set_bytes(M, 7);
-    encoder.dispatch_threadgroups(
-        MTL::Size((gpu_n + 63) / 64, (M + 63) / 64, 1),
-        MTL::Size(32, 2, 2));
-    encoder.end_encoding();
+    encode_hybrid_qmm_dispatch(device, encoder, library, bits_, group_size_,
+                               gpu_weight, gpu_scales, gpu_biases, x,
+                               gpu_output, K, gpu_n, M);
     auto *gpu_buffer = encoder.get_command_buffer();
     gpu_buffer->retain();
     encoder.commit();
@@ -2816,13 +2950,7 @@ public:
     encoder.set_bytes(gpu_n, 5);
     encoder.dispatch_threads(MTL::Size(cpu_n + gpu_n, M, 1),
                              MTL::Size(16, 16, 1));
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    ensure_commit_guard(device, encoder, library);
     if (cpu_input) {
       encoder.add_temporary(std::move(*cpu_input));
     }
@@ -2977,61 +3105,18 @@ public:
       profile_add(profile_category, kPackNs,
                   profile_now_ns() - operation_start);
     }
-    const std::string qmm_type = metal_type_name(x.dtype());
-    auto qmm = [&] {
-      if (hybrid_nax_enabled()) {
-        try {
-          auto nax_library = device.get_library(
-              "omlx_quant_matmul_kernels_nax", binary_dir());
-          return device.get_kernel(
-              hybrid_nax_qmm_name(bits_, group_size_, qmm_type,
-                                  split_suffix_),
-              nax_library);
-        } catch (const std::exception &) {
-          // Older app bundles may carry an extension without the matching
-          // group-size-128 metallib. Keep the private ANE path usable by
-          // permanently demoting its suffix to the classic kernel.
-          g_hybrid_nax_runtime_ok.store(false, std::memory_order_relaxed);
-        }
-      }
-      return device.get_kernel(
-          hybrid_classic_qmm_name(bits_, group_size_, qmm_type,
-                                  split_suffix_),
-          library);
-    }();
-    encoder.set_compute_pipeline_state(qmm);
-    encoder.set_input_array(weight, 0);
-    encoder.set_input_array(scales, 1);
-    encoder.set_input_array(biases, 2);
-    encoder.set_input_array(x, 3);
-    encoder.set_output_array(gpu_output, 4);
-    encoder.set_bytes(K, 5);
-    encoder.set_bytes(gpu_n, 6);
-    encoder.set_bytes(M, 7);
-    if (up_weight) {
-      encoder.set_input_array(*up_weight, 8);
-      encoder.set_input_array(inputs[inputs.size() - 2], 9);
-      encoder.set_input_array(inputs[inputs.size() - 1], 10);
-      encoder.set_bytes(split_n, 11);
-    }
-    encoder.dispatch_threadgroups(
-        MTL::Size((gpu_n + 63) / 64, (M + 63) / 64, 1), MTL::Size(32, 2, 2));
-    encoder.end_encoding();
+    encode_hybrid_qmm_dispatch(
+        device, encoder, library, bits_, group_size_, weight, scales, biases, x,
+        gpu_output, K, gpu_n, M, up_weight,
+        up_weight ? &inputs[inputs.size() - 2] : nullptr,
+        up_weight ? &inputs[inputs.size() - 1] : nullptr, split_n);
     const uint64_t launch = profiling ? profile_now_ns() : 0;
     id<MTLCommandBuffer> qmm_buffer =
         (__bridge id<MTLCommandBuffer>)(static_cast<void *>(
             encoder.get_command_buffer()));
     [qmm_buffer retain];
     if (profiling) {
-      [qmm_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        const double duration = completed.GPUEndTime - completed.GPUStartTime;
-        if (duration > 0) {
-          profile_add(profile_category, kGpuQmmNs,
-                      static_cast<uint64_t>(duration * 1e9));
-        }
-        profile_add(profile_category, kGpuCompletionNs,
-                    profile_now_ns() - launch);
-      }];
+      attach_gpu_qmm_profiler(qmm_buffer, profile_category, launch);
     }
     // Keep the wait in a third command buffer. Metal may hold an entire
     // command buffer at an encoded wait, even when compute encoders precede
@@ -3085,26 +3170,9 @@ public:
     // first qmm dispatch, when pipeline setup lets ANE finish first: the merge
     // can otherwise read a partially written suffix. Preserve ANE/GPU overlap,
     // then join both branches explicitly before consuming either output.
-    const bool gpu_finished_at_ane_done =
-        qmm_buffer.status == MTLCommandBufferStatusCompleted;
-    [qmm_buffer waitUntilCompleted];
-    if (qmm_buffer.status == MTLCommandBufferStatusError) {
-      const std::string error = error_text(
-          @"ANE hybrid GPU suffix command buffer failed", qmm_buffer.error);
-      [qmm_buffer release];
-      throw std::runtime_error(error);
-    }
-    [qmm_buffer release];
-    if (profiling) {
-      const uint64_t done = profile_now_ns();
-      profile_add(profile_category, kAneRegionNs, done - launch);
-      g_previous_ane_done_ns.store(done, std::memory_order_relaxed);
-      if (gpu_finished_at_ane_done) {
-        profile_add(profile_category, kAneLast, 1);
-      } else {
-        profile_add(profile_category, kGpuLast, 1);
-      }
-    }
+    drain_gpu_suffix_buffer(qmm_buffer,
+                            @"ANE hybrid GPU suffix command buffer failed",
+                            profiling, profile_category, launch);
 
     auto merge = device.get_kernel(
         std::string(cpu_weight
@@ -3149,32 +3217,14 @@ public:
     // against the previous evaluation, not the previous merge. Commit and
     // wait: the ANE and qmm branches were already joined on the host above,
     // so the only added latency is the merge kernel itself.
-    {
-      encoder.end_encoding();
-      auto *merge_buffer = encoder.get_command_buffer();
-      merge_buffer->retain();
-      encoder.commit();
-      merge_buffer->waitUntilCompleted();
-      if (merge_buffer->status() == MTL::CommandBufferStatusError) {
-        merge_buffer->release();
-        throw std::runtime_error("ANE hybrid merge command buffer failed");
-      }
-      merge_buffer->release();
-    }
-
+    drain_and_check_merge_buffer(encoder);
 
     // This primitive deliberately commits intermediate command buffers. MLX's
     // evaluator retains the original buffer and only switches to its safe
     // post-commit path when the active encoder requests a commit. Large target
     // projections cross the byte threshold naturally; smaller supported
     // shapes use one-thread no-ops to cross the operation threshold instead.
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    ensure_commit_guard(device, encoder, library);
     encoder.add_temporary(std::move(gpu_output));
     if (cpu_input) {
       encoder.add_temporary(std::move(*cpu_input));
@@ -3283,162 +3333,31 @@ public:
 
     if (!cpu_weight && ane_fw_events_available()) {
       const int slot = model0_->next_async_slot();
-      model0_->wait_slot_ready_for_reuse(slot);
-      model1_->wait_slot_ready_for_reuse(slot);
-
-      uint64_t ready_val = 0;
-      void *ready_ev = model0_->alloc_ready_signal(ready_val);
-
-      const bool shared_input = model0_->shares_input_with(*model1_);
-      if (shared_input) {
-        auto pack = device.get_kernel(
-            std::string("qwen35_ane_pack_input_tiled_") +
-                metal_type_name(x.dtype()),
-            library);
-        encoder.set_compute_pipeline_state(pack);
-        encoder.set_input_array(x, 0);
-        encoder.set_buffer(model0_->input_buffer(slot), 1);
-        encoder.set_bytes(M, 2);
-        encoder.set_bytes(K, 3);
-        encoder.dispatch_threadgroups(
-            MTL::Size((K + 31) / 32, (M + 31) / 32, 1), MTL::Size(32, 8, 1));
-      } else {
-        auto pack = device.get_kernel(
-            std::string("qwen35_ane_pack_input_dual_") +
-                metal_type_name(x.dtype()),
-            library);
-        encoder.set_compute_pipeline_state(pack);
-        encoder.set_input_array(x, 0);
-        encoder.set_buffer(model0_->input_buffer(slot), 1);
-        encoder.set_buffer(model1_->input_buffer(slot), 2);
-        encoder.set_bytes(M, 3);
-        encoder.set_bytes(K, 4);
-        encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
-      }
-      encoder.end_encoding();
-      auto *pack_cb = encoder.get_command_buffer();
-      model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
-      model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
-      encoder.commit();
-      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
-                               false);
-      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
-                               true);
+      dispatch_dual_ane_pack_async(device, encoder, library, *model0_, *model1_,
+                                   x, M, K, slot, profile_category);
       if (profiling) {
         profile_add(profile_category, kPackNs,
                     profile_now_ns() - operation_start);
       }
 
-      const std::string qmm_type = metal_type_name(x.dtype());
-      auto qmm = [&] {
-        if (hybrid_nax_enabled()) {
-          try {
-            auto nax_library = device.get_library(
-                "omlx_quant_matmul_kernels_nax", binary_dir());
-            return device.get_kernel(
-                hybrid_nax_qmm_name(bits_, group_size_, qmm_type,
-                                    split_suffix_),
-                nax_library);
-          } catch (const std::exception &) {
-            g_hybrid_nax_runtime_ok.store(false, std::memory_order_relaxed);
-          }
-        }
-        return device.get_kernel(
-            hybrid_classic_qmm_name(bits_, group_size_, qmm_type,
-                                    split_suffix_),
-            library);
-      }();
-      encoder.set_compute_pipeline_state(qmm);
-      encoder.set_input_array(weight, 0);
-      encoder.set_input_array(scales, 1);
-      encoder.set_input_array(biases, 2);
-      encoder.set_input_array(x, 3);
-      encoder.set_output_array(gpu_output, 4);
-      encoder.set_bytes(K, 5);
-      encoder.set_bytes(gpu_n, 6);
-      encoder.set_bytes(M, 7);
-      if (up_weight) {
-        encoder.set_input_array(*up_weight, 8);
-        encoder.set_input_array(inputs[inputs.size() - 2], 9);
-        encoder.set_input_array(inputs[inputs.size() - 1], 10);
-        encoder.set_bytes(split_n, 11);
-      }
-      encoder.dispatch_threadgroups(
-          MTL::Size((gpu_n + 63) / 64, (M + 63) / 64, 1), MTL::Size(32, 2, 2));
-      encoder.end_encoding();
+      encode_hybrid_qmm_dispatch(
+          device, encoder, library, bits_, group_size_, weight, scales, biases,
+          x, gpu_output, K, gpu_n, M, up_weight,
+          up_weight ? &inputs[inputs.size() - 2] : nullptr,
+          up_weight ? &inputs[inputs.size() - 1] : nullptr, split_n);
       if (profiling) {
         const uint64_t launch = profile_now_ns();
         id<MTLCommandBuffer> qmm_buffer =
             (__bridge id<MTLCommandBuffer>)(static_cast<void *>(
                 encoder.get_command_buffer()));
-        [qmm_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-          const double duration = completed.GPUEndTime - completed.GPUStartTime;
-          if (duration > 0) {
-            profile_add(profile_category, kGpuQmmNs,
-                        static_cast<uint64_t>(duration * 1e9));
-          }
-          profile_add(profile_category, kGpuCompletionNs,
-                      profile_now_ns() - launch);
-        }];
+        attach_gpu_qmm_profiler(qmm_buffer, profile_category, launch);
       }
       encoder.commit();
 
-      if (encoder.get_command_buffer() == nullptr) {
-        auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-        encoder.set_compute_pipeline_state(guard);
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-        encoder.end_encoding();
-      }
-      auto *merge_cb = encoder.get_command_buffer();
-      model0_->encode_wait_done(merge_cb, slot);
-      model1_->encode_wait_done(merge_cb, slot);
-
-      auto merge = device.get_kernel(
-          std::string(fuse_swiglu_ ? "qwen35_ane_merge_dual_swiglu_output_"
-                                   : "qwen35_ane_merge_dual_output_") +
-              metal_type_name(x.dtype()),
-          library);
-      encoder.set_compute_pipeline_state(merge);
-      encoder.set_buffer(model0_->output_buffer(slot), 0);
-      encoder.set_buffer(model1_->output_buffer(slot), 1);
-      encoder.set_input_array(gpu_output, 2);
-      encoder.set_output_array(output, 3);
-      encoder.set_bytes(M, 4);
-      const int output_n =
-          fuse_swiglu_ ? (ane0_n + ane1_n + gpu_n) / 2 : ane0_n + ane1_n + gpu_n;
-      const int merge_ane0_n = fuse_swiglu_ ? ane0_n / 2 : ane0_n;
-      const int merge_ane1_n = fuse_swiglu_ ? ane1_n / 2 : ane1_n;
-      const int merge_gpu_n = fuse_swiglu_ ? gpu_n / 2 : gpu_n;
-      encoder.set_bytes(merge_ane0_n, 5);
-      encoder.set_bytes(merge_ane1_n, 6);
-      encoder.set_bytes(merge_gpu_n, 7);
-      encoder.dispatch_threads(MTL::Size(output_n, M, 1),
-                               MTL::Size(16, 16, 1));
-      encoder.end_encoding();
-      model0_->encode_signal_merge(merge_cb, slot);
-      model1_->encode_signal_merge(merge_cb, slot);
-      encoder.add_temporary(std::move(gpu_output));
-      if (profiling) {
-        const uint64_t start_ns = operation_start;
-        id<MTLCommandBuffer> mcb =
-            (__bridge id<MTLCommandBuffer>)(static_cast<void *>(merge_cb));
-        [mcb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-          (void)completed;
-          const uint64_t end_ns = profile_now_ns();
-          if (end_ns > start_ns) {
-            profile_add(profile_category, kAneRegionNs, end_ns - start_ns);
-          }
-          g_previous_ane_done_ns.store(end_ns, std::memory_order_relaxed);
-        }];
-      }
-      encoder.commit();
-      if (!encoder.needs_commit()) {
-        auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-        encoder.set_compute_pipeline_state(guard);
-        while (!encoder.needs_commit()) {
-          encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-        }
-      }
+      encode_dual_ane_merge_async(device, encoder, library, *model0_, *model1_,
+                                  slot, fuse_swiglu_, M, &gpu_output, output,
+                                  &gpu_output, profiling, profile_category,
+                                  operation_start);
       return;
     }
 
@@ -3503,58 +3422,18 @@ public:
                   profile_now_ns() - operation_start);
     }
 
-    const std::string qmm_type = metal_type_name(x.dtype());
-    auto qmm = [&] {
-      if (hybrid_nax_enabled()) {
-        try {
-          auto nax_library = device.get_library(
-              "omlx_quant_matmul_kernels_nax", binary_dir());
-          return device.get_kernel(
-              hybrid_nax_qmm_name(bits_, group_size_, qmm_type,
-                                  split_suffix_),
-              nax_library);
-        } catch (const std::exception &) {
-          g_hybrid_nax_runtime_ok.store(false, std::memory_order_relaxed);
-        }
-      }
-      return device.get_kernel(
-          hybrid_classic_qmm_name(bits_, group_size_, qmm_type,
-                                  split_suffix_),
-          library);
-    }();
-    encoder.set_compute_pipeline_state(qmm);
-    encoder.set_input_array(weight, 0);
-    encoder.set_input_array(scales, 1);
-    encoder.set_input_array(biases, 2);
-    encoder.set_input_array(x, 3);
-    encoder.set_output_array(gpu_output, 4);
-    encoder.set_bytes(K, 5);
-    encoder.set_bytes(gpu_n, 6);
-    encoder.set_bytes(M, 7);
-    if (up_weight) {
-      encoder.set_input_array(*up_weight, 8);
-      encoder.set_input_array(inputs[inputs.size() - 2], 9);
-      encoder.set_input_array(inputs[inputs.size() - 1], 10);
-      encoder.set_bytes(split_n, 11);
-    }
-    encoder.dispatch_threadgroups(
-        MTL::Size((gpu_n + 63) / 64, (M + 63) / 64, 1), MTL::Size(32, 2, 2));
-    encoder.end_encoding();
+    encode_hybrid_qmm_dispatch(
+        device, encoder, library, bits_, group_size_, weight, scales, biases, x,
+        gpu_output, K, gpu_n, M, up_weight,
+        up_weight ? &inputs[inputs.size() - 2] : nullptr,
+        up_weight ? &inputs[inputs.size() - 1] : nullptr, split_n);
     const uint64_t launch = profiling ? profile_now_ns() : 0;
     id<MTLCommandBuffer> qmm_buffer =
         (__bridge id<MTLCommandBuffer>)(static_cast<void *>(
             encoder.get_command_buffer()));
     [qmm_buffer retain];
     if (profiling) {
-      [qmm_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        const double duration = completed.GPUEndTime - completed.GPUStartTime;
-        if (duration > 0) {
-          profile_add(profile_category, kGpuQmmNs,
-                      static_cast<uint64_t>(duration * 1e9));
-        }
-        profile_add(profile_category, kGpuCompletionNs,
-                    profile_now_ns() - launch);
-      }];
+      attach_gpu_qmm_profiler(qmm_buffer, profile_category, launch);
     }
     encoder.commit();
 
@@ -3605,27 +3484,9 @@ public:
     // ANE completion does not order the separately committed GPU suffix
     // before this primitive's merge. Join the already-overlapped branches so
     // the merge cannot observe an in-flight qmm output on its first dispatch.
-    const bool gpu_finished_at_ane_done =
-        qmm_buffer.status == MTLCommandBufferStatusCompleted;
-    [qmm_buffer waitUntilCompleted];
-    if (qmm_buffer.status == MTLCommandBufferStatusError) {
-      const std::string error = error_text(
-          @"Dual ANE hybrid GPU suffix command buffer failed",
-          qmm_buffer.error);
-      [qmm_buffer release];
-      throw std::runtime_error(error);
-    }
-    [qmm_buffer release];
-    if (profiling) {
-      const uint64_t done = profile_now_ns();
-      profile_add(profile_category, kAneRegionNs, done - launch);
-      g_previous_ane_done_ns.store(done, std::memory_order_relaxed);
-      if (gpu_finished_at_ane_done) {
-        profile_add(profile_category, kAneLast, 1);
-      } else {
-        profile_add(profile_category, kGpuLast, 1);
-      }
-    }
+    drain_gpu_suffix_buffer(
+        qmm_buffer, @"Dual ANE hybrid GPU suffix command buffer failed",
+        profiling, profile_category, launch);
 
     auto merge = device.get_kernel(
         std::string(cpu_weight
@@ -3676,27 +3537,8 @@ public:
     // against the previous evaluation, not the previous merge. Commit and
     // wait: the ANE and qmm branches were already joined on the host above,
     // so the only added latency is the merge kernel itself.
-    {
-      encoder.end_encoding();
-      auto *merge_buffer = encoder.get_command_buffer();
-      merge_buffer->retain();
-      encoder.commit();
-      merge_buffer->waitUntilCompleted();
-      if (merge_buffer->status() == MTL::CommandBufferStatusError) {
-        merge_buffer->release();
-        throw std::runtime_error("ANE hybrid merge command buffer failed");
-      }
-      merge_buffer->release();
-    }
-
-
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    drain_and_check_merge_buffer(encoder);
+    ensure_commit_guard(device, encoder, library);
     encoder.add_temporary(std::move(gpu_output));
     if (cpu_input) {
       encoder.add_temporary(std::move(*cpu_input));
@@ -3891,23 +3733,9 @@ public:
                   profile_now_ns() - operation_start);
     }
 
-    const std::string qmm_type = metal_type_name(x.dtype());
-    auto gate_up_qmm = hybrid_qmm_kernel(
-        device, library, 4, group_size_, qmm_type, input_dim,
-        2 * gpu_hidden);
-    encoder.set_compute_pipeline_state(gate_up_qmm);
-    encoder.set_input_array(gate_up_weight, 0);
-    encoder.set_input_array(gate_up_scales, 1);
-    encoder.set_input_array(gate_up_biases, 2);
-    encoder.set_input_array(x, 3);
-    encoder.set_output_array(gate_up, 4);
-    encoder.set_bytes(input_dim, 5);
-    encoder.set_bytes(2 * gpu_hidden, 6);
-    encoder.set_bytes(M, 7);
-    encoder.dispatch_threadgroups(
-        MTL::Size((2 * gpu_hidden + 63) / 64, (M + 63) / 64, 1),
-        MTL::Size(32, 2, 2));
-    encoder.end_encoding();
+    encode_hybrid_qmm_dispatch(device, encoder, library, 4, group_size_,
+                               gate_up_weight, gate_up_scales, gate_up_biases,
+                               x, gate_up, input_dim, 2 * gpu_hidden, M);
 
     auto swiglu = device.get_kernel(
         "qwen35_ane_swiglu_suffix_" + metal_type_name(x.dtype()), library);
@@ -3920,36 +3748,17 @@ public:
                              MTL::Size(16, 16, 1));
     encoder.end_encoding();
 
-    auto down_qmm = hybrid_qmm_kernel(
-        device, library, 4, group_size_, qmm_type, gpu_hidden, output_dim);
-    encoder.set_compute_pipeline_state(down_qmm);
-    encoder.set_input_array(down_weight, 0);
-    encoder.set_input_array(down_scales, 1);
-    encoder.set_input_array(down_biases, 2);
-    encoder.set_input_array(activation, 3);
-    encoder.set_output_array(gpu_output, 4);
-    encoder.set_bytes(gpu_hidden, 5);
-    encoder.set_bytes(output_dim, 6);
-    encoder.set_bytes(M, 7);
-    encoder.dispatch_threadgroups(
-        MTL::Size((output_dim + 63) / 64, (M + 63) / 64, 1),
-        MTL::Size(32, 2, 2));
-    encoder.end_encoding();
+    encode_hybrid_qmm_dispatch(device, encoder, library, 4, group_size_,
+                               down_weight, down_scales, down_biases,
+                               activation, gpu_output, gpu_hidden, output_dim,
+                               M);
 
     const uint64_t launch = profiling ? profile_now_ns() : 0;
     id<MTLCommandBuffer> suffix_buffer =
         (__bridge id<MTLCommandBuffer>)(static_cast<void *>(
             encoder.get_command_buffer()));
     if (profiling) {
-      [suffix_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        const double duration = completed.GPUEndTime - completed.GPUStartTime;
-        if (duration > 0) {
-          profile_add(profile_category, kGpuQmmNs,
-                      static_cast<uint64_t>(duration * 1e9));
-        }
-        profile_add(profile_category, kGpuCompletionNs,
-                    profile_now_ns() - launch);
-      }];
+      attach_gpu_qmm_profiler(suffix_buffer, profile_category, launch);
     }
     [suffix_buffer retain];
     encoder.commit();
@@ -4007,13 +3816,10 @@ public:
       [suffix_buffer release];
       throw;
     }
-    [suffix_buffer waitUntilCompleted];
-    [suffix_buffer release];
-    if (profiling) {
-      const uint64_t done = profile_now_ns();
-      profile_add(profile_category, kAneRegionNs, done - launch);
-      g_previous_ane_done_ns.store(done, std::memory_order_relaxed);
-    }
+    drain_gpu_suffix_buffer(
+        suffix_buffer,
+        @"ANE hybrid SwiGLU/down GPU suffix command buffer failed", profiling,
+        profile_category, launch);
 
     auto sum = device.get_kernel(
         std::string(cpu_fp16_ ? "qwen35_ane_sum_dual_cpu_output_"
@@ -4052,27 +3858,8 @@ public:
     // against the previous evaluation, not the previous merge. Commit and
     // wait: the ANE and qmm branches were already joined on the host above,
     // so the only added latency is the merge kernel itself.
-    {
-      encoder.end_encoding();
-      auto *merge_buffer = encoder.get_command_buffer();
-      merge_buffer->retain();
-      encoder.commit();
-      merge_buffer->waitUntilCompleted();
-      if (merge_buffer->status() == MTL::CommandBufferStatusError) {
-        merge_buffer->release();
-        throw std::runtime_error("ANE hybrid merge command buffer failed");
-      }
-      merge_buffer->release();
-    }
-
-
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    drain_and_check_merge_buffer(encoder);
+    ensure_commit_guard(device, encoder, library);
     encoder.add_temporary(std::move(gate_up));
     encoder.add_temporary(std::move(activation));
     encoder.add_temporary(std::move(gpu_output));
@@ -4620,48 +4407,10 @@ array ane_dual_cpu_fp16_q4_swiglu_t(
     const std::optional<array> &up_weight,
     const std::optional<array> &up_scales,
     const std::optional<array> &up_biases, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || gpu_scales.shape() != gpu_biases.shape() ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported dual ANE/CPU/GPU q4 SwiGLU.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  std::vector<array> inputs{x, gpu_weight, gpu_scales, gpu_biases,
-                            cpu_weight};
-  const int gpu_n = append_up_suffix(inputs, gpu_weight, gpu_scales,
-                                     gpu_biases, up_weight, up_scales,
-                                     up_biases);
-  const int ane0_n = ane_model0->output_dim();
-  const int ane1_n = ane_model1->output_dim();
-  if (K != ane_model0->input_dim() || K != ane_model1->input_dim() ||
-      M != ane_model0->sequence_length() || M != ane_model1->sequence_length() ||
-      ane0_n <= 0 || ane1_n <= 0 || ane0_n % 2 || ane1_n % 2 ||
-      cpu_n <= 0 || cpu_n % 128 || gpu_n <= 0 || gpu_n % 128 ||
-      cpu_weight.shape(1) != K || gpu_weight.shape(1) * 8 != K ||
-      gpu_scales.shape(0) != gpu_weight.shape(0) ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("Dual ANE/CPU/GPU q4 SwiGLU shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = (ane0_n + ane1_n + cpu_n + gpu_n) / 2;
-  return array(
-      std::move(shape), x.dtype(),
-      std::make_shared<DualAneHybridPrimitive>(
-          stream, ane_model0, ane_model1, 4, variant, group_size,
-          /* fuse_swiglu */ true, /* profile_category */ 0,
-          /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource,
-          /* split_suffix */ bool(up_weight)),
-      std::move(inputs));
+  return ane_dual_cpu_fp16_swiglu_t(
+      x, cpu_weight, gpu_weight, gpu_scales, gpu_biases, ane_model0, ane_model1,
+      4, variant, group_size, cpu_threads, cpu_shared_resource, up_weight,
+      up_scales, up_biases, s);
 }
 
 array ane_q4_swiglu_down_t(
@@ -4672,16 +4421,6 @@ array ane_q4_swiglu_down_t(
     const std::shared_ptr<AneLinearModel> &ane_model, int variant,
     int group_size, StreamOrDevice s) {
   auto stream = to_stream(s);
-  const auto q4_valid = [&](const array &weight, const array &scales,
-                            const array &biases, int input_dim) {
-    return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
-           biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
-           row_contiguous(weight) && row_contiguous(scales) &&
-           row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
-           scales.shape(0) == weight.shape(0) &&
-           scales.shape(1) == input_dim / 128;
-  };
   if (!ane_model || stream.device == Device::cpu ||
       (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
       !row_contiguous(x) || group_size != 128 || variant != 8) {
@@ -4698,10 +4437,10 @@ array ane_q4_swiglu_down_t(
       M != ane_model->sequence_length() || gate_up_n <= 0 ||
       gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 ||
       output_dim % 64 != 0 ||
-      !q4_valid(gpu_gate_up_weight, gpu_gate_up_scales, gpu_gate_up_biases,
-                input_dim) ||
-      !q4_valid(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                gpu_hidden)) {
+      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
+                          gpu_gate_up_biases, x.dtype(), input_dim) ||
+      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
+                          x.dtype(), gpu_hidden)) {
     throw std::invalid_argument("ANE hybrid SwiGLU/down shape mismatch.");
   }
   Shape shape = x.shape();
@@ -4724,16 +4463,6 @@ array ane_dual_q4_swiglu_down_t(
     const std::shared_ptr<AneLinearModel> &ane_model1, int variant,
     int group_size, StreamOrDevice s) {
   auto stream = to_stream(s);
-  const auto q4_valid = [&](const array &weight, const array &scales,
-                            const array &biases, int input_dim) {
-    return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
-           biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
-           row_contiguous(weight) && row_contiguous(scales) &&
-           row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
-           scales.shape(0) == weight.shape(0) &&
-           scales.shape(1) == input_dim / 128;
-  };
   if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
       (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
       !row_contiguous(x) || group_size != 128 || variant != 8) {
@@ -4753,10 +4482,10 @@ array ane_dual_q4_swiglu_down_t(
       M != ane_model1->sequence_length() || gate_up_n <= 0 ||
       gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 ||
       output_dim % 64 != 0 ||
-      !q4_valid(gpu_gate_up_weight, gpu_gate_up_scales, gpu_gate_up_biases,
-                input_dim) ||
-      !q4_valid(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                gpu_hidden)) {
+      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
+                          gpu_gate_up_biases, x.dtype(), input_dim) ||
+      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
+                          x.dtype(), gpu_hidden)) {
     throw std::invalid_argument(
         "Dual-ANE hybrid SwiGLU/down shape mismatch.");
   }
@@ -4782,16 +4511,6 @@ array ane_dual_cpu_fp16_q4_swiglu_down_t(
     int group_size, int cpu_threads, bool cpu_shared_resource,
     StreamOrDevice s) {
   auto stream = to_stream(s);
-  const auto q4_valid = [&](const array &weight, const array &scales,
-                            const array &biases, int input_dim) {
-    return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
-           biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
-           row_contiguous(weight) && row_contiguous(scales) &&
-           row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
-           scales.shape(0) == weight.shape(0) &&
-           scales.shape(1) == input_dim / 128;
-  };
   if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
       (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
       !row_contiguous(x) || group_size != 128 || variant != 8 ||
@@ -4822,10 +4541,10 @@ array ane_dual_cpu_fp16_q4_swiglu_down_t(
       cpu_gate_up_weight.shape(1) != input_dim ||
       cpu_down_weight.shape(0) != output_dim ||
       cpu_down_weight.shape(1) != cpu_hidden ||
-      !q4_valid(gpu_gate_up_weight, gpu_gate_up_scales, gpu_gate_up_biases,
-                input_dim) ||
-      !q4_valid(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                gpu_hidden)) {
+      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
+                          gpu_gate_up_biases, x.dtype(), input_dim) ||
+      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
+                          x.dtype(), gpu_hidden)) {
     throw std::invalid_argument(
         "Dual-ANE/CPU fused SwiGLU/down shape mismatch.");
   }
@@ -4877,87 +4596,15 @@ public:
 
     if (ane_fw_events_available()) {
       const int slot = model0_->next_async_slot();
-      model0_->wait_slot_ready_for_reuse(slot);
-      model1_->wait_slot_ready_for_reuse(slot);
-
-      uint64_t ready_val = 0;
-      void *ready_ev = model0_->alloc_ready_signal(ready_val);
-
-      if (model0_->shares_input_with(*model1_)) {
-        auto pack = device.get_kernel(
-            std::string("qwen35_ane_pack_input_tiled_") +
-                metal_type_name(x.dtype()),
-            library);
-        encoder.set_compute_pipeline_state(pack);
-        encoder.set_input_array(x, 0);
-        encoder.set_buffer(model0_->input_buffer(slot), 1);
-        encoder.set_bytes(M, 2);
-        encoder.set_bytes(K, 3);
-        encoder.dispatch_threadgroups(
-            MTL::Size((K + 31) / 32, (M + 31) / 32, 1), MTL::Size(32, 8, 1));
-      } else {
-        auto pack = device.get_kernel(
-            std::string("qwen35_ane_pack_input_dual_") +
-                metal_type_name(x.dtype()),
-            library);
-        encoder.set_compute_pipeline_state(pack);
-        encoder.set_input_array(x, 0);
-        encoder.set_buffer(model0_->input_buffer(slot), 1);
-        encoder.set_buffer(model1_->input_buffer(slot), 2);
-        encoder.set_bytes(M, 3);
-        encoder.set_bytes(K, 4);
-        encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
-      }
-      encoder.end_encoding();
-      auto *pack_cb = encoder.get_command_buffer();
-      model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
-      model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
-      encoder.commit();
-      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
-                               false);
-      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
-                               true);
+      dispatch_dual_ane_pack_async(device, encoder, library, *model0_, *model1_,
+                                   x, M, K, slot, profile_category_);
       if (profiling) {
         profile_add(profile_category_, kPackNs,
                     profile_now_ns() - operation_start);
       }
 
-      if (encoder.get_command_buffer() == nullptr) {
-        auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-        encoder.set_compute_pipeline_state(guard);
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-        encoder.end_encoding();
-      }
-      auto *merge_cb = encoder.get_command_buffer();
-      model0_->encode_wait_done(merge_cb, slot);
-      model1_->encode_wait_done(merge_cb, slot);
-
-      auto merge = device.get_kernel(
-          std::string(fuse_swiglu_ ? "qwen35_ane_merge_dual_swiglu_only_"
-                                   : "qwen35_ane_merge_dual_only_") +
-              metal_type_name(x.dtype()),
-          library);
-      encoder.set_compute_pipeline_state(merge);
-      encoder.set_buffer(model0_->output_buffer(slot), 0);
-      encoder.set_buffer(model1_->output_buffer(slot), 1);
-      encoder.set_output_array(output, 2);
-      encoder.set_bytes(M, 3);
-      const int m0 = fuse_swiglu_ ? ane0_n / 2 : ane0_n;
-      const int m1 = fuse_swiglu_ ? ane1_n / 2 : ane1_n;
-      encoder.set_bytes(m0, 4);
-      encoder.set_bytes(m1, 5);
-      encoder.dispatch_threads(MTL::Size(m0 + m1, M, 1), MTL::Size(16, 16, 1));
-      encoder.end_encoding();
-      model0_->encode_signal_merge(merge_cb, slot);
-      model1_->encode_signal_merge(merge_cb, slot);
-      encoder.commit();
-      if (!encoder.needs_commit()) {
-        auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-        encoder.set_compute_pipeline_state(guard);
-        while (!encoder.needs_commit()) {
-          encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-        }
-      }
+      encode_dual_ane_merge_async(device, encoder, library, *model0_, *model1_,
+                                  slot, fuse_swiglu_, M, nullptr, output);
       return;
     }
 
@@ -4974,7 +4621,13 @@ public:
     encoder.end_encoding();
     auto *producer = encoder.get_command_buffer();
     producer->retain();
-    AneTicketPair tickets = begin_ane_ticket_pair(model0_, model1_, producer);
+    AneTicketPair tickets{};
+    try {
+      tickets = begin_ane_ticket_pair(model0_, model1_, producer);
+    } catch (...) {
+      producer->release();
+      throw;
+    }
     AneDispatchGuard guard(producer, model0_, tickets.first, model1_,
                            tickets.second);
     encoder.commit();
@@ -5009,19 +4662,8 @@ public:
     encoder.set_bytes(n0, 4);
     encoder.set_bytes(n1, 5);
     encoder.dispatch_threads(MTL::Size(n0 + n1, M, 1), MTL::Size(16, 16, 1));
-    encoder.end_encoding();
-    auto *merge_cb = encoder.get_command_buffer();
-    merge_cb->retain();
-    encoder.commit();
-    merge_cb->waitUntilCompleted();
-    merge_cb->release();
-    if (!encoder.needs_commit()) {
-      auto cguard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(cguard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    drain_and_check_merge_buffer(encoder);
+    ensure_commit_guard(device, encoder, library);
   }
 
   DEFINE_NAME(AneDualOnly)
@@ -5082,57 +4724,13 @@ public:
       throw std::runtime_error(
           "ane_dual_launch requires ANE firmware shared events.");
     }
-    model0_->wait_slot_ready_for_reuse(slot_);
-    model1_->wait_slot_ready_for_reuse(slot_);
-
-    uint64_t ready_val = 0;
-    void *ready_ev = model0_->alloc_ready_signal(ready_val);
-
-    if (model0_->shares_input_with(*model1_)) {
-      auto pack = device.get_kernel(
-          std::string("qwen35_ane_pack_input_tiled_") +
-              metal_type_name(x.dtype()),
-          library);
-      encoder.set_compute_pipeline_state(pack);
-      encoder.set_input_array(x, 0);
-      encoder.set_buffer(model0_->input_buffer(slot_), 1);
-      encoder.set_bytes(M, 2);
-      encoder.set_bytes(K, 3);
-      encoder.dispatch_threadgroups(MTL::Size((K + 31) / 32, (M + 31) / 32, 1),
-                                    MTL::Size(32, 8, 1));
-    } else {
-      auto pack = device.get_kernel(
-          std::string("qwen35_ane_pack_input_dual_") +
-              metal_type_name(x.dtype()),
-          library);
-      encoder.set_compute_pipeline_state(pack);
-      encoder.set_input_array(x, 0);
-      encoder.set_buffer(model0_->input_buffer(slot_), 1);
-      encoder.set_buffer(model1_->input_buffer(slot_), 2);
-      encoder.set_bytes(M, 3);
-      encoder.set_bytes(K, 4);
-      encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
-    }
-    encoder.end_encoding();
-    auto *pack_cb = encoder.get_command_buffer();
-    model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
-    model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
-    encoder.commit();
-    model0_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
-                             false);
-    model1_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
-                             true);
+    dispatch_dual_ane_pack_async(device, encoder, library, *model0_, *model1_,
+                                 x, M, K, slot_, profile_category_);
     if (profiling) {
       profile_add(profile_category_, kPackNs,
                   profile_now_ns() - operation_start);
     }
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    ensure_commit_guard(device, encoder, library);
   }
 
   DEFINE_NAME(AneDualLaunch)
@@ -5177,9 +4775,6 @@ public:
     auto &output = outputs[0];
     const array *gpu_suffix = inputs.size() > 1 ? &inputs[1] : nullptr;
     const int M = model0_->sequence_length();
-    const int ane0_n = model0_->output_dim();
-    const int ane1_n = model1_->output_dim();
-    const int gpu_n = gpu_suffix ? static_cast<int>(gpu_suffix->shape(-1)) : 0;
 
     output.set_data(allocator::malloc(output.nbytes()));
     auto library =
@@ -5192,65 +4787,8 @@ public:
       encoder.end_encoding();
       encoder.commit();
     }
-    if (encoder.get_command_buffer() == nullptr) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      encoder.end_encoding();
-    }
-    auto *merge_cb = encoder.get_command_buffer();
-    model0_->encode_wait_done(merge_cb, slot_);
-    model1_->encode_wait_done(merge_cb, slot_);
-
-    const std::string dtype_name = metal_type_name(output.dtype());
-    if (gpu_suffix) {
-      auto merge = device.get_kernel(
-          std::string(fuse_swiglu_ ? "qwen35_ane_merge_dual_swiglu_output_"
-                                   : "qwen35_ane_merge_dual_output_") +
-              dtype_name,
-          library);
-      encoder.set_compute_pipeline_state(merge);
-      encoder.set_buffer(model0_->output_buffer(slot_), 0);
-      encoder.set_buffer(model1_->output_buffer(slot_), 1);
-      encoder.set_input_array(*gpu_suffix, 2);
-      encoder.set_output_array(output, 3);
-      encoder.set_bytes(M, 4);
-      const int n0 = fuse_swiglu_ ? ane0_n / 2 : ane0_n;
-      const int n1 = fuse_swiglu_ ? ane1_n / 2 : ane1_n;
-      const int ng = fuse_swiglu_ ? gpu_n / 2 : gpu_n;
-      encoder.set_bytes(n0, 5);
-      encoder.set_bytes(n1, 6);
-      encoder.set_bytes(ng, 7);
-      encoder.dispatch_threads(MTL::Size(n0 + n1 + ng, M, 1),
-                               MTL::Size(16, 16, 1));
-    } else {
-      auto merge = device.get_kernel(
-          std::string(fuse_swiglu_ ? "qwen35_ane_merge_dual_swiglu_only_"
-                                   : "qwen35_ane_merge_dual_only_") +
-              dtype_name,
-          library);
-      encoder.set_compute_pipeline_state(merge);
-      encoder.set_buffer(model0_->output_buffer(slot_), 0);
-      encoder.set_buffer(model1_->output_buffer(slot_), 1);
-      encoder.set_output_array(output, 2);
-      encoder.set_bytes(M, 3);
-      const int n0 = fuse_swiglu_ ? ane0_n / 2 : ane0_n;
-      const int n1 = fuse_swiglu_ ? ane1_n / 2 : ane1_n;
-      encoder.set_bytes(n0, 4);
-      encoder.set_bytes(n1, 5);
-      encoder.dispatch_threads(MTL::Size(n0 + n1, M, 1), MTL::Size(16, 16, 1));
-    }
-    encoder.end_encoding();
-    model0_->encode_signal_merge(merge_cb, slot_);
-    model1_->encode_signal_merge(merge_cb, slot_);
-    encoder.commit();
-    if (!encoder.needs_commit()) {
-      auto guard = device.get_kernel("qwen35_ane_commit_guard", library);
-      encoder.set_compute_pipeline_state(guard);
-      while (!encoder.needs_commit()) {
-        encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
-      }
-    }
+    encode_dual_ane_merge_async(device, encoder, library, *model0_, *model1_,
+                                slot_, fuse_swiglu_, M, gpu_suffix, output);
   }
 
   DEFINE_NAME(AneDualConsume)
