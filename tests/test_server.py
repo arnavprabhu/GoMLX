@@ -1373,6 +1373,7 @@ class TestExposedProfileModels:
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
+                        {"id": "mistral5", "config_model_type": "mistral_large5"},
                     ]
                 }
 
@@ -1385,6 +1386,7 @@ class TestExposedProfileModels:
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
+            "mistral5": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -2036,6 +2038,43 @@ def test_specprefill_values_follow_the_requested_model(
             sent["specprefill_keep_pct"],
             sent["specprefill_threshold"],
         ) == expected
+
+
+def test_responses_request_sampling_params_reach_the_engine(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    sampling = {
+        "top_k": 7,
+        "repetition_penalty": 1.1,
+        "min_p": 0.05,
+        "presence_penalty": 0.7,
+        "frequency_penalty": 0.3,
+        "xtc_probability": 0.5,
+        "xtc_threshold": 0.2,
+    }
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/responses",
+        json={"model": "test-model", "input": "Hi", "store": False, **sampling},
+    )
+
+    assert response.status_code == 200, response.text
+    sent = engine.chat.call_args.kwargs
+    assert {key: sent[key] for key in sampling} == sampling
 
 
 @pytest.mark.parametrize("subclass", [False, True])
@@ -3283,11 +3322,17 @@ async def test_stream_responses_api_native_tool_calls_preserves_reasoning_and_pr
             if ev.get("type") == "response.output_item.added"
             and ev.get("item", {}).get("type") == "reasoning"
         ]
-        tool_only_done_text = next(
-            ev["text"]
+        message_items = [
+            ev
+            for ev in tool_only_events
+            if ev.get("type") == "response.output_item.added"
+            and ev.get("item", {}).get("type") == "message"
+        ]
+        tool_only_done_events = [
+            ev
             for ev in tool_only_events
             if ev.get("type") == "response.output_text.done"
-        )
+        ]
         tool_only_fn_calls = [
             ev["item"]
             for ev in tool_only_events
@@ -3295,7 +3340,8 @@ async def test_stream_responses_api_native_tool_calls_preserves_reasoning_and_pr
             and ev.get("item", {}).get("type") == "function_call"
         ]
         assert reasoning_items == []
-        assert tool_only_done_text == ""
+        assert message_items == []
+        assert tool_only_done_events == []
         assert len(tool_only_fn_calls) == 1
         assert tool_only_fn_calls[0]["name"] == "get_weather"
 
@@ -3638,6 +3684,177 @@ async def test_stream_completion_closes_each_prompt_iterator_on_later_failure():
     assert err_chunk["error"]["type"] == "rate_limit_error"
     assert err_chunk["error"]["message"] == "rate limited"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamp_field", ["first_token_at", "generated_at"])
+async def test_stream_anthropic_messages_uses_producer_timestamps_for_ttft(
+    monkeypatch, timestamp_field
+):
+    recorded: list[dict] = []
+
+    class _FakeMetrics:
+        def record_request_complete(self, **kwargs):
+            recorded.append(kwargs)
+
+    perf_values = iter([100.0, 102.5])
+    monkeypatch.setattr(srv.time, "perf_counter", lambda: next(perf_values))
+    monkeypatch.setattr(srv, "get_server_metrics", lambda: _FakeMetrics())
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            out = GenerationOutput(
+                text="hello",
+                new_text="hello",
+                prompt_tokens=10,
+                completion_tokens=2,
+                finished=True,
+                finish_reason="stop",
+            )
+            setattr(out, timestamp_field, 100.25)
+            yield out
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert any("message_stop" in ev for ev in events)
+    assert len(recorded) == 1
+    assert recorded[0]["prefill_duration"] == pytest.approx(0.25)
+    assert recorded[0]["generation_duration"] == pytest.approx(2.25)
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_honors_buffered_stream_content_gating(
+    monkeypatch,
+):
+    from omlx.api.openai_models import FunctionCall, ToolCall
+
+    monkeypatch.setattr(
+        srv,
+        "_create_stream_tool_filters",
+        lambda engine, tools, **kwargs: (None, None, False),
+    )
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text="<think>plan</think>Checking ",
+                new_text="<think>plan</think>Checking ",
+                prompt_tokens=6,
+                completion_tokens=4,
+                finished=False,
+            )
+            yield GenerationOutput(
+                text='<think>plan</think>Checking <tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                new_text='<tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                prompt_tokens=6,
+                completion_tokens=10,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr(
+        srv,
+        "_resolve_stream_terminal_phase",
+        lambda *args, **kwargs: (
+            "Checking",
+            [
+                ToolCall(
+                    id="call_1",
+                    function=FunctionCall(name="lookup", arguments='{"q":"x"}'),
+                )
+            ],
+            None,
+            "plan",
+            "Checking",
+            "",
+            "",
+        ),
+    )
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=64,
+        stream=True,
+        messages=[{"role": "user", "content": "Find x"}],
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Find x"}],
+            request,
+            resolved_model="test-model",
+            tools=tools,
+        )
+    ]
+
+    joined = "".join(events)
+    assert "<tool_call>" not in joined
+    assert '"thinking": "plan"' in joined
+    assert '"text": "Checking"' in joined
+    assert '"type": "tool_use"' in joined
+    assert '"name": "lookup"' in joined
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_exception(
+    monkeypatch,
+):
+    logged: list[tuple[Exception, str]] = []
+    monkeypatch.setattr(
+        srv,
+        "_log_stream_exception",
+        lambda exc, context: logged.append((exc, context)),
+    )
+
+    class _FailingEngine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            raise RuntimeError("boom-anthropic")
+            yield
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _FailingEngine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert len(logged) == 1
+    assert isinstance(logged[0][0], RuntimeError)
+    assert str(logged[0][0]) == "boom-anthropic"
+    assert logged[0][1] == "Anthropic streaming"
+    assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
 
 @pytest.mark.parametrize(
     ("path", "payload"),

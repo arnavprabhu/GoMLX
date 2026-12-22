@@ -654,6 +654,67 @@
         opacity: 1;
     }
 
+    /* Structured Output JSON response card */
+    .structured-json-card {
+        border: 1px solid var(--border-normal);
+        border-radius: 0.75rem;
+        background: var(--bg-secondary);
+        overflow: hidden;
+        margin: 0.5em 0;
+    }
+
+    .structured-json-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.5rem 0.75rem;
+        border-bottom: 1px solid var(--border-normal);
+        background: var(--bg-primary);
+    }
+
+    .structured-json-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.2rem 0.55rem;
+        border-radius: 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 600;
+        color: var(--text-success);
+        background: color-mix(in srgb, var(--text-success) 12%, transparent);
+        border: 1px solid color-mix(in srgb, var(--text-success) 30%, transparent);
+    }
+
+    .structured-json-copy-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.25rem 0.55rem;
+        border-radius: 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 500;
+        color: var(--text-secondary);
+        background: transparent;
+        border: 1px solid transparent;
+        cursor: pointer;
+        transition: background-color 0.15s, color 0.15s;
+    }
+
+    .structured-json-copy-btn:hover {
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+    }
+
+    .markdown-content .structured-json-card pre.structured-json-pre {
+        margin: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        padding: 0.85rem 1rem;
+        overflow-x: auto;
+    }
+
     .svg-preview-container {
         margin: 0.5em 0;
         padding: 1em;
@@ -1442,8 +1503,8 @@
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
-                    disabled_expr='apiKeyVerifying',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong read-only:opacity-60 read-only:cursor-not-allowed disabled:opacity-60 disabled:cursor-not-allowed',
+                    readonly_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1451,8 +1512,9 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
+                    :disabled="!apiKeyInput.trim()"
+                    :aria-disabled="apiKeyVerifying ? 'true' : null"
                     :aria-busy="apiKeyVerifying ? 'true' : 'false'">
                     <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
@@ -1532,6 +1594,19 @@
 
         <!-- Chat History -->
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
+            {% call ui.status_banner('chatHistoryError', kind='alert', cls='mb-2 px-3 py-2.5 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                <div class="flex items-start gap-2">
+                    <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true"></i>
+                    <div class="min-w-0 flex-1 space-y-1.5">
+                        <div class="font-semibold">{{ t('chat.recovery.history_load_failed_title') }}</div>
+                        <p class="opacity-90 break-words" x-text="chatHistoryError"></p>
+                        <button type="button" @click="loadChatHistory()" :disabled="chatHistoryLoading"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                    </div>
+                </div>
+            {% endcall %}
             {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
@@ -1691,6 +1766,7 @@
             {% endcall %}
             <!-- Messages Container -->
             <div class="absolute inset-0 overflow-y-auto overflow-x-hidden custom-scrollbar" id="messagesContainer"
+                 @click="handleMessagesClick($event)"
                  tabindex="0" role="log" aria-live="off" aria-label="{{ t('chat.messages_log_label') }}">
             <!-- Welcome Screen -->
             <div x-show="messages.length === 0" class="h-full flex items-center justify-center" x-cloak>
@@ -2054,7 +2130,7 @@
                             </template>
                             <div x-show="msg.content" class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg.content)"></div>
+                                x-html="renderMarkdown(msg.content, { responseFormat: msg.meta?.generation?.response_format })"></div>
                         </div>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
@@ -2229,7 +2305,7 @@
                             </template>
                             <div class="message-body markdown-content" data-math-pending="true"
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
-                                x-html="renderMarkdown(msg.content)"></div>
+                                x-html="renderMarkdown(msg.content, { responseFormat: msg.meta?.generation?.response_format })"></div>
                         </div>
 
                         <!-- Inline Error Card -->
@@ -2426,9 +2502,9 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary') %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
-                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
                             <span class="font-semibold flex-shrink-0" style="color: var(--text-primary);">{{ t('chat.recovery.refresh_failed_title') }}</span>
                             <span class="truncate" x-text="modelsRefreshError"></span>
@@ -2439,14 +2515,9 @@
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
                         </button>
-                        <button type="button" @click="modelsRefreshError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                        </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2459,10 +2530,45 @@
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
                         </button>
-                        <button type="button" @click="modelSwitchError = ''"
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.load_chat_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="chatLoadError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" x-show="chatLoadFailedId" @click="retryLoadChat()"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                        <button type="button" @click="chatLoadError = ''; chatLoadFailedId = null"
                             class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
                             title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.migration_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="legacyMigrationError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLegacyMigration()" :disabled="legacyMigrationRetrying"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                        <button type="button" @click="legacyMigrationError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -2665,7 +2771,7 @@
                                         <label for="chat-active-profile-select" class="text-caption font-bold uppercase tracking-wider"
                                             style="color: var(--text-secondary);">{{ t('chat.active_profile') }}</label>
                                         <button type="button" @click="closePopover(false); rightSidebarTab = 'profile'; openRightDrawer()"
-                                            class="text-caption hover:underline" style="color: var(--text-tertiary);">
+                                            class="inline-flex items-center justify-center min-w-6 min-h-6 px-1 rounded text-caption hover:underline" style="color: var(--text-tertiary);">
                                             {{ t('chat.composer.edit_profile') }}
                                         </button>
                                     </div>
@@ -2690,7 +2796,7 @@
 
                                 <div class="flex items-center justify-end pt-2 border-t border-line">
                                     <button type="button" @click="closePopover(false); rightSidebarTab = 'chat'; openRightDrawer()"
-                                        class="flex items-center gap-1 text-xs hover:underline" style="color: var(--text-secondary);">
+                                        class="flex items-center gap-1 min-w-6 min-h-6 px-1 rounded text-xs hover:underline" style="color: var(--text-secondary);">
                                         <span>{{ t('chat.composer.all_settings') }}</span>
                                         <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
                                     </button>
@@ -2863,7 +2969,8 @@
 
                         <div class="relative flex-shrink-0">
                             <button type="button" x-show="!isCurrentChatStreaming()" @click="sendMessage()"
-                                :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel"
+                                :disabled="(hasAsrSupport() ? (!uploadAudio || micActive()) : (!inputMessage.trim() && uploadImages.length === 0 && uploadDocuments.length === 0)) || hasPendingUploads() || !apiKeySet || !currentModel || isStructuredOutputInvalid()"
+                                :title="isStructuredOutputInvalid() ? window.t('chat.structured_output.send_blocked_hint') : ''"
                                 aria-label="{{ t('chat.shortcut_send') }}"
                                 class="w-9 h-9 ml-1 bg-accent hover:bg-accent-hover disabled:bg-surface-muted rounded-full transition-colors flex items-center justify-center">
                                 <i data-lucide="arrow-up" class="w-4 h-4 text-accent-fg"></i>
@@ -3086,6 +3193,121 @@
                     <h3 class="text-caption font-bold uppercase tracking-wider block"
                         style="color: var(--text-secondary);">{{ t('chat.sampling.title') }}</h3>
                     {{ sampling_grid(editable_profile=true, id_prefix='chat-sidebar-sampling-') }}
+                </div>
+
+                <!-- Structured Output -->
+                <div class="space-y-2.5 pt-2 border-t border-line" data-structured-output-section>
+                    <h3 class="text-caption font-bold uppercase tracking-wider block"
+                        style="color: var(--text-secondary);">{{ t('chat.structured_output.title') }}</h3>
+
+                    <!-- Mode segmented selector -->
+                    <div class="grid grid-cols-3 gap-1 p-1 rounded-xl border border-line bg-surface-muted"
+                        role="group" aria-label="{{ t('chat.structured_output.mode_label') }}">
+                        <button type="button" data-structured-mode="text"
+                            @click="setStructuredOutputMode('text')"
+                            :aria-pressed="(modelSettings.response_format_mode || 'text') === 'text' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="(modelSettings.response_format_mode || 'text') === 'text'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_text') }}
+                        </button>
+                        <button type="button" data-structured-mode="json_object"
+                            @click="setStructuredOutputMode('json_object')"
+                            :aria-pressed="modelSettings.response_format_mode === 'json_object' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="modelSettings.response_format_mode === 'json_object'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_json_object') }}
+                        </button>
+                        <button type="button" data-structured-mode="json_schema"
+                            @click="setStructuredOutputMode('json_schema')"
+                            :aria-pressed="modelSettings.response_format_mode === 'json_schema' ? 'true' : 'false'"
+                            class="min-w-0 px-1.5 py-1.5 rounded-lg text-caption font-semibold truncate transition-colors"
+                            :class="modelSettings.response_format_mode === 'json_schema'
+                                ? 'bg-surface border border-line shadow-sm text-accent'
+                                : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100'">
+                            {{ t('chat.structured_output.mode_json_schema') }}
+                        </button>
+                    </div>
+
+                    <!-- JSON Schema options -->
+                    <div x-show="modelSettings.response_format_mode === 'json_schema'" x-cloak class="space-y-2.5">
+                        <!-- Starter Template picker -->
+                        <div class="space-y-1">
+                            <label for="chat-structured-template"
+                                class="text-caption font-bold uppercase tracking-wider block"
+                                style="color: var(--text-secondary);">{{ t('chat.structured_output.template_label') }}</label>
+                            <select id="chat-structured-template"
+                                x-model="structuredOutputTemplateKey"
+                                @change="applyStructuredOutputTemplate($event.target.value)"
+                                class="w-full min-w-0 px-2.5 py-1.5 text-xs border border-line rounded-xl bg-surface-muted focus:border-line-strong"
+                                style="color: var(--text-primary);">
+                                <option value="">{{ t('chat.structured_output.template_custom') }}</option>
+                                <template x-for="tpl in structuredOutputTemplates()" :key="tpl.key">
+                                    <option :value="tpl.key" x-text="tpl.label"></option>
+                                </template>
+                            </select>
+                        </div>
+
+                        <!-- Schema Name + Strict toggle -->
+                        <div class="flex items-end gap-2">
+                            <div class="flex-1 min-w-0 space-y-1">
+                                <label for="chat-structured-schema-name"
+                                    class="text-caption font-bold uppercase tracking-wider block"
+                                    style="color: var(--text-secondary);">{{ t('chat.structured_output.schema_name_label') }}</label>
+                                <input id="chat-structured-schema-name" type="text"
+                                    x-model="modelSettings.response_format_schema_name"
+                                    @input="onStructuredOutputChange()"
+                                    placeholder="{{ t('chat.structured_output.schema_name_placeholder') }}"
+                                    class="w-full min-w-0 px-2.5 py-1.5 text-xs font-mono border border-line rounded-xl bg-surface-muted focus:border-line-strong"
+                                    style="color: var(--text-primary);">
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0 pb-1">
+                                <span id="chat-structured-strict-label" class="text-caption font-semibold"
+                                    style="color: var(--text-primary);">{{ t('chat.structured_output.strict_label') }}</span>
+                                {{ ui.switch(
+                                    "Boolean(modelSettings.response_format_schema_strict)",
+                                    "modelSettings.response_format_schema_strict = !modelSettings.response_format_schema_strict; onStructuredOutputChange()",
+                                    size='sm',
+                                    active_class='bg-accent',
+                                    aria_labelledby='chat-structured-strict-label'
+                                ) }}
+                            </div>
+                        </div>
+
+                        <!-- Monospace JSON Schema editor -->
+                        <div class="space-y-1">
+                            <label for="chat-structured-schema-editor" class="sr-only">{{ t('chat.structured_output.schema_editor_label') }}</label>
+                            <textarea id="chat-structured-schema-editor"
+                                x-model="modelSettings.response_format_schema_text"
+                                @input="onStructuredOutputChange({ editedSchema: true })"
+                                rows="8" spellcheck="false"
+                                :aria-invalid="isStructuredOutputInvalid() ? 'true' : 'false'"
+                                aria-describedby="chat-structured-output-status"
+                                placeholder="{{ t('chat.structured_output.schema_editor_placeholder') }}"
+                                class="w-full min-w-0 px-2.5 py-2 text-xs font-mono border rounded-xl bg-surface-muted focus:border-line-strong resize-y"
+                                :class="isStructuredOutputInvalid() ? 'border-danger' : 'border-line'"
+                                style="color: var(--text-primary);"></textarea>
+
+                            <!-- Live validation status -->
+                            <div id="chat-structured-output-status" class="text-caption leading-snug">
+                                <div x-show="!isStructuredOutputInvalid()" class="flex items-center gap-1.5"
+                                    style="color: var(--text-success);">
+                                    <i data-lucide="check-circle-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
+                                    <span>{{ t('chat.structured_output.valid_schema') }}</span>
+                                </div>
+                                <div x-show="isStructuredOutputInvalid()" x-cloak role="alert"
+                                    data-structured-output-error
+                                    class="flex items-start gap-1.5"
+                                    style="color: var(--text-danger);">
+                                    <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0 mt-0.5"></i>
+                                    <span class="break-words min-w-0" x-text="structuredOutputSchemaError()"></span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Save -->
@@ -3427,6 +3649,12 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            chatHistoryLoading: false,
+            chatHistoryError: '',
+            chatLoadError: '',
+            chatLoadFailedId: null,
+            legacyMigrationError: '',
+            legacyMigrationRetrying: false,
             _attachmentDataUrlCache: {},
             _chatSaveChains: {},
             _thinkingDomSeq: 0,
@@ -3567,7 +3795,13 @@
                 reasoning_effort: null,
                 thinking_budget_enabled: false,
                 thinking_budget_tokens: null,
+                response_format_mode: 'text',
+                response_format_schema_name: 'response',
+                response_format_schema_text: '',
+                response_format_schema_strict: true,
             },
+
+            structuredOutputTemplateKey: '',
 
             defaultModelSettings() {
                 return {
@@ -3582,7 +3816,206 @@
                     reasoning_effort: null,
                     thinking_budget_enabled: false,
                     thinking_budget_tokens: null,
+                    response_format_mode: 'text',
+                    response_format_schema_name: 'response',
+                    response_format_schema_text: '',
+                    response_format_schema_strict: true,
                 };
+            },
+
+            structuredOutputTemplates() {
+                return [
+                    {
+                        key: 'key_value',
+                        label: window.t('chat.structured_output.template_key_value'),
+                        name: 'key_value_extraction',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                title: { type: 'string' },
+                                summary: { type: 'string' },
+                                key_points: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                },
+                            },
+                            required: ['title', 'summary', 'key_points'],
+                            additionalProperties: false,
+                        },
+                    },
+                    {
+                        key: 'classification',
+                        label: window.t('chat.structured_output.template_classification'),
+                        name: 'classification',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                category: { type: 'string' },
+                                confidence: { type: 'number' },
+                                reasoning: { type: 'string' },
+                            },
+                            required: ['category', 'confidence', 'reasoning'],
+                            additionalProperties: false,
+                        },
+                    },
+                    {
+                        key: 'entity_list',
+                        label: window.t('chat.structured_output.template_entity_list'),
+                        name: 'entity_list',
+                        schema: {
+                            type: 'object',
+                            properties: {
+                                entities: {
+                                    type: 'array',
+                                    items: {
+                                        type: 'object',
+                                        properties: {
+                                            name: { type: 'string' },
+                                            type: { type: 'string' },
+                                        },
+                                        required: ['name', 'type'],
+                                        additionalProperties: false,
+                                    },
+                                },
+                            },
+                            required: ['entities'],
+                            additionalProperties: false,
+                        },
+                    },
+                ];
+            },
+
+            setStructuredOutputMode(mode) {
+                const normalized = (mode === 'json_object' || mode === 'json_schema') ? mode : 'text';
+                this.modelSettings.response_format_mode = normalized;
+                if (normalized === 'json_schema' && !(this.modelSettings.response_format_schema_text || '').trim()) {
+                    const first = this.structuredOutputTemplates()[0];
+                    if (first) {
+                        this.modelSettings.response_format_schema_text = JSON.stringify(first.schema, null, 2);
+                        if (!this.modelSettings.response_format_schema_name) {
+                            this.modelSettings.response_format_schema_name = 'response';
+                        }
+                        this.structuredOutputTemplateKey = first.key;
+                    }
+                }
+                this.onStructuredOutputChange();
+            },
+
+            applyStructuredOutputTemplate(key) {
+                if (!key) {
+                    this.structuredOutputTemplateKey = '';
+                    return;
+                }
+                const tpl = this.structuredOutputTemplates().find(t => t.key === key);
+                if (!tpl) return;
+                this.structuredOutputTemplateKey = tpl.key;
+                this.modelSettings.response_format_schema_text = JSON.stringify(tpl.schema, null, 2);
+                const currentName = (this.modelSettings.response_format_schema_name || '').trim();
+                const templateNames = new Set(['', 'response', ...this.structuredOutputTemplates().map(t => t.name)]);
+                if (templateNames.has(currentName)) {
+                    this.modelSettings.response_format_schema_name = tpl.name;
+                }
+                this.onStructuredOutputChange();
+            },
+
+            onStructuredOutputChange({ editedSchema = false } = {}) {
+                if (editedSchema) {
+                    this.structuredOutputTemplateKey = '';
+                }
+                this.onModelSettingsChange();
+                this.updateProfileDirty();
+            },
+
+            validateStructuredOutputSchema(text = this.modelSettings.response_format_schema_text) {
+                const raw = typeof text === 'string' ? text.trim() : '';
+                if (!raw) {
+                    return {
+                        valid: false,
+                        schema: null,
+                        error: window.t('chat.structured_output.error_empty'),
+                    };
+                }
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                        return {
+                            valid: false,
+                            schema: null,
+                            error: window.t('chat.structured_output.error_not_object'),
+                        };
+                    }
+                    return { valid: true, schema: parsed, error: '' };
+                } catch (e) {
+                    const detail = e && e.message ? String(e.message) : '';
+                    return {
+                        valid: false,
+                        schema: null,
+                        error: detail
+                            ? window.t('chat.structured_output.error_invalid_json').replace('{detail}', detail)
+                            : window.t('chat.structured_output.error_invalid_json_generic'),
+                    };
+                }
+            },
+
+            isStructuredOutputInvalid() {
+                if (this.modelSettings.response_format_mode !== 'json_schema') return false;
+                return !this.validateStructuredOutputSchema().valid;
+            },
+
+            structuredOutputSchemaError() {
+                if (this.modelSettings.response_format_mode !== 'json_schema') return '';
+                return this.validateStructuredOutputSchema().error;
+            },
+
+            buildResponseFormat() {
+                const mode = this.modelSettings.response_format_mode || 'text';
+                if (mode === 'json_object') {
+                    return { type: 'json_object' };
+                }
+                if (mode === 'json_schema') {
+                    const validation = this.validateStructuredOutputSchema();
+                    if (!validation.valid) return null;
+                    return {
+                        type: 'json_schema',
+                        json_schema: {
+                            name: (this.modelSettings.response_format_schema_name || '').trim() || 'response',
+                            schema: validation.schema,
+                            strict: Boolean(this.modelSettings.response_format_schema_strict),
+                        },
+                    };
+                }
+                return null;
+            },
+
+            normalizeStructuredOutputSettings(cfg) {
+                const mode = (cfg?.mode === 'json_object' || cfg?.mode === 'json_schema') ? cfg.mode : 'text';
+                return {
+                    mode,
+                    name: typeof cfg?.name === 'string' && cfg.name.trim() ? cfg.name : 'response',
+                    schemaText: typeof cfg?.schemaText === 'string' ? cfg.schemaText : '',
+                    strict: cfg?.strict !== undefined ? Boolean(cfg.strict) : true,
+                };
+            },
+
+            captureStructuredOutputSettings() {
+                return this.normalizeStructuredOutputSettings({
+                    mode: this.modelSettings.response_format_mode,
+                    name: this.modelSettings.response_format_schema_name,
+                    schemaText: this.modelSettings.response_format_schema_text,
+                    strict: this.modelSettings.response_format_schema_strict,
+                });
+            },
+
+            applyStructuredOutputSettings(cfg) {
+                const normalized = this.normalizeStructuredOutputSettings(cfg);
+                this.modelSettings.response_format_mode = normalized.mode;
+                this.modelSettings.response_format_schema_name = normalized.name;
+                this.modelSettings.response_format_schema_text = normalized.schemaText;
+                this.modelSettings.response_format_schema_strict = normalized.strict;
+                const matchedTpl = this.structuredOutputTemplates().find(
+                    t => JSON.stringify(t.schema, null, 2) === normalized.schemaText
+                );
+                this.structuredOutputTemplateKey = matchedTpl ? matchedTpl.key : '';
             },
 
             currentModelInfo() {
@@ -3802,8 +4235,9 @@
                     this.saveCurrentChat(chatId);
                     return;
                 }
+                const prevEntry = this.cloneData(this.chatHistory[existingIndex]);
                 const snap = this.captureSessionModelSettings();
-                this.chatHistory[existingIndex] = {
+                const updatedEntry = {
                     ...this.chatHistory[existingIndex],
                     model: session.model ?? this.chatHistory[existingIndex].model,
                     systemPrompt: session.systemPrompt ?? this.chatHistory[existingIndex].systemPrompt,
@@ -3813,15 +4247,51 @@
                     speculativeDraftModel: snap.speculativeDraftModel,
                     modelSettingsByModel: this.cloneData(session.modelSettingsByModel || {}),
                 };
-                if (!this.isTemporaryChat(chatId)) {
-                    this.patchChatMetadataOnServer(chatId, {
-                        model: this.chatHistory[existingIndex].model,
-                        systemPrompt: this.chatHistory[existingIndex].systemPrompt,
-                        activeProfile: this.chatHistory[existingIndex].activeProfile,
+                this.chatHistory[existingIndex] = updatedEntry;
+                const shouldSync = !this.isTemporaryChat(chatId)
+                    && !this.chatHistoryPending
+                    && typeof fetch === 'function';
+                if (shouldSync) {
+                    return this.patchChatMetadataOnServer(chatId, {
+                        model: updatedEntry.model,
+                        systemPrompt: updatedEntry.systemPrompt,
+                        activeProfile: updatedEntry.activeProfile,
                         modelSettings: snap.modelSettings,
                         speculativeEngine: snap.speculativeEngine,
                         speculativeDraftModel: snap.speculativeDraftModel,
-                        modelSettingsByModel: this.chatHistory[existingIndex].modelSettingsByModel,
+                        modelSettingsByModel: updatedEntry.modelSettingsByModel,
+                    }).then(saved => {
+                        if (saved) return saved;
+                        const idx = this.chatHistory.findIndex(c => c.id === chatId);
+                        if (idx >= 0) {
+                            this.chatHistory[idx] = prevEntry;
+                        }
+                        const liveSession = this.getChatSession(chatId, false);
+                        if (liveSession) {
+                            liveSession.model = prevEntry.model ?? liveSession.model;
+                            liveSession.systemPrompt = prevEntry.systemPrompt ?? '';
+                            liveSession.activeProfile = prevEntry.activeProfile ?? null;
+                            liveSession.modelSettings = prevEntry.modelSettings
+                                ? this.cloneData(prevEntry.modelSettings) : null;
+                            liveSession.speculativeEngine = prevEntry.speculativeEngine ?? null;
+                            liveSession.speculativeDraftModel = prevEntry.speculativeDraftModel ?? null;
+                            liveSession.modelSettingsByModel = prevEntry.modelSettingsByModel
+                                ? this.cloneData(prevEntry.modelSettingsByModel) : {};
+                            if (chatId === this.currentChatId) {
+                                if (prevEntry.model) this.currentModel = prevEntry.model;
+                                this.systemPrompt = liveSession.systemPrompt;
+                                this.activePromptProfile = liveSession.activeProfile;
+                                if (liveSession.modelSettings) {
+                                    this.applySessionModelSettings(liveSession);
+                                }
+                            }
+                        }
+                        if (typeof window !== 'undefined') {
+                            window.omlxToast?.('error', window.t('chat.toast.settings_save_failed'), {
+                                dedupeKey: 'chat-metadata-save-error',
+                            });
+                        }
+                        return null;
                     });
                 }
             },
@@ -4515,6 +4985,10 @@
                 if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
                     gen.reasoning_effort = s.reasoning_effort;
                 }
+                const responseFormat = this.buildResponseFormat();
+                if (responseFormat) {
+                    gen.response_format = responseFormat;
+                }
                 return Object.keys(gen).length ? gen : null;
             },
 
@@ -4759,6 +5233,12 @@
                     ? this.resolveGatewayModelId(context._modelOverride)
                     : this.resolveApiModel(messages, context.model, variantUserIndex);
                 const generation = this.resolveApiGenerationOverrides(messages, variantUserIndex);
+                const responseFormat = this.buildResponseFormat();
+                if (responseFormat) {
+                    generation.response_format = responseFormat;
+                } else {
+                    delete generation.response_format;
+                }
                 return {
                     model,
                     messages: this.buildMessagesForApi(messages, context.systemPrompt, {
@@ -4968,6 +5448,7 @@
                 if (!chatId) return null;
                 if (!this.chatSessions[chatId] && create) {
                     const historyChat = this.chatHistory.find(c => c.id === chatId);
+                    const hydrated = !historyChat || Array.isArray(historyChat.messages);
                     const loadedMessages = this.cloneData(historyChat?.messages || (this.currentChatId === chatId ? this.messages : [])) || [];
                     this.ensureMessageIds(loadedMessages);
                     this.chatSessions[chatId] = {
@@ -4984,6 +5465,7 @@
                         modelSettingsByModel: historyChat?.modelSettingsByModel
                             ? this.cloneData(historyChat.modelSettingsByModel) : {},
                         contextTokens: historyChat?.contextTokens ?? 0,
+                        hydrated,
                     };
                 }
                 return this.chatSessions[chatId] || null;
@@ -6259,8 +6741,25 @@
             this.apiKeyError = e?.message || window.t('chat.models_error_description');
         } finally {
             this.apiKeyVerifying = false;
+            if (!this.apiKeySet) {
+                this.$nextTick?.(() => {
+                    const target = this.$refs?.apiKeyInput || '#chat_api_key';
+                    if (window.omlxCommon?.focusFirstAvailable) {
+                        window.omlxCommon.focusFirstAvailable([target, '#chat_api_key']);
+                    } else {
+                        this.$refs?.apiKeyInput?.focus?.();
+                    }
+                });
+            }
         }
         if (this.apiKeySet) {
+            this.$nextTick?.(() => {
+                if (window.omlxCommon?.focusFirstAvailable) {
+                    window.omlxCommon.focusFirstAvailable([this.$refs?.messageInput]);
+                } else if (this.$refs?.messageInput && !this.$refs.messageInput.disabled) {
+                    this.$refs.messageInput.focus?.();
+                }
+            });
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -6741,7 +7240,14 @@
             return;
         }
         const params = profile.params || {};
+        const currentStructured = this.captureStructuredOutputSettings();
+        const savedStructured = this.normalizeStructuredOutputSettings(profile.structuredOutput);
+        const structuredDirty = currentStructured.mode !== savedStructured.mode
+            || currentStructured.name !== savedStructured.name
+            || currentStructured.schemaText !== savedStructured.schemaText
+            || currentStructured.strict !== savedStructured.strict;
         this.promptDirty = this.systemPrompt !== profile.content
+            || structuredDirty
             || this.samplingFields().some(({ key }) =>
                 (this.profileParamsDraft[key] ?? null) !== (params[key] ?? null));
     },
@@ -6771,6 +7277,9 @@
                 if (sysDefault) {
                     this.systemPrompt = sysDefault.content;
                     this.activePromptProfile = 'System Default';
+                    if (sysDefault.structuredOutput) {
+                        this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+                    }
                 }
             }
         } catch (e) {
@@ -6794,12 +7303,14 @@
         if (profile) {
             this.systemPrompt = profile.content;
             this.activePromptProfile = name;
+            this.applyStructuredOutputSettings(profile.structuredOutput);
             this.promptDirty = false;
             // Sync to current session
             const session = this.getChatSession(this.currentChatId, true);
             if (session) {
                 session.systemPrompt = profile.content;
                 session.activeProfile = this.activePromptProfile;
+                this.syncSessionModelSettingsFromUi(session);
             }
         }
     },
@@ -6813,6 +7324,12 @@
                 profile.params = Object.fromEntries(
                     Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
                 );
+            }
+            const structured = this.captureStructuredOutputSettings();
+            if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
+                delete profile.structuredOutput;
+            } else {
+                profile.structuredOutput = structured;
             }
             this._persistPromptProfiles();
             this.promptDirty = false;
@@ -6893,6 +7410,7 @@
         this._persistPromptProfiles();
         this.activePromptProfile = name;
         this.systemPrompt = '';
+        this.applyStructuredOutputSettings(null);
         this.promptDirty = false;
         this.newProfileNameDraft = name;
         this.editingPromptProfileName = true;
@@ -6977,7 +7495,22 @@
             }),
         });
         if (!resp.ok) {
-            throw new Error(`Attachment upload failed (${resp.status})`);
+            let detail = '';
+            if ([400, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                try {
+                    const payload = await resp.json();
+                    if (typeof payload?.detail === 'string') {
+                        const cleaned = payload.detail.trim();
+                        if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                            detail = cleaned;
+                        }
+                    }
+                } catch {}
+            }
+            const err = new Error(detail || `Attachment upload failed (${resp.status})`);
+            err.status = resp.status;
+            if (detail) err.userMessage = detail;
+            throw err;
         }
         const saved = await resp.json();
         if (saved?.id) {
@@ -7049,6 +7582,9 @@
         if (!chatData?.id || this.chatHistoryPending || this.isTemporaryChat(chatData.id)) {
             return Promise.resolve(null);
         }
+        if (this.chatSessions?.[chatData.id]?.hydrated === false) {
+            return Promise.resolve(null);
+        }
         if (typeof fetch !== 'function') return Promise.resolve(null);
         if (!this._chatSaveChains) this._chatSaveChains = {};
         const chatId = chatData.id;
@@ -7058,6 +7594,7 @@
             .catch(() => {})
             .then(async () => {
                 if (this.isTemporaryChat(chatId)) return null;
+                if (this.chatSessions?.[chatId]?.hydrated === false) return null;
                 if (Array.isArray(liveMessages)) {
                     await this.uploadMessageAttachments(liveMessages);
                     snapshot.messages = liveMessages.map(m => this.messageForStorage(m));
@@ -7069,14 +7606,30 @@
                     body: JSON.stringify(snapshot),
                 });
                 if (!resp.ok) {
-                    throw new Error(`Chat save failed (${resp.status})`);
+                    let detail = '';
+                    if ([400, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                        try {
+                            const payload = await resp.json();
+                            if (typeof payload?.detail === 'string') {
+                                const cleaned = payload.detail.trim();
+                                if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                                    detail = cleaned;
+                                }
+                            }
+                        } catch {}
+                    }
+                    const err = new Error(detail || `Chat save failed (${resp.status})`);
+                    err.status = resp.status;
+                    if (detail) err.userMessage = detail;
+                    throw err;
                 }
                 return await resp.json();
             })
             .catch(e => {
                 console.error('Failed to save chat history:', e);
                 if (typeof window !== 'undefined') {
-                    window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), {
+                    const message = e?.userMessage || window.t('chat.toast.history_save_failed');
+                    window.omlxToast?.('error', message, {
                         dedupeKey: 'chat-history-save-error',
                     });
                 }
@@ -7142,87 +7695,139 @@
         // init() awaits the model list first, so a chat can start before this runs.
         const early = this.chatHistoryPending ? this.chatHistory.splice(0) : [];
         this.chatHistoryPending = false;
+        this.chatHistoryLoading = true;
+        this.chatHistoryError = '';
+        this.legacyMigrationError = '';
 
-        // One-time migration of legacy localStorage chats to server SQLite.
-        const legacyRaw = typeof localStorage !== 'undefined'
-            ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
-            : null;
-        if (legacyRaw && typeof fetch === 'function') {
+        const readSafeDetail = async (resp) => {
+            if (!resp || ![400, 413, 503].includes(resp.status) || typeof resp.json !== 'function') {
+                return '';
+            }
             try {
-                const legacyParsed = JSON.parse(legacyRaw);
-                const legacyValid = Array.isArray(legacyParsed)
-                    ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
-                    : [];
-                if (legacyValid.length) {
-                    const migrateResp = await fetch('/admin/api/chats/import', {
-                        method: 'POST',
-                        credentials: 'same-origin',
-                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ chats: legacyValid, only_missing: true }),
-                    });
-                    if (migrateResp.ok) {
+                const payload = await resp.json();
+                if (typeof payload?.detail === 'string') {
+                    const cleaned = payload.detail.trim();
+                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                        return cleaned;
+                    }
+                }
+            } catch {}
+            return '';
+        };
+
+        try {
+            // One-time migration of legacy localStorage chats to server SQLite.
+            const legacyRaw = typeof localStorage !== 'undefined'
+                ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
+                : null;
+            if (legacyRaw && typeof fetch === 'function') {
+                try {
+                    const legacyParsed = JSON.parse(legacyRaw);
+                    const legacyValid = Array.isArray(legacyParsed)
+                        ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
+                        : [];
+                    if (legacyValid.length) {
+                        const migrateResp = await fetch('/admin/api/chats/import', {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({ chats: legacyValid, only_missing: true }),
+                        });
+                        if (migrateResp.ok) {
+                            localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
+                            this.legacyMigrationError = '';
+                        } else {
+                            const detail = await readSafeDetail(migrateResp);
+                            this.legacyMigrationError = detail
+                                || (typeof window !== 'undefined'
+                                    ? window.t('chat.recovery.migration_failed_description')
+                                    : 'Failed to import saved chats.');
+                        }
+                    } else {
                         localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                     }
-                } else {
-                    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
+                } catch (e) {
+                    console.error('Failed to migrate localStorage chat history:', e);
+                    this.legacyMigrationError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.migration_failed_description')
+                        : 'Failed to import saved chats.';
                 }
-            } catch (e) {
-                console.error('Failed to migrate localStorage chat history:', e);
             }
-        }
 
-        if (typeof fetch === 'function') {
-            try {
-                const resp = await fetch('/admin/api/chats', {
-                    credentials: 'same-origin',
-                    headers: this.authHeaders(),
-                });
-                if (resp.ok) {
-                    const payload = await resp.json();
-                    this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
-                } else {
-                    this.chatHistory = [];
+            if (typeof fetch === 'function') {
+                try {
+                    const resp = await fetch('/admin/api/chats', {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (resp.ok) {
+                        const payload = await resp.json();
+                        this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
+                        this.chatHistoryError = '';
+                    } else {
+                        const detail = await readSafeDetail(resp);
+                        this.chatHistoryError = detail
+                            || (typeof window !== 'undefined'
+                                ? window.t('chat.recovery.history_load_failed_description')
+                                : 'Unable to load chat history.');
+                        if (!Array.isArray(this.chatHistory)) this.chatHistory = [];
+                    }
+                } catch (e) {
+                    console.error('Failed to load chat history from server:', e);
+                    this.chatHistoryError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.history_load_failed_description')
+                        : 'Unable to load chat history.';
+                    if (!Array.isArray(this.chatHistory)) this.chatHistory = [];
                 }
-            } catch (e) {
-                console.error('Failed to load chat history from server:', e);
-                this.chatHistory = [];
             }
-        }
 
-        this.sortChatHistory();
-        for (const chat of this.chatHistory) {
-            const patch = {};
-            if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
-                chat.title = this.untitledChatTitle();
-                patch.title = chat.title;
-            }
-            const gatewayId = this.resolveGatewayModelId(chat.model);
-            if (gatewayId && gatewayId !== chat.model) {
-                if (
-                    chat.modelSettingsByModel?.[chat.model]
-                    && !chat.modelSettingsByModel[gatewayId]
-                ) {
-                    chat.modelSettingsByModel[gatewayId] =
-                        chat.modelSettingsByModel[chat.model];
-                    patch.modelSettingsByModel = chat.modelSettingsByModel;
-                }
-                chat.model = gatewayId;
-                patch.model = gatewayId;
-            }
-            if (Object.keys(patch).length) {
-                this.patchChatMetadataOnServer(chat.id, patch);
-            }
-        }
-
-        const ids = new Set(this.chatHistory.map(c => c.id));
-        const unsaved = early.filter(c => !ids.has(c.id));
-        if (unsaved.length) {
-            this.chatHistory.unshift(...unsaved);
             this.sortChatHistory();
-            for (const entry of unsaved) {
-                const session = this.getChatSession(entry.id, false);
-                await this.persistChatToServer(entry, session?.messages || null);
+            for (const chat of this.chatHistory) {
+                const patch = {};
+                if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
+                    chat.title = this.untitledChatTitle();
+                    patch.title = chat.title;
+                }
+                const gatewayId = this.resolveGatewayModelId(chat.model);
+                if (gatewayId && gatewayId !== chat.model) {
+                    if (
+                        chat.modelSettingsByModel?.[chat.model]
+                        && !chat.modelSettingsByModel[gatewayId]
+                    ) {
+                        chat.modelSettingsByModel[gatewayId] =
+                            chat.modelSettingsByModel[chat.model];
+                        patch.modelSettingsByModel = chat.modelSettingsByModel;
+                    }
+                    chat.model = gatewayId;
+                    patch.model = gatewayId;
+                }
+                if (Object.keys(patch).length) {
+                    this.patchChatMetadataOnServer(chat.id, patch);
+                }
             }
+
+            const ids = new Set(this.chatHistory.map(c => c.id));
+            const unsaved = early.filter(c => !ids.has(c.id));
+            if (unsaved.length) {
+                this.chatHistory.unshift(...unsaved);
+                this.sortChatHistory();
+                for (const entry of unsaved) {
+                    const session = this.getChatSession(entry.id, false);
+                    await this.persistChatToServer(entry, session?.messages || null);
+                }
+            }
+        } finally {
+            this.chatHistoryLoading = false;
+        }
+    },
+
+    async retryLegacyMigration() {
+        if (this.legacyMigrationRetrying) return;
+        this.legacyMigrationRetrying = true;
+        try {
+            await this.loadChatHistory();
+        } finally {
+            this.legacyMigrationRetrying = false;
         }
     },
 
@@ -7317,6 +7922,7 @@
             speculativeDraftModel: null,
             modelSettingsByModel: {},
             temporary: options.temporary === true,
+            hydrated: true,
         };
         this.chatSessions[chatId] = session;
         this.messages = session.messages;
@@ -7356,6 +7962,65 @@
     },
 
     async loadChat(chatId) {
+        if ((!this.chatSessions[chatId] || this.chatSessions[chatId].hydrated === false) && typeof fetch === 'function') {
+            const existingMeta = this.chatHistory.find(c => c.id === chatId);
+            if (!Array.isArray(existingMeta?.messages)) {
+                try {
+                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (!resp.ok) {
+                        let detail = '';
+                        if ([400, 404, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                            try {
+                                const payload = await resp.json();
+                                if (typeof payload?.detail === 'string') {
+                                    const cleaned = payload.detail.trim();
+                                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                                        detail = cleaned;
+                                    }
+                                }
+                            } catch {}
+                        }
+                        this.chatLoadError = detail
+                            || (typeof window !== 'undefined'
+                                ? window.t('chat.recovery.load_chat_failed_description')
+                                : 'Unable to load this conversation from server storage.');
+                        this.chatLoadFailedId = chatId;
+                        return false;
+                    }
+                    const fullChat = await resp.json();
+                    const loadedMessages = this.cloneData(fullChat.messages || []) || [];
+                    this.ensureMessageIds(loadedMessages);
+                    this.chatSessions[chatId] = {
+                        messages: loadedMessages,
+                        model: fullChat.model || null,
+                        systemPrompt: fullChat.systemPrompt ?? '',
+                        activeProfile: fullChat.activeProfile ?? null,
+                        modelSettings: fullChat.modelSettings
+                            ? this.cloneData(fullChat.modelSettings) : null,
+                        speculativeEngine: fullChat.speculativeEngine ?? null,
+                        speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
+                        modelSettingsByModel: fullChat.modelSettingsByModel
+                            ? this.cloneData(fullChat.modelSettingsByModel) : {},
+                        contextTokens: fullChat.contextTokens ?? 0,
+                        hydrated: true,
+                    };
+                } catch (e) {
+                    console.error('Failed to load chat from server:', e);
+                    this.chatLoadError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.load_chat_failed_description')
+                        : 'Unable to load this conversation from server storage.';
+                    this.chatLoadFailedId = chatId;
+                    return false;
+                }
+            }
+        }
+
+        this.chatLoadError = '';
+        this.chatLoadFailedId = null;
+
         this.cancelPersistModelSettingsTimer();
         if (this.currentChatId && this.currentChatId !== chatId && !this.discardTemporaryChat(this.currentChatId)) {
             const prevSession = this.getChatSession(this.currentChatId, false);
@@ -7368,38 +8033,6 @@
                     null,
                     { touchUpdatedAt: false }
                 );
-            }
-        }
-
-        if (!this.chatSessions[chatId] && typeof fetch === 'function') {
-            const existingMeta = this.chatHistory.find(c => c.id === chatId);
-            if (!Array.isArray(existingMeta?.messages)) {
-                try {
-                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
-                        credentials: 'same-origin',
-                        headers: this.authHeaders(),
-                    });
-                    if (resp.ok) {
-                        const fullChat = await resp.json();
-                        const loadedMessages = this.cloneData(fullChat.messages || []) || [];
-                        this.ensureMessageIds(loadedMessages);
-                        this.chatSessions[chatId] = {
-                            messages: loadedMessages,
-                            model: fullChat.model || null,
-                            systemPrompt: fullChat.systemPrompt ?? '',
-                            activeProfile: fullChat.activeProfile ?? null,
-                            modelSettings: fullChat.modelSettings
-                                ? this.cloneData(fullChat.modelSettings) : null,
-                            speculativeEngine: fullChat.speculativeEngine ?? null,
-                            speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
-                            modelSettingsByModel: fullChat.modelSettingsByModel
-                                ? this.cloneData(fullChat.modelSettingsByModel) : {},
-                            contextTokens: fullChat.contextTokens ?? 0,
-                        };
-                    }
-                } catch (e) {
-                    console.error('Failed to load chat from server:', e);
-                }
             }
         }
 
@@ -7444,6 +8077,13 @@
         }
         this.isMobile = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
         this.sidebarOpen = window.innerWidth >= 768;
+        return true;
+    },
+
+    async retryLoadChat() {
+        const targetId = this.chatLoadFailedId;
+        if (!targetId) return false;
+        return await this.loadChat(targetId);
     },
 
     // Preserve server attachment references instead of stripping media payloads.
@@ -7505,6 +8145,10 @@
 
         const existingIndex = this.chatHistory.findIndex(c => c.id === chatId);
         const existingChat = existingIndex >= 0 ? this.chatHistory[existingIndex] : null;
+        if (session && session.hydrated === false) return;
+        if (!session && existingChat && !Array.isArray(existingChat.messages) && !Array.isArray(messages)) {
+            return;
+        }
 
         const messagesForStorage = messagesToSave.map(msg => this.messageForStorage(msg));
 
@@ -7626,15 +8270,42 @@
         const chat = this.chatHistory.find(c => c.id === chatId);
         if (!chat) return;
 
-        chat.title = this.renameDraft.trim() || this.untitledChatTitle();
+        const prevTitle = chat.title;
+        const prevManualTitle = chat.manualTitle;
+        const prevUpdatedAt = chat.updatedAt;
+        const nextTitle = this.renameDraft.trim() || this.untitledChatTitle();
+        const nextUpdatedAt = new Date().toISOString();
+
+        chat.title = nextTitle;
         chat.manualTitle = true;
-        chat.updatedAt = new Date().toISOString();
-        this.patchChatMetadataOnServer(chatId, {
-            title: chat.title,
-            manualTitle: true,
-            updatedAt: chat.updatedAt,
-        });
+        chat.updatedAt = nextUpdatedAt;
         this.cancelRenamingChat();
+
+        const shouldSync = !this.isTemporaryChat(chatId)
+            && !this.chatHistoryPending
+            && typeof fetch === 'function';
+        if (shouldSync) {
+            return this.patchChatMetadataOnServer(chatId, {
+                title: nextTitle,
+                manualTitle: true,
+                updatedAt: nextUpdatedAt,
+            }).then(saved => {
+                if (saved) return saved;
+                const target = this.chatHistory.find(c => c.id === chatId);
+                if (target) {
+                    target.title = prevTitle;
+                    target.manualTitle = prevManualTitle;
+                    target.updatedAt = prevUpdatedAt;
+                    this.sortChatHistory();
+                }
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.rename_chat_failed'), {
+                        dedupeKey: 'chat-metadata-save-error',
+                    });
+                }
+                return null;
+            });
+        }
     },
 
     async sendMessage() {
@@ -7649,6 +8320,7 @@
         if (this.hasPendingUploads()) return;
         if (!userText && images.length === 0 && documents.length === 0) return;
         if (!this.currentModel || this.isCurrentChatStreaming()) return;
+        if (this.isStructuredOutputInvalid()) return;
 
         // Clear input state
         this.inputMessage = '';
@@ -9062,6 +9734,7 @@
             speculativeDraftModel: session.speculativeDraftModel ?? null,
             modelSettingsByModel: session.modelSettingsByModel
                 ? this.cloneData(session.modelSettingsByModel) : {},
+            hydrated: true,
         };
         this.chatSessions[branchId] = branchSession;
 
@@ -9281,7 +9954,19 @@
                 confirmLabel: window.t('feedback.confirm.delete'),
                 variant: 'danger',
             });
-            if (!confirmed) return;
+            if (!confirmed) return false;
+        }
+
+        if (!this.isTemporaryChat(chatId) && typeof fetch === 'function') {
+            const deleted = await this.deleteChatFromServer(chatId);
+            if (!deleted) {
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.delete_chat_failed'), {
+                        dedupeKey: 'chat-delete-error',
+                    });
+                }
+                return false;
+            }
         }
 
         this.cancelStreamTransport(this.getStreamSession(chatId, false));
@@ -9290,9 +9975,8 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
-        await this.deleteChatFromServer(chatId);
 
-        if (!wasCurrent) return;
+        if (!wasCurrent) return true;
 
         this.cancelPersistModelSettingsTimer();
         this.currentChatId = null;
@@ -9308,7 +9992,7 @@
 
         if (this.chatHistory.length > 0) {
             await this.loadChat(this.chatHistory[0].id);
-            return;
+            return true;
         }
 
         const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
@@ -9322,6 +10006,7 @@
             this.computeTimelineActive();
             this.$refs.messageInput?.focus();
         });
+        return true;
     },
 
     // Clear all history
@@ -9332,25 +10017,41 @@
             confirmLabel: window.t('feedback.confirm.clear'),
             variant: 'danger',
         });
-        if (!confirmed) return;
+        if (!confirmed) return false;
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch('/admin/api/chats', {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    console.error(`Failed to clear chat history on server (${resp.status})`);
+                    if (typeof window !== 'undefined') {
+                        window.omlxToast?.('error', window.t('chat.toast.clear_history_failed'), {
+                            dedupeKey: 'chat-clear-error',
+                        });
+                    }
+                    return false;
+                }
+            } catch (e) {
+                console.error('Failed to clear chat history on server:', e);
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.clear_history_failed'), {
+                        dedupeKey: 'chat-clear-error',
+                    });
+                }
+                return false;
+            }
+        }
 
         this.stopAllStreams();
         this.chatHistory = [];
         this.chatSessions = {};
         this.streamSessions = {};
-        if (typeof fetch === 'function') {
-            try {
-                await fetch('/admin/api/chats', {
-                    method: 'DELETE',
-                    credentials: 'same-origin',
-                    headers: this.authHeaders(),
-                });
-            } catch (e) {
-                console.error('Failed to clear chat history on server:', e);
-            }
-        }
         await this.startNewChat();
-
+        return true;
     },
 
     // Thinking/Reasoning tag processing
@@ -9429,14 +10130,72 @@
                 `;
     },
 
-    renderMarkdown(text) {
+    _renderStructuredJsonCard(cleanText) {
+        const trimmed = (cleanText || '').trim();
+        if (!trimmed) return null;
+        let parsed;
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch {
+            return null;
+        }
+        const prettyJson = JSON.stringify(parsed, null, 2);
+        const highlighted = (typeof hljs !== 'undefined' && typeof hljs.highlight === 'function' && hljs.getLanguage?.('json'))
+            ? hljs.highlight(prettyJson, { language: 'json' }).value
+            : this.escapeHtml(prettyJson);
+        const validLabel = this.escapeHtml(window.t('chat.structured_output.valid_json'));
+        const copyLabel = this.escapeHtml(window.t('chat.structured_output.copy_json'));
+        const checkIcon = '<svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>';
+        const copyIcon = '<svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+        const rawHtml = `
+            <div class="structured-json-card" data-structured-json-card>
+                <div class="structured-json-header">
+                    <span class="structured-json-badge" data-valid-json-badge>${checkIcon}<span>${validLabel}</span></span>
+                    <button type="button" class="structured-json-copy-btn" data-copy-json>${copyIcon}<span data-copy-json-label>${copyLabel}</span></button>
+                </div>
+                <pre class="structured-json-pre"><code class="hljs language-json">${highlighted}</code></pre>
+            </div>
+        `;
+        return DOMPurify.sanitize(rawHtml);
+    },
+
+    handleMessagesClick(event) {
+        const copyBtn = event?.target?.closest?.('.structured-json-copy-btn');
+        if (!copyBtn) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const card = copyBtn.closest('.structured-json-card');
+        const codeEl = card?.querySelector('pre code');
+        if (!codeEl) return;
+        this._copyText(codeEl.textContent || '').then(() => {
+            const labelEl = copyBtn.querySelector('[data-copy-json-label]');
+            const copyLabel = window.t('chat.structured_output.copy_json');
+            const copiedLabel = window.t('chat.structured_output.copied_json');
+            if (labelEl) labelEl.textContent = copiedLabel;
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('cluster.common.copied') || copiedLabel, 'polite');
+            }
+            setTimeout(() => {
+                if (labelEl) labelEl.textContent = copyLabel;
+            }, 2000);
+        });
+    },
+
+    renderMarkdown(text, opts = {}) {
         if (!text) return '';
         try {
             // Extract thinking blocks first
             const { thinkingBlocks, cleanText } = this.extractThinking(text);
 
-            // Parse clean text with marked and sanitize
-            let html = DOMPurify.sanitize(marked.parse(cleanText));
+            const rfType = opts?.responseFormat?.type;
+            let html = null;
+            if (rfType === 'json_object' || rfType === 'json_schema') {
+                html = this._renderStructuredJsonCard(cleanText);
+            }
+            if (html === null) {
+                // Parse clean text with marked and sanitize
+                html = DOMPurify.sanitize(marked.parse(cleanText));
+            }
 
             // Add thinking blocks at the beginning if they exist
             if (thinkingBlocks.length > 0) {
@@ -9906,9 +10665,30 @@
     togglePinChat(chatId) {
         const chat = this.chatHistory.find(c => c.id === chatId);
         if (!chat) return;
-        chat.pinned = !chat.pinned;
+        const prevPinned = chat.pinned;
+        const nextPinned = !prevPinned;
+        chat.pinned = nextPinned;
         this.sortChatHistory();
-        this.patchChatMetadataOnServer(chatId, { pinned: chat.pinned });
+
+        const shouldSync = !this.isTemporaryChat(chatId)
+            && !this.chatHistoryPending
+            && typeof fetch === 'function';
+        if (shouldSync) {
+            return this.patchChatMetadataOnServer(chatId, { pinned: nextPinned }).then(saved => {
+                if (saved) return saved;
+                const target = this.chatHistory.find(c => c.id === chatId);
+                if (target) {
+                    target.pinned = prevPinned;
+                    this.sortChatHistory();
+                }
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.pin_chat_failed'), {
+                        dedupeKey: 'chat-metadata-save-error',
+                    });
+                }
+                return null;
+            });
+        }
     },
 
     imageLimitReached() {
@@ -10004,6 +10784,10 @@
         codeBlocks.forEach(codeBlock => {
             const pre = codeBlock.parentElement;
             if (!pre) return;
+            if (pre.closest?.('.structured-json-card')) {
+                window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
+                return;
+            }
 
             window.omlxCommon?.makeScrollableRegion(pre, codeRegionLabel, 'region');
 

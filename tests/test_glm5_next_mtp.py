@@ -1482,6 +1482,7 @@ def test_fused_verify_cycles_are_bitwise_reference(seed, kda):
     assert {"kda", "hc_mix"} <= used, used
 
 
+@pytest.mark.native_kernel
 @pytest.mark.usefixtures("glm5_fused_decode")
 @pytest.mark.parametrize("split_k", [False, True])
 def test_fused_verify_cycles_with_sparse_selection_are_bitwise_reference(

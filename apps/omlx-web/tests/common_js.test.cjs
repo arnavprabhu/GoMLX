@@ -376,3 +376,285 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     scheduled[0].fn();
     assert.deepEqual(revoked, ['blob:delayed']);
 });
+
+test('createDebouncedAnnouncer debounces, cancels, and emits immediately on announceNow', () => {
+    const announced = [];
+    const timers = new Map();
+    let nextTimerId = 1;
+    const { common } = loadCommon({
+        window: {
+            omlxAnnounce: (msg, opts) => announced.push({ msg, opts }),
+        },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => {
+            timers.delete(id);
+        },
+    });
+
+    const announcer = common.createDebouncedAnnouncer({ delayMs: 350, politeness: 'polite' });
+    announcer.schedule('1 matching setting.');
+    announcer.schedule('3 matching settings.');
+    assert.equal(timers.size, 1);
+    const [[pendingId, pending]] = Array.from(timers.entries());
+    assert.equal(pending.ms, 350);
+    assert.equal(announced.length, 0);
+
+    timers.delete(pendingId);
+    pending.fn();
+    assert.equal(announced.length, 1);
+    assert.deepEqual(announced[0], { msg: '3 matching settings.', opts: 'polite' });
+
+    // Cancel prevents scheduled message from firing
+    announcer.schedule('Should be cancelled');
+    assert.equal(timers.size, 1);
+    announcer.cancel();
+    assert.equal(timers.size, 0);
+
+    // announceNow cancels pending timer and announces immediately with custom container
+    const container = { tagName: 'DIALOG' };
+    announcer.schedule('Stale message');
+    announcer.announceNow('Search cleared.', { container });
+    assert.equal(timers.size, 0);
+    assert.equal(announced.length, 2);
+    assert.deepEqual(JSON.parse(JSON.stringify(announced[1])), {
+        msg: 'Search cleared.',
+        opts: { politeness: 'polite', container },
+    });
+});
+
+test('restoreFocus schedules focus via nextTick, requestAnimationFrame, or setTimeout', () => {
+    const events = [];
+    const targetEl = {
+        focus() { events.push('focus'); },
+        select() { events.push('select'); },
+    };
+    const nextTicks = [];
+    const rafs = [];
+    const { common } = loadCommon({
+        document: {
+            getElementById: (id) => (id === 'search-input' ? targetEl : null),
+        },
+        window: {
+            requestAnimationFrame: (cb) => { rafs.push(cb); return 1; },
+        },
+    });
+
+    common.restoreFocus('search-input', { nextTick: (cb) => nextTicks.push(cb), select: true });
+    assert.equal(events.length, 0);
+    assert.equal(nextTicks.length, 1);
+    nextTicks[0]();
+    assert.deepEqual(events, ['focus', 'select']);
+
+    common.restoreFocus(targetEl);
+    assert.equal(rafs.length, 1);
+    rafs[0]();
+    assert.deepEqual(events, ['focus', 'select', 'focus']);
+});
+
+test('telemetry pause controller persists state, broadcasts CustomEvent, and announces politely', () => {
+    const events = [];
+    const announced = [];
+    const eventListeners = new Map();
+    const windowObj = {
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        t: (key) => `tr:${key}`,
+        omlxAnnounce: (msg, politeness) => announced.push([msg, politeness]),
+        addEventListener(type, fn) {
+            if (!eventListeners.has(type)) eventListeners.set(type, new Set());
+            eventListeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            eventListeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(evt) {
+            events.push(evt);
+            for (const fn of (eventListeners.get(evt.type) || [])) {
+                fn(evt);
+            }
+            return true;
+        },
+    };
+    class FakeCustomEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            this.detail = init.detail;
+        }
+    }
+
+    const { common, storage } = loadCommon({
+        window: windowObj,
+        CustomEvent: FakeCustomEvent,
+    });
+
+    assert.equal(common.isTelemetryPaused(), false);
+    const observed = [];
+    const unsubscribe = common.onTelemetryPauseChange((paused, evt) => {
+        observed.push({ paused, source: evt.detail.source });
+    });
+
+    assert.equal(common.toggleTelemetryPaused({ source: 'status' }), true);
+    assert.equal(common.isTelemetryPaused(), true);
+    assert.equal(storage.get('omlx-telemetry-paused'), 'true');
+    assert.deepEqual(observed, [{ paused: true, source: 'status' }]);
+    assert.deepEqual(announced, [['tr:live_updates.announced.paused', 'polite']]);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, common.TELEMETRY_PAUSE_EVENT);
+
+    // Setting same state is a no-op for events/announcements
+    assert.equal(common.setTelemetryPaused(true, { source: 'cluster' }), true);
+    assert.equal(observed.length, 1);
+    assert.equal(announced.length, 1);
+
+    // Resuming broadcasts and announces
+    assert.equal(common.toggleTelemetryPaused({ source: 'cluster' }), false);
+    assert.equal(common.isTelemetryPaused(), false);
+    assert.equal(storage.get('omlx-telemetry-paused'), 'false');
+    assert.deepEqual(observed, [
+        { paused: true, source: 'status' },
+        { paused: false, source: 'cluster' },
+    ]);
+    assert.deepEqual(announced[1], ['tr:live_updates.announced.resumed', 'polite']);
+
+    // Unsubscribe stops future callbacks
+    unsubscribe();
+    common.setTelemetryPaused(true);
+    assert.equal(observed.length, 2);
+
+    // Manual refresh event broadcast
+    const refreshes = [];
+    const unsubRefresh = common.onTelemetryRefresh((scope) => refreshes.push(scope));
+    common.requestTelemetryRefresh('status');
+    assert.deepEqual(refreshes, ['status']);
+    unsubRefresh();
+    common.requestTelemetryRefresh('status');
+    assert.deepEqual(refreshes, ['status']);
+});
+
+test('telemetry pause controller falls back to in-memory state when localStorage throws', () => {
+    const { common } = loadCommon({
+        localStorage: {
+            getItem() { throw new Error('SecurityError'); },
+            setItem() { throw new Error('QuotaExceededError'); },
+        },
+    });
+
+    assert.equal(common.isTelemetryPaused(), false);
+    const observed = [];
+    const unsubscribe = common.onTelemetryPauseChange((paused) => observed.push(paused));
+
+    assert.equal(common.setTelemetryPaused(true), true);
+    assert.equal(common.isTelemetryPaused(), true);
+    assert.deepEqual(observed, [true]);
+
+    assert.equal(common.toggleTelemetryPaused(), false);
+    assert.equal(common.isTelemetryPaused(), false);
+    assert.deepEqual(observed, [true, false]);
+    unsubscribe();
+});
+
+test('focusFirstAvailable resolves refs, IDs, and selectors and skips unavailable controls', () => {
+    const focused = [];
+    const makeControl = (name, {
+        connected = true,
+        hidden = false,
+        disabled = false,
+        ariaDisabled = null,
+        inert = false,
+        visibility = 'visible',
+        display = 'block',
+        rects = [{}],
+    } = {}) => ({
+        name,
+        isConnected: connected,
+        hidden,
+        disabled,
+        _style: { visibility, display },
+        focus() { focused.push(name); },
+        matches(sel) { return sel === ':disabled' && disabled; },
+        getAttribute(attr) { return attr === 'aria-disabled' ? ariaDisabled : null; },
+        closest() { return inert ? {} : null; },
+        getClientRects() { return rects; },
+    });
+
+    const hiddenBtn = makeControl('hiddenBtn', { hidden: true });
+    const disabledBtn = makeControl('disabledBtn', { disabled: true });
+    const ariaDisabledBtn = makeControl('ariaDisabledBtn', { ariaDisabled: 'true' });
+    const disconnectedBtn = makeControl('disconnectedBtn', { connected: false });
+    const inertBtn = makeControl('inertBtn', { inert: true });
+    const zeroRectBtn = makeControl('zeroRectBtn', { rects: [] });
+    const invisibleBtn = makeControl('invisibleBtn', { visibility: 'hidden' });
+    const pickerBtn = makeControl('pickerBtn');
+    const composerInput = makeControl('composerInput');
+
+    const byId = {
+        'hidden-btn': hiddenBtn,
+        'chat-model-picker-trigger': pickerBtn,
+    };
+    const bySelector = {
+        '#disabled-btn': disabledBtn,
+        '#aria-disabled-btn': ariaDisabledBtn,
+        '#chat-model-picker-trigger': pickerBtn,
+        '.composer-fallback': composerInput,
+    };
+
+    const { common } = loadCommon({
+        document: {
+            getElementById: (id) => byId[id] || null,
+            querySelector: (sel) => bySelector[sel] || null,
+        },
+        getComputedStyle: (el) => el._style || { visibility: 'visible', display: 'block' },
+    });
+
+    const first = common.focusFirstAvailable([
+        null,
+        'hidden-btn',
+        '#disabled-btn',
+        '#aria-disabled-btn',
+        disconnectedBtn,
+        inertBtn,
+        zeroRectBtn,
+        invisibleBtn,
+        '#chat-model-picker-trigger',
+        composerInput,
+    ]);
+    assert.equal(first, pickerBtn);
+    assert.deepEqual(focused, ['pickerBtn']);
+
+    // Falls back to selector when earlier target becomes disabled
+    pickerBtn.disabled = true;
+    const second = common.focusFirstAvailable(['chat-model-picker-trigger', '.composer-fallback']);
+    assert.equal(second, composerInput);
+    assert.deepEqual(focused, ['pickerBtn', 'composerInput']);
+
+    // Accepts a single non-array target and returns null if nothing is focusable
+    pickerBtn.disabled = false;
+    assert.equal(common.focusFirstAvailable(pickerBtn), pickerBtn);
+    assert.equal(common.focusFirstAvailable(['#missing', disabledBtn]), null);
+});
+
+test('domId generates deterministic, valid, collision-resistant HTML IDs', () => {
+    const { common } = loadCommon();
+    const idDot = common.domId('mcp-server-tools', 'my.srv');
+    const idDash = common.domId('mcp-server-tools', 'my-srv');
+    const idUpper = common.domId('mcp-server-tools', 'My.Srv');
+    const idUnicode = common.domId('mcp-server-tools', '서버/이름');
+    const idEmpty = common.domId('mcp-server-tools', '');
+    const idPunct = common.domId('mcp-server-tools', '///');
+
+    // Deterministic across calls
+    assert.equal(idDot, common.domId('mcp-server-tools', 'my.srv'));
+    // Distinct for punctuation, case, and punctuation-only differences
+    assert.notEqual(idDot, idDash);
+    assert.notEqual(idDot, idUpper);
+    assert.notEqual(idEmpty, idPunct);
+
+    // Valid HTML IDs and CSS-selector-safe lowercase ASCII
+    for (const id of [idDot, idDash, idUpper, idUnicode, idEmpty, idPunct]) {
+        assert.match(id, /^[a-z][a-z0-9-]+$/);
+        assert.ok(id.startsWith('mcp-server-tools-'));
+    }
+});

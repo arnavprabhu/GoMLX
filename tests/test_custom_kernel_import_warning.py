@@ -18,6 +18,8 @@ import pytest
 import omlx.custom_kernels as custom_kernels
 from omlx.custom_kernels import _loader
 
+pytestmark = pytest.mark.native_kernel
+
 
 def _load_scratch_extension(tmp_path, name, with_broken_ext):
     pkg = tmp_path / name

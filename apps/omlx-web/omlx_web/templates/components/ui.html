@@ -88,6 +88,20 @@
 </button>
 {%- endmacro %}
 
+{% macro pill_switch(expr, click_expr, label_key='', label='', aria_label='', aria_label_expr='', active_class='bg-neutral-900 text-white border-neutral-900', inactive_class='switch-off', cls='min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all', click_stop=False, disabled_expr='', attrs='') -%}
+<button type="button"
+        @click{% if click_stop %}.stop{% endif %}="{{ click_expr }}"
+        role="switch"
+        :aria-checked="{{ expr }} ? 'true' : 'false'"
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        :class="{{ expr }} ? '{{ active_class }}' : '{{ inactive_class }}'"
+        class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caller is defined %}{{ caller() }}{% elif label_key %}{{ t(label_key) }}{% else %}{{ label }}{% endif -%}
+</button>
+{%- endmacro %}
+
 {#- Inline button row with a decorative .composer-switch track. Exposes
     role="switch" and :aria-checked on the interactive button. -#}
 {% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='', role='switch', track_cls='composer-switch', knob_cls='') -%}
@@ -115,11 +129,11 @@
 {%- endmacro %}
 
 {#- Disclosure toggle button exposing :aria-expanded and optional aria-controls. -#}
-{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
+{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', controls_expr='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
 <button type="button"
         @click="{{ click_expr }}"
         :aria-expanded="({{ expanded_expr }}) ? 'true' : 'false'"
-        {% if controls %}aria-controls="{{ controls }}"{% endif %}
+        {% if controls %}aria-controls="{{ controls }}"{% elif controls_expr %}:aria-controls="{{ controls_expr }}"{% endif %}
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if cls %}class="{{ cls }}"{% endif %}
@@ -217,7 +231,7 @@
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
-<th class="{{ th_cls }}"
+<th scope="col" class="{{ th_cls }}"
     :aria-sort="hfTableSort === '{{ col }}' ? (hfTableSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
     <button type="button" @click="toggleTableSort('{{ col }}')" class="flex items-center gap-1 min-w-6 min-h-6 bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors rounded">
         {{ label }}
@@ -239,20 +253,21 @@
 </button>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', badge_attrs='', label_wrap_cls='', hint_id='') -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
-    <div>
+    <div{% if label_wrap_cls %} class="{{ label_wrap_cls }}"{% endif %}>
         {% if badge_key -%}
         <div class="flex items-center gap-2">
             <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
-            <span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>
+            <span class="badge {{ badge_cls }}"{% if badge_attrs %} {{ badge_attrs | safe }}{% endif %}>{{ t(badge_key) }}</span>
         </div>
         {%- else -%}
         <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
         {%- endif %}
-        {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
+        {% if hint_key %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% elif hint_text %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ hint_text }}</p>{% elif hint_expr %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}" x-text="{{ hint_expr }}"></p>{% endif %}
+        {% if hint_html %}{{ hint_html | safe }}{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
 </div>
@@ -274,21 +289,23 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='') -%}
-<div class="flex items-center justify-between {{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
-    <div class="flex items-center gap-3">
+{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex items-center justify-between', title_wrap_cls='flex items-center gap-3', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
+{%- set inner_tag = 'span' if tag == 'summary' else 'div' -%}
+<{{ tag }} class="{% if layout_cls %}{{ layout_cls }} {% endif %}{{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <{{ inner_tag }} class="{{ title_wrap_cls }}">
         {% if icon %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}"></i>{% endif %}
-        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
+        <span class="{{ title_cls }}"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
+        {% if title_extra %}{{ title_extra | safe }}{% endif %}
         {% if copy_id %}{{ section_copy(copy_id) }}{% endif %}
-    </div>
+    </{{ inner_tag }}>
     {% if badge_key %}<span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>{% endif %}
     {% if caller is defined %}{{ caller() }}{% endif %}
-</div>
+</{{ tag }}>
 {%- endmacro %}
 
-{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
-{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id, badge_key=badge_key, badge_cls=badge_cls) %}
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
+{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', attrs='', label_cls='text-sm text-neutral-700', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', active_class='bg-black', focus_ring='') -%}
+{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id, attrs=attrs, label_cls=label_cls, badge_key=badge_key, badge_cls=badge_cls, hint_cls=hint_cls, hint_text=hint_text, hint_expr=hint_expr, hint_html=hint_html) %}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, active_class=active_class, focus_ring=focus_ring, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
 {% endcall %}
 {%- endmacro %}
 
@@ -350,10 +367,19 @@
 {%- endmacro %}
 
 {#- Persistent live-region wrapper around an Alpine x-show status or error banner.
-    The outer region stays mounted so screen readers announce updates reliably. -#}
-{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='') -%}
+    The outer region stays mounted so screen readers announce updates reliably.
+    Optional dismiss_expr adds a dismiss button that clears banner state and moves
+    focus to the first available target in dismiss_focus_targets on the next tick. -#}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='', dismiss_expr='', dismiss_label='', dismiss_focus_targets='', dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg hover:bg-surface-muted transition-colors flex-shrink-0') -%}
+{%- if dismiss_focus_targets is string -%}
+    {%- set _focus_targets_expr = dismiss_focus_targets | trim -%}
+{%- elif dismiss_focus_targets -%}
+    {%- set _focus_targets_expr = dismiss_focus_targets | tojson -%}
+{%- else -%}
+    {%- set _focus_targets_expr = '' -%}
+{%- endif -%}
 <{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
-    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}{% if dismiss_expr %}<button type="button" @click="{{ dismiss_expr }};{% if _focus_targets_expr %} $nextTick(() => window.omlxCommon?.focusFirstAvailable({{ _focus_targets_expr }}));{% endif %}" class="{{ dismiss_cls }}" {% if dismiss_label %}title="{{ dismiss_label }}" aria-label="{{ dismiss_label }}"{% else %}:title="window.t('chat.recovery.dismiss')" :aria-label="window.t('chat.recovery.dismiss')"{% endif %}><i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i></button>{% endif %}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
 
@@ -370,8 +396,21 @@
 {%- endif -%}
 {%- endmacro %}
 
+{#- Validated numeric input with optional <label> wrapper, ARIA error bindings, and conditional error ring classes. -#}
+{% macro validated_number_field(id, model_expr, invalid_expr, error_id, label_key='', aria_label='', min='', max='', step='', placeholder='', required=False, input_cls='w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white', label_cls='block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2', valid_cls='border-neutral-200 focus:ring-neutral-900', error_cls='border-red-500 focus:ring-red-500', attrs='') -%}
+{%- if label_key %}<div>
+    <label for="{{ id }}" class="{{ label_cls }}">{{ t(label_key) }}</label>
+{%- endif %}
+    <input id="{{ id }}" type="number" x-model.number="{{ model_expr }}"{% if min != '' %} min="{{ min }}"{% endif %}{% if max != '' %} max="{{ max }}"{% endif %}{% if step != '' %} step="{{ step }}"{% endif %}{% if required %} required{% endif %}{% if placeholder != '' %} placeholder="{{ placeholder }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}
+           {{ error_attrs(invalid_expr, error_id) }}
+           :class="{{ invalid_expr }} ? '{{ error_cls }}' : '{{ valid_cls }}'"
+           class="{{ input_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+{%- if label_key %}
+</div>{% endif -%}
+{%- endmacro %}
+
 {#- Accessible credential password input with autocomplete, aria-invalid, and aria-describedby bindings. -#}
-{% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='') -%}
+{% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='', readonly_expr='') -%}
 {%- if not (id | trim) or not (model_expr | trim) -%}
     {{ raise_template_error('credential_input requires id and model_expr') }}
 {%- endif -%}
@@ -392,6 +431,7 @@
     {% if cls %}class="{{ cls }}"{% endif %}
     {% if style %}style="{{ style }}"{% endif %}
     {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+    {% if readonly_expr %}:readonly="{{ readonly_expr }}"{% endif %}
     {% if required %}required{% endif %}
     {% if attrs %}{{ attrs | safe }}{% endif %}
 >
@@ -519,4 +559,103 @@
     {{ missing_aria_label_on_scrollable_region() }}
 {%- endif -%}
 <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
+{%- endmacro %}
+
+{#- Reusable settings search input with inline clear button and Escape handling.
+    Requires non-empty `input_id` and `aria_label`. -#}
+{% macro settings_search_field(input_id, model_expr, input_expr, clear_expr, placeholder='', aria_label='', clear_label='', wrapper_cls='settings-rail__search', outer_cls='', input_cls='settings-rail__search-input', clear_cls='settings-rail__search-clear', icon_cls='settings-rail__search-icon w-4 h-4', attrs='') -%}
+{%- if not (input_id | default('', true) | trim) or not (aria_label | default('', true) | trim) -%}
+    {{ missing_required_attr_on_settings_search_field() }}
+{%- endif -%}
+{%- set clear_text = clear_label or t('settings.search.clear') -%}
+{%- if outer_cls %}<div class="{{ outer_cls }}">{% endif %}
+<div class="{{ wrapper_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <i data-lucide="search" class="{{ icon_cls }}" aria-hidden="true"></i>
+    <input id="{{ input_id }}"
+           type="text"
+           x-model="{{ model_expr }}"
+           @input="{{ input_expr }}"
+           @keydown.escape="if (({{ model_expr }} || '').trim()) { $event.preventDefault(); $event.stopPropagation(); {{ clear_expr }}; }"
+           {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}
+           aria-label="{{ aria_label }}"
+           autocomplete="off"
+           spellcheck="false"
+           class="{{ input_cls }}">
+    <button type="button"
+            x-show="({{ model_expr }} || '').trim().length > 0"
+            x-cloak
+            @click="{{ clear_expr }}"
+            aria-label="{{ clear_text }}"
+            title="{{ clear_text }}"
+            class="{{ clear_cls }}">
+        <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+    </button>
+</div>
+{%- if outer_cls %}</div>{% endif %}
+{%- endmacro %}
+
+{#- Reusable zero-match empty state for settings search with Clear button. -#}
+{% macro settings_search_empty(show_expr, title, hint_expr, clear_expr, clear_label='', cls='settings-search-empty', attrs='') -%}
+{%- set clear_text = clear_label or t('settings.search.clear') -%}
+<div x-show="{{ show_expr }}"
+     x-cloak
+     class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
+    <p class="text-sm font-semibold text-neutral-900">{{ title }}</p>
+    <p class="text-xs text-neutral-500"
+       x-text="{{ hint_expr }}"></p>
+    <button type="button"
+            @click="{{ clear_expr }}"
+            class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
+        {{ clear_text }}
+    </button>
+</div>
+{%- endmacro %}
+
+{#- Accessible live-updates pause/resume toggle and on-demand manual refresh button (WCAG 2.2 SC 2.2.2).
+    Uses a stable accessible name paired with aria-pressed so assistive technologies announce state cleanly. -#}
+{% macro live_updates_control(paused_expr, toggle_expr, refresh_expr, id_prefix='', refreshing_expr='', cls='inline-flex flex-wrap items-center gap-2', btn_cls='flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border transition-colors disabled:opacity-50 disabled:cursor-not-allowed') -%}
+<div class="{{ cls }}" data-live-updates-control{% if id_prefix %} data-live-updates-scope="{{ id_prefix }}"{% endif %}>
+    <button type="button"
+            {% if id_prefix %}id="{{ id_prefix }}-live-updates-toggle"{% endif %}
+            @click="{{ toggle_expr }}"
+            aria-label="{{ t('live_updates.pause_aria_label') }}"
+            :aria-pressed="({{ paused_expr }}) ? 'true' : 'false'"
+            :class="({{ paused_expr }}) ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100' : 'border-neutral-200 text-neutral-700 hover:bg-neutral-100'"
+            class="{{ btn_cls }}"
+            data-live-updates-toggle>
+        <span x-show="!({{ paused_expr }})" class="inline-flex items-center gap-1.5">
+            <i data-lucide="pause" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+            <span>{{ t('live_updates.pause') }}</span>
+        </span>
+        <span x-show="{{ paused_expr }}" x-cloak class="inline-flex items-center gap-1.5">
+            <i data-lucide="play" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+            <span>{{ t('live_updates.resume') }}</span>
+        </span>
+    </button>
+    <button type="button"
+            {% if id_prefix %}id="{{ id_prefix }}-live-updates-refresh"{% endif %}
+            x-show="{{ paused_expr }}" x-cloak
+            @click="{{ refresh_expr }}"
+            {% if refreshing_expr %}:disabled="{{ refreshing_expr }}"{% endif %}
+            class="{{ btn_cls }} border-neutral-200 text-neutral-700 hover:bg-neutral-100"
+            data-live-updates-refresh>
+        <i data-lucide="refresh-cw" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+        <span>{{ t('live_updates.refresh') }}</span>
+    </button>
+</div>
+{%- endmacro %}
+
+{#- Accessible data table with required accessible name via `caption`, `caption_expr`,
+    `aria_label`, `aria_label_expr`, or `aria_labelledby`. -#}
+{% macro data_table(caption='', caption_expr='', aria_label='', aria_label_expr='', aria_labelledby='', visible_caption=False, caption_cls='', cls='', id_attr='', attrs='') -%}
+{%- if not (caption | default('', true) | trim) and not (caption_expr | default('', true) | trim) and not (aria_label | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) -%}
+    {{ missing_name_on_data_table() }}
+{%- endif -%}
+<table{% if id_attr %} id="{{ id_attr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caption or caption_expr %}
+    <caption{% if visible_caption %}{% if caption_cls %} class="{{ caption_cls }}"{% endif %}{% else %} class="sr-only{% if caption_cls %} {{ caption_cls }}{% endif %}"{% endif %}{% if caption_expr %} x-text="{{ caption_expr }}"{% endif %}>{% if caption %}{{ caption }}{% endif %}</caption>
+    {%- endif %}
+    {{ caller() }}
+</table>
 {%- endmacro %}

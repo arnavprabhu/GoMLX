@@ -945,3 +945,140 @@ def test_qwen_quoted_parameter_close_preserves_literal_closing_tag(
         _with_quoted_parameter_closes(block_body, non_string_props, truncated)
         == truncated
     )
+
+@given(
+    blank_name=st.text(alphabet=" \t\r\n", min_size=0, max_size=8),
+    valid_name=st.from_regex(r"[a-zA-Z_][a-zA-Z0-9_]{0,15}", fullmatch=True),
+    arg_val=st.integers(min_value=-1000, max_value=1000),
+)
+def test_deepseek_v41_parse_tool_call_rejects_blank_names_and_accepts_valid(
+    blank_name: str,
+    valid_name: str,
+    arg_val: int,
+) -> None:
+    """DeepSeek V4.1 parse_tool_call raises ValueError for empty/whitespace tool names and parses valid ones."""
+    import json
+
+    import pytest
+
+    from omlx.patches.deepseek_v41.tool_parser import parse_tool_call
+
+    def _invoke(name: str) -> str:
+        return (
+            f'<｜DSML｜ invoke name="{name}">\n'
+            f'<｜DSML｜ parameter name="x" string="false">{arg_val}</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>"
+        )
+
+    with pytest.raises(ValueError, match="no name"):
+        parse_tool_call(_invoke(blank_name))
+
+    parsed = parse_tool_call(_invoke(valid_name))
+    assert len(parsed) == 1
+    assert parsed[0]["name"] == valid_name
+    assert json.loads(parsed[0]["arguments"]) == {"x": arg_val}
+
+
+@given(
+    variant=st.sampled_from(
+        [
+            "gemma-4-26B-A4B-it",
+            "gemma4-31b-it",
+            "Jundot/gemma-4-26B-A4B-it-oQ6e-mtp",
+            "google/gemma-4-e4b-it",
+        ]
+    ),
+    thought=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" ."
+        ),
+        min_size=1,
+        max_size=30,
+    ).filter(lambda s: bool(s.strip())),
+    prefix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+    quoted=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+    suffix=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" "
+        ),
+        min_size=1,
+        max_size=20,
+    ).filter(lambda s: bool(s.strip())),
+)
+def test_gemma4_leading_thinking_only_preserves_quoted_think_tags(
+    variant: str,
+    thought: str,
+    prefix: str,
+    quoted: str,
+    suffix: str,
+) -> None:
+    """Property (#6642): Gemma 4 models use leading_thinking_only and preserve later quoted think tags."""
+    from omlx.api.thinking import leading_thinking_only
+
+    tok = SimpleNamespace(think_start="<think>", name_or_path=variant)
+    assert leading_thinking_only(tok) is True
+    answer = f"{prefix.strip()} <think>{quoted.strip()}</think> {suffix.strip()}"
+    full = f"<think>\n{thought}\n</think>\n\n{answer}"
+    assert extract_thinking(full, leading_only=leading_thinking_only(tok)) == (
+        thought.strip(),
+        answer,
+    )
+
+
+@given(
+    think_tag=st.sampled_from(["<think>", "<mm:think>", "<thought>"]),
+    leading_newlines=st.integers(min_value=0, max_value=3),
+    body=st.text(
+        alphabet=st.characters(codec="utf-8", exclude_characters="<>"),
+        min_size=0,
+        max_size=40,
+    ),
+    family=st.sampled_from(
+        [
+            "gemma4",
+            "minimax_m3",
+            "k2_horizon",
+            "ernie5_5_moe",
+            "inkling",
+            "muse_glimmer",
+        ]
+    ),
+)
+def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
+    think_tag: str,
+    leading_newlines: int,
+    body: str,
+    family: str,
+) -> None:
+    """Property (#6770): think opener replay adds no synthetic newline and stripping preserves model newlines."""
+    from omlx.adapter.output_parser import detect_output_parser
+    from omlx.server import _strip_synthetic_think_prefix
+
+    continuation = ("\n" * leading_newlines) + body
+    assert (
+        _strip_synthetic_think_prefix(think_tag + continuation, think_tag)
+        == continuation
+    )
+    unprefixed = "plain " + body
+    assert _strip_synthetic_think_prefix(unprefixed, think_tag) == unprefixed
+
+    tok = SimpleNamespace(
+        convert_tokens_to_ids=lambda t: (abs(hash(t)) % 100000) + 10,
+        unk_token_id=0,
+        get_vocab=lambda: {},
+    )
+    factory = detect_output_parser(family, tok, model_config={"model_type": family})
+    assert factory is not None
+    assert factory.thinking_start_output_text == "<think>"

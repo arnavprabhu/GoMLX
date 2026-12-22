@@ -28,6 +28,7 @@ from omlx.oqh.modules import OqhSwitchLinear
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
+from omlx.patches.deepseek_v41.dspark import proposal_hidden
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
@@ -171,8 +172,8 @@ def shared_build():
         ("mxfp", False, 384),
         ("affine", False, 256),
         ("affine", True, 384),
-        pytest.param("oqh", False, 256, marks=_NEEDS_OQH),
-        pytest.param("oqh", True, 256, marks=_NEEDS_OQH),
+        pytest.param("oqh", False, 256, marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
+        pytest.param("oqh", True, 256, marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
     ],
 )
 def test_fused_decode_matches_unfused_block(monkeypatch, fmt, tiles, inter):
@@ -580,7 +581,14 @@ def test_paired_weight_decoders_are_exact():
     assert np.array_equal(np.signbit(np.asarray(out4)), np.arange(16) >= 8)
 
 
-@pytest.mark.parametrize("fmt", ["mxfp", "affine", pytest.param("oqh", marks=_NEEDS_OQH)])
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        "mxfp",
+        "affine",
+        pytest.param("oqh", marks=[_NEEDS_OQH, pytest.mark.native_kernel]),
+    ],
+)
 @pytest.mark.parametrize("nb", [3, 16])
 def test_batched_moe_matches_single_token_moe(monkeypatch, shared_build, nb, fmt):
     """Without matrix tiles, each token of the batched MoE gets the single-token kernels'
@@ -972,6 +980,70 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
                     got, want, rtol=0, atol=1e-6 * np.abs(want).max()
                 )
         assert batched[0].extract(r).size() == cache[0].size()
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _dspark_build("mxfp")
+    c = model._config
+    for stage in model.mtp:
+        att, ffn = stage.attn, stage.ffn
+        packed, scales = mx.quantize(
+            att.wo_a.weight, group_size=32, bits=8, mode="mxfp8"
+        )[:2]
+        att.wo_a.weight = mx.dequantize(
+            packed,
+            scales,
+            None,
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+            dtype=mx.bfloat16,
+        )
+        for owner, names, bits, mode in (
+            (att, ("wq_a", "wkv", "wq_b", "wo_b"), 8, "mxfp8"),
+            (ffn.experts, ("w1", "w2", "w3"), 4, "mxfp4"),
+            (ffn.shared_experts, ("w1", "w2", "w3"), 8, "mxfp8"),
+        ):
+            for name in names:
+                packed, scales = mx.quantize(
+                    getattr(owner, name).weight, group_size=32, bits=bits, mode=mode
+                )[:2]
+                setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
+    mx.eval(model.parameters())
+    rng = np.random.default_rng(11)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    caches = []
+    for _ in range(2):
+        cache = model.make_mtp_cache()
+        rows = rng.normal(0, 0.5, (1, c.window_size + 3, taps)).astype(np.float32)
+        model.dspark_append_context(mx.array(rows).astype(mx.bfloat16), cache)
+        caches.append(cache)
+    anchors = mx.array([[5], [9]])
+    calls = {"fused": 0}
+    real = decode_fused.draft_block_nb
+
+    def counted(*args, **kwargs):
+        calls["fused"] += 1
+        return real(*args, **kwargs)
+
+    def drafts():
+        return [
+            proposal_hidden(
+                model,
+                anchors[:n],
+                [[cache[s] for cache in caches[:n]] for s in range(len(model.mtp))],
+            )
+            for n in (1, 2)
+        ]
+
+    monkeypatch.setattr(decode_fused, "draft_block_nb", counted)
+    fused = drafts()
+    assert calls["fused"] == 2 * len(model.mtp)
+    monkeypatch.setattr(decode_fused, "supported", lambda blk, c: False)
+    for got, want in zip(fused, drafts()):
+        got = np.asarray(got.astype(mx.float32))
+        want = np.asarray(want.astype(mx.float32))
+        assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05
 
 
 def test_requests_activate_drafting_in_one_forward(monkeypatch):
