@@ -214,6 +214,10 @@ final class SystemStatsSampler {
 
     // MARK: - GPU
 
+    nonisolated static var gpuUsage: Double? {
+        readGPUStatistics()?.usage
+    }
+
     /// Reads the accelerator's PerformanceStatistics dictionary (public
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
     /// service conforming to IOAccelerator with "Device Utilization %" and
@@ -260,31 +264,26 @@ final class SystemStatsSampler {
     // MARK: - Memory
 
     nonisolated private static func readMemory() -> SystemStatsSnapshot.Memory {
-        var memory = SystemStatsSnapshot.Memory()
-        memory.totalBytes = ProcessInfo.processInfo.physicalMemory
-
-        var size = mach_msg_type_number_t(
-            MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
+        makeMemorySnapshot(
+            totalBytes: ProcessInfo.processInfo.physicalMemory,
+            sample: SystemMetricsPoller.readMemorySample()
         )
-        var stats = vm_statistics64_data_t()
-        let result = withUnsafeMutablePointer(to: &stats) { ptr -> kern_return_t in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &size)
-            }
-        }
-        var pageSize: vm_size_t = 0
-        guard result == KERN_SUCCESS,
-              host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS
-        else {
+    }
+
+    nonisolated static func makeMemorySnapshot(
+        totalBytes: UInt64,
+        sample: SystemMetricsPoller.MemorySample?
+    ) -> SystemStatsSnapshot.Memory {
+        var memory = SystemStatsSnapshot.Memory()
+        memory.totalBytes = totalBytes
+        guard let sample else {
             return memory
         }
-
-        let page = UInt64(pageSize)
-        memory.wiredBytes = UInt64(stats.wire_count) * page
-        memory.activeBytes = UInt64(stats.active_count) * page
-        memory.compressedBytes = UInt64(stats.compressor_page_count) * page
-        memory.freeBytes = memory.totalBytes > memory.usedBytes
-            ? memory.totalBytes - memory.usedBytes
+        memory.wiredBytes = sample.wiredBytes
+        memory.activeBytes = sample.activeBytes
+        memory.compressedBytes = sample.compressedBytes
+        memory.freeBytes = totalBytes > sample.usedBytes
+            ? totalBytes - sample.usedBytes
             : 0
         return memory
     }
@@ -325,15 +324,5 @@ final class SystemStatsSampler {
     nonisolated static func formatLoadAverages(_ loads: [Double]) -> String {
         guard !loads.isEmpty else { return "–" }
         return loads.map { String(format: "%.2f", $0) }.joined(separator: " · ")
-    }
-
-    /// "237.29 GB" / "730 MB" — legend-row byte formatting, decimal units
-    /// to match how macOS reports memory sizes.
-    nonisolated static func formatBytes(_ bytes: UInt64) -> String {
-        let gb = Double(bytes) / 1_000_000_000
-        if gb >= 1 {
-            return String(format: "%.2f GB", gb)
-        }
-        return String(format: "%.0f MB", Double(bytes) / 1_000_000)
     }
 }

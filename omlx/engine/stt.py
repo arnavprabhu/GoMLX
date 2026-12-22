@@ -26,6 +26,10 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
+from ..utils.tokenizer import (
+    _CompatNaiveStreamingDetokenizer,
+    create_streaming_detokenizer,
+)
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -33,6 +37,66 @@ logger = logging.getLogger(__name__)
 REALTIME_SAMPLE_RATE = 16000
 MAX_REALTIME_PENDING_SECONDS = 120
 MAX_REALTIME_PENDING_SAMPLES = MAX_REALTIME_PENDING_SECONDS * REALTIME_SAMPLE_RATE
+_PREFIX_GATE_MAX_TOKENS = 16
+_BOUNDED_DETOKENIZER_MAX_PENDING = 8
+
+
+class _BoundedTokenWindowDetokenizer:
+    def __init__(
+        self,
+        tokenizer: Any,
+        max_pending: int = _BOUNDED_DETOKENIZER_MAX_PENDING,
+    ) -> None:
+        self._tokenizer = tokenizer
+        self._max_pending = max_pending
+        self._pending: list[int] = []
+        self._segment = ""
+
+    def reset(self) -> None:
+        self._pending.clear()
+        self._segment = ""
+
+    def add_token(self, token: int) -> None:
+        self._pending.append(token)
+        decoded = self._tokenizer.decode(self._pending)
+        if not decoded.endswith("\ufffd") or len(self._pending) >= self._max_pending:
+            self._segment += decoded
+            self._pending.clear()
+
+    def finalize(self) -> None:
+        if self._pending:
+            self._segment += self._tokenizer.decode(self._pending)
+            self._pending.clear()
+
+    @property
+    def last_segment(self) -> str:
+        segment = self._segment
+        self._segment = ""
+        return segment
+
+
+def _is_incremental_detokenizer(detokenizer: Any) -> bool:
+    if detokenizer is None:
+        return False
+    if isinstance(detokenizer, _CompatNaiveStreamingDetokenizer):
+        return False
+    if type(detokenizer).__name__ == "NaiveStreamingDetokenizer":
+        return False
+    return all(
+        hasattr(detokenizer, attr) for attr in ("add_token", "finalize", "last_segment")
+    )
+
+
+def _create_stt_streaming_detokenizer(
+    tokenizer: Any,
+    model_path: str | None,
+) -> Any:
+    detokenizer = create_streaming_detokenizer(tokenizer, model_path=model_path)
+    if detokenizer is not None and _is_incremental_detokenizer(detokenizer):
+        if hasattr(detokenizer, "reset"):
+            detokenizer.reset()
+        return detokenizer
+    return _BoundedTokenWindowDetokenizer(tokenizer)
 
 
 class RealtimeBufferOverflowError(Exception):
@@ -1267,12 +1331,11 @@ class STTEngine(BaseNonStreamingEngine):
         prompt: str | None = None,
         **kwargs,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Token-level streaming with cumulative detokenization (Qwen3-ASR).
+        """Token-level streaming with incremental detokenization (Qwen3-ASR).
 
-        Deltas are diffed from a decode of ALL generated token ids, with a
-        trailing incomplete character (U+FFFD) withheld until later tokens
-        complete it. Language auto-detection consumes the model's
-        ``language {name}<asr_text>`` prefix via ``extract_language``.
+        Uses a fresh streaming detokenizer per audio chunk (with a bounded
+        pending-token fallback for tokenizers without decoder metadata) and
+        resolves the ``language {name}<asr_text>`` prefix once per chunk.
         """
         import os
         import time
@@ -1282,6 +1345,8 @@ class STTEngine(BaseNonStreamingEngine):
         )
 
         model = self._model
+        if model is None:
+            raise RuntimeError("Engine not started. Call start() first.")
         tokenizer = model._tokenizer
         loop = asyncio.get_running_loop()
 
@@ -1312,8 +1377,13 @@ class STTEngine(BaseNonStreamingEngine):
         text_len = 0
         try:
             for chunk_audio, _offset in chunks:
-                ids: list[int] = []
-                emitted = ""
+                detokenizer = _create_stt_streaming_detokenizer(
+                    tokenizer, self._model_name
+                )
+                chunk_tokens = 0
+                header_resolved = gen_language is not None
+                header_buf = ""
+                detected_language = language
                 iterator: Any = None
 
                 def _next_token(chunk_audio=chunk_audio):
@@ -1337,43 +1407,50 @@ class STTEngine(BaseNonStreamingEngine):
                     )
                     if token is sentinel:
                         break
-                    ids.append(token)
-                    full = tokenizer.decode(ids)
-                    if (
-                        gen_language is None
-                        and "<asr_text>" not in full
-                        and len(ids) <= 16
-                    ):
-                        # Auto-detect prefix still streaming in
+                    chunk_tokens += 1
+                    detokenizer.add_token(token)
+                    segment = detokenizer.last_segment
+                    if not header_resolved:
+                        header_buf += segment
+                        if (
+                            "<asr_text>" not in header_buf
+                            and chunk_tokens <= _PREFIX_GATE_MAX_TOKENS
+                        ):
+                            continue
+                        lang_out, visible = model.extract_language(header_buf)
+                        has_marker = "<asr_text>" in header_buf
+                        detected_language = lang_out if has_marker else language
+                        header_resolved = True
+                        header_buf = ""
+                        delta = visible.replace("\ufffd", "")
+                    else:
+                        delta = segment.replace("\ufffd", "")
+                    if not delta:
                         continue
-                    lang_out, visible = model.extract_language(full)
-                    has_marker = "<asr_text>" in full
-                    stable_end = len(visible)
-                    while stable_end > 0 and visible[stable_end - 1] == "�":
-                        stable_end -= 1
-                    stable = visible[:stable_end]
-                    if len(stable) <= len(emitted):
-                        continue
-                    delta = stable[len(emitted):]
-                    emitted = stable
                     text_len += len(delta)
                     yield {
-                        "text": delta.replace("�", ""),
-                        "language": lang_out if has_marker else language,
+                        "text": delta,
+                        "language": detected_language,
                         "prompt_tokens": 0,
                         "generation_tokens": 0,
                     }
 
-                total_tokens += len(ids)
+                total_tokens += chunk_tokens
                 # Flush anything withheld at end of chunk, then report the
-                # cumulative token count on an empty chunk (the SSE layer
-                # keeps the max seen and skips empty deltas).
-                if ids:
-                    _, visible = model.extract_language(tokenizer.decode(ids))
-                    final_delta = visible[len(emitted):]
+                # cumulative token count (the SSE layer keeps the max seen
+                # and skips empty deltas).
+                if chunk_tokens:
+                    detokenizer.finalize()
+                    tail = detokenizer.last_segment
+                    if not header_resolved:
+                        header_buf += tail
+                        _, final_visible = model.extract_language(header_buf)
+                    else:
+                        final_visible = tail
+                    final_delta = final_visible.replace("\ufffd", "")
                     text_len += len(final_delta)
                     yield {
-                        "text": final_delta.replace("�", ""),
+                        "text": final_delta,
                         "language": language,
                         "prompt_tokens": 0,
                         "generation_tokens": total_tokens,
