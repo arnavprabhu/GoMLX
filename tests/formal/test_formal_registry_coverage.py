@@ -460,6 +460,8 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert metadata["total_speculative_invariants"] == 16
     assert metadata["total_invariants"] == 168
     assert len(invariants) == 168
+    assert metadata["total_invariants"] == 168
+    assert len(invariants) == 168
     assert metadata["total_runtime_invariants"] == 71
     assert metadata["total_math_api_invariants"] == 81
     assert metadata["total_runtime_invariants"] == 71
@@ -580,6 +582,9 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
+    assert len(runtime_ids) == 66
+    assert len(quant_ids) == 49
+    assert len(api_ids) == 28
     assert len(runtime_ids) == 71
     assert len(quant_ids) == 51
     assert len(runtime_ids) == 71
@@ -619,6 +624,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
+    assert len(discovered_proof_nodes) == 168
     assert len(discovered_proof_nodes) == 168
     assert len(discovered_proof_nodes) == 168
     assert len(discovered_proof_nodes) == 168

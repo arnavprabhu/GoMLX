@@ -1892,6 +1892,8 @@
   "logs.repeat_tooltip": "{count} identical consecutive lines. Click to see every occurrence.",
   "logs.detail.title": "Entry",
   "logs.detail.close": "Close",
+  "logs.detail.body_label": "Log entry details",
+  "logs.detail.occurrences_label": "Log entry occurrences",
   "logs.detail.occurrences": "Occurrences ({count})",
   "logs.detail.occurrences_more": "and {count} more",
   "logs.memory.usage": "Usage",

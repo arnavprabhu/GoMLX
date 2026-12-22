@@ -1624,6 +1624,8 @@
   "logs.repeat_tooltip": "{count} identical consecutive lines — open for every occurrence",
   "logs.detail.title": "Záznam",
   "logs.detail.close": "Zavřít",
+  "logs.detail.body_label": "Podrobnosti záznamu protokolu",
+  "logs.detail.occurrences_label": "Výskyty záznamu protokolu",
   "logs.detail.occurrences": "Výskyty ({count})",
   "logs.detail.occurrences_more": "…and {count} more",
   "logs.memory.usage": "Využití",
