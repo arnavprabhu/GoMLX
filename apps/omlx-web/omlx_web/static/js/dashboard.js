@@ -581,6 +581,8 @@
             reloading: false,
             managerModelsLoadState: 'loading',
             managerModelsRefreshing: false,
+            _managerModelsInFlight: false,
+            _managerStatusRefreshing: false,
             managerModelsError: '',
             _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
@@ -2889,10 +2891,30 @@
                 return res;
             },
 
+            async refreshManagerStatus() {
+                if (this._managerStatusRefreshing) return;
+                this._managerStatusRefreshing = true;
+                try {
+                    const modelsRes = await this.loadModels();
+                    if (modelsRes?.redirected) return;
+                    if (modelsRes && modelsRes.ok === false) {
+                        this.managerModelsError = modelsRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else if (!this._managerModelsInFlight) {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    this._managerStatusRefreshing = false;
+                }
+            },
+
             async refreshManagerModels({ silent = false } = {}) {
-                if (this.managerModelsRefreshing) return;
+                if (this.managerModelsRefreshing || (silent && this._managerModelsInFlight)) return;
                 const seq = (this._managerRefreshSeq || 0) + 1;
                 this._managerRefreshSeq = seq;
+                this._managerModelsInFlight = true;
                 if (!silent) {
                     this.managerModelsRefreshing = true;
                     if (this.unifiedManagerModels.length === 0) {
@@ -2918,6 +2940,9 @@
                         this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
                     }
                 } finally {
+                    if (seq === this._managerRefreshSeq) {
+                        this._managerModelsInFlight = false;
+                    }
                     if (!silent) this.managerModelsRefreshing = false;
                 }
             },
@@ -9172,7 +9197,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.refreshManagerModels({ silent: true });
+                        this.refreshManagerStatus();
                     }
                 }, 5000);
             },
