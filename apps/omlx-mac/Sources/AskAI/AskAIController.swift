@@ -38,7 +38,7 @@ final class AskAIController {
     private(set) var isPickingFiles = false
     private(set) var notice: Notice?
     private(set) var hotKeyError: String?
-    private(set) var showsCopied = false
+    var showsCopied: Bool { copyFeedback.isCopied }
     /// Panel size limits for the current screen and position, set by the
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
@@ -54,7 +54,7 @@ final class AskAIController {
     @ObservationIgnored private weak var services: AppServices?
     @ObservationIgnored private var openSettingsAction: (() -> Void)?
     @ObservationIgnored private var hotKeySuspended = false
-    @ObservationIgnored private var copiedToken = 0
+    @ObservationIgnored private let copyFeedback = CopyFeedbackState()
     /// Model id -> `model_type` from the server's model list, for the image check.
     @ObservationIgnored private var modelTypes: [String: String] = [:]
     @ObservationIgnored private var modelTypesSource: AskAIEndpoint?
@@ -889,14 +889,6 @@ final class AskAIController {
     private func copyLastAnswer() {
         guard let answer = conversation.lastAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
               !answer.isEmpty else { return }
-        AskAIClipboard.copy(answer)
-        copiedToken += 1
-        let token = copiedToken
-        showsCopied = true
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard let self, self.copiedToken == token else { return }
-            self.showsCopied = false
-        }
+        copyFeedback.copy(answer)
     }
 }

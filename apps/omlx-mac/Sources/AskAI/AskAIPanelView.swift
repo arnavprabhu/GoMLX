@@ -744,7 +744,7 @@ private struct TurnErrorView: View {
 
     @Environment(\.omlxTheme) private var theme
     @State private var expanded = false
-    @State private var copied = false
+    @State private var copyFeedback = CopyFeedbackState()
 
     private var isLongError: Bool {
         error.count > 140 || error.contains("\n")
@@ -784,7 +784,7 @@ private struct TurnErrorView: View {
                 Button {
                     copyError()
                 } label: {
-                    Text(copied ? AskAIStrings.copiedShort : AskAIStrings.copyError)
+                    Text(copyFeedback.isCopied ? AskAIStrings.copiedShort : AskAIStrings.copyError)
                 }
                 .buttonStyle(.omlx(.normal, size: .small))
                 .help(AskAIStrings.copyError)
@@ -806,11 +806,7 @@ private struct TurnErrorView: View {
     }
 
     private func copyError() {
-        AskAIClipboard.copy(error)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            copied = false
-        }
+        copyFeedback.copy(error)
     }
 }
 
