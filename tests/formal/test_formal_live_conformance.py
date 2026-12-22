@@ -8777,6 +8777,79 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
+def test_live_inv_qsa_01_quantized_batch_left_padding_and_trim_bounds():
+    """INV-QSA-01 live: BatchQSAQuantizedKVCache merge, trim, and extract enforce non-negative slice bounds."""
+    import importlib
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qsa = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    s = z3.Solver()
+    l0 = z3.Int("l0")
+    l1 = z3.Int("l1")
+    trim_k = z3.Int("trim_k")
+    s.add(l0 >= 6, l0 <= 12, l1 >= 1, l1 < l0, trim_k >= l1, trim_k < l0)
+    m = assert_sat_counterexample(s, "INV-QSA-01-live-synth")
+    n0, n1, tk = eval_int(m, l0), eval_int(m, l1), eval_int(m, trim_k)
+
+    rows = []
+    for n in (n0, n1):
+        c = qsa.QSAQuantizedKVCache(group_size=64, bits=4)
+        c.update_and_fetch(
+            mx.zeros((1, 2, n, 64), dtype=mx.bfloat16),
+            mx.zeros((1, 2, n, 64), dtype=mx.bfloat16),
+        )
+        c.update_indexer(
+            mx.zeros((1, n, 16), dtype=mx.bfloat16),
+            mx.arange(n, dtype=mx.int32)[None],
+        )
+        rows.append(c)
+
+    merged = qsa.QSAQuantizedKVCache.merge(rows)
+    assert isinstance(merged, qsa.BatchQSAQuantizedKVCache)
+    assert merged.left_padding.tolist() == [0, n0 - n1]
+    assert merged.offset.tolist() == [n0, n1]
+
+    # Trimming past row 1's length must return an empty QSAQuantizedKVCache on extract(1).
+    merged.trim(tk)
+    ext0 = merged.extract(0)
+    ext1 = merged.extract(1)
+    assert isinstance(ext0, qsa.QSAQuantizedKVCache)
+    assert isinstance(ext1, qsa.QSAQuantizedKVCache)
+    assert ext0.offset == n0 - tk
+    assert ext1.offset == 0
+
+
+def test_live_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
+    """INV-QSA-02 live: _select_per_thread partitions nmax at 32768 and batched_block_scores preserves exact block shapes."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    threads = qsa_fast._DECODE_SELECT_THREADS
+    max_pt = qsa_fast._DECODE_SELECT_MAX_PER_THREAD
+    cutoff = threads * max_pt
+
+    s = z3.Solver()
+    n_fast = z3.Int("n_fast")
+    n_long = z3.Int("n_long")
+    s.add(n_fast >= 1, n_fast <= cutoff, n_long > cutoff, n_long <= cutoff * 2)
+    m = assert_sat_counterexample(s, "INV-QSA-02-live-synth")
+    nf, nl = eval_int(m, n_fast), eval_int(m, n_long)
+
+    pt_fast = qsa_fast._select_per_thread(nf)
+    assert pt_fast is not None
+    assert 1 <= pt_fast <= max_pt
+    assert pt_fast * threads >= nf
+    assert qsa_fast._select_per_thread(cutoff) == max_pt
+    assert qsa_fast._select_per_thread(nl) is None
+
+    iq = mx.ones((2, 4, 3, 16), dtype=mx.bfloat16)
+    pooled = mx.ones((2, 10, 16), dtype=mx.bfloat16)
+    scores = qsa_fast.batched_block_scores(iq, pooled, 16)
+    mx.eval(scores)
+    assert scores.shape == (2, 3, 10)
+    assert mx.all(mx.isfinite(scores)).item()
 def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
     from omlx.oqh import targets as oqh_targets
