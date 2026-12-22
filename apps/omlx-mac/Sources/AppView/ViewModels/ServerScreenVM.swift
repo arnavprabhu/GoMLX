@@ -23,6 +23,10 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     var basePathText: String = AppConfig.defaultBasePath()
     var modelDirTexts: [String] = [""]
     var hfCacheEnabled: Bool = true
+    var ollamaModelsEnabled: Bool = false
+    var lmstudioModelsEnabled: Bool = false
+    private(set) var ollamaModelsPath: String = AppConfig.defaultOllamaModelsDir()
+    private(set) var lmstudioModelsPath: String = AppConfig.defaultLMStudioModelsDir()
     var hfTokenText: String = ""
     private(set) var hfTokenSet = false
     /// Live switch; commits through `saveUsageHistory()` like the other
@@ -71,6 +75,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     private var baselineMaxAudioUploadSizeText: String = "100MB"
     private var baselineModelDirs: [String] = []
     private var baselineHfCacheEnabled: Bool = true
+    private var baselineOllamaModelsEnabled: Bool = false
+    private var baselineLmstudioModelsEnabled: Bool = false
 
     @ObservationIgnored
     private weak var client: OMLXClient?
@@ -91,6 +97,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                     serverAliasesText: serverAliasesText,
                     distributedInferenceEnabled: distributedInferenceEnabled,
                     hfCacheEnabled: hfCacheEnabled,
+                    ollamaModelsEnabled: ollamaModelsEnabled,
+                    lmstudioModelsEnabled: lmstudioModelsEnabled,
                     usageHistoryEnabled: usageHistoryEnabled,
                     saveLogsToDisk: saveLogsToDisk,
                     samplingContextText: samplingContextText,
@@ -112,6 +120,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                     self.serverAliasesText = previous.serverAliasesText
                     self.distributedInferenceEnabled = previous.distributedInferenceEnabled
                     self.hfCacheEnabled = previous.hfCacheEnabled
+                    self.ollamaModelsEnabled = previous.ollamaModelsEnabled
+                    self.lmstudioModelsEnabled = previous.lmstudioModelsEnabled
                     self.usageHistoryEnabled = previous.usageHistoryEnabled
                     self.saveLogsToDisk = previous.saveLogsToDisk
                     self.samplingContextText = previous.samplingContextText
@@ -133,6 +143,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
                 self.distributedInferenceEnabled = dto.server.distributedInferenceEnabled ?? false
                 self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
+                self.ollamaModelsEnabled = dto.model?.ollamaModelsEnabled ?? false
+                self.lmstudioModelsEnabled = dto.model?.lmstudioModelsEnabled ?? false
                 self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
                 self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
                 if let s = dto.sampling {
@@ -174,6 +186,14 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 self.modelDirTexts = modelDirs
             }
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
+            self.ollamaModelsEnabled = dto.model?.ollamaModelsEnabled ?? false
+            self.lmstudioModelsEnabled = dto.model?.lmstudioModelsEnabled ?? false
+            if let ollamaPath = dto.model?.ollamaModelsPath, !ollamaPath.isEmpty {
+                self.ollamaModelsPath = ollamaPath
+            }
+            if let lmstudioPath = dto.model?.lmstudioModelsPath, !lmstudioPath.isEmpty {
+                self.lmstudioModelsPath = lmstudioPath
+            }
             self.hfTokenSet = dto.huggingface?.tokenSet ?? false
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
             self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
@@ -211,6 +231,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         baselineMaxAudioUploadSizeText = t(maxAudioUploadSizeText)
         baselineModelDirs = Self.normalizedModelDirs(from: modelDirTexts)
         baselineHfCacheEnabled = hfCacheEnabled
+        baselineOllamaModelsEnabled = ollamaModelsEnabled
+        baselineLmstudioModelsEnabled = lmstudioModelsEnabled
     }
 
     /// Apply-button gate: true when any Apply-managed draft diverges from
@@ -230,6 +252,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         if parseAliases(serverAliasesText) != parseAliases(baselineServerAliasesText) { return true }
         if t(maxAudioUploadSizeText) != baselineMaxAudioUploadSizeText { return true }
         if hfCacheEnabled != baselineHfCacheEnabled { return true }
+        if ollamaModelsEnabled != baselineOllamaModelsEnabled { return true }
+        if lmstudioModelsEnabled != baselineLmstudioModelsEnabled { return true }
         if !t(hfTokenText).isEmpty { return true }
         return hasPendingStorageChanges(services: services)
     }
@@ -340,6 +364,12 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         if hfCacheEnabled != baselineHfCacheEnabled {
             patch.hfCacheEnabled = hfCacheEnabled
         }
+        if ollamaModelsEnabled != baselineOllamaModelsEnabled {
+            patch.ollamaModelsEnabled = ollamaModelsEnabled
+        }
+        if lmstudioModelsEnabled != baselineLmstudioModelsEnabled {
+            patch.lmstudioModelsEnabled = lmstudioModelsEnabled
+        }
         if !t(hfTokenText).isEmpty {
             patch.hfToken = t(hfTokenText)
         }
@@ -371,6 +401,8 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
             || patch.maxAudioUploadSize != nil
             || patch.serverAliases != nil
             || patch.hfCacheEnabled != nil
+            || patch.ollamaModelsEnabled != nil
+            || patch.lmstudioModelsEnabled != nil
             || patch.hfToken != nil
             || patch.modelDirs != nil
 

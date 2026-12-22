@@ -134,6 +134,8 @@
         ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
         ['settings-model', 'model', 'model_dirs', 'model_dirs'],
         ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-model', 'model', 'ollama_models_enabled', 'ollama_models_enabled'],
+        ['settings-model', 'model', 'lmstudio_models_enabled', 'lmstudio_models_enabled'],
         ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
         ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
         ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
@@ -257,6 +259,8 @@
         { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
         { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
         { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-ollama', labelKeys: ['settings.model.ollama_models'], hintKeys: ['settings.model.ollama_models_desc'], en: 'Ollama model store discovery', aliases: 'ollama gguf blobs manifests external store' },
+        { section: 'settings-model', id: 'settings-model-lmstudio', labelKeys: ['settings.model.lmstudio_models'], hintKeys: ['settings.model.lmstudio_models_desc'], en: 'LM Studio model store discovery', aliases: 'lm studio lmstudio gguf external store' },
         { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
         // Resource Management
         { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
@@ -490,7 +494,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, ollama_models_enabled: false, ollama_models_path: '', ollama_models_exists: false, lmstudio_models_enabled: false, lmstudio_models_path: '', lmstudio_models_exists: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -979,11 +983,15 @@
             oqModels: [],
             oqAllModels: [],
             oqModelsLoaded: false,
+            oqModelsLoading: false,
+            oqModelsError: '',
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
             oqAllowLowMemory: false,
             oqTasks: [],
+            oqTasksError: '',
+            oqBusyTasks: {},
             oqError: '',
             oqSuccess: '',
             _oqRefreshTimer: null,
@@ -1009,7 +1017,11 @@
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
+            uploadModelsLoading: false,
+            uploadModelsError: '',
             uploadTasks: [],
+            uploadTasksError: '',
+            uploadBusyTasks: {},
             uploadError: '',
             uploadSuccess: '',
             _uploadRefreshTimer: null,
@@ -1271,12 +1283,23 @@
                     if (document.hidden) {
                         this.stopStatsRefresh();
                         this.stopLogRefresh();
+                        this.stopOQRefresh();
+                        this.stopUploadRefresh();
                     } else if (this.mainTab === 'status') {
                         this.loadStats();
                         this.startStatsRefresh();
                     } else if (this.mainTab === 'logs') {
                         this.loadLogs();
                         this.startLogRefresh();
+                    } else if (this.mainTab === 'models') {
+                        if (this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status))) {
+                            this.loadOQTasks();
+                            this.startOQRefresh();
+                        }
+                        if (this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.loadUploadTasks();
+                            this.startUploadRefresh();
+                        }
                     }
                 });
             },
@@ -1314,6 +1337,9 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
+                    if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                        loads.push(this.loadUploadTasks());
+                    }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
                     }
@@ -1327,10 +1353,14 @@
                     const hasOqActive = this.oqTasks.some(t =>
                         ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                     if (hasOqActive) this.startOQRefresh();
+                    const hasUploadActive = this.uploadTasks.some(t =>
+                        ['pending', 'uploading'].includes(t.status));
+                    if (hasUploadActive) this.startUploadRefresh();
                 } else {
                     this.stopHFRefresh();
                     this.stopMSRefresh();
                     this.stopOQRefresh();
+                    this.stopUploadRefresh();
                     this.stopManagerStatusRefresh();
                 }
                 if (value === 'bench') {
@@ -2259,7 +2289,11 @@
                 if (tab === 'uploader') {
                     if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
-                    this.loadUploadTasks();
+                    this.loadUploadTasks().then(() => {
+                        if (this.mainTab === 'models' && this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.startUploadRefresh();
+                        }
+                    });
                 }
                 if (tab === 'downloader' && this.downloaderSource === 'recommended') {
                     this.loadRecommendations();
@@ -2475,6 +2509,8 @@
                         'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
+                                'ollama_models_path', 'ollama_models_exists',
+                                'lmstudio_models_path', 'lmstudio_models_exists',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
                                 'api_key', 'api_key_set', 'sub_keys', 'endpoint',
                                 'distributed_inference_active'].includes(key)) continue;
@@ -2661,14 +2697,61 @@
                 }
             },
 
+            announceMcpSuccess(message) {
+                const text = String(message ?? '').trim();
+                if (!text) return;
+                if (typeof window.omlxToast === 'function') {
+                    window.omlxToast('success', text);
+                } else {
+                    window.omlxAnnounce?.(text, 'polite');
+                }
+            },
+
+            mcpToolsToggleLabel(srv) {
+                const count = Number(srv?.tools_count || 0);
+                const name = srv?.name || '';
+                const template = window.t?.('settings.mcp.tools_toggle_label');
+                if (template && template !== 'settings.mcp.tools_toggle_label') {
+                    return template.replace('{count}', count).replace('{server}', name);
+                }
+                return `${count} tools for ${name}`;
+            },
+
+            mcpReconnectButtonLabel(serverName) {
+                const name = serverName || '';
+                if (this.mcpReconnecting[name]) {
+                    const template = window.t?.('settings.mcp.reconnecting_server_label');
+                    if (template && template !== 'settings.mcp.reconnecting_server_label') {
+                        return template.replace('{server}', name);
+                    }
+                    return `Reconnecting ${name}…`;
+                }
+                const template = window.t?.('settings.mcp.reconnect_server_label');
+                if (template && template !== 'settings.mcp.reconnect_server_label') {
+                    return template.replace('{server}', name);
+                }
+                return `Reconnect ${name}`;
+            },
+
             async reconnectMcpServer(serverName) {
                 if (!serverName || this.mcpReconnecting[serverName]) return;
                 this.mcpReconnecting = { ...this.mcpReconnecting, [serverName]: true };
                 try {
-                    await this._mcpAction('/admin/api/mcp/reconnect', {
+                    const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
                     });
+                    if (ok) {
+                        const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
+                        if (!this.mcpError && (!updated || (!updated.error && updated.state !== 'error'))) {
+                            const stateLabel = this.mcpStateLabel(updated?.state || 'connected');
+                            const template = window.t?.('settings.mcp.reconnect_success');
+                            const msg = (template && template !== 'settings.mcp.reconnect_success')
+                                ? template.replace('{server}', serverName).replace('{state}', stateLabel)
+                                : `Reconnected ${serverName} (${stateLabel}).`;
+                            this.announceMcpSuccess(msg);
+                        }
+                    }
                 } finally {
                     const next = { ...this.mcpReconnecting };
                     delete next[serverName];
@@ -2680,9 +2763,17 @@
                 if (this.mcpRefreshingTools) return;
                 this.mcpRefreshingTools = true;
                 try {
-                    await this._mcpAction('/admin/api/mcp/refresh-tools', {
+                    const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
                     });
+                    if (ok && !this.mcpError) {
+                        const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
+                        const template = window.t?.('settings.mcp.refresh_tools_success');
+                        const msg = (template && template !== 'settings.mcp.refresh_tools_success')
+                            ? template.replace('{count}', count)
+                            : `MCP tools refreshed (${count} tools).`;
+                        this.announceMcpSuccess(msg);
+                    }
                 } finally {
                     this.mcpRefreshingTools = false;
                 }
@@ -9966,6 +10057,18 @@
                 }
             },
 
+            async pauseHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { hf_token: this.hfToken || '' },
+                });
+            },
+
             async cancelHFDownload(taskId) {
                 return this._hubTaskAction('hf', 'POST', `cancel/${taskId}`);
             },
@@ -10050,20 +10153,32 @@
             // =================================================================
 
             async loadOQModels() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
-                if (ok) {
-                    this.oqModels = data.models || [];
-                    this.oqAllModels = data.all_models || [];
-                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
-                        this.symPresets = data.sym_presets;
+                if (this.oqModelsLoading) return;
+                this.oqModelsLoading = true;
+                this.oqModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/oq/models', {
+                        redirectOn401: false,
+                        errorField: 'oqModelsError',
+                        fallbackErrorKey: 'js.error.load_oq_models_failed',
+                    });
+                    if (ok) {
+                        this.oqModelsError = '';
+                        this.oqModels = data.models || [];
+                        this.oqAllModels = data.all_models || [];
+                        if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                            this.symPresets = data.sym_presets;
+                        }
+                        this.oqModelsLoaded = true;
                     }
-                    this.oqModelsLoaded = true;
-                }
-                if (this.symPresets.length === 0) {
-                    await this.loadSymPresets();
-                }
-                if (this.symPresets.length === 0) {
-                    this.symPresets = this.symPresetList();
+                    if (this.symPresets.length === 0) {
+                        await this.loadSymPresets();
+                    }
+                    if (this.symPresets.length === 0) {
+                        this.symPresets = this.symPresetList();
+                    }
+                } finally {
+                    this.oqModelsLoading = false;
                 }
             },
 
@@ -10259,8 +10374,13 @@
             },
 
             async loadOQTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', {
+                    redirectOn401: false,
+                    errorField: 'oqTasksError',
+                    fallbackErrorKey: 'js.error.load_oq_tasks_failed',
+                });
                 if (!ok) return;
+                this.oqTasksError = '';
                 this.oqTasks = data.tasks || [];
                 const hasActive = this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                 if (!hasActive) {
@@ -10273,18 +10393,52 @@
             },
 
             async cancelOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.cancel_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             async removeOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.remove_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             startOQRefresh() {
                 this.stopOQRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._oqRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadOQTasks();
                 }, 2000);
             },
@@ -10488,11 +10642,23 @@
             },
 
             async loadUploadOqModels() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', { redirectOn401: false });
-                if (ok) {
-                    this.uploadOqModels = data.oq_models || [];
-                    this.uploadAllModels = data.all_models || [];
-                    this.uploadOqModelsLoaded = true;
+                if (this.uploadModelsLoading) return;
+                this.uploadModelsLoading = true;
+                this.uploadModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', {
+                        redirectOn401: false,
+                        errorField: 'uploadModelsError',
+                        fallbackErrorKey: 'js.error.load_upload_models_failed',
+                    });
+                    if (ok) {
+                        this.uploadModelsError = '';
+                        this.uploadOqModels = data.oq_models || [];
+                        this.uploadAllModels = data.all_models || [];
+                        this.uploadOqModelsLoaded = true;
+                    }
+                } finally {
+                    this.uploadModelsLoading = false;
                 }
             },
 
@@ -10540,8 +10706,13 @@
             },
 
             async loadUploadTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', {
+                    redirectOn401: false,
+                    errorField: 'uploadTasksError',
+                    fallbackErrorKey: 'js.error.load_upload_tasks_failed',
+                });
                 if (!ok) return;
+                this.uploadTasksError = '';
                 this.uploadTasks = data.tasks || [];
                 if (!this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                     this.stopUploadRefresh();
@@ -10549,18 +10720,52 @@
             },
 
             async cancelUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.cancel_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             async removeUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.remove_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             startUploadRefresh() {
                 this.stopUploadRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._uploadRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadUploadTasks();
                 }, 2000);
             },
@@ -11335,6 +11540,18 @@
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
+
+            async pauseMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || '' },
+                });
+            },
 
             async cancelMSDownload(taskId) {
                 return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);

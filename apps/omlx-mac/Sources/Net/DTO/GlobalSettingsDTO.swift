@@ -70,6 +70,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let modelDirs: [String]?
         let modelDir: String?
         let modelFallback: Bool?
+        var ollamaModelsEnabled: Bool? = nil
+        var ollamaModelsPath: String? = nil
+        var ollamaModelsExists: Bool? = nil
+        var lmstudioModelsEnabled: Bool? = nil
+        var lmstudioModelsPath: String? = nil
+        var lmstudioModelsExists: Bool? = nil
     }
 
     struct SchedulerSettings: Codable, Equatable, Sendable {
@@ -444,6 +450,10 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// Discover MLX-compatible models from the standard Hugging Face Hub
     /// local cache. Server default is true.
     var hfCacheEnabled: Bool? = nil
+    /// Discover GGUF models from Ollama's local model store read-only.
+    var ollamaModelsEnabled: Bool? = nil
+    /// Discover GGUF models from LM Studio's local model store read-only.
+    var lmstudioModelsEnabled: Bool? = nil
 
     /// ModelScope mirror endpoint. Empty string = use modelscope.cn.
     /// Patched via `ms_endpoint` (encoder converts to snake_case).
