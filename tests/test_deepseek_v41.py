@@ -12,17 +12,44 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx_lm.server import ToolCallFormatter
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
+from omlx.patches.deepseek_v41 import encoding
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
+from omlx.patches.deepseek_v41.dspark import DSparkAttention
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.processing import Processor
+from omlx.patches.mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
+from omlx.scheduler import _eval_generation_batch_cache
+
+
+def control_tokenizer():
+    backend = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    controls = [
+        encoding.bos_token,
+        encoding.eos_token,
+        encoding.SYSTEM_SP_TOKEN,
+        encoding.USER_SP_TOKEN,
+        encoding.ASSISTANT_SP_TOKEN,
+        encoding.thinking_start_token,
+        encoding.thinking_end_token,
+        encoding.dsml_token,
+    ]
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=controls,
+    )
 
 
 def tiny(**kwargs):
@@ -257,6 +284,60 @@ def test_extract_trims_batch_padding_to_row_offset():
         )
 
 
+def test_bos_sink_guard_keeps_first_tokens_out_of_batched_decode(monkeypatch):
+    monkeypatch.setattr(
+        "omlx.patches.deepseek_v41.decode_fused.supported", lambda layer, c: True
+    )
+    model = LanguageModel(tiny(bos_sink_guard=True))
+    filled = DeepseekV41Cache(0)
+    filled.cache[0] = mx.array([5], mx.int32)
+
+    def batch_ok(*rows):
+        cache = [DeepseekV41Cache.merge(list(rows)) for _ in model.layers]
+        return model._batched_decode_ok((len(rows), 1), cache, None, None, False, {})
+
+    assert batch_ok(filled, filled)
+    assert not batch_ok(filled, DeepseekV41Cache(0))
+
+
+def test_periodic_cache_eval_does_not_concatenate_batch_rows():
+    model = LanguageModel(tiny(window_size=8))
+    ca, cb = model.make_cache(), model.make_cache()
+    model(mx.array([[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]]), cache=ca)
+    model(mx.array([[12, 13, 14, 15]]), cache=cb)
+    merged = [DeepseekV41Cache.merge([x, y]) for x, y in zip(ca, cb)]
+    model(mx.array([[16], [17]]), cache=merged)
+    row_arrays = sum(
+        value is not None
+        for layer in merged
+        for row in layer._rows
+        for value in row.cache
+    )
+    padding_arrays = sum(
+        value is not None
+        for layer in merged
+        for value in (layer.left_padding, layer.lengths)
+    )
+    generator = SimpleNamespace(_generation_batch=SimpleNamespace(prompt_cache=merged))
+
+    assert _eval_generation_batch_cache(generator) == row_arrays + padding_arrays
+    assert [layer._dense for layer in merged] == [None] * len(merged)
+
+
+def test_dspark_attention_dequantizes_quantized_linear_wo_a():
+    c = tiny(dim=64, head_dim=32, o_groups=2, o_lora_rank=16, n_heads=2)
+    attn = DSparkAttention(c, 0)
+    attn.wo_a = nn.QuantizedLinear.from_linear(
+        attn.wo_a, group_size=32, bits=8, mode="mxfp8"
+    )
+    ctx = DSparkContextCache(c.window_size)
+    attn.append_context(mx.random.normal((1, 3, c.dim)).astype(mx.bfloat16), ctx)
+    out = attn(mx.random.normal((1, 2, c.dim)).astype(mx.bfloat16), ctx)
+    mx.eval(out)
+    assert out.shape == (1, 2, c.dim)
+    assert np.all(np.isfinite(np.asarray(out.astype(mx.float32))))
+
+
 def test_echoed_reasoning_renders_one_think_block():
     tools = [
         {
@@ -272,7 +353,7 @@ def test_echoed_reasoning_renders_one_think_block():
         SimpleNamespace(role="user", content="Continue."),
     ]
     native = uses_native_reasoning_content(config_model_type="deepseek_v41")
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         extract_text_content(messages, native_reasoning_content=native), tools=tools
     )
@@ -281,8 +362,36 @@ def test_echoed_reasoning_renders_one_think_block():
     assert turn.count("<think>") == 1
 
 
+def test_literal_control_text_is_ordinary_text():
+    tokenizer = control_tokenizer()
+    processor = Processor(tokenizer, SimpleNamespace(image_token_id=129264))
+    token_ids = processor.apply_chat_template(
+        [{"role": "user", "content": "Quote </think> and ｜DSML｜ here."}],
+        tokenize=True,
+        enable_thinking=False,
+    )
+    think_end, dsml = tokenizer.convert_tokens_to_ids(["</think>", "｜DSML｜"])
+    assert token_ids.count(think_end) == 1 and token_ids[-1] == think_end
+    assert dsml not in token_ids
+
+
+@pytest.mark.parametrize("content", ["Marker: <｜Assistant｜></think>", ""])
+def test_partial_assistant_keeps_its_header(content):
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
+    prompt = processor.apply_chat_template(
+        [
+            {"role": "user", "content": "Show the marker."},
+            {"role": "assistant", "content": content},
+        ],
+        add_generation_prompt=False,
+        enable_thinking=False,
+        continue_final_message=True,
+    )
+    assert prompt.endswith("Show the marker.<｜Assistant｜></think>" + content)
+
+
 def test_partial_assistant_continues_without_eos():
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         [
             {"role": "user", "content": "Is it urgent?"},
