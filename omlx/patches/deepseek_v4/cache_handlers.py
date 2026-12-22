@@ -28,7 +28,6 @@ class _BasePoolingCacheHandler(CacheTypeHandler):
 
     _CLS_NAME: str
     _STATE_KEYS: tuple[str, ...]
-    _META_KEYS: tuple[str, ...]
     _EXTRA_EXTRACT: dict[str, Any] = {}
 
     @property
@@ -43,12 +42,6 @@ class _BasePoolingCacheHandler(CacheTypeHandler):
         out["cache_type"] = self.cache_type.value
         out.update(self._EXTRA_EXTRACT)
         return out
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        pooled = state.get("pooled")
-        if pooled is not None and hasattr(pooled, "shape") and len(pooled.shape) >= 2:
-            return int(pooled.shape[1])
-        return 0
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         return states[-1] if states else {}
@@ -89,19 +82,12 @@ class _BasePoolingCacheHandler(CacheTypeHandler):
         padded = (*elements, *((None,) * (len(self._STATE_KEYS) - len(elements))))
         return self.reconstruct_cache(dict(zip(self._STATE_KEYS, padded)), meta_state)
 
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return self._STATE_KEYS
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        return self._META_KEYS
-
 
 class PoolingCacheHandler(_BasePoolingCacheHandler):
     """Handler for ``mlx_lm.models.cache.PoolingCache`` (single-sequence)."""
 
     _CLS_NAME = "PoolingCache"
     _STATE_KEYS = ("buf_kv", "buf_gate", "pooled", "prev_win_kv", "prev_win_gate")
-    _META_KEYS = ("ratio",)
 
     @property
     def cache_type(self) -> CacheType:
@@ -125,7 +111,6 @@ class BatchPoolingCacheHandler(_BasePoolingCacheHandler):
 
     _CLS_NAME = "BatchPoolingCache"
     _STATE_KEYS = ("buf_kv", "buf_gate", "pooled")
-    _META_KEYS = ("ratio", "remainder", "pool_lengths", "processed")
     _EXTRA_EXTRACT = {"is_full_state": True}
 
     @property

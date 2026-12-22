@@ -26,10 +26,8 @@ from omlx.api.markitdown import (
     convert_attachment_to_markdown_async,
     convert_file_to_markdown,
     decode_plain_text_attachment,
-    is_utf8_text_bytes,
     markitdown_attachment_capabilities,
     parse_file_part,
-    preprocess_markitdown_file_parts,
     preprocess_markitdown_file_parts_async,
     quiet_pdf_parser_loggers,
     stream_attachment_to_markdown_async,
@@ -408,9 +406,11 @@ def test_preprocess_file_parts_for_llm(monkeypatch):
         )
     ]
 
-    processed = preprocess_markitdown_file_parts(
-        messages,
-        global_settings=GlobalSettings(),
+    processed = asyncio.run(
+        preprocess_markitdown_file_parts_async(
+            messages,
+            global_settings=GlobalSettings(),
+        )
     )
 
     parts = processed[0].content
@@ -429,9 +429,11 @@ def test_preprocess_file_parts_works_when_model_not_exposed(monkeypatch):
     settings = GlobalSettings()
     settings.integrations.markitdown_expose_model = False
 
-    processed = preprocess_markitdown_file_parts(
-        [Message(role="user", content=[_file_part("paper.pdf")])],
-        global_settings=settings,
+    processed = asyncio.run(
+        preprocess_markitdown_file_parts_async(
+            [Message(role="user", content=[_file_part("paper.pdf")])],
+            global_settings=settings,
+        )
     )
 
     parts = processed[0].content
@@ -450,25 +452,27 @@ def test_text_and_markdown_file_parts_are_inlined_without_converter(monkeypatch)
 
     monkeypatch.setattr("omlx.api.markitdown.convert_file_to_markdown", fake_convert)
 
-    processed = preprocess_markitdown_file_parts(
-        [
-            Message(
-                role="user",
-                content=[
-                    _file_part(
-                        "notes.txt",
-                        data=_data_uri(b"Plain notes", mime_type="text/plain"),
-                        mime_type="text/plain",
-                    ),
-                    _file_part(
-                        "guide.md",
-                        data=_data_uri(b"# Guide", mime_type="text/markdown"),
-                        mime_type="text/markdown",
-                    ),
-                ],
-            )
-        ],
-        global_settings=GlobalSettings(),
+    processed = asyncio.run(
+        preprocess_markitdown_file_parts_async(
+            [
+                Message(
+                    role="user",
+                    content=[
+                        _file_part(
+                            "notes.txt",
+                            data=_data_uri(b"Plain notes", mime_type="text/plain"),
+                            mime_type="text/plain",
+                        ),
+                        _file_part(
+                            "guide.md",
+                            data=_data_uri(b"# Guide", mime_type="text/markdown"),
+                            mime_type="text/markdown",
+                        ),
+                    ],
+                )
+            ],
+            global_settings=GlobalSettings(),
+        )
     )
 
     parts = processed[0].content
@@ -496,9 +500,11 @@ def test_preprocess_file_parts_does_not_create_mixed_content_warning(monkeypatch
         )
     ]
 
-    processed = preprocess_markitdown_file_parts(
-        messages,
-        global_settings=GlobalSettings(),
+    processed = asyncio.run(
+        preprocess_markitdown_file_parts_async(
+            messages,
+            global_settings=GlobalSettings(),
+        )
     )
 
     with warnings.catch_warnings(record=True) as caught:
@@ -518,27 +524,29 @@ def test_preprocess_allows_missing_historical_file_parts(monkeypatch):
 
     monkeypatch.setattr("omlx.api.markitdown.convert_file_to_markdown", fake_convert)
 
-    processed = preprocess_markitdown_file_parts(
-        [
-            Message(
-                role="user",
-                content=[
-                    {"type": "text", "text": "Summarize this."},
-                    {
-                        "type": "file",
-                        "file": {
-                            "filename": "paper.pdf",
-                            "mime_type": "application/pdf",
-                            "data": "",
+    processed = asyncio.run(
+        preprocess_markitdown_file_parts_async(
+            [
+                Message(
+                    role="user",
+                    content=[
+                        {"type": "text", "text": "Summarize this."},
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "paper.pdf",
+                                "mime_type": "application/pdf",
+                                "data": "",
+                            },
                         },
-                    },
-                ],
-            ),
-            Message(role="assistant", content="Done."),
-            Message(role="user", content="Continue."),
-        ],
-        global_settings=GlobalSettings(),
-        allow_missing_historical_files=True,
+                    ],
+                ),
+                Message(role="assistant", content="Done."),
+                Message(role="user", content="Continue."),
+            ],
+            global_settings=GlobalSettings(),
+            allow_missing_historical_files=True,
+        )
     )
 
     parts = processed[0].content
@@ -551,24 +559,26 @@ def test_preprocess_allows_missing_historical_file_parts(monkeypatch):
 
 def test_preprocess_still_rejects_missing_latest_file_part():
     with pytest.raises(MarkItDownRequestError, match="file_data"):
-        preprocess_markitdown_file_parts(
-            [
-                Message(
-                    role="user",
-                    content=[
-                        {
-                            "type": "file",
-                            "file": {
-                                "filename": "paper.pdf",
-                                "mime_type": "application/pdf",
-                                "data": "",
-                            },
-                        }
-                    ],
-                )
-            ],
-            global_settings=GlobalSettings(),
-            allow_missing_historical_files=True,
+        asyncio.run(
+            preprocess_markitdown_file_parts_async(
+                [
+                    Message(
+                        role="user",
+                        content=[
+                            {
+                                "type": "file",
+                                "file": {
+                                    "filename": "paper.pdf",
+                                    "mime_type": "application/pdf",
+                                    "data": "",
+                                },
+                            }
+                        ],
+                    )
+                ],
+                global_settings=GlobalSettings(),
+                allow_missing_historical_files=True,
+            )
         )
 
 
@@ -656,9 +666,11 @@ def test_preprocess_file_parts_rejects_when_disabled():
     settings.integrations.markitdown_enabled = False
 
     with pytest.raises(MarkItDownRequestError, match="disabled"):
-        preprocess_markitdown_file_parts(
-            [Message(role="user", content=[_file_part()])],
-            global_settings=settings,
+        asyncio.run(
+            preprocess_markitdown_file_parts_async(
+                [Message(role="user", content=[_file_part()])],
+                global_settings=settings,
+            )
         )
 
 
@@ -1292,12 +1304,13 @@ def test_binary_and_spreadsheet_attachments_return_400(
 
 
 def test_utf8_sniffer_helpers_handle_bom_and_binary():
-    assert is_utf8_text_bytes(b"\xef\xbb\xbfprint('hello')\n") is True
     assert (
         validate_utf8_text_bytes(b"\xef\xbb\xbfprint('hello')\n") == "print('hello')\n"
     )
-    assert is_utf8_text_bytes(b"abc\x00def") is False
-    assert is_utf8_text_bytes(b"\x80\x81\x82") is False
+    with pytest.raises(MarkItDownRequestError):
+        validate_utf8_text_bytes(b"abc\x00def")
+    with pytest.raises(MarkItDownRequestError):
+        validate_utf8_text_bytes(b"\x80\x81\x82")
 
 
 def test_admin_settings_exposes_markitdown_attachment_capabilities():

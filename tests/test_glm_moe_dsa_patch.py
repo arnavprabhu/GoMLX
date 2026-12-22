@@ -1130,6 +1130,7 @@ def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):
     from omlx.cache.paged_cache import PagedCacheManager
     from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
     from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.cache.type_registry import CacheTypeRegistry
     from omlx.scheduler import Scheduler
 
     args = _small_glm_args(glm_moe_dsa)
@@ -1176,7 +1177,9 @@ def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):
     layer_types = model_cache_config.get_type_names()
     layer_meta = []
     for layer_cfg, cache_obj in zip(model_cache_config.layer_configs, cache):
-        state = layer_cfg.handler.extract_state(cache_obj)
+        state = CacheTypeRegistry.get_handler(layer_cfg.cache_type).extract_state(
+            cache_obj
+        )
         if layer_cfg.cache_type.value == "CacheList":
             layer_meta.append(
                 (state.get("sub_class_names", []), state.get("sub_meta_states", []))

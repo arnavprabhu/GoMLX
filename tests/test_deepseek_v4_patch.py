@@ -1251,18 +1251,6 @@ class TestPoolingCacheStateRoundTrip:
         assert restored.empty()
         assert restored.ratio == 8
 
-    def test_seq_len_from_state(self, applied_patch):
-        import mlx.core as mx
-        from mlx_lm.models.cache import PoolingCache
-
-        from omlx.cache.type_registry import CacheTypeRegistry
-
-        cache = PoolingCache(ratio=4)
-        cache.pooled = mx.zeros((1, 12, 16), dtype=mx.float32)
-        handler = CacheTypeRegistry.get_handler_by_class_name("PoolingCache")
-        state = handler.extract_state(cache)
-        assert handler.get_seq_len(state) == 12
-
 
 class TestCacheMaterialization:
     """DeepSeek-V4 cache arrays are materialized after forward updates."""

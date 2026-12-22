@@ -453,4 +453,5 @@ final class AppServices: NSObject {
 enum ServerAnchor: String, Sendable {
     case defaultProfile = "server.defaultProfile"
     case usageHistory = "server.usageHistory"
+    case hfToken = "server.hfToken"
 }
