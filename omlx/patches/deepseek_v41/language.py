@@ -762,16 +762,54 @@ class Expert(nn.Module):
         return project(self.w2, y.astype(dtype))
 
 
+BOS_SINK_EXPERTS = {
+    15: (355,),
+    16: (3,),
+    18: (147,),
+    20: (180,),
+    21: (320,),
+    22: (121,),
+    23: (268,),
+    24: (339,),
+    25: (244,),
+    26: (170,),
+    27: (223,),
+    28: (7,),
+    29: (18, 243),
+    30: (50,),
+    31: (370,),
+    33: (332,),
+    34: (344,),
+    35: (282, 316, 364),
+    37: (290,),
+}
+
+
 class Gate(nn.Module):
-    def __init__(self, c):
+
+    def __init__(self, c, layer):
         super().__init__()
         self.weight = mx.zeros((c.n_routed_experts, c.dim))
         self.bias = mx.zeros((c.n_routed_experts,))
         if c.vision_enabled:
             self.bias_vl = mx.zeros((c.n_routed_experts,))
         self._config = c
+        sinks = BOS_SINK_EXPERTS.get(layer) if c.bos_sink_guard else None
+        if sinks:
+            self._sink_penalty = (
+                mx.zeros((c.n_routed_experts,)).at[mx.array(sinks)].add(-1e4)
+            )
 
-    def __call__(self, x, image_mask):
+    def routing_bias(self):
+        if "_sink_penalty" not in self:
+            return self.bias
+        bias = getattr(self, "_routing_bias", None)
+        if bias is None:
+            bias = self.bias + self._sink_penalty
+            object.__setattr__(self, "_routing_bias", bias)
+        return bias
+
+    def __call__(self, x, image_mask, sequence_start=False):
         c = self._config
         raw = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / c.gate_temp
         scores = (
@@ -786,6 +824,11 @@ class Gate(nn.Module):
         bias = self.bias
         if image_mask is not None and "bias_vl" in self:
             bias = mx.where(image_mask[..., None], self.bias_vl, bias)
+        if "_sink_penalty" in self:
+            penalty = self._sink_penalty
+            if sequence_start:
+                penalty = mx.where(mx.arange(x.shape[-2])[:, None] > 0, penalty, 0.0)
+            bias = bias + penalty
         idx = mx.argsort(-(scores + bias), axis=-1)[..., : c.n_activated_experts]
         weights = mx.take_along_axis(scores, idx, -1)
         if c.norm_topk_prob and c.n_activated_experts > 1:
@@ -794,17 +837,20 @@ class Gate(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, c):
+
+    def __init__(self, c, layer=None):
         super().__init__()
         self.gate, self.experts, self.shared_experts = (
-            Gate(c),
+            Gate(c, layer),
             Expert(c, True),
             Expert(c),
         )
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
-    def __call__(self, x, image_mask, *, routing=None):
-        idx, weights = self.gate(x, image_mask) if routing is None else routing
+    def __call__(self, x, image_mask, sequence_start=False, *, routing=None):
+        idx, weights = (
+            self.gate(x, image_mask, sequence_start) if routing is None else routing
+        )
         routed_quantized = self.experts.quantizes_input
         shared_quantized = self.shared_experts.quantizes_input
         # Quantization is row-local; reuse it before routing duplicates token rows.
@@ -1018,7 +1064,7 @@ class Block(nn.Module):
     def __init__(self, c, layer):
         super().__init__()
         self._config = c
-        self.attn, self.ffn = Attention(c, layer), MoE(c)
+        self.attn, self.ffn = Attention(c, layer), MoE(c, layer)
         self.attn_norm, self.ffn_norm = (
             RMSNorm(c.dim, c.norm_eps),
             RMSNorm(c.dim, c.norm_eps),
@@ -1042,6 +1088,7 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
+            and ("_sink_penalty" not in self.ffn.gate or start > 0)
             and decode_fused.supported(self, self._config)
         ):
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
@@ -1098,6 +1145,7 @@ class Block(nn.Module):
                 self.ffn(
                     hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
                     image_mask,
+                    start == 0,
                 )
             ),
             h,
@@ -1303,6 +1351,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         # A pending decoder replay runs on its row in the per-row path.
         if any(item.has_pending() for item in cache):
+            return False
+        if self._config.bos_sink_guard and any(
+            cache[0].extract(row).empty() for row in range(b_n)
+        ):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
@@ -1687,15 +1739,17 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         )
         fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
         if len(active) == 1:
-            ffn_out = layer.ffn(fx, None)
+            ffn_out = layer.ffn(fx, None, active[0][3] == 0)
         elif all(e - b >= exact_min for _, b, e, _, _ in active):
-            gates = [layer.ffn.gate(fx[:, b:e], None) for _, b, e, _, _ in active]
+            gates = [
+                layer.ffn.gate(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active
+            ]
             idx = mx.concatenate([g[0] for g in gates], axis=1)
             weights = mx.concatenate([g[1] for g in gates], axis=1)
             ffn_out = layer.ffn(fx, None, routing=(idx, weights))
         else:
             ffn_out = mx.concatenate(
-                [layer.ffn(fx[:, b:e], None) for _, b, e, _, _ in active],
+                [layer.ffn(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active],
                 axis=1,
             )
         h = hc_post(ffn_out, h, fo, fc)

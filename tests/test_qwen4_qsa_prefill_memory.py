@@ -181,11 +181,10 @@ def test_qwen4_mask_dense_seam_reaches_bounded_sdpa256(monkeypatch):
     attn = Qwen4ExpAttention(cfg)
     mx.eval(attn.parameters())
 
-    # Keep the gathered fast path off so the official mask_dense path runs:
-    # 3-D MRoPE positions with differing planes fail the gathered text
-    # eligibility on both this branch (broadcast check) and upstream main
-    # (2-D-only predicate), unlike the env knob which only exists here.
     prefill_len = 64  # > indexer_budget(16): the sparse mask engages
+    monkeypatch.setattr(
+        memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", prefill_len + 1
+    )
     position_ids = mx.stack(
         [
             mx.arange(prefill_len, dtype=mx.int32) * (1 + plane)
