@@ -5,14 +5,17 @@ import contextlib
 import json
 import math
 import os
+import re
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
 
 import requests
+from rich.console import Console
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -302,7 +305,7 @@ class CLIModelClient:
             raise self._connection_error() from exc
         return data
 
-    def request_json(
+    def request_json_with_headers(
         self,
         method: str,
         path: str,
@@ -311,8 +314,8 @@ class CLIModelClient:
         extra_headers: dict[str, str] | None = None,
         json_body: dict | None = None,
         timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
-    ) -> tuple[int, dict]:
-        """Send an authenticated JSON request and return (status_code, payload)."""
+    ) -> tuple[int, dict, Mapping[str, str]]:
+        """Send an authenticated JSON request and return (status_code, payload, headers)."""
         url = f"{self.base_url}{path}"
         headers = self._headers()
         if extra_headers:
@@ -334,7 +337,28 @@ class CLIModelClient:
             data = resp.json()
         except ValueError:
             data = {}
-        return resp.status_code, data if isinstance(data, dict) else {}
+        return resp.status_code, data if isinstance(data, dict) else {}, resp.headers
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        json_body: dict | None = None,
+        timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
+    ) -> tuple[int, dict]:
+        """Send an authenticated JSON request and return (status_code, payload)."""
+        status_code, data, _ = self.request_json_with_headers(
+            method,
+            path,
+            params=params,
+            extra_headers=extra_headers,
+            json_body=json_body,
+            timeout=timeout,
+        )
+        return status_code, data
 
     def stream_chat(
         self,
@@ -345,6 +369,7 @@ class CLIModelClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         verbose: bool = False,
+        show_loading: bool = False,
     ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
         url = f"{self.base_url}/v1/chat/completions"
@@ -362,6 +387,33 @@ class CLIModelClient:
         if verbose:
             payload["stream_options"] = {"include_usage": True}
 
+        stderr_is_tty = sys.stderr.isatty()
+        stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
+        dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
+
+        loading_status = f"Loading {model_id}..."
+        loading_status_shown = False
+
+        def _clear_loading_status() -> None:
+            nonlocal loading_status_shown
+            if not loading_status_shown:
+                return
+            if stderr_is_tty:
+                sys.stderr.write("\r" + (" " * len(loading_status)) + "\r")
+                sys.stderr.flush()
+            loading_status_shown = False
+
+        if show_loading:
+            if stderr_is_tty:
+                if dim_reasoning:
+                    sys.stderr.write(f"{_ANSI_DIM}{loading_status}{_ANSI_RESET}")
+                else:
+                    sys.stderr.write(loading_status)
+            else:
+                sys.stderr.write(f"{loading_status}\n")
+            sys.stderr.flush()
+            loading_status_shown = True
+
         start_time = time.monotonic()
         try:
             resp = requests.post(
@@ -372,11 +424,11 @@ class CLIModelClient:
                 timeout=_CHAT_TIMEOUT,
             )
         except requests.RequestException as exc:
+            _clear_loading_status()
             raise self._connection_error() from exc
-
-        stderr_is_tty = sys.stderr.isatty()
-        stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
-        dim_reasoning = stderr_is_tty and not os.environ.get("NO_COLOR")
+        except KeyboardInterrupt:
+            _clear_loading_status()
+            raise
 
         chunks: list[str] = []
         usage_data: dict | None = None
@@ -386,6 +438,7 @@ class CLIModelClient:
 
         def _finish_reasoning() -> None:
             nonlocal reasoning_active, reasoning_ended_newline, thinking_status_shown
+            _clear_loading_status()
             if thinking_status_shown:
                 sys.stderr.write("\r" + (" " * len(_THINKING_STATUS)) + "\r")
                 sys.stderr.flush()
@@ -406,6 +459,8 @@ class CLIModelClient:
                 sys.stdout.flush()
 
         with resp:
+            if resp.status_code >= 400:
+                _clear_loading_status()
             _raise_for_http_error(resp, has_api_key=bool(self._api_key))
             try:
                 for raw_line in resp.iter_lines(decode_unicode=True):
@@ -444,6 +499,7 @@ class CLIModelClient:
                         continue
                     reasoning = delta.get("reasoning_content")
                     if reasoning:
+                        _clear_loading_status()
                         if stream_reasoning:
                             if not reasoning_active:
                                 if dim_reasoning:
@@ -519,6 +575,384 @@ def _model_size_label(model: dict) -> str:
 def _is_repo_id(repo_id: str) -> bool:
     parts = repo_id.strip().split("/")
     return len(parts) == 2 and not any(part in ("", ".", "..") for part in parts)
+
+
+def _split_repo_quant(raw: str) -> tuple[str, str | None]:
+    stripped = raw.strip()
+    if ":" not in stripped:
+        return stripped, None
+    repo_part, _, quant_part = stripped.partition(":")
+    if not _is_repo_id(repo_part):
+        return stripped, None
+    quant = quant_part.strip()
+    if not quant or ":" in quant or "/" in quant:
+        raise CLIError(
+            f"Invalid quantization tag in '{stripped}'. Expected 'owner/model:QUANT'."
+        )
+    return repo_part, quant
+
+
+def _format_size_bytes(size: object) -> str:
+    if _is_non_negative_number(size) and size > 0:
+        return format_bytes(size, max_unit="PB", space=False, unit_decimals={"B": 2})
+    return "-"
+
+
+@dataclass(frozen=True)
+class _GGUFEntry:
+    label: str
+    files: tuple[str, ...]
+    size: int
+    shards: int
+    mmproj: str | None
+    mmproj_size: int
+    model_id: str
+
+
+def _build_gguf_entries(info: dict) -> list[_GGUFEntry]:
+    raw_files = info.get("files")
+    if not isinstance(raw_files, list):
+        return []
+
+    file_rows = [
+        row
+        for row in raw_files
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+    ]
+    file_sizes: dict[str, int] = {
+        row["name"]: int(row["size"]) if _is_non_negative_number(row.get("size")) else 0
+        for row in file_rows
+    }
+
+    order: list[tuple[str, str | dict]] = []
+    grouped: dict[str, list[dict]] = {}
+    for row in file_rows:
+        if row.get("kind") != "gguf":
+            continue
+        group = row.get("group")
+        if isinstance(group, str) and group:
+            if group not in grouped:
+                grouped[group] = []
+                order.append(("group", group))
+            grouped[group].append(row)
+        else:
+            order.append(("single", row))
+
+    entries: list[_GGUFEntry] = []
+    for entry_type, item in order:
+        if entry_type == "group":
+            assert isinstance(item, str)
+            members = grouped[item]
+            names = tuple(str(r["name"]) for r in members)
+            total_size = sum(file_sizes[n] for n in names)
+            mmproj = next(
+                (
+                    str(r["mmproj"])
+                    for r in members
+                    if isinstance(r.get("mmproj"), str) and r["mmproj"]
+                ),
+                None,
+            )
+            entries.append(
+                _GGUFEntry(
+                    label=item,
+                    files=names,
+                    size=total_size,
+                    shards=len(names),
+                    mmproj=mmproj,
+                    mmproj_size=file_sizes.get(mmproj, 0) if mmproj else 0,
+                    model_id=item.rsplit("/", 1)[-1],
+                )
+            )
+        else:
+            assert isinstance(item, dict)
+            name = str(item["name"])
+            mmproj = (
+                str(item["mmproj"])
+                if isinstance(item.get("mmproj"), str) and item["mmproj"]
+                else None
+            )
+            base = name.rsplit("/", 1)[-1]
+            stem = base[:-5] if base.lower().endswith(".gguf") else base
+            entries.append(
+                _GGUFEntry(
+                    label=name,
+                    files=(name,),
+                    size=file_sizes[name],
+                    shards=1,
+                    mmproj=mmproj,
+                    mmproj_size=file_sizes.get(mmproj, 0) if mmproj else 0,
+                    model_id=stem,
+                )
+            )
+    return entries
+
+
+def _match_gguf_entries(entries: list[_GGUFEntry], quant: str) -> list[_GGUFEntry]:
+    needle = quant.strip().lower()
+    if not needle:
+        return []
+
+    exact: list[_GGUFEntry] = []
+    for entry in entries:
+        candidates = {entry.label.lower(), entry.model_id.lower()}
+        candidates.update(f.lower() for f in entry.files)
+        if "/" in entry.label:
+            candidates.add(entry.label.split("/", 1)[0].lower())
+        if needle in candidates:
+            exact.append(entry)
+    if exact:
+        return exact
+
+    boundary = re.compile(rf"(?:^|[-_./]){re.escape(needle)}(?:[-_./]|$)")
+    token_matches = [
+        entry
+        for entry in entries
+        if boundary.search(entry.label.lower())
+        or boundary.search(entry.model_id.lower())
+    ]
+    if token_matches:
+        return token_matches
+
+    return [
+        entry
+        for entry in entries
+        if needle in entry.label.lower()
+        or any(needle in f.lower() for f in entry.files)
+    ]
+
+
+def _gguf_entry_files(entry: _GGUFEntry, *, no_mmproj: bool) -> list[str]:
+    selected = list(entry.files)
+    if not no_mmproj and entry.mmproj and entry.mmproj not in selected:
+        selected.append(entry.mmproj)
+    return selected
+
+
+def _validate_pull_selectors(
+    *,
+    source: str,
+    repo_quant: str | None,
+    flag_quant: str | None,
+    requested_files: list[str] | None,
+    all_files: bool,
+) -> tuple[str | None, list[str] | None]:
+    cleaned_flag_quant: str | None = None
+    if flag_quant is not None:
+        cleaned_flag_quant = flag_quant.strip()
+        if not cleaned_flag_quant:
+            raise CLIError("--quant cannot be empty.")
+
+    cleaned_files: list[str] | None = None
+    if requested_files:
+        deduped: list[str] = []
+        for raw_path in requested_files:
+            path = raw_path.strip()
+            if not path:
+                raise CLIError("--file path cannot be empty.")
+            if path not in deduped:
+                deduped.append(path)
+        cleaned_files = deduped
+
+    if repo_quant is not None and cleaned_flag_quant is not None:
+        raise CLIError(
+            "Specify quantization either as 'owner/model:QUANT' or via --quant, not both."
+        )
+
+    quant = repo_quant if repo_quant is not None else cleaned_flag_quant
+
+    if source == "ms" and (quant is not None or cleaned_files):
+        raise CLIError(
+            "--quant, ':QUANT', and --file are only supported for HuggingFace (--source hf) downloads."
+        )
+    if cleaned_files and quant is not None:
+        raise CLIError("Cannot combine --file with --quant or ':QUANT'.")
+    if all_files and (quant is not None or cleaned_files):
+        raise CLIError("Cannot combine --all-files with --quant, ':QUANT', or --file.")
+
+    return quant, cleaned_files
+
+
+def _pick_gguf_entry(
+    client: CLIModelClient,
+    repo_id: str,
+    entries: list[_GGUFEntry],
+    *,
+    quant: str | None = None,
+    no_mmproj: bool = False,
+) -> tuple[_GGUFEntry | None, int]:
+    ceiling = _fetch_memory_ceiling(client)
+    rows = []
+    for idx, entry in enumerate(entries, start=1):
+        total_size = entry.size + (0 if no_mmproj else entry.mmproj_size)
+        mmproj_label = entry.mmproj if (entry.mmproj and not no_mmproj) else "-"
+        rows.append(
+            [
+                idx,
+                entry.label,
+                _format_size_bytes(total_size),
+                entry.shards,
+                mmproj_label,
+                _memory_fit_label(total_size, ceiling),
+            ]
+        )
+
+    headers = ["#", "QUANT", "SIZE", "SHARDS", "MMPROJ", "FIT"]
+    if not sys.stdin.isatty():
+        if quant is not None:
+            print(
+                f"Multiple GGUF quantizations in '{repo_id}' match '{quant}':",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Repository '{repo_id}' contains multiple GGUF quantizations:",
+                file=sys.stderr,
+            )
+        print(tabulate(rows, headers=headers, tablefmt="plain"), file=sys.stderr)
+        print(
+            f"Re-run with a quantization selector, e.g.: omlx pull {repo_id}:{entries[0].model_id}",
+            file=sys.stderr,
+        )
+        return None, 1
+
+    print(tabulate(rows, headers=headers, tablefmt="plain"))
+    try:
+        choice = input(
+            f"Select a quantization to pull [1-{len(entries)}] (or q to cancel): "
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return None, 0
+
+    if not choice or choice.lower() in ("q", "quit"):
+        print("Aborted.")
+        return None, 0
+
+    try:
+        index = int(choice)
+    except ValueError as exc:
+        raise CLIError(
+            f"Invalid selection '{choice}'. Expected a number between 1 and {len(entries)}."
+        ) from exc
+
+    if not 1 <= index <= len(entries):
+        raise CLIError(
+            f"Selection out of range: {index}. Expected a number between 1 and {len(entries)}."
+        )
+
+    return entries[index - 1], 0
+
+
+@dataclass(frozen=True)
+class _PullSelection:
+    proceed: bool
+    files: list[str] | None = None
+    model_id: str | None = None
+    rc: int = 0
+
+
+def _resolve_hf_pull_files(
+    client: CLIModelClient,
+    repo_id: str,
+    *,
+    source: str,
+    token: str,
+    quant: str | None,
+    requested_files: list[str] | None,
+    all_files: bool,
+    no_mmproj: bool,
+) -> _PullSelection:
+    if source != "hf" or all_files:
+        return _PullSelection(proceed=True)
+
+    explicit_selector = quant is not None or bool(requested_files)
+    extra_headers = {"x-hf-token": token} if token else None
+    try:
+        _, info = client.request_json(
+            "GET",
+            "/admin/api/hf/model-info",
+            params={"repo_id": repo_id},
+            extra_headers=extra_headers,
+        )
+    except CLIError as exc:
+        if not explicit_selector and "HTTP 404" in exc.message:
+            return _PullSelection(proceed=True)
+        raise
+
+    if requested_files:
+        raw_files_obj = info.get("files")
+        raw_files = raw_files_obj if isinstance(raw_files_obj, list) else []
+        known_names = {
+            str(r["name"])
+            for r in raw_files
+            if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]
+        }
+        for path in requested_files:
+            if path not in known_names:
+                raise CLIError(
+                    f"File '{path}' not found in '{repo_id}'. "
+                    f"Run `omlx show {repo_id}` to list available files."
+                )
+        expected_id: str | None = None
+        for path in requested_files:
+            base = path.rsplit("/", 1)[-1]
+            if base.lower().endswith(".gguf") and "mmproj" not in base.lower():
+                expected_id = base[:-5]
+                break
+        return _PullSelection(
+            proceed=True, files=list(requested_files), model_id=expected_id
+        )
+
+    entries = _build_gguf_entries(info)
+    if quant is not None:
+        if not entries:
+            raise CLIError(
+                f"Repository '{repo_id}' does not contain selectable GGUF quantizations."
+            )
+        matches = _match_gguf_entries(entries, quant)
+        if not matches:
+            available = ", ".join(e.label for e in entries)
+            raise CLIError(
+                f"No GGUF quantization matching '{quant}' in '{repo_id}'. "
+                f"Available: {available}"
+            )
+        if len(matches) == 1:
+            entry = matches[0]
+            return _PullSelection(
+                proceed=True,
+                files=_gguf_entry_files(entry, no_mmproj=no_mmproj),
+                model_id=entry.model_id,
+            )
+        picked, rc = _pick_gguf_entry(
+            client, repo_id, matches, quant=quant, no_mmproj=no_mmproj
+        )
+        if picked is None:
+            return _PullSelection(proceed=False, rc=rc)
+        return _PullSelection(
+            proceed=True,
+            files=_gguf_entry_files(picked, no_mmproj=no_mmproj),
+            model_id=picked.model_id,
+        )
+
+    if info.get("layout") != "gguf" or not entries:
+        return _PullSelection(proceed=True)
+    if len(entries) == 1:
+        entry = entries[0]
+        return _PullSelection(
+            proceed=True,
+            files=_gguf_entry_files(entry, no_mmproj=no_mmproj),
+            model_id=entry.model_id,
+        )
+
+    picked, rc = _pick_gguf_entry(client, repo_id, entries, no_mmproj=no_mmproj)
+    if picked is None:
+        return _PullSelection(proceed=False, rc=rc)
+    return _PullSelection(
+        proceed=True,
+        files=_gguf_entry_files(picked, no_mmproj=no_mmproj),
+        model_id=picked.model_id,
+    )
 
 
 def _format_params(params: object) -> str:
@@ -831,9 +1265,12 @@ def _pull_model(
     *,
     source: str = "hf",
     token: str = "",
+    files: list[str] | None = None,
     poll_interval: float = 0.5,
+    status_to_stderr: bool = False,
 ) -> int:
     prefix = "ms" if source == "ms" else "hf"
+    body: dict[str, object]
     if prefix == "ms":
         body = {"model_id": repo_id}
         if token:
@@ -842,6 +1279,8 @@ def _pull_model(
         body = {"repo_id": repo_id}
         if token:
             body["hf_token"] = token
+        if files is not None:
+            body["files"] = files
 
     _, start_data = client.request_json(
         "POST", f"/admin/api/{prefix}/download", json_body=body
@@ -858,6 +1297,7 @@ def _pull_model(
         DownloadColumn(),
         TransferSpeedColumn(),
         TimeRemainingColumn(),
+        console=Console(stderr=True),
     )
 
     try:
@@ -906,7 +1346,7 @@ def _pull_model(
         print("\nDownload cancelled.", file=sys.stderr)
         return 130
 
-    out_stream = sys.stdout
+    out_stream = sys.stderr if status_to_stderr else sys.stdout
     print(f"Successfully pulled {repo_id}", file=out_stream)
     return 0
 
@@ -916,17 +1356,44 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
     if not raw_query:
         raise CLIError("Specify a repository ID or search query.")
 
+    source = getattr(args, "source", "hf") or "hf"
+    token = getattr(args, "token", "") or ""
+    flag_quant = getattr(args, "quant", None)
+    requested_files = getattr(args, "files", None)
+    all_files = bool(getattr(args, "all_files", False))
+    no_mmproj = bool(getattr(args, "no_mmproj", False))
+
+    parsed_repo, repo_quant = _split_repo_quant(raw_query)
+    quant, cleaned_files = _validate_pull_selectors(
+        source=source,
+        repo_quant=repo_quant,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        all_files=all_files,
+    )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    source = getattr(args, "source", "hf") or "hf"
-    token = getattr(args, "token", "") or ""
-    if _is_repo_id(raw_query):
-        return _pull_model(
+    if _is_repo_id(parsed_repo):
+        selection = _resolve_hf_pull_files(
             client,
-            raw_query,
+            parsed_repo,
             source=source,
             token=token,
+            quant=quant,
+            requested_files=cleaned_files,
+            all_files=all_files,
+            no_mmproj=no_mmproj,
+        )
+        if not selection.proceed:
+            return selection.rc
+        return _pull_model(
+            client,
+            parsed_repo,
+            source=source,
+            token=token,
+            files=selection.files,
             poll_interval=poll_interval,
         )
 
@@ -1004,11 +1471,24 @@ def _pull_impl(args, *, poll_interval: float = 0.5) -> int:
         )
 
     chosen_repo_id = str(candidates[index - 1]["repo_id"])
+    selection = _resolve_hf_pull_files(
+        client,
+        chosen_repo_id,
+        source=source,
+        token=token,
+        quant=quant,
+        requested_files=cleaned_files,
+        all_files=all_files,
+        no_mmproj=no_mmproj,
+    )
+    if not selection.proceed:
+        return selection.rc
     return _pull_model(
         client,
         chosen_repo_id,
         source=source,
         token=token,
+        files=selection.files,
         poll_interval=poll_interval,
     )
 
@@ -1135,28 +1615,73 @@ _REPL_HELP_TEXT = """Available commands:
   /show                     Show current model and session settings
   /set system <prompt>      Set or clear the system prompt
   /set temperature <float>  Set sampling temperature (or 'default')
+  /set max_tokens <int>     Set max tokens to generate (or 'default')
   /set thinking <mode>      Set thinking mode (auto, show, hide, off)
   /set verbose [on|off]     Toggle token usage and speed stats
   /clear                    Reset conversation history
   /help                     Show this help message
-  /bye, /exit, /quit        Exit interactive chat"""
+  /bye, /exit, /quit        Exit interactive chat
+  //<text>                  Send a message starting with a literal '/'"""
 
 _THINKING_MODES = ("auto", "show", "hide", "off")
 
 
-def _match_local_model(model_id: str, models: list[dict]) -> str | None:
-    local_ids = [
-        str(m["id"])
+def _match_local_model(
+    model_id: str,
+    models: list[dict],
+    *,
+    preferred_id: str | None = None,
+) -> dict | None:
+    if not model_id and not preferred_id:
+        return None
+    valid_models = [
+        m
         for m in models
-        if isinstance(m, dict) and isinstance(m.get("id"), str)
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
     ]
-    if model_id in local_ids:
-        return model_id
+    if preferred_id:
+        for m in valid_models:
+            if m["id"] == preferred_id:
+                return m
+    if not model_id:
+        return None
+    for m in valid_models:
+        if m["id"] == model_id:
+            return m
+    for m in valid_models:
+        settings = m.get("settings")
+        if isinstance(settings, dict) and settings.get("model_alias") == model_id:
+            return m
+    for m in valid_models:
+        source_repo_id = m.get("source_repo_id")
+        if isinstance(source_repo_id, str) and source_repo_id == model_id:
+            return m
     if "/" in model_id:
         leaf = model_id.rsplit("/", 1)[-1]
-        if leaf and leaf in local_ids:
-            return leaf
+        if leaf:
+            for m in valid_models:
+                if m["id"] == leaf:
+                    return m
     return None
+
+
+def _match_local_repo_quant(repo_id: str, quant: str, models: list[dict]) -> dict | None:
+    repo_lower = repo_id.lower()
+    needle = quant.strip().lower()
+    if not needle:
+        return None
+    boundary = re.compile(rf"(?:^|[-_./]){re.escape(needle)}(?:[-_./]|$)")
+    matches: list[dict] = []
+    for m in models:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+            continue
+        src = m.get("source_repo_id")
+        if not isinstance(src, str) or src.lower() != repo_lower:
+            continue
+        mid = m["id"]
+        if mid.lower() == needle or boundary.search(mid.lower()):
+            matches.append(m)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _ensure_model_available(
@@ -1167,14 +1692,36 @@ def _ensure_model_available(
     token: str,
     no_pull: bool,
     poll_interval: float,
-) -> tuple[str | None, int]:
+    flag_quant: str | None = None,
+    requested_files: list[str] | None = None,
+    no_mmproj: bool = False,
+) -> tuple[dict | None, int]:
+    parsed_repo, repo_quant = _split_repo_quant(model_id)
+    quant, cleaned_files = _validate_pull_selectors(
+        source=source,
+        repo_quant=repo_quant,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        all_files=False,
+    )
+
     _, data = client.request_json("GET", "/admin/api/models")
     models = data.get("models", [])
-    matched = _match_local_model(model_id, models if isinstance(models, list) else [])
-    if matched is not None:
-        return matched, 0
+    model_list = models if isinstance(models, list) else []
+    if quant is None and not cleaned_files:
+        matched = _match_local_model(model_id, model_list)
+        if matched is not None:
+            return matched, 0
+    else:
+        matched = _match_local_model(model_id, model_list)
+        if matched is not None:
+            return matched, 0
+        if quant is not None and _is_repo_id(parsed_repo):
+            matched = _match_local_repo_quant(parsed_repo, quant, model_list)
+            if matched is not None:
+                return matched, 0
 
-    if not _is_repo_id(model_id):
+    if not _is_repo_id(parsed_repo):
         raise CLIError(
             f"Model '{model_id}' not found locally. "
             "Run `omlx ls` to see available models or pass a repository ID (e.g. org/model) to pull it."
@@ -1185,12 +1732,27 @@ def _ensure_model_available(
             f"Model '{model_id}' not found locally and --no-pull was specified."
         )
 
-    pull_rc = _pull_model(
+    selection = _resolve_hf_pull_files(
         client,
-        model_id,
+        parsed_repo,
         source=source,
         token=token,
+        quant=quant,
+        requested_files=cleaned_files,
+        all_files=False,
+        no_mmproj=no_mmproj,
+    )
+    if not selection.proceed:
+        return None, selection.rc
+
+    pull_rc = _pull_model(
+        client,
+        parsed_repo,
+        source=source,
+        token=token,
+        files=selection.files,
         poll_interval=poll_interval,
+        status_to_stderr=True,
     )
     if pull_rc != 0:
         return None, pull_rc
@@ -1198,7 +1760,9 @@ def _ensure_model_available(
     _, refreshed = client.request_json("GET", "/admin/api/models")
     refreshed_models = refreshed.get("models", [])
     matched = _match_local_model(
-        model_id, refreshed_models if isinstance(refreshed_models, list) else []
+        parsed_repo,
+        refreshed_models if isinstance(refreshed_models, list) else [],
+        preferred_id=selection.model_id,
     )
     if matched is None:
         raise CLIError(
@@ -1265,18 +1829,27 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     source = getattr(args, "source", "hf") or "hf"
     token = getattr(args, "token", "") or ""
     no_pull = bool(getattr(args, "no_pull", False))
-    resolved_model_id, rc = _ensure_model_available(
+    flag_quant = getattr(args, "quant", None)
+    requested_files = getattr(args, "files", None)
+    no_mmproj = bool(getattr(args, "no_mmproj", False))
+    matched_model, rc = _ensure_model_available(
         client,
         args.model_id,
         source=source,
         token=token,
         no_pull=no_pull,
         poll_interval=poll_interval,
+        flag_quant=flag_quant,
+        requested_files=requested_files,
+        no_mmproj=no_mmproj,
     )
-    if rc != 0 or resolved_model_id is None:
+    if rc != 0 or matched_model is None:
         return rc
 
-    model_id = resolved_model_id
+    model_id = str(matched_model["id"])
+    show_loading = bool(matched_model.get("is_loading")) or not bool(
+        matched_model.get("loaded", False)
+    )
     system_prompt = getattr(args, "system", None)
     prompt_arg = getattr(args, "prompt", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
@@ -1303,6 +1876,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             temperature=temperature,
             max_tokens=max_tokens,
             verbose=verbose,
+            show_loading=show_loading,
         )
         return 0
 
@@ -1324,108 +1898,140 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
 
             if not user_input:
                 continue
-            if user_input in ("/exit", "/quit", "/bye"):
-                return 0
-            if user_input == "/clear":
-                messages = _base_messages()
-                print("Conversation cleared.")
-                continue
-            if user_input == "/help":
-                print(_REPL_HELP_TEXT)
-                continue
-            if user_input == "/show":
-                print(f"model:       {model_id}")
-                print(f"system:      {system_prompt or '(none)'}")
-                print(
-                    f"temperature: {temperature if temperature is not None else '(default)'}"
-                )
-                print(f"thinking:    {thinking}")
-                if max_tokens is not None:
-                    print(f"max_tokens:  {max_tokens}")
-                print(f"verbose:     {'on' if verbose else 'off'}")
-                continue
-            if user_input == "/set" or user_input.startswith("/set "):
-                rest = user_input[4:].strip()
-                option, _, value = rest.partition(" ")
-                option = option.lower()
-                value = value.strip()
-                if option == "verbose":
-                    val_parts = value.split()
-                    if len(val_parts) == 0:
-                        verbose = not verbose
-                    elif len(val_parts) == 1 and val_parts[0].lower() in (
-                        "on",
-                        "true",
-                        "1",
-                    ):
-                        verbose = True
-                    elif len(val_parts) == 1 and val_parts[0].lower() in (
-                        "off",
-                        "false",
-                        "0",
-                    ):
-                        verbose = False
+            if user_input.startswith("//"):
+                user_input = user_input[1:]
+            else:
+                if user_input in ("/exit", "/quit", "/bye"):
+                    return 0
+                if user_input == "/clear":
+                    messages = _base_messages()
+                    print("Conversation cleared.")
+                    continue
+                if user_input == "/help":
+                    print(_REPL_HELP_TEXT)
+                    continue
+                if user_input == "/show":
+                    print(f"model:       {model_id}")
+                    print(f"system:      {system_prompt or '(none)'}")
+                    print(
+                        f"temperature: {temperature if temperature is not None else '(default)'}"
+                    )
+                    print(f"thinking:    {thinking}")
+                    print(
+                        f"max_tokens:  {max_tokens if max_tokens is not None else '(default)'}"
+                    )
+                    print(f"verbose:     {'on' if verbose else 'off'}")
+                    continue
+                if user_input == "/set" or user_input.startswith("/set "):
+                    rest = user_input[4:].strip()
+                    option, _, value = rest.partition(" ")
+                    option = option.lower()
+                    value = value.strip()
+                    if option == "verbose":
+                        val_parts = value.split()
+                        if len(val_parts) == 0:
+                            verbose = not verbose
+                        elif len(val_parts) == 1 and val_parts[0].lower() in (
+                            "on",
+                            "true",
+                            "1",
+                        ):
+                            verbose = True
+                        elif len(val_parts) == 1 and val_parts[0].lower() in (
+                            "off",
+                            "false",
+                            "0",
+                        ):
+                            verbose = False
+                        else:
+                            print(
+                                f"Unknown /set option: {user_input}. Type /help for available commands."
+                            )
+                            continue
+                        print(
+                            "Verbose stats enabled."
+                            if verbose
+                            else "Verbose stats disabled."
+                        )
+                    elif option == "system":
+                        if not value:
+                            system_prompt = None
+                            if messages and messages[0].get("role") == "system":
+                                messages.pop(0)
+                            print("System prompt cleared.")
+                        else:
+                            system_prompt = value
+                            if messages and messages[0].get("role") == "system":
+                                messages[0]["content"] = system_prompt
+                            else:
+                                messages.insert(
+                                    0, {"role": "system", "content": system_prompt}
+                                )
+                            print("System prompt updated.")
+                    elif option == "temperature":
+                        if not value:
+                            print("Usage: /set temperature <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            temperature = None
+                            print("Temperature reset to default.")
+                        else:
+                            try:
+                                parsed_temp = float(value)
+                            except ValueError:
+                                print(
+                                    f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                                )
+                                continue
+                            if not math.isfinite(parsed_temp) or parsed_temp < 0.0:
+                                print(
+                                    f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
+                                )
+                                continue
+                            temperature = parsed_temp
+                            print(f"Temperature set to {temperature}.")
+                    elif option == "max_tokens":
+                        if not value:
+                            print("Usage: /set max_tokens <int|default>")
+                        elif value.lower() in ("default", "none"):
+                            max_tokens = None
+                            print("Max tokens reset to default.")
+                        else:
+                            try:
+                                parsed_max_tokens = int(value)
+                            except ValueError:
+                                print(
+                                    f"Invalid max_tokens: {value}. Provide a positive integer or 'default'."
+                                )
+                                continue
+                            if parsed_max_tokens <= 0:
+                                print(
+                                    f"Invalid max_tokens: {value}. Provide a positive integer or 'default'."
+                                )
+                                continue
+                            max_tokens = parsed_max_tokens
+                            print(f"Max tokens set to {max_tokens}.")
+                    elif option == "thinking":
+                        mode = value.lower()
+                        if mode in _THINKING_MODES:
+                            thinking = mode
+                            print(f"Thinking mode set to {thinking}.")
+                        else:
+                            print(
+                                f"Invalid thinking mode: {value or '(missing)'}. "
+                                f"Choose from: {', '.join(_THINKING_MODES)}."
+                            )
                     else:
                         print(
                             f"Unknown /set option: {user_input}. Type /help for available commands."
                         )
-                        continue
+                    continue
+                if user_input.startswith("/"):
+                    cmd = user_input.split(None, 1)[0]
                     print(
-                        "Verbose stats enabled."
-                        if verbose
-                        else "Verbose stats disabled."
+                        f"Unknown command: {cmd}. Type /help for available commands, "
+                        "or prefix with // to send a literal slash."
                     )
-                elif option == "system":
-                    if not value:
-                        system_prompt = None
-                        if messages and messages[0].get("role") == "system":
-                            messages.pop(0)
-                        print("System prompt cleared.")
-                    else:
-                        system_prompt = value
-                        if messages and messages[0].get("role") == "system":
-                            messages[0]["content"] = system_prompt
-                        else:
-                            messages.insert(
-                                0, {"role": "system", "content": system_prompt}
-                            )
-                        print("System prompt updated.")
-                elif option == "temperature":
-                    if not value:
-                        print("Usage: /set temperature <float|default>")
-                    elif value.lower() in ("default", "none"):
-                        temperature = None
-                        print("Temperature reset to default.")
-                    else:
-                        try:
-                            parsed_temp = float(value)
-                        except ValueError:
-                            print(
-                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
-                            )
-                            continue
-                        if not math.isfinite(parsed_temp) or parsed_temp < 0.0:
-                            print(
-                                f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
-                            )
-                            continue
-                        temperature = parsed_temp
-                        print(f"Temperature set to {temperature}.")
-                elif option == "thinking":
-                    mode = value.lower()
-                    if mode in _THINKING_MODES:
-                        thinking = mode
-                        print(f"Thinking mode set to {thinking}.")
-                    else:
-                        print(
-                            f"Invalid thinking mode: {value or '(missing)'}. "
-                            f"Choose from: {', '.join(_THINKING_MODES)}."
-                        )
-                else:
-                    print(
-                        f"Unknown /set option: {user_input}. Type /help for available commands."
-                    )
-                continue
+                    continue
 
             messages.append({"role": "user", "content": user_input})
             try:
@@ -1436,6 +2042,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     verbose=verbose,
+                    show_loading=show_loading,
                 )
             except KeyboardInterrupt:
                 print()
@@ -1446,6 +2053,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                 messages.pop()
                 continue
 
+            show_loading = False
             messages.append({"role": "assistant", "content": assistant_reply})
 
 
@@ -1780,9 +2388,430 @@ def _show_impl(args) -> int:
     if info.get("pipeline_tag"):
         fields.insert(2, ("Pipeline", str(info["pipeline_tag"])))
     print(tabulate(fields, tablefmt="plain"))
+
+    gguf_entries = _build_gguf_entries(info)
+    if gguf_entries:
+        print("\nGGUF quantizations:")
+        gguf_rows = [
+            [
+                entry.label,
+                _format_size_bytes(entry.size),
+                entry.shards,
+                entry.mmproj or "-",
+            ]
+            for entry in gguf_entries
+        ]
+        print(
+            tabulate(
+                gguf_rows,
+                headers=["QUANT", "SIZE", "SHARDS", "MMPROJ"],
+                tablefmt="plain",
+            )
+        )
     return 0
 
 
 def show_command(args) -> int:
     """Show detailed metadata for a local model or remote repository."""
     return _run_with_error_handling(_show_impl, args)
+
+
+_MAX_LOG_LINES = 10000
+
+
+def _format_duration(seconds: object) -> str:
+    if not _is_non_negative_number(seconds):
+        return "-"
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    if hours < 24:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days}d {rem_hours}h" if rem_hours else f"{days}d"
+
+
+def _format_memory_summary(memory: dict | None) -> str:
+    if not isinstance(memory, dict):
+        return "-"
+    used_fmt = memory.get("used_formatted")
+    if not used_fmt:
+        used_bytes = memory.get("used_bytes")
+        used_fmt = (
+            format_bytes(used_bytes, max_unit="PB", space=False, unit_decimals={"B": 2})
+            if _is_non_negative_number(used_bytes) and used_bytes > 0
+            else "0B"
+        )
+    max_fmt = memory.get("max_formatted")
+    if not max_fmt:
+        max_bytes = memory.get("max_bytes")
+        max_fmt = (
+            format_bytes(max_bytes, max_unit="PB", space=False, unit_decimals={"B": 2})
+            if _is_non_negative_number(max_bytes) and max_bytes > 0
+            else "unlimited"
+        )
+    return f"{used_fmt} / {max_fmt}"
+
+
+def _build_status_payload(
+    *,
+    running: bool,
+    status: str,
+    url: str,
+    health_data: dict | None = None,
+    status_data: dict | None = None,
+    auth_error: str | None = None,
+) -> dict[str, object]:
+    if not running:
+        return {
+            "running": False,
+            "status": "stopped",
+            "url": url,
+            "pid": None,
+            "version": None,
+            "uptime_seconds": None,
+            "loaded_models": [],
+            "memory": None,
+            "requests": None,
+        }
+
+    health = health_data or {}
+    pool = health.get("engine_pool")
+    pool_dict = pool if isinstance(pool, dict) else {}
+
+    memory: dict[str, object] | None = None
+    requests_info: dict[str, object] | None = None
+    loaded_models: list[object] = []
+
+    if status_data is not None:
+        raw_loaded = status_data.get("loaded_models")
+        if isinstance(raw_loaded, list):
+            loaded_models = list(raw_loaded)
+        memory = {
+            "used_bytes": status_data.get("model_memory_used", 0),
+            "max_bytes": status_data.get("model_memory_max"),
+            "used_formatted": status_data.get("model_memory_used_formatted"),
+            "max_formatted": status_data.get("model_memory_max_formatted"),
+        }
+        requests_info = {
+            "active": status_data.get("active_requests", 0),
+            "waiting": status_data.get("waiting_requests", 0),
+            "total": status_data.get("total_requests", 0),
+        }
+    elif pool_dict:
+        used = pool_dict.get("current_model_memory", 0) or 0
+        ceiling = pool_dict.get("final_ceiling") or None
+        memory = {
+            "used_bytes": used,
+            "max_bytes": ceiling,
+            "used_formatted": (
+                format_bytes(used, max_unit="PB", space=False, unit_decimals={"B": 2})
+                if _is_non_negative_number(used) and used > 0
+                else "0B"
+            ),
+            "max_formatted": (
+                format_bytes(
+                    ceiling, max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
+                if _is_non_negative_number(ceiling) and ceiling > 0
+                else "unlimited"
+            ),
+        }
+
+    payload: dict[str, object] = {
+        "running": True,
+        "status": status,
+        "url": url,
+        "pid": health.get("pid"),
+        "version": status_data.get("version") if status_data is not None else None,
+        "uptime_seconds": (
+            status_data.get("uptime_seconds") if status_data is not None else None
+        ),
+        "loaded_models": loaded_models,
+        "memory": memory,
+        "requests": requests_info,
+    }
+    if status_data is not None:
+        if "models_discovered" in status_data:
+            payload["models_discovered"] = status_data["models_discovered"]
+        if "models_loaded" in status_data:
+            payload["models_loaded"] = status_data["models_loaded"]
+        if "models_loading" in status_data:
+            payload["models_loading"] = status_data["models_loading"]
+    elif pool_dict:
+        if "model_count" in pool_dict:
+            payload["models_discovered"] = pool_dict["model_count"]
+        if "loaded_count" in pool_dict:
+            payload["models_loaded"] = pool_dict["loaded_count"]
+    if auth_error:
+        payload["auth_error"] = auth_error
+    return payload
+
+
+def _status_impl(args) -> int:
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    client = CLIModelClient.from_args(args)
+
+    try:
+        health_data = client.check_health()
+    except CLIError:
+        if quiet:
+            return 1
+        if as_json:
+            payload = _build_status_payload(
+                running=False, status="stopped", url=client.base_url
+            )
+            print(json.dumps(payload, indent=2))
+            return 1
+        print(f"oMLX server is stopped ({client.base_url}).")
+        return 1
+
+    health_state = "loading" if health_data.get("status") == "loading" else "healthy"
+    if quiet:
+        return 0
+
+    status_data: dict | None = None
+    auth_error: str | None = None
+    try:
+        _, status_data = client.request_json("GET", "/api/status")
+    except CLIError as exc:
+        if exc.message.startswith("Authentication failed (HTTP 401):"):
+            auth_error = exc.message
+        else:
+            raise
+
+    payload = _build_status_payload(
+        running=True,
+        status=health_state,
+        url=client.base_url,
+        health_data=health_data,
+        status_data=status_data,
+        auth_error=auth_error,
+    )
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        if auth_error:
+            print(f"Warning: {auth_error}", file=sys.stderr)
+        return 0
+
+    fields: list[tuple[str, str]] = [
+        ("Status", health_state),
+        ("URL", client.base_url),
+    ]
+    pid = payload.get("pid")
+    if pid is not None:
+        fields.append(("PID", str(pid)))
+    version = payload.get("version")
+    if version:
+        fields.append(("Version", str(version)))
+    uptime = payload.get("uptime_seconds")
+    if _is_non_negative_number(uptime):
+        fields.append(("Uptime", _format_duration(uptime)))
+
+    loaded_models = payload.get("loaded_models")
+    discovered = payload.get("models_discovered")
+    loading_count = payload.get("models_loading")
+    if status_data is not None:
+        if isinstance(loaded_models, list) and loaded_models:
+            models_label = ", ".join(str(m) for m in loaded_models)
+        else:
+            models_label = "none"
+        meta_parts: list[str] = []
+        if isinstance(discovered, int):
+            meta_parts.append(
+                f"{len(loaded_models) if isinstance(loaded_models, list) else 0}/{discovered} discovered"
+            )
+        if isinstance(loading_count, int) and loading_count > 0:
+            meta_parts.append(f"{loading_count} loading")
+        if meta_parts:
+            models_label = f"{models_label} ({', '.join(meta_parts)})"
+        fields.append(("Loaded models", models_label))
+    elif isinstance(payload.get("models_loaded"), int):
+        loaded_count = payload["models_loaded"]
+        if isinstance(discovered, int):
+            fields.append(("Loaded models", f"{loaded_count}/{discovered} discovered"))
+        else:
+            fields.append(("Loaded models", str(loaded_count)))
+
+    memory = payload.get("memory")
+    if isinstance(memory, dict):
+        fields.append(("Memory", _format_memory_summary(memory)))
+
+    req_info = payload.get("requests")
+    if isinstance(req_info, dict):
+        fields.append(
+            (
+                "Requests",
+                f"{req_info.get('active', 0)} active, "
+                f"{req_info.get('waiting', 0)} waiting, "
+                f"{req_info.get('total', 0)} total",
+            )
+        )
+
+    print(tabulate(fields, tablefmt="plain"))
+    if auth_error:
+        print(f"Warning: {auth_error}", file=sys.stderr)
+    return 0
+
+
+def status_command(args) -> int:
+    """Check running oMLX server health, loaded models, memory, and requests."""
+    return _run_with_error_handling(_status_impl, args)
+
+
+def _diff_log_lines(
+    prev_lines: list[str],
+    new_lines: list[str],
+    prev_total_lines: int,
+    new_total_lines: int,
+    *,
+    filtered: bool,
+) -> list[str]:
+    if not new_lines:
+        return []
+    if new_total_lines < prev_total_lines:
+        return new_lines
+    if not filtered and new_total_lines > prev_total_lines:
+        delta = new_total_lines - prev_total_lines
+        if delta >= len(new_lines):
+            return new_lines
+        prefix_len = len(new_lines) - delta
+        if not prev_lines or prev_lines[-prefix_len:] == new_lines[:prefix_len]:
+            return new_lines[-delta:]
+
+    max_overlap = min(len(prev_lines), len(new_lines))
+    for overlap in range(max_overlap, 0, -1):
+        if prev_lines[-overlap:] == new_lines[:overlap]:
+            return new_lines[overlap:]
+    return new_lines
+
+
+def _write_log_text(content: str, *, flush: bool = False) -> None:
+    if not content:
+        return
+    sys.stdout.write(content)
+    if not content.endswith("\n"):
+        sys.stdout.write("\n")
+    if flush:
+        sys.stdout.flush()
+
+
+def _logs_impl(args) -> int:
+    raw_lines = getattr(args, "lines", 100)
+    if isinstance(raw_lines, bool) or not isinstance(raw_lines, int) or raw_lines <= 0:
+        raise CLIError("--lines must be an integer greater than 0")
+    lines = min(raw_lines, _MAX_LOG_LINES)
+
+    interval = getattr(args, "interval", 1.0)
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        raise CLIError("--interval must be a finite number greater than 0")
+
+    log_file = getattr(args, "file", None)
+    list_files = bool(getattr(args, "list_files", False))
+    filter_query = getattr(args, "filter", None)
+    as_json = bool(getattr(args, "json", False))
+    follow = bool(getattr(args, "follow", False))
+
+    if follow and list_files:
+        raise CLIError("--follow cannot be combined with --list-files")
+    if follow and log_file and log_file != "server.log":
+        raise CLIError("--follow cannot be combined with --file on a rotated log file")
+
+    client = CLIModelClient.from_args(args)
+
+    if list_files:
+        _, data, _ = client.request_json_with_headers(
+            "GET", "/admin/api/logs", params={"lines": 1}
+        )
+        available = data.get("available_files", [])
+        if as_json:
+            print(json.dumps({"available_files": available}, indent=2))
+            return 0
+        for name in available:
+            print(name)
+        return 0
+
+    params: dict[str, str | int] = {"lines": lines}
+    if log_file:
+        params["file"] = log_file
+    if filter_query:
+        params["q"] = filter_query
+
+    _, data, headers = client.request_json_with_headers(
+        "GET", "/admin/api/logs", params=params
+    )
+
+    if not follow:
+        if as_json:
+            print(json.dumps(data, indent=2))
+            return 0
+        _write_log_text(str(data.get("logs") or ""))
+        return 0
+
+    etag = headers.get("ETag")
+    content = str(data.get("logs") or "")
+    prev_lines = content.splitlines()
+    raw_total = data.get("total_lines", 0)
+    prev_total_lines = raw_total if isinstance(raw_total, int) else 0
+
+    if as_json:
+        print(json.dumps(data), flush=True)
+    else:
+        _write_log_text(content, flush=True)
+
+    try:
+        while True:
+            time.sleep(interval)
+            extra_headers = {"If-None-Match": etag} if etag else None
+            status_code, poll_data, poll_headers = client.request_json_with_headers(
+                "GET",
+                "/admin/api/logs",
+                params=params,
+                extra_headers=extra_headers,
+            )
+            etag = poll_headers.get("ETag") or etag
+            if status_code == 304:
+                continue
+
+            new_content = str(poll_data.get("logs") or "")
+            new_lines = new_content.splitlines()
+            raw_new_total = poll_data.get("total_lines", 0)
+            new_total_lines = raw_new_total if isinstance(raw_new_total, int) else 0
+
+            added = _diff_log_lines(
+                prev_lines,
+                new_lines,
+                prev_total_lines,
+                new_total_lines,
+                filtered=bool(filter_query),
+            )
+            prev_lines = new_lines
+            prev_total_lines = new_total_lines
+
+            if not added:
+                continue
+
+            added_text = "\n".join(added) + "\n"
+            if as_json:
+                print(json.dumps({**poll_data, "logs": added_text}), flush=True)
+            else:
+                _write_log_text(added_text, flush=True)
+    except KeyboardInterrupt:
+        return 0
+
+
+def logs_command(args) -> int:
+    """Inspect, filter, or follow server logs from the running oMLX server."""
+    return _run_with_error_handling(_logs_impl, args)

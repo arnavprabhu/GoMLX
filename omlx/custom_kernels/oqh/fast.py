@@ -14,7 +14,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from .._loader import load_extension, native_stream_kwargs
+from .._loader import load_extension, native_stream_kwargs, require_symbol
 
 _ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
 
@@ -31,10 +31,8 @@ def import_error() -> Exception | None:
     return _IMPORT_ERROR
 
 
-def _require():
-    if _ext is None:
-        raise RuntimeError(f"oQh native extension unavailable: {_IMPORT_ERROR}")
-    return _ext
+def _unavailable_error(_name: str) -> RuntimeError:
+    return RuntimeError(f"oQh native extension unavailable: {_IMPORT_ERROR}")
 
 
 def qmv(
@@ -50,7 +48,7 @@ def qmv(
 
     With ``w_b`` / ``rscale_b`` (e.g. up next to gate) one call returns [..., 2N].
     """
-    return _require().qmv(
+    return require_symbol(_ext, "qmv", error_factory=_unavailable_error)(
         x, w, rscale, bits, w_b, rscale_b, **native_stream_kwargs(stream)
     )
 
@@ -67,7 +65,7 @@ def gather_qmv(
 ) -> mx.array:
     """Routed experts: x has 1 row (shared) or one row per index. Returns [P, N],
     or [P, 2N] with ``w_b`` / ``rscale_b`` as in qmv."""
-    return _require().gather_qmv(
+    return require_symbol(_ext, "gather_qmv", error_factory=_unavailable_error)(
         x, w, rscale, indices, bits, w_b, rscale_b, **native_stream_kwargs(stream)
     )
 
@@ -163,7 +161,7 @@ def gather_qmm(
 
 def rmsnorm_had(x, weight, signs, eps: float, stream=None):
     """(rotated, plain): RMSNorm(x) * weight as MLX rounds it, and its 256-block rotation."""
-    rot, plain = _require().rmsnorm_had(
+    rot, plain = require_symbol(_ext, "rmsnorm_had", error_factory=_unavailable_error)(
         x, weight, signs, eps, **native_stream_kwargs(stream)
     )
     return rot, plain
@@ -174,21 +172,21 @@ def act_split_had(y, signs, block: int, limit=None, stream=None) -> mx.array:
 
     With ``limit``, the clamped SwiGLU silu(min(gate, limit)) * clamp(up, -limit, limit).
     """
-    return _require().act_split_had(
+    return require_symbol(_ext, "act_split_had", error_factory=_unavailable_error)(
         y, signs, block, limit, **native_stream_kwargs(stream)
     )
 
 
 def act_pair_had(a, b, signs, block: int, limit=None, stream=None) -> mx.array:
     """act_split_had for gate and up as two separate inputs."""
-    return _require().act_pair_had(
+    return require_symbol(_ext, "act_pair_had", error_factory=_unavailable_error)(
         a, b, signs, block, limit, **native_stream_kwargs(stream)
     )
 
 
 def gnorm_had(x, z, weight, signs, eps: float, block: int, stream=None):
     """(rotated, plain) of the gated RMSNorm over 128-wide heads."""
-    rot, plain = _require().gnorm_had(
+    rot, plain = require_symbol(_ext, "gnorm_had", error_factory=_unavailable_error)(
         x, z, weight, signs, eps, block, **native_stream_kwargs(stream)
     )
     return rot, plain
@@ -196,4 +194,6 @@ def gnorm_had(x, z, weight, signs, eps: float, block: int, stream=None):
 
 def rotate(x, signs, block: int, stream=None) -> mx.array:
     """The input rotation alone, for callers that pass an unrotated activation."""
-    return _require().rotate(x, signs, block, **native_stream_kwargs(stream))
+    return require_symbol(_ext, "rotate", error_factory=_unavailable_error)(
+        x, signs, block, **native_stream_kwargs(stream)
+    )

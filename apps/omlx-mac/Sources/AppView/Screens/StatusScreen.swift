@@ -87,14 +87,9 @@ struct StatusScreen: View {
                                   comment: "Row label for system RAM")) {
                     SystemRamTrailing(metrics: vm.metrics)
                 }
-                Row(
-                    label: String(localized: "status.row.gpu_utilization",
+                Row(label: String(localized: "status.row.gpu_utilization",
                                   defaultValue: "GPU Utilization",
-                                  comment: "Row label for GPU utilization"),
-                    sublabel: String(localized: "status.row.gpu_utilization.sub",
-                                     defaultValue: "Approximate · active request load",
-                                     comment: "Sublabel for GPU utilization row")
-                ) {
+                                  comment: "Row label for GPU utilization")) {
                     Text(vm.gpuUtilizationText)
                         .font(.omlxMono(DesignTokens.FontSize.callout))
                 }
@@ -346,7 +341,9 @@ private struct RuntimeCacheSection: View {
     private var memoryGaugeText: String {
         let used = cache?.hotCacheSizeBytes ?? 0
         let cap = cache?.hotCacheMaxBytes ?? 0
-        return "\(formatByteCount(used)) / \(formatByteCount(cap))"
+        let usedText = ByteFormat.binary(used, units: .b ... .gb, precision: .zeroBytesOneScaled, zeroPolicy: .clampNegativeToZero)
+        let capText = ByteFormat.binary(cap, units: .b ... .gb, precision: .zeroBytesOneScaled, zeroPolicy: .clampNegativeToZero)
+        return "\(usedText) / \(capText)"
     }
 
     private var memoryEntriesText: String {
@@ -365,7 +362,7 @@ private struct RuntimeCacheSection: View {
 
     private var sizeText: String {
         guard let bytes = cache?.totalSizeBytes else { return "—" }
-        return formatByteCount(bytes)
+        return ByteFormat.binary(bytes, units: .b ... .gb, precision: .zeroBytesOneScaled, zeroPolicy: .clampNegativeToZero)
     }
 
     private var subtitleText: String? {
@@ -377,16 +374,6 @@ private struct RuntimeCacheSection: View {
                       defaultValue: "Block size · \(list)",
                       comment: "Subtitle showing the effective KV cache block sizes; placeholder is a separator-joined list of numbers")
     }
-}
-
-/// Bytes → human-readable string. Mirrors `formatByteCount` in
-/// `apps/omlx-web/omlx_web/static/js/dashboard.js` — 1024-scaled, one decimal place.
-private func formatByteCount(_ bytes: Int64) -> String {
-    let b = Double(max(0, bytes))
-    if b >= 1024 * 1024 * 1024 { return String(format: "%.1f GB", b / (1024 * 1024 * 1024)) }
-    if b >= 1024 * 1024        { return String(format: "%.1f MB", b / (1024 * 1024)) }
-    if b >= 1024               { return String(format: "%.1f KB", b / 1024) }
-    return "\(Int(b.rounded())) B"
 }
 
 // MARK: - Stat tiles
@@ -546,8 +533,8 @@ private struct GpuMemoryTrailing: View {
 
     private func labelText(used: Int64?, max: Int64?) -> String {
         guard let used, let max else { return "—" }
-        let u = SystemMetricsPoller.formatBytesAsGB(UInt64(Swift.max(0, used)))
-        let m = SystemMetricsPoller.formatBytesAsGB(UInt64(Swift.max(0, max)))
+        let u = ByteFormat.decimal(UInt64(Swift.max(0, used)), units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let m = ByteFormat.decimal(UInt64(Swift.max(0, max)), units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         return "\(u) / \(m) GB"
     }
 }
@@ -579,8 +566,8 @@ private struct SystemRamTrailing: View {
         guard let used = metrics.ramUsedBytes,
               let total = metrics.ramTotalBytes
         else { return "—" }
-        let u = SystemMetricsPoller.formatBytesAsGiB(used)
-        let t = SystemMetricsPoller.formatBytesAsGiB(total)
+        let u = ByteFormat.binary(used, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let t = ByteFormat.binary(total, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         return "\(u) / \(t) GB"
     }
 }

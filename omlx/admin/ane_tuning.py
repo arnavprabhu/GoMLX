@@ -1013,31 +1013,6 @@ def _restore_attr(target: Any, name: str, previous: Any, missing: object) -> Non
         setattr(target, name, previous)
 
 
-def _time_mlp_state(
-    patch: Any,
-    mlp: Any,
-    x: Any,
-    config: Any,
-    state: Any,
-    repeats: int,
-) -> float:
-    missing = object()
-    names = (
-        "_omlx_ane_prefill_config",
-        "_omlx_ane_prefill_state",
-        "_omlx_ane_prefill_failed",
-    )
-    previous = {name: getattr(mlp, name, missing) for name in names}
-    mlp._omlx_ane_prefill_config = config
-    mlp._omlx_ane_prefill_state = state
-    mlp._omlx_ane_prefill_failed = False
-    try:
-        return _time_native(lambda: patch._backend(mlp, x), repeats)
-    finally:
-        for name in names:
-            _restore_attr(mlp, name, previous[name], missing)
-
-
 def _timed_attr_swap(
     target: Any,
     attrs: dict[str, Any],
@@ -1067,83 +1042,132 @@ def _timed_attr_swap(
             _restore_attr(target, name, previous[name], missing)
 
 
-def _time_fused_mlp_state(
+_TIMED_STATE_SPECS: dict[str, tuple[str, str, str, str, str]] = {
+    "mlp": (
+        "_backend",
+        "_omlx_ane_prefill_config",
+        "_omlx_ane_prefill_state",
+        "_omlx_ane_prefill_failed",
+        "Representative Qwen dispatch failed",
+    ),
+    "fused_mlp": (
+        "_backend",
+        "_omlx_ane_prefill_config",
+        "_omlx_ane_fused_down_state",
+        "_omlx_ane_prefill_failed",
+        "Representative fused Qwen dispatch failed",
+    ),
+    "gdn": (
+        "_gdn_backend",
+        "_omlx_ane_gdn_config",
+        "_omlx_ane_gdn_state",
+        "_omlx_ane_gdn_failed",
+        "Representative Qwen GDN dispatch failed",
+    ),
+}
+
+
+def _time_module_state(
+    kind: Literal["mlp", "fused_mlp", "gdn"],
     patch: Any,
-    mlp: Any,
+    module: Any,
     x: Any,
     config: Any,
     state: Any,
-    repeats: int,
+    *,
+    repeats: int | None = None,
 ) -> float:
+    backend, cfg_attr, state_attr, failed_attr, err = _TIMED_STATE_SPECS[kind]
     return _timed_attr_swap(
-        mlp,
-        {
-            "_omlx_ane_prefill_config": config,
-            "_omlx_ane_fused_down_state": state,
-            "_omlx_ane_prefill_failed": False,
-        },
-        lambda: patch._backend(mlp, x),
+        module,
+        {cfg_attr: config, state_attr: state, failed_attr: False},
+        lambda: getattr(patch, backend)(module, x),
         repeats=repeats,
+        error_msg=err,
     )
 
 
-def _time_fused_mlp_state_once(
+def _probe_gdn_and_shared_cpu(
+    run: ANETuningRun,
+    base_settings: Any,
+    gdn: Any | None,
+    fast: Any,
     patch: Any,
-    mlp: Any,
-    x: Any,
-    config: Any,
-    state: Any,
-) -> float:
-    """Time one already-warmed native fused dispatch."""
-    return _timed_attr_swap(
-        mlp,
-        {
-            "_omlx_ane_prefill_config": config,
-            "_omlx_ane_fused_down_state": state,
-            "_omlx_ane_prefill_failed": False,
-        },
-        lambda: patch._backend(mlp, x),
-        error_msg="Representative fused Qwen dispatch failed",
+    *,
+    dual_ane: bool,
+    mlp_cpu: bool,
+) -> tuple[bool, bool, list[float]]:
+    import mlx.core as mx
+
+    gdn_cpu_supported = bool(
+        run.request.allow_cpu
+        and run.request.allow_cpu_gdn
+        and run.request.allow_ane_gdn
+        and gdn is not None
+        and gdn.in_proj_qkv.scales.dtype == mx.float16
+        and fast.has_symbol(patch._cpu_gdn_kernel_symbol(dual=dual_ane))
+    )
+    cpu_shared = bool(
+        (mlp_cpu or gdn_cpu_supported)
+        and run.request.allow_cpu_shared_resource
+        and getattr(base_settings, "qwen35_ane_prefill_cpu_shared_resource", True)
+        and fast.cpu_shared_resource_available()
+    )
+    return (
+        gdn_cpu_supported,
+        cpu_shared,
+        _cpu_gdn_fraction_grid() if gdn_cpu_supported else [0.0],
     )
 
 
-def _time_gdn_state(
-    patch: Any,
-    gdn: Any,
-    x: Any,
-    config: Any,
-    state: Any,
-    repeats: int,
-) -> float:
-    return _timed_attr_swap(
-        gdn,
-        {
-            "_omlx_ane_gdn_config": config,
-            "_omlx_ane_gdn_state": state,
-            "_omlx_ane_gdn_failed": False,
-        },
-        lambda: patch._gdn_backend(gdn, x),
-        repeats=repeats,
-    )
+def _make_calibration_input(linear: Any, sequence_length: int) -> Any:
+    import mlx.core as mx
+
+    input_dim = int(linear.weight.shape[1]) * 32 // int(linear.bits)
+    x = mx.zeros((1, sequence_length, input_dim), dtype=linear.scales.dtype)
+    mx.eval(x)
+    return x
 
 
-def _time_gdn_state_once(
+def _prepare_gdn_bank_entries(
+    run: ANETuningRun,
     patch: Any,
-    gdn: Any,
-    x: Any,
-    config: Any,
-    state: Any,
-) -> float:
-    """Time one already-warmed representative GDN dispatch."""
-    return _timed_attr_swap(
-        gdn,
-        {
-            "_omlx_ane_gdn_config": config,
-            "_omlx_ane_gdn_state": state,
-            "_omlx_ane_gdn_failed": False,
-        },
-        lambda: patch._gdn_backend(gdn, x),
-        error_msg="Representative Qwen GDN dispatch failed",
+    gdn: Any | None,
+    *,
+    dual_ane: bool,
+    require_dual_weights: bool = False,
+) -> list[tuple[float, Any, Any, Any]]:
+    if gdn is None or run.gdn_floor is None:
+        return []
+    fraction = float(run.gdn_floor)
+    config = patch._AneGDNConfig(run.request.sequence_length, fraction, 8, dual_ane)
+    value = patch._prepare_gdn_for_bank(gdn, config)
+    if value is None or (require_dual_weights and value[2] is None):
+        return []
+    return [(fraction, *value)]
+
+
+def _build_calibration_choice(
+    mlp_fraction: float,
+    cpu_fraction: float,
+    cpu_down_fraction: float,
+    gdn_fraction: float | None,
+    cpu_gdn_fraction: float,
+    cpu_threads: int,
+    cpu_shared_resource: bool,
+    **extra: Any,
+) -> _CalibrationChoice:
+    return _CalibrationChoice(
+        mlp_fraction=mlp_fraction,
+        cpu_fraction=cpu_fraction,
+        cpu_down_fraction=cpu_down_fraction,
+        cpu_gdn_fraction=cpu_gdn_fraction,
+        gdn_enabled=gdn_fraction is not None,
+        gdn_fraction=gdn_fraction,
+        cpu_enabled=(cpu_fraction > 0 or cpu_down_fraction > 0 or cpu_gdn_fraction > 0),
+        cpu_threads=cpu_threads,
+        cpu_shared_resource=cpu_shared_resource,
+        **extra,
     )
 
 
@@ -1175,23 +1199,23 @@ def _sweep_gdn_coarse(
     cpu_threads: int,
     cpu_shared: bool,
     repeats: int,
-    phase_msg: str,
     fused_down: bool,
-    filter_sum: bool,
 ) -> tuple[Any, list[tuple[float, float, float]]]:
-    import mlx.core as mx
-
-    _set_phase_running(run, _GDN_SLOT, phase_msg)
-    qkv = patch._gdn_linears(gdn)[0]
-    gdn_input_dim = int(qkv.weight.shape[1]) * 32 // int(qkv.bits)
-    gdn_x = mx.zeros(
-        (1, run.request.sequence_length, gdn_input_dim), dtype=qkv.scales.dtype
+    _set_phase_running(
+        run,
+        _GDN_SLOT,
+        (
+            "Balancing GDN across ANE, CPU and GPU…"
+            if fused_down
+            else "Balancing GDN across ANE and GPU…"
+        ),
     )
-    mx.eval(gdn_x)
+    qkv = patch._gdn_linears(gdn)[0]
+    gdn_x = _make_calibration_input(qkv, run.request.sequence_length)
     gdn_results: list[tuple[float, float, float]] = []
     for fraction, (model0, model1) in gdn_models.items():
         for cpu_fraction in gdn_cpu_fractions:
-            if filter_sum and fraction + cpu_fraction >= 1.0:
+            if fused_down and fraction + cpu_fraction >= 1.0:
                 continue
             config = patch._AneGDNConfig(
                 run.request.sequence_length,
@@ -1205,7 +1229,9 @@ def _sweep_gdn_coarse(
             state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
             if state is None:
                 continue
-            latency = _time_gdn_state(patch, gdn, gdn_x, config, state, repeats)
+            latency = _time_module_state(
+                "gdn", patch, gdn, gdn_x, config, state, repeats=repeats
+            )
             gdn_results.append((latency, fraction, cpu_fraction))
             preview_ms, preview_ane, preview_cpu = min(gdn_results)
             _preview_phase(
@@ -1230,6 +1256,163 @@ def _sweep_gdn_coarse(
     return gdn_x, gdn_results
 
 
+def _calibrate_gdn_stage(
+    run: ANETuningRun,
+    patch: Any,
+    gdn: Any | None,
+    gdn_models: dict[float, tuple[Any, Any]],
+    gdn_cpu_fractions: list[float],
+    *,
+    dual_ane: bool,
+    cpu_threads: int,
+    cpu_shared: bool,
+    repeats: int,
+    fused_down: bool,
+    retest_finalists: bool = False,
+) -> tuple[float | None, float, float | None, float | None, float]:
+    if gdn is None or not gdn_models:
+        _complete_phase(
+            run,
+            _GDN_SLOT,
+            detail=(
+                "Disabled by tuner override"
+                if not run.request.allow_ane_gdn
+                else "Not eligible in this checkpoint"
+            ),
+            latency_ms=None,
+            gdn_enabled=False,
+            fused_down=fused_down,
+        )
+        return None, 0.0, None, None, float("inf")
+
+    gdn_x, gdn_results = _sweep_gdn_coarse(
+        run,
+        patch,
+        gdn,
+        gdn_models,
+        gdn_cpu_fractions,
+        dual_ane=dual_ane,
+        cpu_threads=cpu_threads,
+        cpu_shared=cpu_shared,
+        repeats=repeats,
+        fused_down=fused_down,
+    )
+
+    gdn_alternate: float | None = None
+    gdn_cpu_alternate: float | None = None
+    gdn_uncertainty = float("inf")
+    if retest_finalists:
+        import mlx.core as mx
+
+        gdn_contenders: list[tuple[tuple[float, float], float, float, Any, Any]] = []
+        for _coarse_ms, fraction, cpu_fraction in sorted(gdn_results)[:3]:
+            model0, model1 = gdn_models[fraction]
+            config = patch._AneGDNConfig(
+                run.request.sequence_length,
+                fraction,
+                8,
+                dual_ane,
+                cpu_fraction=cpu_fraction,
+                cpu_threads=cpu_threads,
+                cpu_shared_resource=cpu_shared,
+            )
+            state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
+            if state is not None:
+                gdn_contenders.append(
+                    ((fraction, cpu_fraction), fraction, cpu_fraction, config, state)
+                )
+        if not gdn_contenders:
+            raise RuntimeError("No shortlisted GDN candidate could be prepared")
+
+        gdn_samples = _interleave_samples(
+            gdn_contenders,
+            lambda item: _time_module_state("gdn", patch, gdn, gdn_x, item[3], item[4]),
+            _FINALIST_SAMPLES,
+        )
+
+        ranked_gdn: list[tuple[float, float, float, list[float]]] = []
+        for key, fraction, cpu_fraction, _config, _state in gdn_contenders:
+            samples_ms = gdn_samples[key]
+            latency = statistics.median(samples_ms)
+            ranked_gdn.append((latency, fraction, cpu_fraction, samples_ms))
+            preview = min(ranked_gdn)
+            _preview_phase(
+                run,
+                _GDN_SLOT,
+                detail=(
+                    f"Finalist best · ANE {preview[1]:.1%} · "
+                    f"CPU {preview[2]:.1%} · "
+                    f"GPU {1.0 - preview[1] - preview[2]:.1%}"
+                ),
+                latency_ms=preview[0],
+                gdn_enabled=True,
+                gdn_fraction=preview[1],
+                cpu_enabled=preview[2] > 0,
+                cpu_gdn_fraction=preview[2],
+                fused_down=fused_down,
+            )
+            logger.info(
+                "[ane-tuner-gdn-finalist] ane=%.3f cpu=%.3f "
+                "latency_ms=%.3f samples_ms=%s",
+                fraction,
+                cpu_fraction,
+                latency,
+                ",".join(f"{sample:.3f}" for sample in samples_ms),
+            )
+        ranked_gdn.sort()
+        selected_gdn = _select_tied_result(
+            ranked_gdn,
+            key_fn=lambda result: (
+                _median_absolute_deviation(result[3]),
+                result[2],
+                result[1],
+                result[0],
+            ),
+        )
+        gdn_ms, best_gdn, best_gdn_cpu, _samples = selected_gdn
+        alternate = next(
+            (
+                result
+                for result in ranked_gdn
+                if (result[1], result[2]) != (best_gdn, best_gdn_cpu)
+            ),
+            None,
+        )
+        if alternate is not None:
+            alternate_ms, gdn_alternate, gdn_cpu_alternate, _ = alternate
+            gdn_uncertainty = abs(alternate_ms - gdn_ms) / min(alternate_ms, gdn_ms)
+        logger.info(
+            "[ane-tuner-gdn-choice] ane=%.3f cpu=%.3f latency_ms=%.3f "
+            "alternate_ane=%s alternate_cpu=%s uncertainty=%.4f",
+            best_gdn,
+            best_gdn_cpu,
+            gdn_ms,
+            gdn_alternate,
+            gdn_cpu_alternate,
+            gdn_uncertainty,
+        )
+        del gdn_contenders
+        mx.clear_cache()
+    else:
+        gdn_ms, best_gdn, best_gdn_cpu = min(gdn_results)
+
+    _complete_phase(
+        run,
+        _GDN_SLOT,
+        detail=(
+            f"ANE {best_gdn:.1%} · CPU {best_gdn_cpu:.1%} · "
+            f"GPU {1.0 - best_gdn - best_gdn_cpu:.1%}"
+        ),
+        latency_ms=gdn_ms,
+        gdn_enabled=True,
+        gdn_fraction=best_gdn,
+        cpu_enabled=best_gdn_cpu > 0,
+        cpu_gdn_fraction=best_gdn_cpu,
+        fused_down=fused_down,
+    )
+    return best_gdn, best_gdn_cpu, gdn_alternate, gdn_cpu_alternate, gdn_uncertainty
+
+
 def _calibrate_fused_components_sync(
     run: ANETuningRun,
     base_settings: Any,
@@ -1247,27 +1430,12 @@ def _calibrate_fused_components_sync(
         and mlp.gate_proj.scales.dtype == mx.float16
         and fast.has_symbol("ane_dual_cpu_fp16_q4_swiglu_down_t")
     )
-    gdn_cpu_supported = bool(
-        run.request.allow_cpu
-        and run.request.allow_cpu_gdn
-        and run.request.allow_ane_gdn
-        and gdn is not None
-        and gdn.in_proj_qkv.scales.dtype == mx.float16
-        and fast.has_symbol(patch._cpu_gdn_kernel_symbol(dual=True))
-    )
-    cpu_shared = bool(
-        (cpu_supported or gdn_cpu_supported)
-        and run.request.allow_cpu_shared_resource
-        and getattr(base_settings, "qwen35_ane_prefill_cpu_shared_resource", True)
-        and fast.cpu_shared_resource_available()
+    _, cpu_shared, gdn_cpu_fractions = _probe_gdn_and_shared_cpu(
+        run, base_settings, gdn, fast, patch, dual_ane=True, mlp_cpu=cpu_supported
     )
     calibration_threads = _CALIBRATION_CPU_THREADS
     fractions = _fused_fraction_grid()
     cpu_fractions = _fused_cpu_fraction_grid() if cpu_supported else [0.0]
-    gdn_fractions = (
-        [float(run.gdn_floor)] if gdn is not None and run.gdn_floor is not None else []
-    )
-    gdn_cpu_fractions = _cpu_gdn_fraction_grid() if gdn_cpu_supported else [0.0]
 
     run.phase = "compiling_calibration"
     run.message = "Compiling fused SwiGLU/down calibration procedures…"
@@ -1315,13 +1483,9 @@ def _calibrate_fused_components_sync(
     # ANE share made viable by the shorter fused MLP critical path.
     gdn_models: dict[float, tuple[Any, Any]] = {}
     if gdn is not None:
-        gdn_prepared = []
-        for fraction in gdn_fractions:
-            config = patch._AneGDNConfig(run.request.sequence_length, fraction, 8, True)
-            value = patch._prepare_gdn_for_bank(gdn, config)
-            if value is not None and value[2] is not None:
-                state, dense0, dense1 = value
-                gdn_prepared.append((fraction, state, dense0, dense1))
+        gdn_prepared = _prepare_gdn_bank_entries(
+            run, patch, gdn, dual_ane=True, require_dual_weights=True
+        )
         if gdn_prepared:
             mx.eval(
                 *(entry[2] for entry in gdn_prepared),
@@ -1354,10 +1518,7 @@ def _calibrate_fused_components_sync(
         + thread_points
         + len(gdn_models) * len(gdn_cpu_fractions)
     )
-    gate = mlp.gate_proj
-    input_dim = int(gate.weight.shape[1]) * 8
-    x = mx.zeros((1, run.request.sequence_length, input_dim), dtype=gate.scales.dtype)
-    mx.eval(x)
+    x = _make_calibration_input(mlp.gate_proj, run.request.sequence_length)
     coarse_repeats = _COARSE_SAMPLES
 
     _set_phase_running(
@@ -1384,7 +1545,9 @@ def _calibrate_fused_components_sync(
         state, _weights = value
         model0, model1 = fused_models[fraction]
         state = replace(state, model=model0, model1=model1)
-        latency = _time_fused_mlp_state(patch, mlp, x, config, state, coarse_repeats)
+        latency = _time_module_state(
+            "fused_mlp", patch, mlp, x, config, state, repeats=coarse_repeats
+        )
         mlp_results.append((latency, fraction, cpu_fraction))
         preview_ms, preview_ane, preview_cpu = min(mlp_results)
         _preview_phase(
@@ -1465,8 +1628,8 @@ def _calibrate_fused_components_sync(
                 continue
             samples_by_thread = _interleave_samples(
                 contender_states,
-                lambda item: _time_fused_mlp_state_once(
-                    patch, mlp, x, item[1], item[2]
+                lambda item: _time_module_state(
+                    "fused_mlp", patch, mlp, x, item[1], item[2]
                 ),
                 _FINALIST_SAMPLES,
             )
@@ -1565,13 +1728,8 @@ def _calibrate_fused_components_sync(
         fused_down=True,
     )
 
-    best_gdn: float | None = None
-    best_gdn_cpu = 0.0
-    gdn_alternate: float | None = None
-    gdn_cpu_alternate: float | None = None
-    gdn_uncertainty = float("inf")
-    if gdn_models:
-        gdn_x, gdn_results = _sweep_gdn_coarse(
+    best_gdn, best_gdn_cpu, gdn_alternate, gdn_cpu_alternate, gdn_uncertainty = (
+        _calibrate_gdn_stage(
             run,
             patch,
             gdn,
@@ -1581,127 +1739,10 @@ def _calibrate_fused_components_sync(
             cpu_threads=best_threads,
             cpu_shared=cpu_shared,
             repeats=coarse_repeats,
-            phase_msg="Balancing GDN across ANE, CPU and GPU…",
             fused_down=True,
-            filter_sum=True,
+            retest_finalists=True,
         )
-
-        # Retest coarse shortlist interleaved so a warm ANE or load drift cannot flip choice.
-        gdn_contenders: list[tuple[tuple[float, float], float, float, Any, Any]] = []
-        for _coarse_ms, fraction, cpu_fraction in sorted(gdn_results)[:3]:
-            model0, model1 = gdn_models[fraction]
-            config = patch._AneGDNConfig(
-                run.request.sequence_length,
-                fraction,
-                8,
-                True,
-                cpu_fraction=cpu_fraction,
-                cpu_threads=best_threads,
-                cpu_shared_resource=cpu_shared,
-            )
-            state = patch._prepare_gdn_runtime_state(gdn, config, model0, model1)
-            if state is not None:
-                gdn_contenders.append(
-                    ((fraction, cpu_fraction), fraction, cpu_fraction, config, state)
-                )
-        if not gdn_contenders:
-            raise RuntimeError("No shortlisted GDN candidate could be prepared")
-
-        gdn_samples = _interleave_samples(
-            gdn_contenders,
-            lambda item: _time_gdn_state_once(patch, gdn, gdn_x, item[3], item[4]),
-            _FINALIST_SAMPLES,
-        )
-
-        ranked_gdn: list[tuple[float, float, float, list[float]]] = []
-        for key, fraction, cpu_fraction, _config, _state in gdn_contenders:
-            samples_ms = gdn_samples[key]
-            latency = statistics.median(samples_ms)
-            ranked_gdn.append((latency, fraction, cpu_fraction, samples_ms))
-            preview = min(ranked_gdn)
-            _preview_phase(
-                run,
-                _GDN_SLOT,
-                detail=(
-                    f"Finalist best · ANE {preview[1]:.1%} · "
-                    f"CPU {preview[2]:.1%} · "
-                    f"GPU {1.0 - preview[1] - preview[2]:.1%}"
-                ),
-                latency_ms=preview[0],
-                gdn_enabled=True,
-                gdn_fraction=preview[1],
-                cpu_enabled=preview[2] > 0,
-                cpu_gdn_fraction=preview[2],
-                fused_down=True,
-            )
-            logger.info(
-                "[ane-tuner-gdn-finalist] ane=%.3f cpu=%.3f "
-                "latency_ms=%.3f samples_ms=%s",
-                fraction,
-                cpu_fraction,
-                latency,
-                ",".join(f"{sample:.3f}" for sample in samples_ms),
-            )
-        ranked_gdn.sort()
-        selected_gdn = _select_tied_result(
-            ranked_gdn,
-            key_fn=lambda result: (
-                _median_absolute_deviation(result[3]),
-                result[2],
-                result[1],
-                result[0],
-            ),
-        )
-        gdn_ms, best_gdn, best_gdn_cpu, _samples = selected_gdn
-        alternate = next(
-            (
-                result
-                for result in ranked_gdn
-                if (result[1], result[2]) != (best_gdn, best_gdn_cpu)
-            ),
-            None,
-        )
-        if alternate is not None:
-            alternate_ms, gdn_alternate, gdn_cpu_alternate, _ = alternate
-            gdn_uncertainty = abs(alternate_ms - gdn_ms) / min(alternate_ms, gdn_ms)
-        logger.info(
-            "[ane-tuner-gdn-choice] ane=%.3f cpu=%.3f latency_ms=%.3f "
-            "alternate_ane=%s alternate_cpu=%s uncertainty=%.4f",
-            best_gdn,
-            best_gdn_cpu,
-            gdn_ms,
-            gdn_alternate,
-            gdn_cpu_alternate,
-            gdn_uncertainty,
-        )
-        del gdn_contenders
-        mx.clear_cache()
-        _complete_phase(
-            run,
-            _GDN_SLOT,
-            detail=(
-                f"ANE {best_gdn:.1%} · CPU {best_gdn_cpu:.1%} · "
-                f"GPU {1.0 - best_gdn - best_gdn_cpu:.1%}"
-            ),
-            latency_ms=gdn_ms,
-            gdn_enabled=True,
-            gdn_fraction=best_gdn,
-            cpu_enabled=best_gdn_cpu > 0,
-            cpu_gdn_fraction=best_gdn_cpu,
-            fused_down=True,
-        )
-    else:
-        _complete_phase(
-            run,
-            _GDN_SLOT,
-            detail=(
-                "Disabled by tuner override"
-                if not run.request.allow_ane_gdn
-                else "Not eligible in this checkpoint"
-            ),
-            latency_ms=None,
-            fused_down=True,
-        )
+    )
 
     # Spend the one existing runner-up model load on the least certain
     # calibration decision. This improves stability without adding another
@@ -1734,16 +1775,14 @@ def _calibrate_fused_components_sync(
         gdn_uncertainty,
     )
 
-    return _CalibrationChoice(
-        mlp_fraction=best_mlp,
-        cpu_fraction=best_cpu,
-        cpu_down_fraction=0.0,
-        cpu_gdn_fraction=best_gdn_cpu,
-        gdn_enabled=best_gdn is not None,
-        gdn_fraction=best_gdn,
-        cpu_enabled=best_cpu > 0 or best_gdn_cpu > 0,
-        cpu_threads=best_threads,
-        cpu_shared_resource=cpu_shared,
+    return _build_calibration_choice(
+        best_mlp,
+        best_cpu,
+        0.0,
+        best_gdn,
+        best_gdn_cpu,
+        best_threads,
+        cpu_shared,
         fused_down=True,
         alternate_mlp_fraction=alternate_mlp,
         alternate_cpu_fraction=alternate_cpu,
@@ -2007,10 +2046,7 @@ def _calibrate_causal_pipeline_sync(
     prepared.clear()
     mx.clear_cache()
 
-    gate = block[0].mlp.gate_proj
-    hidden_size = int(gate.weight.shape[1]) * 32 // int(gate.bits)
-    x_4k = mx.zeros((1, 2 * seq_len, hidden_size), dtype=gate.scales.dtype)
-    mx.eval(x_4k)
+    x_4k = _make_calibration_input(block[0].mlp.gate_proj, 2 * seq_len)
 
     def _time_gpu_block() -> float:
         is_vlm = fa_layer.__class__.__module__.startswith("mlx_vlm")
@@ -2263,20 +2299,14 @@ def _calibrate_components_sync(
         and down.scales.dtype == mx.float16
         and fast.has_symbol("cpu_fp16_affine_qmm_t")
     )
-    gdn_cpu_supported = bool(
-        run.request.allow_cpu
-        and run.request.allow_cpu_gdn
-        and run.request.allow_ane_gdn
-        and gdn is not None
-        and gate.scales.dtype == mx.float16
-        and gdn.in_proj_qkv.scales.dtype == mx.float16
-        and fast.has_symbol(patch._cpu_gdn_kernel_symbol(dual=dual_ane))
-    )
-    cpu_shared = bool(
-        (cpu_gate_supported or cpu_down_supported or gdn_cpu_supported)
-        and run.request.allow_cpu_shared_resource
-        and getattr(base_settings, "qwen35_ane_prefill_cpu_shared_resource", True)
-        and fast.cpu_shared_resource_available()
+    _, cpu_shared, gdn_cpu_fractions = _probe_gdn_and_shared_cpu(
+        run,
+        base_settings,
+        gdn,
+        fast,
+        patch,
+        dual_ane=dual_ane,
+        mlp_cpu=cpu_gate_supported or cpu_down_supported,
     )
     cpu_threads = _CALIBRATION_CPU_THREADS
     fractions = run.fractions
@@ -2290,7 +2320,6 @@ def _calibrate_components_sync(
         if cpu_down_supported and run.request.allow_cpu_down
         else [0.0]
     )
-    gdn_cpu_fractions = _cpu_gdn_fraction_grid() if gdn_cpu_supported else [0.0]
 
     run.phase = "compiling_calibration"
     run.message = "Compiling representative ANE calibration bank…"
@@ -2308,15 +2337,10 @@ def _calibrate_components_sync(
         if value is not None:
             state, dense0, dense1 = value
             prepared.append(("mlp", fraction, state, dense0, dense1))
-    if gdn is not None and run.gdn_floor is not None:
-        for fraction in [float(run.gdn_floor)]:
-            config = patch._AneGDNConfig(
-                run.request.sequence_length, fraction, 8, dual_ane
-            )
-            value = patch._prepare_gdn_for_bank(gdn, config)
-            if value is not None:
-                state, dense0, dense1 = value
-                prepared.append(("gdn", fraction, state, dense0, dense1))
+    for fraction, state, dense0, dense1 in _prepare_gdn_bank_entries(
+        run, patch, gdn, dual_ane=dual_ane
+    ):
+        prepared.append(("gdn", fraction, state, dense0, dense1))
     if not any(kind == "mlp" for kind, *_ in prepared):
         raise RuntimeError("No valid MLP calibration widths could be prepared")
 
@@ -2370,9 +2394,7 @@ def _calibrate_components_sync(
         + len(valid_gdn_fractions) * len(gdn_cpu_fractions)
     )
 
-    input_dim = int(gate.weight.shape[1]) * 32 // bits
-    x = mx.zeros((1, run.request.sequence_length, input_dim), dtype=gate.scales.dtype)
-    mx.eval(x)
+    x = _make_calibration_input(gate, run.request.sequence_length)
     calibration_repeats = _COARSE_SAMPLES
 
     _set_phase_running(
@@ -2396,8 +2418,14 @@ def _calibrate_components_sync(
             )
             if runtime_state is None:
                 continue
-            latency = _time_mlp_state(
-                patch, mlp, x, config, runtime_state, calibration_repeats
+            latency = _time_module_state(
+                "mlp",
+                patch,
+                mlp,
+                x,
+                config,
+                runtime_state,
+                repeats=calibration_repeats,
             )
             gate_results.append((latency, fraction, cpu_fraction))
             preview = min(gate_results)
@@ -2446,7 +2474,9 @@ def _calibrate_components_sync(
         state = patch._prepare_pair_runtime_state(mlp, config, model0, model1)
         if state is None:
             continue
-        latency = _time_mlp_state(patch, mlp, x, config, state, calibration_repeats)
+        latency = _time_module_state(
+            "mlp", patch, mlp, x, config, state, repeats=calibration_repeats
+        )
         down_results.append((latency, down_fraction))
         preview = min(down_results)
         _preview_phase(
@@ -2477,67 +2507,22 @@ def _calibrate_components_sync(
         cpu_down_fraction=best_down,
     )
 
-    best_gdn: float | None = None
-    best_gdn_cpu = 0.0
-    if gdn is not None and valid_gdn_fractions:
-        gdn_model_map = {
-            fraction: (
-                ane_models[("gdn", fraction)][0],
-                ane_models[("gdn", fraction)][1],
-            )
-            for fraction in valid_gdn_fractions
-        }
-        _gdn_x, gdn_results = _sweep_gdn_coarse(
-            run,
-            patch,
-            gdn,
-            gdn_model_map,
-            gdn_cpu_fractions,
-            dual_ane=dual_ane,
-            cpu_threads=cpu_threads,
-            cpu_shared=cpu_shared,
-            repeats=calibration_repeats,
-            phase_msg="Balancing GDN across ANE and GPU…",
-            fused_down=False,
-            filter_sum=False,
-        )
-        gdn_ms, best_gdn, best_gdn_cpu = min(gdn_results)
-        _complete_phase(
-            run,
-            _GDN_SLOT,
-            detail=(
-                f"ANE {best_gdn:.1%} · CPU {best_gdn_cpu:.1%} · "
-                f"GPU {1.0 - best_gdn - best_gdn_cpu:.1%}"
-            ),
-            latency_ms=gdn_ms,
-            gdn_enabled=True,
-            gdn_fraction=best_gdn,
-            cpu_enabled=best_gdn_cpu > 0,
-            cpu_gdn_fraction=best_gdn_cpu,
-        )
-    else:
-        _complete_phase(
-            run,
-            _GDN_SLOT,
-            detail=(
-                "Disabled by tuner override"
-                if not run.request.allow_ane_gdn
-                else "Not eligible in this checkpoint"
-            ),
-            latency_ms=None,
-            gdn_enabled=False,
-        )
-
-    seq_choice = _CalibrationChoice(
-        mlp_fraction=best_mlp,
-        cpu_fraction=best_cpu,
-        cpu_down_fraction=best_down,
-        cpu_gdn_fraction=best_gdn_cpu,
-        gdn_enabled=best_gdn is not None,
-        gdn_fraction=best_gdn,
-        cpu_enabled=best_cpu > 0 or best_down > 0 or best_gdn_cpu > 0,
+    gdn_model_map = {f: ane_models[("gdn", f)][:2] for f in valid_gdn_fractions}
+    best_gdn, best_gdn_cpu, _, _, _ = _calibrate_gdn_stage(
+        run,
+        patch,
+        gdn,
+        gdn_model_map,
+        gdn_cpu_fractions,
+        dual_ane=dual_ane,
         cpu_threads=cpu_threads,
-        cpu_shared_resource=cpu_shared,
+        cpu_shared=cpu_shared,
+        repeats=calibration_repeats,
+        fused_down=False,
+    )
+
+    seq_choice = _build_calibration_choice(
+        best_mlp, best_cpu, best_down, best_gdn, best_gdn_cpu, cpu_threads, cpu_shared
     )
     return _calibrate_causal_pipeline_sync(
         run, model, seq_choice, dual_ane, fast, patch, engine=engine
