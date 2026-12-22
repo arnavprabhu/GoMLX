@@ -274,6 +274,7 @@
   "models.table.size": "大小",
   "models.table.downloads": "下載",
   "models.table.likes": "喜歡",
+  "models.table.actions": "操作",
   "models.browse.section_label": "瀏覽模型",
   "models.browse.system_suffix": "適用於 {memory} 系統",
   "models.browse.usable_system_suffix": "可用 {usable} / 共 {total}",
@@ -972,6 +973,8 @@
   "logs.repeat_tooltip": "連續 {count} 行完全相同 — 展開可查看每次出現",
   "logs.detail.title": "記錄",
   "logs.detail.close": "關閉",
+  "logs.detail.body_label": "日誌項目詳情",
+  "logs.detail.occurrences_label": "日誌項目出現記錄",
   "logs.detail.occurrences": "出現次數（{count} 次）",
   "logs.detail.occurrences_more": "…還有 {count} 次",
   "logs.memory.usage": "已用",
@@ -1180,6 +1183,7 @@
   "acc_bench.results.download": "下載",
   "acc_bench.results.show_categories": "顯示分類詳情",
   "acc_bench.results.hide_categories": "隱藏分類詳情",
+  "acc_bench.results.category_breakdown": "分類明細",
   "acc_bench.results.category": "分類",
   "acc_bench.results.score": "得分",
   "acc_bench.results.show_text": "顯示文字匯出",
@@ -1640,5 +1644,9 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "峰值",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 個 Token · {tier}",
-  "usage.heatmap_hint": "使用方向鍵檢視各小時與日期；按 Escape 隱藏詳情。"
+  "usage.heatmap_hint": "使用方向鍵檢視各小時與日期；按 Escape 隱藏詳情。",
+  "bench.progress.cancelling": "正在取消...",
+  "bench.progress.starting_badge": "啟動中",
+  "ctx_bench.progress.cancelling": "正在取消...",
+  "acc_bench.progress.cancelling": "正在取消..."
 }

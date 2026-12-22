@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
-import importlib
 import inspect
 import json
 import logging
@@ -26,6 +25,8 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+
+from ._lazy import make_lazy_exports
 
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
@@ -126,24 +127,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_EXPORTS[name]
-    mod = importlib.import_module(mod_name, __package__)
-    val = getattr(mod, attr_name)
-    globals()[name] = val
-    return val
-
-
-def __getattr__(name: str):
-    if name in _LAZY_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY_EXPORTS, package=__package__
+)
 
 
 def _gguf_model_root() -> Path | None:
@@ -732,6 +718,12 @@ class EnginePool:
             # on other weights. Keep the allowance on the resident remainder.
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
+            entry.config_model_type == "mistral_large5"
+            and entry.text_only_size
+            and getattr(runtime_settings, "skip_vision_encoder", False)
+        ):
+            base = min(base, entry.text_only_size)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1557,6 +1549,7 @@ class EnginePool:
         add("trust_remote_code", bool(data.get("trust_remote_code", False)))
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -5496,6 +5489,7 @@ class EnginePool:
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
                     "resident_estimated_size": self._entry_resident_size(e),
+                    "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
                         self._cluster_status_payload(deployment)

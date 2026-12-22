@@ -228,6 +228,16 @@
                                                                       :title="window.t('models.manager.hf_cache_tooltip')"
                                                                       x-text="window.t('models.manager.hf_cache_badge')"></span>
                                                             </template>
+                                                            <template x-if="model.source_type === 'ollama'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.ollama_tooltip')"
+                                                                      x-text="window.t('models.manager.ollama_badge')"></span>
+                                                            </template>
+                                                            <template x-if="model.source_type === 'lmstudio'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.lmstudio_tooltip')"
+                                                                      x-text="window.t('models.manager.lmstudio_badge')"></span>
+                                                            </template>
                                                             <template x-if="model.model_format === 'gguf'">
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                                       tabindex="0"
@@ -448,10 +458,10 @@
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm !== model.name">
                                                             {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm === model.name">
                                                             <div class="flex items-center gap-1.5 flex-wrap justify-end">
                                                                 <span class="text-xs text-red-600"
                                                                       x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
@@ -855,7 +865,11 @@
                             {% endmacro %}
                             {% macro hf_browse_table(tab_expr, is_search=false) %}
                             <div{% if is_search %} x-show="hfSearchResults.length > 0" x-cloak{% endif %} class="overflow-x-auto">
-                                <table class="w-full">
+                                {% call ui.data_table(
+                                    caption=t('models.browse.tab.search_results') if is_search else t('models.browse.section_label'),
+                                    caption_expr='' if is_search else "hfRecommendedTab === 'popular' ? window.t('models.browse.tab.popular') : window.t('models.browse.tab.trending')",
+                                    cls='w-full'
+                                ) %}
                                     <thead>
                                         <tr class="border-b border-neutral-200">
                                             {% if not is_search %}{{ ui.sort_th('rank', '#', 'max-md:hidden px-4 py-3 text-left w-12') }}{% endif %}
@@ -863,7 +877,7 @@
                                             {{ ui.sort_th('size', t('models.table.size')) }}
                                             {{ ui.sort_th('downloads', t('models.table.downloads')) }}
                                             {{ ui.sort_th('likes', t('models.table.likes')) }}
-                                            <th class="max-md:hidden px-4 py-3"></th>
+                                            <th scope="col" class="max-md:hidden px-4 py-3"><span class="sr-only">{{ t('models.table.actions') }}</span></th>
                                         </tr>
                                     </thead>
                                     <tbody class="divide-y divide-neutral-100">
@@ -881,7 +895,7 @@
                                                 {% if not is_search %}
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-400 tabular-nums" x-text="model.rank"></td>
                                                 {% endif %}
-                                                <td class="px-4 py-3">
+                                                <th scope="row" class="px-4 py-3 text-left font-normal">
                                                     {% if is_search %}
                                                     <button @click="openModelDetail(model.repo_id)"
                                                             :title="model.repo_id"
@@ -911,7 +925,7 @@
                                                     </div>
                                                     <!-- Mobile: badge + download button on their own row -->
                                                     <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
-                                                </td>
+                                                </th>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="{{ 'model.size > 0 ? model.size_formatted : \'-\'' if is_search else 'model.size_formatted' }}"></td>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
@@ -921,7 +935,7 @@
                                             </tr>
                                         </template>
                                     </tbody>
-                                </table>
+                                {% endcall %}
                             </div>
                             <!-- Pagination -->
                             <template x-if="getTotalPages({{ tab_expr }}) > 1">
@@ -969,7 +983,7 @@
                             </div>
                         </div>
 
-                        {% macro download_queue(tasks_expr, title_expr, copy_expr, cancel_fn, retry_fn, remove_fn, progress_el='', disk_free_expr='null', disk_reserved_expr='0') %}
+                        {% macro download_queue(tasks_expr, title_expr, copy_expr, pause_fn, resume_fn, cancel_fn, retry_fn, remove_fn, progress_el='', disk_free_expr='null', disk_reserved_expr='0') %}
                         <template x-if="{{ tasks_expr }}.length > 0">
                             <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
                                 {% call ui.section_head('list', 'models.queue.section_label', layout_cls='flex flex-col sm:flex-row sm:items-center justify-between', cls='gap-2 rounded-t-2xl') %}
@@ -996,6 +1010,7 @@
                                                         <span class="badge uppercase tracking-wider shrink-0"
                                                               :class="{
                                                                   'bg-blue-50 text-blue-700 border border-blue-200': task.status === 'downloading',
+                                                                  'bg-amber-50 text-amber-700 border border-amber-200': task.status === 'paused',
                                                                   'bg-green-50 text-green-700 border border-green-200': task.status === 'completed',
                                                                   'bg-red-50 text-red-700 border border-red-200': task.status === 'failed',
                                                                   'bg-neutral-100 text-neutral-600 border border-neutral-200': task.status === 'pending',
@@ -1004,16 +1019,17 @@
                                                               x-text="task.status"></span>
                                                     </div>
                                                     {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 truncate', attrs='x-text="task.error"') %}{% endcall %}
-                                                    <p x-show="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0"
+                                                    <p x-show="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0"
                                                        x-cloak
                                                        class="text-xs text-neutral-500 tabular-nums mt-1"
                                                        x-text="(window.t('models.queue.partial_on_disk') || '{size} partial on disk').replace('{size}', formatFileSize(task.partial_bytes_on_disk))"></p>
-                                                    <template x-if="task.status === 'downloading'">
+                                                    <template x-if="task.status === 'downloading' || task.status === 'paused'">
                                                         <div class="mt-2.5">
-                                                            {{ ui.progress_bar('task.total_size > 0 ? task.progress : 100', aria_label=t('models.queue.downloading'), valuenow_expr='task.total_size > 0 ? Math.round(task.progress) : null', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden', fill_class_expr="task.total_size <= 0 ? 'animate-pulse' : ''") }}
+                                                            {{ ui.progress_bar("task.total_size > 0 ? task.progress : (task.status === 'paused' ? 0 : 100)", aria_label_expr="task.status === 'paused' ? (window.t('models.queue.paused') || 'Paused') : window.t('models.queue.downloading')", valuenow_expr='task.total_size > 0 ? Math.round(task.progress) : null', track_cls='h-1.5 bg-neutral-100 rounded-full overflow-hidden', fill_cls='h-full rounded-full transition-all duration-500', fill_class_expr="task.status === 'paused' ? 'bg-amber-500' : (task.total_size <= 0 ? 'bg-neutral-900 animate-pulse' : 'bg-neutral-900')") }}
                                                             <div class="flex items-center gap-3 mt-1.5 text-xs text-neutral-400">
                                                                 <template x-if="task.total_size > 0">{{ progress_el | safe }}</template>
-                                                                <template x-if="task.total_size <= 0"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
+                                                                <template x-if="task.total_size <= 0 && task.status === 'downloading'"><span>{{ t('models.queue.downloading') }} &middot; <span x-text="formatSpeed(task)"></span></span></template>
+                                                                <template x-if="task.total_size <= 0 && task.status === 'paused'"><span>{{ t('models.queue.paused') }}</span></template>
                                                             </div>
                                                         </div>
                                                     </template>
@@ -1024,6 +1040,20 @@
                                                 </div>
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
                                                     <button type="button" x-show="task.status === 'downloading' || task.status === 'pending'" x-cloak
+                                                            @click="{{ pause_fn }}(task.task_id)"
+                                                            class="p-1.5 text-neutral-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-all"
+                                                            :title="window.t('models.queue.pause_tooltip') || 'Pause download'"
+                                                            :aria-label="window.t('models.queue.pause_tooltip') || 'Pause download'">
+                                                        <i data-lucide="pause" class="w-4 h-4"></i>
+                                                    </button>
+                                                    <button type="button" x-show="task.status === 'paused'" x-cloak
+                                                            @click="{{ resume_fn }}(task.task_id)"
+                                                            class="p-1.5 text-neutral-400 hover:text-green-600 hover:bg-green-50 rounded-lg transition-all"
+                                                            :title="window.t('models.queue.resume_tooltip') || 'Resume download'"
+                                                            :aria-label="window.t('models.queue.resume_tooltip') || 'Resume download'">
+                                                        <i data-lucide="play" class="w-4 h-4"></i>
+                                                    </button>
+                                                    <button type="button" x-show="task.status === 'downloading' || task.status === 'pending' || task.status === 'paused'" x-cloak
                                                             @click="{{ cancel_fn }}(task.task_id)"
                                                             class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
                                                             :title="window.t('models.queue.cancel_tooltip')"
@@ -1038,21 +1068,21 @@
                                                         <i data-lucide="refresh-cw" class="w-4 h-4"></i>
                                                     </button>
                                                     <div class="relative"
-                                                         x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
+                                                         x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused'"
                                                          x-cloak
                                                          @click.outside="if (queueRemoveMenuTaskId === task.task_id) queueRemoveMenuTaskId = null"
                                                          @keydown.escape.window="if (queueRemoveMenuTaskId === task.task_id) queueRemoveMenuTaskId = null">
                                                         <button type="button"
-                                                                @click.stop="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? (queueRemoveMenuTaskId = queueRemoveMenuTaskId === task.task_id ? null : task.task_id) : {{ remove_fn }}(task.task_id, false)"
+                                                                @click.stop="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? (queueRemoveMenuTaskId = queueRemoveMenuTaskId === task.task_id ? null : task.task_id) : {{ remove_fn }}(task.task_id, false)"
                                                                 class="p-1.5 rounded-lg transition-all"
                                                                 :class="queueRemoveMenuTaskId === task.task_id ? 'bg-neutral-200 text-neutral-900' : 'text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                :aria-haspopup="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? 'menu' : null"
-                                                                :aria-expanded="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? String(queueRemoveMenuTaskId === task.task_id) : null"
+                                                                :aria-haspopup="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? 'menu' : null"
+                                                                :aria-expanded="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? String(queueRemoveMenuTaskId === task.task_id) : null"
                                                                 :title="window.t('models.queue.remove_tooltip')"
-                                                                :aria-label="(task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0 ? (window.t('models.queue.delete_options_aria') || 'Remove options') : window.t('models.queue.remove_tooltip')">
+                                                                :aria-label="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0 ? (window.t('models.queue.delete_options_aria') || 'Remove options') : window.t('models.queue.remove_tooltip')">
                                                             <i data-lucide="trash-2" class="w-4 h-4"></i>
                                                         </button>
-                                                        <div x-show="queueRemoveMenuTaskId === task.task_id && (task.status === 'failed' || task.status === 'cancelled') && task.partial_bytes_on_disk > 0"
+                                                        <div x-show="queueRemoveMenuTaskId === task.task_id && (task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0"
                                                              x-cloak
                                                              role="menu"
                                                              class="absolute right-0 top-full mt-2 w-64 bg-white border border-neutral-200 rounded-xl shadow-lg py-1.5 z-30">
@@ -1083,7 +1113,7 @@
                         </template>
                         {% endmacro %}
                         <!-- Download Queue Section -->
-                        {{ download_queue('hfTasks', "taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id", 'apiModelName(taskModelId(task))', 'cancelHFDownload', 'retryHFDownload', 'removeHFTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='hfDiskFree', disk_reserved_expr='hfDiskReserved') }}
+                        {{ download_queue('hfTasks', "taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id", 'apiModelName(taskModelId(task))', 'pauseHFDownload', 'resumeHFDownload', 'cancelHFDownload', 'retryHFDownload', 'removeHFTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='hfDiskFree', disk_reserved_expr='hfDiskReserved') }}
 
                         </div><!-- end HuggingFace Source -->
 
@@ -1244,7 +1274,7 @@
                                     </div>
 
                                     <!-- MS Download Queue -->
-                                    {{ download_queue('msTasks', 'task.repo_id', "apiModelName(task.repo_id.split('/').pop())", 'cancelMSDownload', 'retryMSDownload', 'removeMSTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='msDiskFree', disk_reserved_expr='msDiskReserved') }}
+                                    {{ download_queue('msTasks', 'task.repo_id', "apiModelName(task.repo_id.split('/').pop())", 'pauseMSDownload', 'resumeMSDownload', 'cancelMSDownload', 'retryMSDownload', 'removeMSTask', progress_el='<span x-text="formatProgress(task)"></span>', disk_free_expr='msDiskFree', disk_reserved_expr='msDiskReserved') }}
                                 </div>
                             </template>
                         </div><!-- end ModelScope Source -->
@@ -1546,6 +1576,24 @@
                                     </div>
                                 </div>
                                 <p x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="mt-3 text-xs text-neutral-500 leading-relaxed">{{ t('models.oq.v41_policy_hint') }}</p>
+                                <!-- Model Load Error -->
+                                {% call ui.status_banner('oqModelsError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-start gap-2 min-w-0">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+                                        <div class="min-w-0">
+                                            <span class="font-semibold text-red-800">{{ t('models.oq.load_error_title') }}</span>
+                                            <span class="mx-1.5 text-red-400">&middot;</span>
+                                            <span class="break-words" x-text="oqModelsError"></span>
+                                        </div>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadOQModels()"
+                                            :disabled="oqModelsLoading"
+                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="oqModelsLoading && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                        <span>{{ t('models.error.retry') }}</span>
+                                    </button>
+                                {% endcall %}
                                 <!-- Error -->
                                 {% call ui.status_banner('oqError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex items-start gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 mt-0.5 shrink-0"></i>
@@ -1557,7 +1605,7 @@
                                     <span x-text="oqSuccess"></span>
                                 {% endcall %}
                                 <!-- No models -->
-                                <div x-show="oqModelsLoaded && (quantFormat === 'gomlx_sym' ? symSourceModels().length === 0 : oqModels.length === 0)" x-cloak
+                                <div x-show="oqModelsLoaded && !oqModelsError && (quantFormat === 'gomlx_sym' ? symSourceModels().length === 0 : oqModels.length === 0)" x-cloak
                                      class="mt-3 px-4 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl text-sm text-neutral-500 flex items-start gap-2">
                                     <i data-lucide="info" class="w-4 h-4 mt-0.5 shrink-0"></i>
                                     <span x-text="quantFormat === 'gomlx_sym' && symPresetIsHybrid(symPreset) ? window.t('models.oq.no_mlx_quantized_models') : window.t('models.oq.no_models')"></span>
@@ -1566,12 +1614,24 @@
                         </div>
 
                         <!-- oQ Queue Section -->
-                        <template x-if="oqTasks.length > 0">
+                        <template x-if="oqTasks.length > 0 || oqTasksError">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                                 <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-50 border-b border-neutral-200">
                                     <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.oq.queue_section') }}</span>
                                 </div>
+                                <!-- Queue Polling Error -->
+                                {% call ui.status_banner('oqTasksError', kind='alert', cls='px-4 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0"></i>
+                                        <span class="break-words" x-text="window.t('models.queue.refresh_paused').replace('{error}', oqTasksError)"></span>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadOQTasks()"
+                                            class="px-3 py-1 min-h-6 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors shrink-0">
+                                        {{ t('models.queue.retry_now') }}
+                                    </button>
+                                {% endcall %}
                                 <div class="divide-y divide-neutral-100">
                                     <template x-for="task in oqTasks" :key="task.task_id">
                                         <div class="px-6 py-4">
@@ -1607,17 +1667,21 @@
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
                                                     <button type="button" x-show="['pending','loading','quantizing','saving'].includes(task.status)"
                                                             @click="cancelOQTask(task.task_id)"
-                                                            class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                                            :disabled="Boolean(oqBusyTasks[task.task_id])"
+                                                            class="min-w-6 min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                             :title="t('models.oq.cancel_tooltip')"
                                                             :aria-label="t('models.oq.cancel_tooltip')">
-                                                        <i data-lucide="x" class="w-4 h-4"></i>
+                                                        <svg aria-hidden="true" focusable="false" x-show="oqBusyTasks[task.task_id]" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                        <i x-show="!oqBusyTasks[task.task_id]" data-lucide="x" class="w-4 h-4"></i>
                                                     </button>
                                                     <button type="button" x-show="['completed','failed','cancelled'].includes(task.status)"
                                                             @click="removeOQTask(task.task_id)"
-                                                            class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                                            :disabled="Boolean(oqBusyTasks[task.task_id])"
+                                                            class="min-w-6 min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                             :title="t('models.oq.remove_tooltip')"
                                                             :aria-label="t('models.oq.remove_tooltip')">
-                                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                                        <svg aria-hidden="true" focusable="false" x-show="oqBusyTasks[task.task_id]" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                        <i x-show="!oqBusyTasks[task.task_id]" data-lucide="trash-2" class="w-4 h-4"></i>
                                                     </button>
                                                 </div>
                                             </div>
@@ -1692,36 +1756,36 @@
                                     <h4 id="oq-about-oqe-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
                                     {% call ui.scrollable_region(aria_labelledby='oq-about-oqe-heading', cls='mt-3 overflow-x-auto') %}
-                                        <table class="w-full text-xs">
+                                        {% call ui.data_table(caption=t('models.oq.about_oqe_heading'), cls='w-full text-xs') %}
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_path') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_bit_allocation') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_affine') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_best_use') }}</th>
+                                                    <th scope="col" class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_path') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_bit_allocation') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_affine') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_best_use') }}</th>
                                                 </tr>
                                             </thead>
                                             <tbody class="text-neutral-500">
                                                 <tr class="border-b border-neutral-100">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oq') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_oq') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_use') }}</td>
                                                 </tr>
                                                 <tr class="border-b border-neutral-100">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_use') }}</td>
                                                 </tr>
                                                 <tr>
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_sym') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_sym') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_use') }}</td>
                                                 </tr>
                                             </tbody>
-                                        </table>
+                                        {% endcall %}
                                     {% endcall %}
                                 </div>
 
@@ -1730,26 +1794,26 @@
                                     <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                     <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
                                     {% call ui.scrollable_region(aria_labelledby='oq-about-sym-heading', cls='mt-3 overflow-x-auto') %}
-                                        <table class="w-full text-xs">
+                                        {% call ui.data_table(caption=t('models.oq.about_sym_heading'), cls='w-full text-xs') %}
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_preset') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_bits') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_experts') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_best_use') }}</th>
+                                                    <th scope="col" class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_preset') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_bits') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_experts') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_best_use') }}</th>
                                                 </tr>
                                             </thead>
                                             <tbody class="text-neutral-500">
                                                 {% for preset_key in ['w8s', 'w6s', 'w4s', 'hybrid_w6_w4', 'hybrid_w8_w4', 'moe_w6_w4', 'moe_w8_w4', 'dense_w6s', 'dense_w8s'] %}
                                                 <tr class="{% if not loop.last %}border-b border-neutral-100{% endif %}">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600 whitespace-nowrap">{{ t('models.oq.about_sym_' + preset_key + '_name') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600 whitespace-nowrap">{{ t('models.oq.about_sym_' + preset_key + '_name') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_bits') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_experts') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_use') }}</td>
                                                 </tr>
                                                 {% endfor %}
                                             </tbody>
-                                        </table>
+                                        {% endcall %}
                                     {% endcall %}
                                 </div>
 
@@ -1841,10 +1905,34 @@
                                         <span x-text="window.t('models.uploader.oq_models_label')"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
                                     </h3>
-                                    {{ ui.icon_button('rotate-cw', 'loadUploadOqModels()', aria_label=t('models.manager.refresh'), cls='px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5', icon_cls='w-3.5 h-3.5') }}
+                                    <button type="button"
+                                            @click="loadUploadOqModels()"
+                                            :disabled="uploadModelsLoading"
+                                            aria-label="{{ t('models.manager.refresh') }}"
+                                            class="min-w-6 min-h-6 px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all inline-flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="uploadModelsLoading && 'animate-spin'"><i data-lucide="rotate-cw" class="w-3.5 h-3.5" aria-hidden="true"></i></span>
+                                    </button>
                                 </div>
+                                <!-- Model Load Error -->
+                                {% call ui.status_banner('uploadModelsError', kind='alert', cls='mx-4 sm:mx-6 my-4 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-start gap-2 min-w-0">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+                                        <div class="min-w-0">
+                                            <span class="font-semibold text-red-800">{{ t('models.uploader.load_error_title') }}</span>
+                                            <span class="mx-1.5 text-red-400">&middot;</span>
+                                            <span class="break-words" x-text="uploadModelsError"></span>
+                                        </div>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadUploadOqModels()"
+                                            :disabled="uploadModelsLoading"
+                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="uploadModelsLoading && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                        <span>{{ t('models.error.retry') }}</span>
+                                    </button>
+                                {% endcall %}
                                 <!-- Empty state -->
-                                <div x-show="uploadOqModels.length === 0" class="px-6 py-12 text-center">
+                                <div x-show="uploadOqModelsLoaded && !uploadModelsError && uploadOqModels.length === 0" class="px-6 py-12 text-center">
                                     <i data-lucide="package-x" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                     <p class="text-sm text-neutral-500" x-text="window.t('models.uploader.no_oq_models')"></p>
                                 </div>
@@ -1865,7 +1953,7 @@
                         </div>
 
                         <!-- Upload Queue -->
-                        <div x-show="uploadTasks.length > 0" x-cloak>
+                        <div x-show="uploadTasks.length > 0 || uploadTasksError" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100">
                                     <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
@@ -1873,6 +1961,18 @@
                                         <span x-text="window.t('models.uploader.queue_section')"></span>
                                     </h3>
                                 </div>
+                                <!-- Queue Polling Error -->
+                                {% call ui.status_banner('uploadTasksError', kind='alert', cls='px-4 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0"></i>
+                                        <span class="break-words" x-text="window.t('models.queue.refresh_paused').replace('{error}', uploadTasksError)"></span>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadUploadTasks()"
+                                            class="px-3 py-1 min-h-6 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors shrink-0">
+                                        {{ t('models.queue.retry_now') }}
+                                    </button>
+                                {% endcall %}
                                 <template x-for="task in uploadTasks" :key="task.task_id">
                                     <div class="px-4 sm:px-6 py-4 border-b border-neutral-50 last:border-b-0">
                                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
@@ -1900,18 +2000,22 @@
                                                 <!-- Cancel button -->
                                                 <button type="button" x-show="task.status === 'pending' || task.status === 'uploading'"
                                                         @click="cancelUploadTask(task.task_id)"
-                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-red-500 rounded transition-colors"
+                                                        :disabled="Boolean(uploadBusyTasks[task.task_id])"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-red-500 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                         :title="window.t('models.uploader.cancel_tooltip')"
                                                         :aria-label="window.t('models.uploader.cancel_tooltip')">
-                                                    <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                                                    <svg aria-hidden="true" focusable="false" x-show="uploadBusyTasks[task.task_id]" x-cloak class="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                    <i x-show="!uploadBusyTasks[task.task_id]" data-lucide="x" class="w-3.5 h-3.5"></i>
                                                 </button>
                                                 <!-- Remove button -->
                                                 <button type="button" x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
                                                         @click="removeUploadTask(task.task_id)"
-                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors"
+                                                        :disabled="Boolean(uploadBusyTasks[task.task_id])"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                         :title="window.t('models.uploader.remove_tooltip')"
                                                         :aria-label="window.t('models.uploader.remove_tooltip')">
-                                                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                                    <svg aria-hidden="true" focusable="false" x-show="uploadBusyTasks[task.task_id]" x-cloak class="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                    <i x-show="!uploadBusyTasks[task.task_id]" data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                                                 </button>
                                             </div>
                                         </div>

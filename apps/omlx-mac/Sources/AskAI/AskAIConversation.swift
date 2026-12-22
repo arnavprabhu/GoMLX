@@ -172,8 +172,9 @@ final class AskAIConversation {
         )
     }
 
-    /// Restores a previously saved thread into the active conversation.
-    func restore(from thread: AskAIHistoryThread) {
+    /// Restores a previously saved thread whose attachments were hydrated off the main actor.
+    func restore(from hydrated: AskAIHydratedThread) {
+        let thread = hydrated.thread
         cancelStream()
         id = thread.id
         createdAt = thread.createdAt
@@ -182,11 +183,11 @@ final class AskAIConversation {
         promptTemplate = thread.profile.systemPrompt
         lastActivity = thread.updatedAt
         autoCopiedTurnID = nil
-        turns = thread.turns.map { saved in
+        turns = hydrated.turns.map { saved in
             Turn(
                 id: saved.id,
                 question: saved.question,
-                images: saved.images.compactMap { AskAIImage(id: $0.id, jpegData: $0.jpegData) },
+                images: saved.images,
                 files: saved.files,
                 answer: saved.answer,
                 reasoning: saved.reasoning,

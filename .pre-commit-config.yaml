@@ -32,6 +32,14 @@ repos:
         types: [python]
         exclude: ^omlx/patches/[^/]+/vendor/
 
+      - id: gomlx-js-static-checks
+        name: Staged JS syntax and diff-scoped Biome checks
+        entry: python3 scripts/check_js.py --check all --staged
+        language: system
+        pass_filenames: false
+        files: ^(apps/omlx-web/.*|\.github/scripts/.*)\.(js|cjs)$
+        exclude: ^apps/omlx-web/omlx_web/static/js/(.*\.(min|umd)\.js|gridstack-all\.js)$
+
       - id: gomlx-governance-guardrails
         name: Staged governance guardrails
         entry: python3 .github/scripts/check_guardrails.py --staged --skip-tools

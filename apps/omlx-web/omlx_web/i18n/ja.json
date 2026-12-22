@@ -268,6 +268,7 @@
   "models.table.size": "サイズ",
   "models.table.downloads": "ダウンロード",
   "models.table.likes": "いいね",
+  "models.table.actions": "操作",
   "models.browse.section_label": "モデルを閲覧",
   "models.browse.system_suffix": "{memory}システム向け",
   "models.browse.usable_system_suffix": "{total} 中 {usable} 使用可能",
@@ -868,6 +869,8 @@
   "logs.repeat_tooltip": "同一の行が {count} 回連続 — 開くと各出現を表示します",
   "logs.detail.title": "記録",
   "logs.detail.close": "閉じる",
+  "logs.detail.body_label": "ログ記録の詳細",
+  "logs.detail.occurrences_label": "ログ記録の出現一覧",
   "logs.detail.occurrences": "出現回数（{count} 回）",
   "logs.detail.occurrences_more": "…ほか {count} 回",
   "logs.memory.usage": "使用量",
@@ -1029,6 +1032,7 @@
   "acc_bench.results.download": "Download",
   "acc_bench.results.show_categories": "カテゴリ内訳を表示",
   "acc_bench.results.hide_categories": "カテゴリ内訳を非表示",
+  "acc_bench.results.category_breakdown": "カテゴリ別内訳",
   "acc_bench.results.category": "カテゴリ",
   "acc_bench.results.score": "スコア",
   "acc_bench.results.show_text": "テキストエクスポートを表示",
@@ -1440,5 +1444,9 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "最大",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} トークン · {tier}",
-  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。"
+  "usage.heatmap_hint": "矢印キーで時間と日付を確認し、Escape キーで詳細を非表示にします。",
+  "bench.progress.cancelling": "キャンセル中...",
+  "bench.progress.starting_badge": "開始中",
+  "ctx_bench.progress.cancelling": "キャンセル中...",
+  "acc_bench.progress.cancelling": "キャンセル中..."
 }

@@ -1097,3 +1097,40 @@ def test_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
         violation=build_violation(unbounded_tail=True),
         mutated_violation=build_violation(unbounded_tail=False),
     )
+
+
+def test_inv_spec_17_mistral_large5_gdp_state_history_rollback():
+    """INV-SPEC-17: Depth-d GDP state_history rollback selects keep = len(history) - 1 - trim == accepted in bounds and stays in lockstep with KV cache offsets."""
+    depth = z3.Int("depth")
+    accepted = z3.Int("accepted")
+    offset_before = z3.Int("offset_before")
+
+    block_size = depth + 1
+    trim = depth - accepted
+
+    base_premises = [
+        depth >= 1,
+        depth <= 8,
+        accepted >= 0,
+        accepted < depth,
+        offset_before >= 0,
+    ]
+
+    def build_violation(subtract_one: bool):
+        history_len = block_size
+        keep = (history_len - 1 - trim) if subtract_one else (history_len - trim)
+        kv_offset_after = (offset_before + block_size) - trim
+        gdp_pos_after = offset_before + keep + 1
+        return z3.Or(
+            keep < 0,
+            keep >= history_len,
+            keep != accepted,
+            gdp_pos_after != kv_offset_after,
+        )
+
+    assert_proven_invariant(
+        name="INV-SPEC-17",
+        premises=base_premises,
+        violation=build_violation(subtract_one=True),
+        mutated_violation=build_violation(subtract_one=False),
+    )

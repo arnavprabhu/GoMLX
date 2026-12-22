@@ -269,6 +269,7 @@
   "models.table.size": "Tamanho",
   "models.table.downloads": "Downloads",
   "models.table.likes": "Curtidas",
+  "models.table.actions": "Ações",
   "models.browse.section_label": "Explorar Modelos",
   "models.browse.system_suffix": "para sistema com {memory}",
   "models.browse.usable_system_suffix": "{usable} utilizáveis de {total}",
@@ -950,6 +951,8 @@
   "logs.repeat_tooltip": "{count} linhas idênticas consecutivas — abra para ver cada ocorrência",
   "logs.detail.title": "Registro",
   "logs.detail.close": "Fechar",
+  "logs.detail.body_label": "Detalhes do registro de log",
+  "logs.detail.occurrences_label": "Ocorrências do registro de log",
   "logs.detail.occurrences": "Ocorrências ({count})",
   "logs.detail.occurrences_more": "…e mais {count}",
   "logs.memory.usage": "Uso",
@@ -1117,6 +1120,7 @@
   "acc_bench.results.download": "Baixar",
   "acc_bench.results.show_categories": "Exibir categorias detalhadas",
   "acc_bench.results.hide_categories": "Ocultar categorias detalhadas",
+  "acc_bench.results.category_breakdown": "Detalhamento por categoria",
   "acc_bench.results.category": "Categoria",
   "acc_bench.results.score": "Pontuação",
   "acc_bench.results.show_text": "Exibir exportação de texto",
@@ -1538,5 +1542,9 @@
   "usage.heatmap_tier_2": "Médio",
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Pico",
-  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes."
+  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes.",
+  "bench.progress.cancelling": "Cancelando...",
+  "bench.progress.starting_badge": "Iniciando",
+  "ctx_bench.progress.cancelling": "Cancelando...",
+  "acc_bench.progress.cancelling": "Cancelando..."
 }

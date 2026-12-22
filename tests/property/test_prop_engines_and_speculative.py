@@ -2068,3 +2068,277 @@ def test_deepseek_v41_dspark_batched_offset_forwarding_invariants(
             cache_offset=other + 1,
         )
         assert rejected is None
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    accepted=st.integers(min_value=0, max_value=2),
+    seed=st.integers(min_value=0, max_value=1000),
+)
+def test_mistral_large5_gdp_depth3_rollback_matches_serial(
+    accepted: int,
+    seed: int,
+) -> None:
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    mx.random.seed(seed)
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=8,
+        v_head_dim=8,
+        layer_types=[
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "moe", "moe"],
+        index_topk_pattern=["D", "D", "D", "F"],
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        moe_latent_size=16,
+        n_shared_experts=1,
+    )
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 4, 7, 11]], dtype=mx.int32)
+    block = [20, 21, 22, 23]  # depth = 3, block_size = 4
+    follow_tok = mx.array([[30]], dtype=mx.int32)
+
+    spec_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=spec_cache).logits, spec_cache)
+    v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+    mx.eval(v_out.logits, spec_cache)
+    assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+    lm.rollback_speculative_cache(spec_cache, v_out.gdn_states, accepted, len(block))
+    spec_next = lm(follow_tok, cache=spec_cache).logits
+    mx.eval(spec_next, spec_cache)
+
+    ser_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=ser_cache).logits, ser_cache)
+    for tok in block[: accepted + 1]:
+        mx.eval(
+            lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache).logits, ser_cache
+        )
+    ser_next = lm(follow_tok, cache=ser_cache).logits
+    mx.eval(ser_next, ser_cache)
+
+    for sc, rc in zip(spec_cache, ser_cache):
+        if isinstance(sc, ArraysCache):
+            assert (
+                mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+            assert (
+                mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+        elif isinstance(sc, KVCache):
+            assert sc.offset == rc.offset
+        elif isinstance(sc, CacheList):
+            for s_sub, r_sub in zip(sc.caches, rc.caches):
+                assert s_sub.offset == r_sub.offset
+    assert (
+        mx.max(
+            mx.abs(spec_next.astype(mx.float32) - ser_next.astype(mx.float32))
+        ).item()
+        < 1e-3
+    )
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    ok_steps=st.integers(min_value=1, max_value=4),
+    waiter_count=st.integers(min_value=1, max_value=4),
+    err_msg=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" _-"
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+)
+def test_engine_core_step_burst_error_preserves_outputs_and_drains_waiters(
+    ok_steps: int,
+    waiter_count: int,
+    err_msg: str,
+) -> None:
+    """Property (#6635): mid-burst step errors deliver prior outputs, fail every waiting collector, and release error frames."""
+    import gc
+    import threading
+    import weakref
+
+    from omlx.engine_core import EngineConfig, EngineCore, RequestOutputCollector
+    from omlx.request import RequestOutput
+    from omlx.scheduler import SchedulerOutput
+
+    async def _run() -> None:
+        mock_model = MagicMock()
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.eos_token_ids = {2}
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=EngineConfig(
+                    decode_burst_max_steps=ok_steps + 2,
+                    decode_burst_budget_s=10.0,
+                ),
+            )
+        ok_ids = [f"ok_{i}" for i in range(ok_steps)]
+        wait_ids = [f"wait_{j}" for j in range(waiter_count)]
+        collectors = {rid: RequestOutputCollector() for rid in (*ok_ids, *wait_ids)}
+        engine._output_collectors.update(collectors)
+
+        step_calls = 0
+        failed_refs: list[weakref.ref] = []
+        loop_resumed = threading.Event()
+
+        def _step() -> SchedulerOutput:
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls <= ok_steps:
+                rid = ok_ids[step_calls - 1]
+                return SchedulerOutput(
+                    has_work=True,
+                    outputs=[
+                        RequestOutput(
+                            request_id=rid, finished=True, finish_reason="stop"
+                        )
+                    ],
+                )
+            local_sentinel = threading.Event()
+            failed_refs.append(weakref.ref(local_sentinel))
+            raise ValueError(err_msg)
+
+        def _has_requests() -> bool:
+            if step_calls > ok_steps:
+                loop_resumed.set()
+                return False
+            return True
+
+        try:
+            with (
+                patch.object(engine.scheduler, "step", side_effect=_step),
+                patch.object(
+                    engine.scheduler, "has_requests", side_effect=_has_requests
+                ),
+                patch.object(engine.scheduler, "fail_all_requests", return_value=[]),
+            ):
+                await engine.start()
+                await asyncio.to_thread(loop_resumed.wait, 3.0)
+
+                for rid in ok_ids:
+                    out = collectors[rid].get_nowait()
+                    assert out is not None and out.finish_reason == "stop"
+                for rid in wait_ids:
+                    out = collectors[rid].get_nowait()
+                    assert (
+                        out is not None
+                        and out.finished is True
+                        and out.error == err_msg
+                    )
+                gc.collect()
+                assert failed_refs and failed_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
+    asyncio.run(_run())
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    seq_lens=st.lists(st.integers(min_value=2, max_value=12), min_size=1, max_size=4),
+    tie_embeddings=st.booleans(),
+    yes_logit=st.floats(
+        min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False
+    ),
+    no_logit=st.floats(
+        min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_reranker_causal_lm_projects_only_last_hidden_state(
+    seq_lens: list[int],
+    tie_embeddings: bool,
+    yes_logit: float,
+    no_logit: float,
+) -> None:
+    """Property (#5894): CausalLM reranker projects only hidden[:, -1:, :] through the output head."""
+    from omlx.models.reranker import MLXRerankerModel
+
+    reranker = MLXRerankerModel.__new__(MLXRerankerModel)
+    reranker._token_true_id = 1
+    reranker._token_false_id = 0
+    reranker._prefix_tokens = [1]
+    reranker._suffix_tokens = [2]
+
+    encoded_inputs = [[100 + i for i in range(length)] for length in seq_lens]
+    head_shapes: list[tuple[int, ...]] = []
+
+    def _backbone(input_ids, cache=None):
+        return mx.zeros((1, int(input_ids.shape[1]), 4), dtype=mx.float32)
+
+    def _head(hidden):
+        head_shapes.append(tuple(int(d) for d in hidden.shape))
+        logits = np.zeros((1, 1, 4), dtype=np.float32)
+        logits[0, -1, 1] = yes_logit
+        logits[0, -1, 0] = no_logit
+        return mx.array(logits)
+
+    mock_model = MagicMock()
+    mock_model.args.tie_word_embeddings = tie_embeddings
+    mock_model.model.side_effect = _backbone
+    if tie_embeddings:
+        mock_model.model.embed_tokens.as_linear.side_effect = _head
+    else:
+        mock_model.lm_head.side_effect = _head
+
+    with (
+        patch.object(
+            reranker,
+            "processor",
+            MagicMock(return_value={"input_ids": encoded_inputs}),
+            create=True,
+        ),
+        patch.object(reranker, "model", mock_model, create=True),
+        patch("omlx.models.reranker.make_prompt_cache", return_value=[]),
+        patch("omlx.models.reranker.trim_prompt_cache"),
+    ):
+        output = reranker._rerank_causal_lm(
+            "query", [f"doc_{i}" for i in range(len(seq_lens))]
+        )
+
+    scores = output.scores
+    assert len(scores) == len(seq_lens)
+    assert len(head_shapes) == len(seq_lens)
+    assert all(shape == (1, 1, 4) for shape in head_shapes)
+    mock_model.assert_not_called()
+    expected = reranker._yes_probability(yes_logit, no_logit)
+    for score in scores:
+        assert 0.0 <= score <= 1.0
+        assert abs(score - expected) < 1e-5

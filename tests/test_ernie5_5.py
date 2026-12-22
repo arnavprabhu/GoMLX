@@ -518,6 +518,7 @@ def _real_shape_layer(module):
     return module
 
 
+@pytest.mark.native_kernel
 @_needs_sparse_kernels
 def test_prefill_rows_keep_prefix_window_and_top_keys():
     mx.random.seed(1)
@@ -549,6 +550,7 @@ def test_prefill_rows_keep_prefix_window_and_top_keys():
             assert np.mean(overlap) > 0.99 and min(overlap) > 0.95
 
 
+@pytest.mark.native_kernel
 @_needs_sparse_kernels
 def test_sparse_prefill_matches_dense_attention_on_the_same_keys(monkeypatch):
     mx.random.seed(2)
@@ -603,6 +605,7 @@ def test_sparse_prefill_matches_dense_attention_on_the_same_keys(monkeypatch):
             assert err.item() < 0.02
 
 
+@pytest.mark.native_kernel
 @_needs_sparse_kernels
 def test_sparse_prefill_peak_memory_stays_below_one_score_tensor():
     mx.random.seed(3)
@@ -978,6 +981,7 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
     assert 0 < kl[6] < kl[3] < kl[2.5] < 0.5, kl
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_oqh_build_serves_rotated_experts(tmp_path, monkeypatch):
     values = _release_values(np.random.default_rng(0), width=128)
@@ -1234,6 +1238,7 @@ def test_requests_verified_together_match_their_own_decode(overrides):
             assert (got is None and want is None) or mx.array_equal(got, want).item()
 
 
+@pytest.mark.native_kernel
 @_needs_sparse_kernels
 def test_mla_verify_rows_match_their_decode_at_real_shape():
     mx.random.seed(4)

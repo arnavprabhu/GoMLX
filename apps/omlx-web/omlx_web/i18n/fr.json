@@ -264,6 +264,7 @@
   "models.table.size": "Size",
   "models.table.downloads": "Downloads",
   "models.table.likes": "Likes",
+  "models.table.actions": "Actions",
   "models.browse.section_label": "Parcourir les modèles",
   "models.browse.system_suffix": "pour le système {memory}",
   "models.browse.usable_system_suffix": "{usable} utilisables sur {total}",
@@ -886,6 +887,8 @@
   "logs.repeat_tooltip": "{count} lignes identiques consécutives — ouvrez pour voir chaque occurrence",
   "logs.detail.title": "Entrée",
   "logs.detail.close": "Fermer",
+  "logs.detail.body_label": "Détails de l’entrée du journal",
+  "logs.detail.occurrences_label": "Occurrences de l’entrée du journal",
   "logs.detail.occurrences_more": "…et {count} de plus",
   "logs.memory.usage": "Utilisation",
   "logs.memory.watermark": "Seuil strict",
@@ -1048,6 +1051,7 @@
   "acc_bench.results.download": "Télécharger",
   "acc_bench.results.show_categories": "Afficher la ventilation par catégorie",
   "acc_bench.results.hide_categories": "Masquer la ventilation par catégorie",
+  "acc_bench.results.category_breakdown": "Répartition par catégorie",
   "acc_bench.results.category": "Catégorie",
   "acc_bench.results.score": "Score",
   "acc_bench.results.show_text": "Afficher l'export texte",
@@ -1453,5 +1457,9 @@
   "usage.heatmap_tier_2": "Moyen",
   "usage.heatmap_tier_3": "Élevé",
   "usage.heatmap_tier_4": "Pic",
-  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails."
+  "usage.heatmap_hint": "Utilisez les flèches pour inspecter les heures et les jours ; Échap masque les détails.",
+  "bench.progress.cancelling": "Annulation...",
+  "bench.progress.starting_badge": "Démarrage",
+  "ctx_bench.progress.cancelling": "Annulation...",
+  "acc_bench.progress.cancelling": "Annulation..."
 }

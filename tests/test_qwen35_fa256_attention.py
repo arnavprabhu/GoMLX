@@ -250,6 +250,7 @@ def test_apply_skips_on_nax_gpu(monkeypatch):
     assert patch.apply_qwen35_fa256_attention_patch() is False
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 def test_native_fa256_matches_mlx_reference_small():
     from omlx.custom_kernels.attention import fast
@@ -272,6 +273,7 @@ def test_native_fa256_matches_mlx_reference_small():
     assert rel < 1e-2
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 def test_auto_dispatch_budget_calibrates_within_clamp():
     import omlx.patches.qwen35_fa256_attention as patch
@@ -286,6 +288,7 @@ def test_auto_dispatch_budget_calibrates_within_clamp():
     assert patch._MIN_AUTO_BUDGET <= budget <= patch._MAX_AUTO_BUDGET
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 @pytest.mark.parametrize(
     "q_len,kv_len",

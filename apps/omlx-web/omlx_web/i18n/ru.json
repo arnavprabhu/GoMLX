@@ -273,6 +273,7 @@
   "models.table.size": "Размер",
   "models.table.downloads": "Загрузки",
   "models.table.likes": "Лайки",
+  "models.table.actions": "Действия",
   "models.browse.section_label": "Обзор моделей",
   "models.browse.system_suffix": "для системы {memory}",
   "models.browse.usable_system_suffix": "{usable} доступно из {total}",
@@ -967,6 +968,8 @@
   "logs.repeat_tooltip": "{count} одинаковых строк подряд — откройте, чтобы увидеть каждую",
   "logs.detail.title": "Запись",
   "logs.detail.close": "Закрыть",
+  "logs.detail.body_label": "Подробности записи журнала",
+  "logs.detail.occurrences_label": "Появления записи журнала",
   "logs.detail.occurrences": "Появления ({count})",
   "logs.detail.occurrences_more": "…и ещё {count}",
   "logs.memory.usage": "Использовано",
@@ -1176,6 +1179,7 @@
   "acc_bench.results.download": "Скачать",
   "acc_bench.results.show_categories": "Показать разбивку по категориям",
   "acc_bench.results.hide_categories": "Скрыть разбивку по категориям",
+  "acc_bench.results.category_breakdown": "Разбивка по категориям",
   "acc_bench.results.category": "Категория",
   "acc_bench.results.score": "Оценка",
   "acc_bench.results.show_text": "Показать текстовый экспорт",
@@ -1636,5 +1640,9 @@
   "usage.heatmap_tier_3": "Высокий",
   "usage.heatmap_tier_4": "Пик",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} токенов · {tier}",
-  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности."
+  "usage.heatmap_hint": "Используйте клавиши со стрелками для просмотра часов и дней; Escape скрывает подробности.",
+  "bench.progress.cancelling": "Отмена...",
+  "bench.progress.starting_badge": "Запуск",
+  "ctx_bench.progress.cancelling": "Отмена...",
+  "acc_bench.progress.cancelling": "Отмена..."
 }

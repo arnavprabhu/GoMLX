@@ -129,11 +129,11 @@
 {%- endmacro %}
 
 {#- Disclosure toggle button exposing :aria-expanded and optional aria-controls. -#}
-{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
+{% macro disclosure_button(expanded_expr, click_expr, cls='', controls='', controls_expr='', show_expr='', disabled_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', style_expr='', x_text='', attrs='') -%}
 <button type="button"
         @click="{{ click_expr }}"
         :aria-expanded="({{ expanded_expr }}) ? 'true' : 'false'"
-        {% if controls %}aria-controls="{{ controls }}"{% endif %}
+        {% if controls %}aria-controls="{{ controls }}"{% elif controls_expr %}:aria-controls="{{ controls_expr }}"{% endif %}
         {% if show_expr %}x-show="{{ show_expr }}"{% endif %}
         {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
         {% if cls %}class="{{ cls }}"{% endif %}
@@ -231,7 +231,7 @@
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
-<th class="{{ th_cls }}"
+<th scope="col" class="{{ th_cls }}"
     :aria-sort="hfTableSort === '{{ col }}' ? (hfTableSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
     <button type="button" @click="toggleTableSort('{{ col }}')" class="flex items-center gap-1 min-w-6 min-h-6 bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors rounded">
         {{ label }}
@@ -253,7 +253,7 @@
 </button>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', badge_attrs='', label_wrap_cls='') -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', badge_attrs='', label_wrap_cls='', hint_id='') -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
@@ -266,7 +266,7 @@
         {%- else -%}
         <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
         {%- endif %}
-        {% if hint_key %}<p class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% elif hint_text %}<p class="{{ hint_cls }}">{{ hint_text }}</p>{% elif hint_expr %}<p class="{{ hint_cls }}" x-text="{{ hint_expr }}"></p>{% endif %}
+        {% if hint_key %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% elif hint_text %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ hint_text }}</p>{% elif hint_expr %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}" x-text="{{ hint_expr }}"></p>{% endif %}
         {% if hint_html %}{{ hint_html | safe }}{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
@@ -367,10 +367,19 @@
 {%- endmacro %}
 
 {#- Persistent live-region wrapper around an Alpine x-show status or error banner.
-    The outer region stays mounted so screen readers announce updates reliably. -#}
-{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='') -%}
+    The outer region stays mounted so screen readers announce updates reliably.
+    Optional dismiss_expr adds a dismiss button that clears banner state and moves
+    focus to the first available target in dismiss_focus_targets on the next tick. -#}
+{% macro status_banner(show_expr, kind='status', cls='', transitions=False, attrs='', wrapper_cls='', wrapper_attrs='', tag='div', id_attr='', id_expr='', dismiss_expr='', dismiss_label='', dismiss_focus_targets='', dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg hover:bg-surface-muted transition-colors flex-shrink-0') -%}
+{%- if dismiss_focus_targets is string -%}
+    {%- set _focus_targets_expr = dismiss_focus_targets | trim -%}
+{%- elif dismiss_focus_targets -%}
+    {%- set _focus_targets_expr = dismiss_focus_targets | tojson -%}
+{%- else -%}
+    {%- set _focus_targets_expr = '' -%}
+{%- endif -%}
 <{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
-    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}</{{ tag }}>
+    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}{% if dismiss_expr %}<button type="button" @click="{{ dismiss_expr }};{% if _focus_targets_expr %} $nextTick(() => window.omlxCommon?.focusFirstAvailable({{ _focus_targets_expr }}));{% endif %}" class="{{ dismiss_cls }}" {% if dismiss_label %}title="{{ dismiss_label }}" aria-label="{{ dismiss_label }}"{% else %}:title="window.t('chat.recovery.dismiss')" :aria-label="window.t('chat.recovery.dismiss')"{% endif %}><i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i></button>{% endif %}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
 
@@ -401,7 +410,7 @@
 {%- endmacro %}
 
 {#- Accessible credential password input with autocomplete, aria-invalid, and aria-describedby bindings. -#}
-{% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='') -%}
+{% macro credential_input(id, model_expr, autocomplete, type_expr='', placeholder='', cls='', disabled_expr='', required=False, invalid_expr='', error_expr='', error_id='', hint_id='', aria_label='', input_expr='', style='', attrs='', readonly_expr='') -%}
 {%- if not (id | trim) or not (model_expr | trim) -%}
     {{ raise_template_error('credential_input requires id and model_expr') }}
 {%- endif -%}
@@ -422,6 +431,7 @@
     {% if cls %}class="{{ cls }}"{% endif %}
     {% if style %}style="{{ style }}"{% endif %}
     {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+    {% if readonly_expr %}:readonly="{{ readonly_expr }}"{% endif %}
     {% if required %}required{% endif %}
     {% if attrs %}{{ attrs | safe }}{% endif %}
 >
@@ -549,4 +559,18 @@
     {{ missing_aria_label_on_scrollable_region() }}
 {%- endif -%}
 <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
+{%- endmacro %}
+
+{#- Accessible data table with required accessible name via `caption`, `caption_expr`,
+    `aria_label`, `aria_label_expr`, or `aria_labelledby`. -#}
+{% macro data_table(caption='', caption_expr='', aria_label='', aria_label_expr='', aria_labelledby='', visible_caption=False, caption_cls='', cls='', id_attr='', attrs='') -%}
+{%- if not (caption | default('', true) | trim) and not (caption_expr | default('', true) | trim) and not (aria_label | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) -%}
+    {{ missing_name_on_data_table() }}
+{%- endif -%}
+<table{% if id_attr %} id="{{ id_attr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caption or caption_expr %}
+    <caption{% if visible_caption %}{% if caption_cls %} class="{{ caption_cls }}"{% endif %}{% else %} class="sr-only{% if caption_cls %} {{ caption_cls }}{% endif %}"{% endif %}{% if caption_expr %} x-text="{{ caption_expr }}"{% endif %}>{% if caption %}{{ caption }}{% endif %}</caption>
+    {%- endif %}
+    {{ caller() }}
+</table>
 {%- endmacro %}

@@ -414,6 +414,18 @@
                                        x-text="globalSettings.huggingface.hf_cache_path"></p>
                                 {% endset %}
                                 {{ ui.setting_switch('settings.model.hf_cache', 'globalSettings.huggingface.hf_cache_enabled', 'settings.model.hf_cache_desc', input_id='settings-model-hf-cache', hint_html=hf_cache_path_hint) }}
+                                {% set ollama_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.ollama_models_path"
+                                       x-text="globalSettings.model.ollama_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.ollama_models', 'globalSettings.model.ollama_models_enabled', 'settings.model.ollama_models_desc', input_id='settings-model-ollama', hint_html=ollama_models_path_hint) }}
+                                {% set lmstudio_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.lmstudio_models_path"
+                                       x-text="globalSettings.model.lmstudio_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.lmstudio_models', 'globalSettings.model.lmstudio_models_enabled', 'settings.model.lmstudio_models_desc', input_id='settings-model-lmstudio', hint_html=lmstudio_models_path_hint) }}
                                 {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"
@@ -683,10 +695,11 @@
                             {% endcall %}
                             <div class="divide-y divide-neutral-100">
                                 <div class="px-4 sm:px-6 py-4">
-                                    {% call(input_id, label_id) ui.setting_row('settings.mcp.config_path', 'settings.mcp.config_path_hint', row_cls='', gap='gap-3', input_id='settings-mcp-config-path', label_wrap_cls='sm:max-w-sm') %}
+                                    {% call(input_id, label_id) ui.setting_row('settings.mcp.config_path', 'settings.mcp.config_path_hint', row_cls='', gap='gap-3', input_id='settings-mcp-config-path', label_wrap_cls='sm:max-w-sm', hint_id='settings-mcp-config-path-hint') %}
                                         <div class="w-full sm:w-auto sm:min-w-[22rem] sm:max-w-lg flex-1 sm:flex-initial">
                                             <div class="flex flex-col sm:flex-row sm:items-center gap-2">
                                                 <input id="{{ input_id }}" type="text" x-model="globalSettings.mcp.config_path" placeholder="{{ t('settings.mcp.config_placeholder') }}"
+                                                       {{ ui.error_attrs('', 'settings-mcp-env-override', error_expr='mcpStatus.env_override', hint_id='settings-mcp-config-path-hint') }}
                                                        :class="mcpConfigPathDirty ? 'border-neutral-900 ring-2 ring-neutral-900/15' : 'border-neutral-200'"
                                                        class="w-full sm:flex-1 px-3 py-2 text-xs border rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono">
                                                 <button type="button"
@@ -703,7 +716,7 @@
                                             </p>
                                         </div>
                                     {% endcall %}
-                                    <p x-show="mcpStatus.env_override" x-cloak class="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                    <p id="settings-mcp-env-override" x-show="mcpStatus.env_override" x-cloak class="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                                         <span x-text="window.t('settings.mcp.env_override_note').replace('{path}', mcpStatus.env_override || '')"></span>
                                     </p>
                                 </div>
@@ -721,7 +734,11 @@
                                         </button>
                                     {% endcall %}
                                     <div class="flex items-center justify-between gap-2">
-                                        <span class="text-sm font-medium text-neutral-700"
+                                        <span id="settings-mcp-servers-heading"
+                                              role="status"
+                                              aria-live="polite"
+                                              aria-atomic="true"
+                                              class="text-sm font-medium text-neutral-700"
                                               x-text="mcpStatus.total_count > 0 ? window.t('settings.mcp.servers_summary').replace('{connected}', mcpStatus.connected_count).replace('{total}', mcpStatus.total_count) : window.t('settings.mcp.servers_heading')">{{ t('settings.mcp.servers_heading') }}</span>
                                         <button type="button"
                                                 x-show="!mcpLoading && mcpStatus.configured && mcpStatus.total_count > 0" x-cloak
@@ -745,10 +762,11 @@
                                          class="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-500">
                                         {{ t('settings.mcp.empty_no_servers') }}
                                     </div>
-                                    <div x-show="!mcpLoading && mcpStatus.servers.length > 0" x-cloak
-                                         class="border border-neutral-200 rounded-xl divide-y divide-neutral-200 bg-white overflow-hidden">
+                                    <ul x-show="!mcpLoading && mcpStatus.servers.length > 0" x-cloak
+                                        aria-labelledby="settings-mcp-servers-heading"
+                                        class="border border-neutral-200 rounded-xl divide-y divide-neutral-200 bg-white overflow-hidden">
                                         <template x-for="srv in mcpStatus.servers" :key="srv.name">
-                                            <div class="p-4">
+                                            <li class="p-4">
                                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                                     <div class="flex flex-wrap items-center gap-2 min-w-0">
                                                         <span class="text-sm font-semibold text-neutral-900" x-text="srv.name"></span>
@@ -762,39 +780,45 @@
                                                         </span>
                                                     </div>
                                                     <div class="flex items-center gap-2 flex-shrink-0">
-                                                        <button type="button"
-                                                                x-show="srv.tools_count > 0" x-cloak
-                                                                @click="toggleMcpServerTools(srv.name)"
-                                                                :aria-expanded="Boolean(mcpExpandedServers[srv.name])"
-                                                                class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors">
+                                                        {% call ui.disclosure_button(
+                                                            'mcpExpandedServers[srv.name]',
+                                                            'toggleMcpServerTools(srv.name)',
+                                                            cls='inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors',
+                                                            controls_expr="window.omlxCommon.domId('mcp-server-tools', srv.name)",
+                                                            show_expr='srv.tools_count > 0',
+                                                            aria_label_expr='mcpToolsToggleLabel(srv)',
+                                                            attrs='x-cloak'
+                                                        ) %}
                                                             <span x-text="window.t('settings.mcp.tools_count').replace('{count}', srv.tools_count)"></span>
                                                             <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5 transition-transform duration-150" :class="mcpExpandedServers[srv.name] ? 'rotate-180' : ''" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-                                                        </button>
+                                                        {% endcall %}
                                                         <button type="button"
                                                                 @click="reconnectMcpServer(srv.name)"
                                                                 :disabled="Boolean(mcpReconnecting[srv.name])"
+                                                                :aria-label="mcpReconnectButtonLabel(srv.name)"
                                                                 class="px-2.5 py-1 rounded-lg text-xs font-medium border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900 transition-colors disabled:opacity-50"
                                                                 x-text="mcpReconnecting[srv.name] ? window.t('settings.mcp.reconnecting') : window.t('settings.mcp.reconnect')"></button>
                                                     </div>
                                                 </div>
-                                                <div x-show="mcpExpandedServers[srv.name] && srv.tools && srv.tools.length > 0" x-cloak
+                                                <div :id="window.omlxCommon.domId('mcp-server-tools', srv.name)"
+                                                     x-show="mcpExpandedServers[srv.name] && srv.tools && srv.tools.length > 0" x-cloak
                                                      class="mt-3 ml-1 pl-3 border-l-2 border-neutral-200">
-                                                    <div class="bg-neutral-50 border border-neutral-200 rounded-lg px-3 py-2 divide-y divide-neutral-200">
+                                                    <ul class="bg-neutral-50 border border-neutral-200 rounded-lg px-3 py-2 divide-y divide-neutral-200">
                                                         <template x-for="tool in srv.tools" :key="tool.name">
-                                                            <div class="py-1.5 flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-3">
+                                                            <li class="py-1.5 flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-3">
                                                                 <code class="font-mono text-xs font-medium text-neutral-900 flex-shrink-0" x-text="tool.name"></code>
                                                                 <span class="text-xs text-neutral-500 break-words" x-text="tool.description"></span>
-                                                            </div>
+                                                            </li>
                                                         </template>
-                                                    </div>
+                                                    </ul>
                                                 </div>
                                                 {% call ui.status_banner('srv.error', kind='alert', wrapper_cls='mt-2.5', cls='flex items-center gap-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs font-mono text-red-700 break-words') %}
                                                     <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-red-500 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
                                                     <span x-text="srv.error"></span>
                                                 {% endcall %}
-                                            </div>
+                                            </li>
                                         </template>
-                                    </div>
+                                    </ul>
                                 </div>
                             </div>
                         </div>
