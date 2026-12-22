@@ -3626,6 +3626,61 @@ class TestCLIModelCommands:
         assert secret not in captured.out
         assert secret not in captured.err
 
+    def test_run_subcommand_media_and_format_flags(self):
+        from omlx import cli, cli_models
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        with (
+            patch.object(sys, "argv", ["omlx", "run", "Qwen3-8B-4bit", "Hi"]),
+            patch.object(cli_models, "run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].image is None
+        assert captured["args"].file is None
+        assert captured["args"].format is None
+        assert captured["args"].schema is None
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "run",
+                    "Qwen3-8B-4bit",
+                    "Describe",
+                    "--image",
+                    "a.png",
+                    "--image",
+                    "b.jpg",
+                    "--file",
+                    "doc.pdf",
+                    "--file",
+                    "notes.md",
+                    "--format",
+                    "json",
+                    "--schema",
+                    "schema.json",
+                ],
+            ),
+            patch.object(cli_models, "run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].image == ["a.png", "b.jpg"]
+        assert captured["args"].file == ["doc.pdf", "notes.md"]
+        assert captured["args"].format == "json"
+        assert captured["args"].schema == "schema.json"
+
+
 
 class TestCLIModelCommandsEndToEnd:
     """End-to-end CLI model command tests against a local mock HTTP server."""
@@ -6462,6 +6517,489 @@ class TestCLIModelCommandsEndToEnd:
         assert repl_posts[0]["keep_alive"] == "10m"
         assert repl_posts[1]["keep_alive"] == "30m"
         assert "keep_alive" not in repl_posts[2]
+
+    def test_run_one_shot_image_and_file_attachments(
+        self, mock_server, capsys, tmp_path
+    ):
+        import base64
+        import io
+
+        from omlx.api.markitdown import parse_file_part
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        img_path = tmp_path / "photo.png"
+        img_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+        img_path.write_bytes(img_bytes)
+
+        pdf_path = tmp_path / "report.pdf"
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"
+        pdf_path.write_bytes(pdf_bytes)
+
+        py_path = tmp_path / "script.py"
+        py_bytes = b"print('hello')\n"
+        py_path.write_bytes(py_bytes)
+
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Analyze these",
+            system=None,
+            image=[str(img_path)],
+            file=[str(pdf_path), str(py_path)],
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(args) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        payload = chat_posts[-1]
+        validated = ChatCompletionRequest.model_validate(payload)
+        assert validated.model == "Qwen3-8B-4bit"
+
+        parts = payload["messages"][0]["content"]
+        assert parts[0] == {"type": "text", "text": "Analyze these"}
+        assert parts[1] == {
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:image/png;base64,{base64.b64encode(img_bytes).decode('ascii')}"
+            },
+        }
+        assert parts[2] == {
+            "type": "file",
+            "file": {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "file_data": f"data:application/pdf;base64,{base64.b64encode(pdf_bytes).decode('ascii')}",
+            },
+        }
+        assert parts[3] == {
+            "type": "file",
+            "file": {
+                "filename": "script.py",
+                "mime_type": "text/plain",
+                "file_data": f"data:text/plain;base64,{base64.b64encode(py_bytes).decode('ascii')}",
+            },
+        }
+        parsed_pdf = parse_file_part(parts[2], max_file_size_mb=25)
+        assert parsed_pdf.filename == "report.pdf"
+        assert parsed_pdf.data == pdf_bytes
+        parsed_py = parse_file_part(parts[3], max_file_size_mb=25)
+        assert parsed_py.filename == "script.py"
+        assert parsed_py.decoded_text == "print('hello')\n"
+
+        # Piped stdin + --file works in one-shot mode without positional prompt
+        piped_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            file=[str(py_path)],
+        )
+        fake_stdin = io.StringIO("Explain this file\n")
+        fake_stdin.isatty = lambda: False
+        with patch.object(sys, "stdin", fake_stdin):
+            assert run_command(piped_args) == 0
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        piped_parts = chat_posts[-1]["messages"][0]["content"]
+        assert piped_parts[0] == {"type": "text", "text": "Explain this file"}
+        assert piped_parts[1]["type"] == "file"
+        assert piped_parts[1]["file"]["filename"] == "script.py"
+
+    def test_run_one_shot_json_format_and_schema_clean_stdout(
+        self, mock_server, capsys, tmp_path
+    ):
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "planning json"}}]},
+            {
+                "choices": [
+                    {"delta": {"content": '{"colors": ["red", "green", "blue"]}'}}
+                ]
+            },
+        ]
+        state["chat_usage"] = {
+            "prompt_tokens": 12,
+            "completion_tokens": 18,
+            "total_time": 0.4,
+            "generation_tokens_per_second": 45.0,
+        }
+
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="List 3 colors",
+            system=None,
+            thinking="show",
+            verbose=True,
+            format="json",
+            schema=None,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(args) == 0
+
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {"colors": ["red", "green", "blue"]}
+        assert "planning json" in captured.err
+        assert "45.00 tokens/s" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["response_format"] == {"type": "json_object"}
+        ChatCompletionRequest.model_validate(chat_posts[-1])
+
+        # --schema with file path
+        schema_file = tmp_path / "person.json"
+        raw_schema = {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        }
+        schema_file.write_text(json.dumps(raw_schema), encoding="utf-8")
+
+        schema_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Extract name",
+            system=None,
+            format=None,
+            schema=str(schema_file),
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(schema_args) == 0
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"name": "person", "schema": raw_schema},
+        }
+        ChatCompletionRequest.model_validate(chat_posts[-1])
+
+        # --schema with inline JSON string
+        inline_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Extract name",
+            system=None,
+            format="json",
+            schema=json.dumps(raw_schema),
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(inline_args) == 0
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"name": "response", "schema": raw_schema},
+        }
+
+    def test_run_preflight_validation_rejects_bad_inputs_without_http(
+        self, mock_server, capsys, tmp_path
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+
+        def _base_args(**overrides):
+            values = {
+                "host": "127.0.0.1",
+                "port": port,
+                "api_key": "test-secret-key",
+                "model_id": "Qwen3-8B-4bit",
+                "prompt": "Hi",
+                "system": None,
+                "image": None,
+                "file": None,
+                "format": None,
+                "schema": None,
+            }
+            values.update(overrides)
+            return SimpleNamespace(**values)
+
+        # Missing image file
+        assert run_command(_base_args(image=[str(tmp_path / "missing.png")])) == 1
+        assert "not found" in capsys.readouterr().err
+
+        # Unsupported binary file extension
+        exe_file = tmp_path / "app.exe"
+        exe_file.write_bytes(b"MZbinary")
+        assert run_command(_base_args(file=[str(exe_file)])) == 1
+        assert "Unsupported file format" in capsys.readouterr().err
+
+        # Unsupported spreadsheet extension
+        xlsx_file = tmp_path / "sheet.xlsx"
+        xlsx_file.write_bytes(b"PK")
+        assert run_command(_base_args(file=[str(xlsx_file)])) == 1
+        assert "Spreadsheet attachments" in capsys.readouterr().err
+
+        # Image passed to --file
+        png_file = tmp_path / "ok.png"
+        png_file.write_bytes(b"\x89PNG")
+        assert run_command(_base_args(file=[str(png_file)])) == 1
+        assert "--image" in capsys.readouterr().err
+
+        # Binary NUL bytes disguised as .txt
+        nul_txt = tmp_path / "fake.txt"
+        nul_txt.write_bytes(b"hello\x00world")
+        assert run_command(_base_args(file=[str(nul_txt)])) == 1
+        assert "NUL bytes" in capsys.readouterr().err
+
+        # Directory instead of file
+        subdir = tmp_path / "dir.png"
+        subdir.mkdir()
+        assert run_command(_base_args(image=[str(subdir)])) == 1
+        assert "directory" in capsys.readouterr().err
+
+        # Unreadable file
+        unreadable = tmp_path / "secret.png"
+        unreadable.write_bytes(b"\x89PNG")
+        with patch("os.access", return_value=False):
+            assert run_command(_base_args(image=[str(unreadable)])) == 1
+        assert "not readable" in capsys.readouterr().err
+
+        # Oversized image (>50 MB) and oversized file (>25 MB)
+        big_img = tmp_path / "huge.png"
+        big_img.write_bytes(b"\x89PNG")
+        os.truncate(big_img, 51 * 1024 * 1024)
+        assert run_command(_base_args(image=[str(big_img)])) == 1
+        assert "50 MB" in capsys.readouterr().err
+
+        big_pdf = tmp_path / "huge.pdf"
+        big_pdf.write_bytes(b"%PDF")
+        os.truncate(big_pdf, 26 * 1024 * 1024)
+        assert run_command(_base_args(file=[str(big_pdf)])) == 1
+        assert "25 MB" in capsys.readouterr().err
+
+        # Malformed schema JSON, non-object schema, and --format text + --schema
+        assert run_command(_base_args(schema="{not valid json")) == 1
+        assert "Invalid JSON schema" in capsys.readouterr().err
+
+        assert run_command(_base_args(schema="[1, 2, 3]")) == 1
+        assert "JSON object" in capsys.readouterr().err
+
+        assert run_command(_base_args(format="text", schema='{"type": "object"}')) == 1
+        assert "--format text" in capsys.readouterr().err
+
+        # No HTTP requests were sent for any of the preflight failures
+        assert state["requests"] == []
+
+    def test_run_inline_image_path_detection_conservative(
+        self, mock_server, capsys, tmp_path
+    ):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        plain_img = tmp_path / "shot.png"
+        plain_img.write_bytes(b"\x89PNG-one")
+        spaced_img = tmp_path / "my shot.webp"
+        spaced_img.write_bytes(b"RIFF-webp")
+
+        escaped_spaced = str(spaced_img).replace(" ", "\\ ")
+        prompt = f"Compare {plain_img} and {escaped_spaced} with https://example.com/a.png and /no/such/file.png"
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=prompt,
+            system=None,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(args) == 0
+
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert "Attached image: shot.png" in captured.err
+        assert "Attached image: my shot.webp" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        parts = chat_posts[-1]["messages"][0]["content"]
+        assert parts[0] == {
+            "type": "text",
+            "text": "Compare and with https://example.com/a.png and /no/such/file.png",
+        }
+        assert [p["type"] for p in parts[1:]] == ["image_url", "image_url"]
+        assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert parts[2]["image_url"]["url"].startswith("data:image/webp;base64,")
+
+        # Code snippet referencing an existing filename is NOT stripped
+        snippet_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=f'Explain open("{plain_img}") in Python',
+            system=None,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(snippet_args) == 0
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["messages"] == [
+            {"role": "user", "content": f'Explain open("{plain_img}") in Python'}
+        ]
+
+    def test_run_repl_attach_set_format_inline_paths_and_rollback(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        startup_img = tmp_path / "startup.png"
+        startup_img.write_bytes(b"\x89PNG-startup")
+        doc_file = tmp_path / "notes.md"
+        doc_file.write_text("# Notes\nhello\n", encoding="utf-8")
+        pasted_img = tmp_path / "pasted.jpg"
+        pasted_img.write_bytes(b"\xff\xd8\xff-jpg")
+        schema_file = tmp_path / "out.json"
+        schema_file.write_text(
+            json.dumps({"type": "object", "properties": {"ok": {"type": "boolean"}}}),
+            encoding="utf-8",
+        )
+
+        # Turn 1: SSE error (must restore pending attachments),
+        # Turn 2: succeeds with restored startup.png + notes.md + json_schema,
+        # Turn 3: pasted.jpg inline + text format
+        state["chat_turns"] = [
+            [{"error": {"message": "Temporary failure", "code": "temp_err"}}],
+            [{"choices": [{"delta": {"content": '{"ok": true}'}}]}],
+            [{"choices": [{"delta": {"content": "Looks good"}}]}],
+        ]
+
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            image=[str(startup_img)],
+            file=None,
+            format=None,
+            schema=None,
+        )
+        scripted_inputs = iter(
+            [
+                "/help",
+                "/show",
+                "/attach list",
+                f"/attach {doc_file}",
+                f"/attach {tmp_path / 'nope.png'}",
+                "/set format json",
+                f"/set format {schema_file}",
+                "/set format {broken",
+                "/show",
+                "first attempt fails",
+                "/attach list",
+                "second attempt succeeds",
+                "/attach list",
+                "/set format text",
+                f"Describe {pasted_img}",
+                f"/attach {doc_file}",
+                "/attach clear",
+                "/attach list",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(scripted_inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "/attach <path>" in captured.out
+        assert "/set format <mode>" in captured.out
+        assert "format:      json_schema (out.json)" in captured.out
+        assert "attachments: startup.png, notes.md" in captured.out
+        assert "Pending attachments cleared." in captured.out
+        assert "No pending attachments." in captured.out
+        assert "Attached image: startup.png" in captured.err
+        assert "Attached file: notes.md" in captured.err
+        assert "Attached image: pasted.jpg" in captured.err
+        assert "Temporary failure" in captured.err
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 3
+
+        # Turn 2 kept restored attachments from failed Turn 1 and used json_schema
+        assert chat_posts[1]["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "out",
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                },
+            },
+        }
+        turn2_parts = chat_posts[1]["messages"][0]["content"]
+        assert [p["type"] for p in turn2_parts] == ["text", "image_url", "file"]
+        assert turn2_parts[0]["text"] == "second attempt succeeds"
+
+        # Turn 3 has no lingering pending attachments, only the pasted image, and no response_format
+        assert "response_format" not in chat_posts[2]
+        turn3_parts = chat_posts[2]["messages"][-1]["content"]
+        assert [p["type"] for p in turn3_parts] == ["text", "image_url"]
+        assert turn3_parts[0]["text"] == "Describe"
+
+    def test_run_repl_restores_pending_attachments_on_keyboard_interrupt(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import CLIModelClient, run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, _ = mock_server
+        img_path = tmp_path / "keep.png"
+        img_path.write_bytes(b"\x89PNG-keep")
+
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+        scripted_inputs = iter(
+            [
+                f"/attach {img_path}",
+                "interrupted turn",
+                "/attach list",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(scripted_inputs)),
+            patch.object(CLIModelClient, "stream_chat", side_effect=KeyboardInterrupt),
+        ):
+            assert run_command(repl_args) == 0
+
+        out = capsys.readouterr().out
+        assert "1. keep.png (image)" in out
+
 
 
 class TestCLIQuantizeAndHelpOverhaul:
