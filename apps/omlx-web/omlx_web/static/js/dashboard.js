@@ -9966,6 +9966,18 @@
                 }
             },
 
+            async pauseHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { hf_token: this.hfToken || '' },
+                });
+            },
+
             async cancelHFDownload(taskId) {
                 return this._hubTaskAction('hf', 'POST', `cancel/${taskId}`);
             },
@@ -11335,6 +11347,18 @@
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
+
+            async pauseMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || '' },
+                });
+            },
 
             async cancelMSDownload(taskId) {
                 return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);
