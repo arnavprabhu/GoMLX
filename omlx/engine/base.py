@@ -624,7 +624,8 @@ class BaseEngine(ABC):
     async def preflight_completion(
         self,
         prompt: str,
-        request_id: Optional[str] = None,
+        request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Optional prefill-memory preflight check for completion requests.
@@ -1474,22 +1475,29 @@ class _BatchedEngineBase(BaseEngine):
         self,
         prompt: str,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls."""
         if not self._loaded:
             await self.start()
-        try:
-            num_tokens = len(self._tokenizer.encode(prompt))
-        except Exception as e:
-            logger.warning(
-                "%s.preflight_completion: tokenizer.encode raised %s; "
-                "skipping prefill memory check, real completion path will "
-                "surface the error",
-                type(self).__name__,
-                type(e).__name__,
-            )
-            return
+        if prompt_token_ids is not None:
+            num_tokens = len(prompt_token_ids)
+        else:
+            try:
+                tokenizer = self._tokenizer
+                if tokenizer is None:
+                    raise RuntimeError("tokenizer is not loaded")
+                num_tokens = len(tokenizer.encode(prompt))
+            except Exception as e:
+                logger.warning(
+                    "%s.preflight_completion: tokenizer.encode raised %s; "
+                    "skipping prefill memory check, real completion path will "
+                    "surface the error",
+                    type(self).__name__,
+                    type(e).__name__,
+                )
+                return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_completion")

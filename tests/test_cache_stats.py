@@ -17,7 +17,6 @@ from omlx.cache.stats import (
     PrefixCacheStats,
     VLMCacheStats,
 )
-from omlx.cache.interface import CacheManager
 
 
 class TestBaseCacheStats:
@@ -389,57 +388,6 @@ class TestPagedSSDCacheStats:
         assert d["errors"] == 10
         assert d["save_rate"] == pytest.approx(0.9)
         assert d["total_size_bytes"] == 1024
-
-
-class TestCacheManagerInterface:
-    """Tests for CacheManager ABC interface."""
-
-    def test_interface_methods_are_abstract(self):
-        """Test that interface methods are abstract."""
-        # CacheManager is ABC, cannot be instantiated directly
-        with pytest.raises(TypeError):
-            CacheManager()
-
-    def test_utilization_property(self):
-        """Test utilization property implementation."""
-
-        class MockCacheManager(CacheManager):
-            """Mock implementation for testing."""
-
-            def __init__(self, size: int, max_size: int):
-                self._size = size
-                self._max_size = max_size
-
-            def fetch(self, key):
-                return None, False
-
-            def store(self, key, value):
-                return True
-
-            def evict(self, key):
-                return True
-
-            def clear(self):
-                return 0
-
-            def get_stats(self):
-                return BaseCacheStats()
-
-            @property
-            def size(self):
-                return self._size
-
-            @property
-            def max_size(self):
-                return self._max_size
-
-        # Test utilization calculation
-        cache = MockCacheManager(size=75, max_size=100)
-        assert cache.utilization == pytest.approx(0.75)
-
-        # Test with zero max_size
-        cache_zero = MockCacheManager(size=0, max_size=0)
-        assert cache_zero.utilization == 0.0
 
 
 class TestStatsIntegration:

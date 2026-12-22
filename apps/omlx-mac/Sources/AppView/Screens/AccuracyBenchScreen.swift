@@ -864,7 +864,7 @@ private struct TextExportSection: View {
     let results: [AccuracyResultDTO]
 
     @State private var isOpen: Bool = false
-    @State private var copied: Bool = false
+    @State private var copyFeedback = CopyFeedbackState()
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
@@ -899,14 +899,14 @@ private struct TextExportSection: View {
                         Button {
                             copyToClipboard()
                         } label: {
-                            Label(copied
+                            Label(copyFeedback.isCopied
                                   ? String(localized: "bench.accuracy.text_export.copied",
                                            defaultValue: "Copied",
                                            comment: "Transient confirmation label after copying the Accuracy Bench text dump")
                                   : String(localized: "common.copy",
                                            defaultValue: "Copy",
                                            comment: "Generic Copy button label"),
-                                  systemImage: copied ? "checkmark" : "document.on.document")
+                                  systemImage: copyFeedback.isCopied ? "checkmark" : "document.on.document")
                                 .labelStyle(.titleAndIcon)
                         }
                         .buttonStyle(.omlx(.normal, size: .small))
@@ -939,13 +939,6 @@ private struct TextExportSection: View {
     }
 
     private func copyToClipboard() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(textDump, forType: .string)
-        copied = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            await MainActor.run { copied = false }
-        }
+        copyFeedback.copy(textDump)
     }
 }
