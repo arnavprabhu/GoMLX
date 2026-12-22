@@ -1747,6 +1747,8 @@
   "logs.repeat_tooltip": "连续 {count} 行完全相同——展开可查看每次出现。",
   "logs.detail.title": "记录",
   "logs.detail.close": "关闭",
+  "logs.detail.body_label": "日志条目详情",
+  "logs.detail.occurrences_label": "日志条目出现记录",
   "logs.detail.occurrences": "出现次数（{count} 次）",
   "logs.detail.occurrences_more": "…还有 {count} 次",
   "logs.memory.usage": "已用",
@@ -2627,5 +2629,17 @@
   "usage.heatmap_tier_3": "高",
   "usage.heatmap_tier_4": "峰值",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 个 Token · {tier}",
-  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。"
+  "usage.heatmap_hint": "使用方向键查看各小时和日期；按 Escape 隐藏详情。",
+  "chat.toast.history_save_failed": "无法将聊天记录保存到服务器。",
+  "chat.toast.delete_chat_failed": "无法从服务器删除聊天记录，已保留该对话。",
+  "chat.toast.clear_history_failed": "无法在服务器上清空聊天记录，已保留所有对话。",
+  "chat.toast.rename_chat_failed": "无法保存聊天标题，已恢复为原标题。",
+  "chat.toast.pin_chat_failed": "无法更新置顶状态，已恢复为原状态。",
+  "chat.toast.settings_save_failed": "无法保存聊天设置，已恢复为原设置。",
+  "chat.recovery.history_load_failed_title": "无法加载聊天记录",
+  "chat.recovery.history_load_failed_description": "无法访问服务器聊天存储。",
+  "chat.recovery.load_chat_failed_title": "无法打开对话",
+  "chat.recovery.load_chat_failed_description": "无法从服务器存储加载此对话。",
+  "chat.recovery.migration_failed_title": "无法导入已保存的聊天",
+  "chat.recovery.migration_failed_description": "浏览器中保存的聊天记录已保留在本地，您可以重试导入。"
 }

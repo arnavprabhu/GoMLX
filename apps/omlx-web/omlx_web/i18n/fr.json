@@ -887,6 +887,8 @@
   "logs.repeat_tooltip": "{count} lignes identiques consécutives — ouvrez pour voir chaque occurrence",
   "logs.detail.title": "Entrée",
   "logs.detail.close": "Fermer",
+  "logs.detail.body_label": "Détails de l’entrée du journal",
+  "logs.detail.occurrences_label": "Occurrences de l’entrée du journal",
   "logs.detail.occurrences_more": "…et {count} de plus",
   "logs.memory.usage": "Utilisation",
   "logs.memory.watermark": "Seuil strict",

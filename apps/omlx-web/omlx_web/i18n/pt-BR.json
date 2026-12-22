@@ -951,6 +951,8 @@
   "logs.repeat_tooltip": "{count} linhas idênticas consecutivas — abra para ver cada ocorrência",
   "logs.detail.title": "Registro",
   "logs.detail.close": "Fechar",
+  "logs.detail.body_label": "Detalhes do registro de log",
+  "logs.detail.occurrences_label": "Ocorrências do registro de log",
   "logs.detail.occurrences": "Ocorrências ({count})",
   "logs.detail.occurrences_more": "…e mais {count}",
   "logs.memory.usage": "Uso",

@@ -100,8 +100,20 @@ def test_ci_lint_runs_cuda_helper_shell_checks() -> None:
         if isinstance(run_cmd, str):
             run_blocks.append(run_cmd)
     combined = "\n".join(run_blocks)
-    assert "bash -n apps/omlx-cuda-helper/mlx-build/*.sh" in combined
-    assert "shellcheck apps/omlx-cuda-helper/mlx-build/*.sh" in combined
+    assert "git ls-files '*.sh'" in combined
+    assert 'bash -n "$script"' in combined
+    assert 'shellcheck "${scripts[@]}"' in combined
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.sh"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "apps/omlx-cuda-helper/mlx-build/apply_patches.sh" in tracked
+    assert "apps/omlx-cuda-helper/mlx-build/build_wheel.sh" in tracked
+    assert "apps/omlx-mac/Scripts/build.sh" in tracked
 
 
 def test_ci_lint_new_run_steps_have_no_expression_injection() -> None:

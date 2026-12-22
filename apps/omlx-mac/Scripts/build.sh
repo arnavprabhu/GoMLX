@@ -140,10 +140,10 @@ YELLOW="\033[1;33m"
 RED="\033[1;31m"
 RESET="\033[0m"
 
-log()  { printf "${LIGHT_BLUE}[build.sh]${RESET} %s\n" "$*"; }
-ok()   { printf "${GREEN}[build.sh]${RESET} %s\n" "$*"; }
-warn() { printf "${YELLOW}[build.sh]${RESET} %s\n" "$*"; }
-die()  { printf "${RED}[build.sh ERROR]${RESET} %s\n" "$*" >&2; exit 1; }
+log()  { printf '%b[build.sh]%b %s\n' "$LIGHT_BLUE" "$RESET" "$*"; }
+ok()   { printf '%b[build.sh]%b %s\n' "$GREEN" "$RESET" "$*"; }
+warn() { printf '%b[build.sh]%b %s\n' "$YELLOW" "$RESET" "$*"; }
+die()  { printf '%b[build.sh ERROR]%b %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
 
 _is_mach_o_file() {
     local path="$1"

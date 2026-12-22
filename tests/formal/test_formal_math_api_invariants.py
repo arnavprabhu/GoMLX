@@ -5434,6 +5434,176 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
     )
 
 
+def test_inv_q49_mpp_rows_lane_ownership_bijection_and_bounds():
+    """INV-Q45: _MPP_ROWS_SOURCE lane math (fm, fn) is a bijection on 0..31 and preserves row across XOR 1/8."""
+    lane_a = z3.BitVec("lane_a_q45", 6)
+    lane_b = z3.BitVec("lane_b_q45", 6)
+
+    def fm_of(lane: z3.BitVecRef) -> z3.BitVecRef:
+        return (z3.LShR(lane, 2) & z3.BitVecVal(4, 6)) | (
+            z3.LShR(lane, 1) & z3.BitVecVal(3, 6)
+        )
+
+    def fn_of(lane: z3.BitVecRef, shift_mask: int = 2) -> z3.BitVecRef:
+        return (
+            (z3.LShR(lane, 2) & z3.BitVecVal(shift_mask, 6))
+            | (lane & z3.BitVecVal(1, 6))
+        ) << 2
+
+    premises = [
+        z3.ULT(lane_a, z3.BitVecVal(32, 6)),
+        z3.ULT(lane_b, z3.BitVecVal(32, 6)),
+    ]
+
+    def build_violation(shift_mask: int) -> z3.BoolRef:
+        fm_a = fm_of(lane_a)
+        fn_a = fn_of(lane_a, shift_mask)
+        fm_b = fm_of(lane_b)
+        fn_b = fn_of(lane_b, shift_mask)
+        # Bounds, injectivity (bijection on 32 -> 8 x 4), and row-invariance of xor 1 / xor 8
+        out_of_bounds = z3.Or(
+            z3.UGT(fm_a, z3.BitVecVal(7, 6)),
+            z3.UGT(fn_a, z3.BitVecVal(12, 6)),
+            (fn_a & z3.BitVecVal(3, 6)) != z3.BitVecVal(0, 6),
+        )
+        collision = z3.And(lane_a != lane_b, fm_a == fm_b, fn_a == fn_b)
+        xor_row_break = z3.Or(
+            fm_of(lane_a ^ z3.BitVecVal(1, 6)) != fm_a,
+            fm_of(lane_a ^ z3.BitVecVal(8, 6)) != fm_a,
+        )
+        return z3.Or(out_of_bounds, collision, xor_row_break)
+
+    assert_proven_invariant(
+        name="INV-Q45-mpp-rows-lane-ownership",
+        premises=premises,
+        violation=build_violation(shift_mask=2),
+        mutated_violation=build_violation(shift_mask=1),
+    )
+
+
+def test_inv_q50_singleton_merge_donor_isolation_and_offset_conservation():
+    """INV-Q46: Singleton packed merge conserves offset/_phys_end and isolates donor across trim + update."""
+    donor_len, trim_n, append_n = z3.Ints("donor_len_q46 trim_n_q46 append_n_q46")
+    donor_gen, batch_gen = z3.Ints("donor_gen_q46 batch_gen_q46")
+    premises = [
+        donor_len >= 1,
+        trim_n >= 1,
+        trim_n <= donor_len,
+        append_n >= 1,
+        donor_gen == 0,
+    ]
+
+    def build_violation(copy_on_write: bool) -> z3.BoolRef:
+        # Initially singleton merge shares storage (batch_gen == donor_gen == 0).
+        offset_after_trim = donor_len - trim_n
+        offset_final = offset_after_trim + append_n
+        phys_end_final = offset_final
+        # Copy-on-write on update_and_fetch allocates a new generation for batch while donor stays at 0.
+        batch_gen_after_write = z3.IntVal(1) if copy_on_write else donor_gen
+        donor_corrupted = batch_gen_after_write == donor_gen
+        return z3.Or(
+            offset_after_trim < 0,
+            offset_final != donor_len - trim_n + append_n,
+            phys_end_final != offset_final,
+            donor_corrupted,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q46-singleton-merge-donor-isolation",
+        premises=premises + [batch_gen == donor_gen],
+        violation=build_violation(copy_on_write=True),
+        mutated_violation=build_violation(copy_on_write=False),
+    )
+def test_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A30: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
+    budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")
+    dense_0, dense_1, routed_0, routed_1 = z3.Ints("dense_0 dense_1 routed_0 routed_1")
+    premises = [
+        budget >= 0,
+        delta_0 > 0,
+        delta_1 > 0,
+        delta_0 == delta_1,
+        routed_0 > routed_1,
+        dense_1 > dense_0,
+    ]
+
+    # Exact algorithm: routed targets rank by routed_scores, and upgrades only commit if delta <= remaining.
+    pick_0_first = routed_0 > routed_1
+    first_cost = z3.If(pick_0_first, delta_0, delta_1)
+    second_cost = z3.If(pick_0_first, delta_1, delta_0)
+    take_first = first_cost <= budget
+    rem_after_first = z3.If(take_first, budget - first_cost, budget)
+    take_second = second_cost <= rem_after_first
+    rem_after_second = z3.If(
+        take_second, rem_after_first - second_cost, rem_after_first
+    )
+    used_bytes = budget - rem_after_second
+
+    layer0_upgraded = z3.If(pick_0_first, take_first, take_second)
+    layer1_upgraded = z3.If(pick_0_first, take_second, take_first)
+
+    violation = z3.Or(
+        rem_after_second < 0,
+        used_bytes > budget,
+        z3.And(layer1_upgraded, z3.Not(layer0_upgraded)),
+    )
+
+    # Mutation: rank routed targets by dense layer_scores instead of routed_scores.
+    mut_pick_0_first = dense_0 > dense_1
+    mut_first_cost = z3.If(mut_pick_0_first, delta_0, delta_1)
+    mut_second_cost = z3.If(mut_pick_0_first, delta_1, delta_0)
+    mut_take_first = mut_first_cost <= budget
+    mut_rem_1 = z3.If(mut_take_first, budget - mut_first_cost, budget)
+    mut_take_second = mut_second_cost <= mut_rem_1
+    mut_l0 = z3.If(mut_pick_0_first, mut_take_first, mut_take_second)
+    mut_l1 = z3.If(mut_pick_0_first, mut_take_second, mut_take_first)
+    mutated_violation = z3.Or(
+        z3.And(mut_l1, z3.Not(mut_l0)),
+    )
+
+    assert_proven_invariant(
+        name="INV-A30-bit-allocation-budget-and-routed-tiebreak",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a29_context_scoped_native_dispatch_bypass_restoration():
+    """INV-A29: Re-entrant bypass_native_dispatch restores depth and has_symbol on normal or exception exit."""
+    d0 = z3.Int("d0")
+    raised, ext_has_sym = z3.Bools("raised ext_has_sym")
+    premises = [d0 >= 0]
+
+    # Enter scope: depth = d0 + 1; inside scope has_symbol is False regardless of ext_has_sym.
+    d_in = d0 + 1
+    has_sym_in = z3.If(d_in > 0, z3.BoolVal(False), ext_has_sym)
+    # Finally block always restores exact previous depth d0 whether raised is True or False.
+    d_out = d0
+    has_sym_out = z3.If(d_out > 0, z3.BoolVal(False), ext_has_sym)
+    has_sym_before = z3.If(d0 > 0, z3.BoolVal(False), ext_has_sym)
+
+    violation = z3.Or(
+        d_in <= 0,
+        has_sym_in,
+        d_out != d0,
+        has_sym_out != has_sym_before,
+    )
+
+    # Mutation: forget to restore depth when an exception is raised inside the scope.
+    mut_d_out = z3.If(raised, d_in, d0)
+    mut_has_sym_out = z3.If(mut_d_out > 0, z3.BoolVal(False), ext_has_sym)
+    mutated_violation = z3.Or(
+        mut_d_out != d0,
+        mut_has_sym_out != has_sym_before,
+    )
+
+    assert_proven_invariant(
+        name="INV-A29-bypass-native-dispatch-restoration",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
 def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
     """INV-A28: GGUF tensor_bytes alignment padding and offset bounds, plus _Reader.skip stream limit."""
     # Part 1: alignment padding and non-negative bounded tensor span

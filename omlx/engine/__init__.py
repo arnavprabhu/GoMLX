@@ -14,8 +14,7 @@ Also re-exports core engine components for backwards compatibility.
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from omlx._lazy import make_lazy_exports
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EngineCore": ("omlx.engine_core", "EngineCore"),
@@ -53,15 +52,6 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
-    target = _LAZY_EXPORTS.get(name)
-    if target is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attr_name = target
-    value = getattr(importlib.import_module(module_name), attr_name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY_EXPORTS, extra_dir=__all__
+)

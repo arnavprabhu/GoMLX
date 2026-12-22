@@ -55,12 +55,142 @@
         }
     }
 
+    function isElementFocusable(el) {
+        if (!el || el.isConnected === false || typeof el.focus !== 'function') return false;
+        if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
+        if (typeof el.getClientRects === 'function' && !el.getClientRects().length) return false;
+        if (typeof getComputedStyle === 'function') {
+            try {
+                const style = getComputedStyle(el);
+                if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+            } catch (_err) {
+                // Ignore non-Element mocks in unit tests.
+            }
+        }
+        return true;
+    }
+
+    function resolveCandidate(candidate) {
+        if (!candidate) return null;
+        if (typeof candidate === 'function') return candidate();
+        if (typeof candidate === 'string' && typeof document !== 'undefined') {
+            if (typeof document.querySelector === 'function') {
+                return document.querySelector(candidate);
+            }
+            return null;
+        }
+        return candidate;
+    }
+
+    function focusCandidate(candidate, { allowProgrammaticTabIndex = false } = {}) {
+        const list = Array.isArray(candidate) ? candidate : [candidate];
+        for (const item of list) {
+            const el = resolveCandidate(item);
+            if (!el) continue;
+            if (allowProgrammaticTabIndex && typeof el.setAttribute === 'function'
+                && (el.tabIndex === undefined || el.tabIndex < 0)) {
+                el.setAttribute('tabindex', '-1');
+            }
+            if (isElementFocusable(el)) {
+                el.focus();
+                return el;
+            }
+        }
+        return null;
+    }
+
+    function restoreFocusToTarget(target, fallback = null) {
+        return focusCandidate(target) || focusCandidate(fallback, { allowProgrammaticTabIndex: true });
+    }
+
+    function createDisclosureFocusManager({ resolveTrigger = null, resolveFallback = null } = {}) {
+        let savedOpener = null;
+        let savedKey = null;
+
+        function recordOpener(triggerEl = null, key = null) {
+            const active = typeof document !== 'undefined' ? document.activeElement : null;
+            const body = typeof document !== 'undefined' ? document.body : null;
+            const candidate = triggerEl || (active && active !== body ? active : null);
+            savedOpener = candidate && candidate !== body ? candidate : null;
+            savedKey = key != null && key !== '' ? String(key) : null;
+        }
+
+        function focusPanel(panelEl, preferredTarget = null) {
+            if (preferredTarget && focusCandidate(preferredTarget)) {
+                return document.activeElement;
+            }
+            if (!panelEl) return null;
+            if (typeof panelEl.querySelectorAll === 'function') {
+                const controls = Array.from(panelEl.querySelectorAll(
+                    'a[href], button, input, select, textarea, [tabindex]'
+                )).filter((el) => (el.tabIndex === undefined || el.tabIndex >= 0) && isElementFocusable(el));
+                if (controls.length) {
+                    controls[0].focus();
+                    return controls[0];
+                }
+            }
+            return focusCandidate(panelEl, { allowProgrammaticTabIndex: true });
+        }
+
+        function restoreFocus({ key = null, resolveTrigger: overrideTrigger = null, fallback = null } = {}) {
+            const opener = savedOpener;
+            const lookupKey = key != null && key !== '' ? String(key) : savedKey;
+            savedOpener = null;
+            savedKey = null;
+
+            if (opener && isElementFocusable(opener)) {
+                opener.focus();
+                return opener;
+            }
+            const triggerResolver = overrideTrigger || resolveTrigger;
+            if (lookupKey && typeof triggerResolver === 'function') {
+                const resolved = triggerResolver(lookupKey);
+                if (resolved && isElementFocusable(resolved)) {
+                    resolved.focus();
+                    return resolved;
+                }
+            }
+            const fallbackCandidates = fallback != null
+                ? fallback
+                : (typeof resolveFallback === 'function' ? resolveFallback() : resolveFallback);
+            return focusCandidate(fallbackCandidates, { allowProgrammaticTabIndex: true });
+        }
+
+        function handleEscape(event, onClose) {
+            if (!event || event.key !== 'Escape' || event.defaultPrevented) return false;
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (typeof onClose === 'function') onClose();
+            return true;
+        }
+
+        function clear() {
+            savedOpener = null;
+            savedKey = null;
+        }
+
+        return {
+            recordOpener,
+            focusPanel,
+            restoreFocus,
+            handleEscape,
+            clear,
+        };
+    }
+
     if (global) {
         global.syncModalDialog = syncModalDialog;
         global.trapDialogFocus = trapDialogFocus;
+        global.createDisclosureFocusManager = createDisclosureFocusManager;
+        global.restoreFocusToTarget = restoreFocusToTarget;
     }
 
     if (typeof module !== 'undefined' && module.exports) {
-        module.exports = { syncModalDialog, trapDialogFocus };
+        module.exports = {
+            syncModalDialog,
+            trapDialogFocus,
+            createDisclosureFocusManager,
+            restoreFocusToTarget,
+        };
     }
 })(typeof window !== 'undefined' ? window : globalThis);
