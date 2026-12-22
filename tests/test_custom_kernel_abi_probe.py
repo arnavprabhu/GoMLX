@@ -17,6 +17,8 @@ from omlx.custom_kernels.sparse_index import fast as index_fast
 
 ALL_FAST = (attention_fast, index_fast, quant_fast, lowbit_fast)
 
+pytestmark = pytest.mark.native_kernel
+
 
 class _MismatchedExt:
     """Mimics a wrong-nanobind build: symbols exist, every call raises."""

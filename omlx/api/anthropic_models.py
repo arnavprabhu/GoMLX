@@ -20,7 +20,7 @@ from pydantic import (
     model_validator,
 )
 
-from omlx.api.shared_models import IDPrefix, generate_id
+from omlx.api.shared_models import IDPrefix, ResidencyMixin, generate_id
 from omlx.model_settings import validate_chat_template_kwargs
 
 # =============================================================================
@@ -241,7 +241,7 @@ class OutputConfig(BaseModel):
 # =============================================================================
 
 
-class MessagesRequest(BaseModel):
+class MessagesRequest(ResidencyMixin):
     """Request for Anthropic Messages API."""
 
     model: str

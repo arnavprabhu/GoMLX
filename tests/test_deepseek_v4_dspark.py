@@ -352,6 +352,7 @@ def test_verify_exact_qmv_kernel_matches_decode_rows(mode, group_size, rows):
     assert mx.array_equal(actual, expected).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("rows", [2, 3, 5, 6])
 def test_verify_exact_mxfp8_qmv_pair_matches_decode_rows(rows):
     from omlx.patches.deepseek_v4.verify_qmv import (
@@ -540,6 +541,7 @@ def test_dspark_attention_kernel_matches_its_decode_path(head_dim, rows):
     assert mx.array_equal(actual, expected).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("rows", [2, 3, 5, 6])
 def test_dspark_ring_gemm_matches_materialized_decode_rows(rows):
     """The gated ring GEMM (packed kernel where it is bit-exact, materialized rowwise
@@ -583,6 +585,7 @@ def test_dspark_ring_gemm_matches_materialized_decode_rows(rows):
     assert mx.array_equal(actual_values, expected_values).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("rows", [2, 3, 5])
 def test_dspark_ring_sparse_attention_matches_materialized_path(dsv4, rows):
     from omlx.custom_kernels.attention import fast

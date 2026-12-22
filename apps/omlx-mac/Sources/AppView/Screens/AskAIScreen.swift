@@ -656,6 +656,12 @@ private struct ToolRows: View {
                             .buttonStyle(.omlx(.normal, size: .small))
                         }
                     }
+                    toolToggle($tools.mcpTools,
+                               title: String(localized: "askai.tools.mcp", defaultValue: "MCP Tools",
+                                             comment: "Checkbox for Ask AI MCP server tools"),
+                               detail: String(localized: "askai.tools.mcp.sub",
+                                              defaultValue: "Uses the MCP servers configured in Dashboard Settings > Integrations.",
+                                              comment: "Description of the Ask AI MCP tools toggle"))
                 }
                 .sheet(isPresented: $showsScreenGuide) {
                     ScreenCaptureGuideSheet()

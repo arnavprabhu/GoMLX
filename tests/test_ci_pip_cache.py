@@ -194,10 +194,17 @@ def test_linux_pip_dep_hashes_are_distinct_and_ignore_macos_pins(
 ) -> None:
     pyproject_text = PYPROJECT_PATH.read_text(encoding="utf-8")
     assert '"mlx==0.32.5"' in pyproject_text
-    mutated_dir = tmp_path / "mutated"
-    mutated_dir.mkdir()
-    (mutated_dir / "pyproject.toml").write_text(
+    assert '"nanobind==3.1.0"' in pyproject_text
+    mutated_mlx_dir = tmp_path / "mutated-mlx"
+    mutated_mlx_dir.mkdir()
+    (mutated_mlx_dir / "pyproject.toml").write_text(
         pyproject_text.replace('"mlx==0.32.5"', '"mlx==0.99.0"'),
+        encoding="utf-8",
+    )
+    mutated_macos_dir = tmp_path / "mutated-macos"
+    mutated_macos_dir.mkdir()
+    (mutated_macos_dir / "pyproject.toml").write_text(
+        pyproject_text.replace('"nanobind==3.1.0"', '"nanobind==9.9.9"'),
         encoding="utf-8",
     )
 
@@ -215,13 +222,27 @@ def test_linux_pip_dep_hashes_are_distinct_and_ignore_macos_pins(
         )
         digests[job_name] = base_digest
 
-        mut_tmp = tmp_path / f"{job_name}-mutated"
+        macos_tmp = tmp_path / f"{job_name}-mutated-macos"
+        macos_tmp.mkdir()
+        macos_digest, macos_reqs = _run_pip_deps_step(
+            run_cmd, mutated_macos_dir, macos_tmp, macos_tmp / "github_output.txt"
+        )
+        assert macos_digest == base_digest
+        assert macos_reqs == reqs
+
+        mut_tmp = tmp_path / f"{job_name}-mutated-mlx"
         mut_tmp.mkdir()
         mut_digest, mut_reqs = _run_pip_deps_step(
-            run_cmd, mutated_dir, mut_tmp, mut_tmp / "github_output.txt"
+            run_cmd, mutated_mlx_dir, mut_tmp, mut_tmp / "github_output.txt"
         )
-        assert mut_digest == base_digest
-        assert mut_reqs == reqs
+        if job_name == "web-ui":
+            # web-ui runs the offloaded web UI Python suite against mlx[cpu].
+            assert "mlx[cpu]==0.32.5" in reqs
+            assert "mlx[cpu]==0.99.0" in mut_reqs
+            assert mut_digest != base_digest
+        else:
+            assert mut_digest == base_digest
+            assert mut_reqs == reqs
 
         if job_name == "lint":
             assert "uv==0.13.5" in reqs
