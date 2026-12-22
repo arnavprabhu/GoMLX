@@ -134,6 +134,8 @@
         ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
         ['settings-model', 'model', 'model_dirs', 'model_dirs'],
         ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-model', 'model', 'ollama_models_enabled', 'ollama_models_enabled'],
+        ['settings-model', 'model', 'lmstudio_models_enabled', 'lmstudio_models_enabled'],
         ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
         ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
         ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
@@ -257,6 +259,8 @@
         { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
         { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
         { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-ollama', labelKeys: ['settings.model.ollama_models'], hintKeys: ['settings.model.ollama_models_desc'], en: 'Ollama model store discovery', aliases: 'ollama gguf blobs manifests external store' },
+        { section: 'settings-model', id: 'settings-model-lmstudio', labelKeys: ['settings.model.lmstudio_models'], hintKeys: ['settings.model.lmstudio_models_desc'], en: 'LM Studio model store discovery', aliases: 'lm studio lmstudio gguf external store' },
         { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
         // Resource Management
         { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
@@ -481,6 +485,7 @@
                 tools: [],
             },
             mcpLoading: false,
+            mcpLoadFailed: false,
             mcpReloading: false,
             mcpRefreshingTools: false,
             mcpReconnecting: {},
@@ -490,7 +495,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, ollama_models_enabled: false, ollama_models_path: '', ollama_models_exists: false, lmstudio_models_enabled: false, lmstudio_models_path: '', lmstudio_models_exists: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -979,11 +984,15 @@
             oqModels: [],
             oqAllModels: [],
             oqModelsLoaded: false,
+            oqModelsLoading: false,
+            oqModelsError: '',
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
             oqAllowLowMemory: false,
             oqTasks: [],
+            oqTasksError: '',
+            oqBusyTasks: {},
             oqError: '',
             oqSuccess: '',
             _oqRefreshTimer: null,
@@ -1009,7 +1018,11 @@
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
+            uploadModelsLoading: false,
+            uploadModelsError: '',
             uploadTasks: [],
+            uploadTasksError: '',
+            uploadBusyTasks: {},
             uploadError: '',
             uploadSuccess: '',
             _uploadRefreshTimer: null,
@@ -1043,6 +1056,8 @@
             benchRunExternal: null,
             benchRunning: false,
             benchBenchId: null,
+            benchCancelling: false,
+            benchCancelPending: false,
             benchProgress: null,
             benchSingleResults: [],
             benchBatchResults: [],
@@ -1083,6 +1098,8 @@
             ctxBenchTarget: 131072,
             ctxBenchRunning: false,
             ctxBenchBenchId: null,
+            ctxBenchCancelling: false,
+            ctxBenchCancelPending: false,
             ctxBenchProgress: null,   // { phase, progress, message }
             ctxBenchResult: null,
             ctxBenchError: '',
@@ -1159,6 +1176,7 @@
             // Local runs: session-only, since a larger limit makes runs much longer.
             accMaxTokens: '',
             accRunning: false,
+            accCancelling: false,
             _managerStatusTimer: null,
             benchConfirm: null,      // 'throughput' | 'accuracy' | 'context' while asking
             accCurrentModel: '',
@@ -1170,12 +1188,23 @@
             accEventSource: null,
             accShowText: false,
             accCopied: false,
+            telemetryPaused: window.omlxCommon?.isTelemetryPaused?.() || false,
+            telemetryRefreshing: false,
+            _statsLoadedOnce: false,
+            _unsubscribeTelemetryPause: null,
 
             async init() {
                 // Apply theme
                 this.applyTheme();
                 this.applyTabStateFromUrl();
                 localStorage.removeItem('omlx-hf-upload-token');
+
+                this.telemetryPaused = window.omlxCommon?.isTelemetryPaused?.() || false;
+                if (!this._unsubscribeTelemetryPause && window.omlxCommon?.onTelemetryPauseChange) {
+                    this._unsubscribeTelemetryPause = window.omlxCommon.onTelemetryPauseChange((paused) => {
+                        this.syncTelemetryPaused(paused);
+                    });
+                }
 
                 await Promise.all([
                     this.loadGlobalSettings(),
@@ -1271,20 +1300,38 @@
                     if (document.hidden) {
                         this.stopStatsRefresh();
                         this.stopLogRefresh();
+                        this.stopOQRefresh();
+                        this.stopUploadRefresh();
                     } else if (this.mainTab === 'status') {
-                        this.loadStats();
-                        this.startStatsRefresh();
+                        if (!this.isTelemetryPaused()) {
+                            this.loadStats();
+                            this.startStatsRefresh();
+                        }
                     } else if (this.mainTab === 'logs') {
                         this.loadLogs();
                         this.startLogRefresh();
+                    } else if (this.mainTab === 'models') {
+                        if (this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status))) {
+                            this.loadOQTasks();
+                            this.startOQRefresh();
+                        }
+                        if (this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.loadUploadTasks();
+                            this.startUploadRefresh();
+                        }
                     }
                 });
             },
 
             async handleMainTabChange(value) {
                 if (value === 'status') {
-                    await this.loadStats();
-                    this.startStatsRefresh();
+                    if (!this.isTelemetryPaused() || !this._statsLoadedOnce) {
+                        await this.loadStats();
+                        this._statsLoadedOnce = true;
+                    }
+                    if (!this.isTelemetryPaused()) {
+                        this.startStatsRefresh();
+                    }
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
                     this.stopStatsRefresh();
@@ -1314,6 +1361,9 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
+                    if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                        loads.push(this.loadUploadTasks());
+                    }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
                     }
@@ -1327,10 +1377,14 @@
                     const hasOqActive = this.oqTasks.some(t =>
                         ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                     if (hasOqActive) this.startOQRefresh();
+                    const hasUploadActive = this.uploadTasks.some(t =>
+                        ['pending', 'uploading'].includes(t.status));
+                    if (hasUploadActive) this.startUploadRefresh();
                 } else {
                     this.stopHFRefresh();
                     this.stopMSRefresh();
                     this.stopOQRefresh();
+                    this.stopUploadRefresh();
                     this.stopManagerStatusRefresh();
                 }
                 if (value === 'bench') {
@@ -1614,6 +1668,9 @@
                 if (tab !== 'global' && this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsDirty) {
                     if (!(await this.confirmLeaveGlobalSettings())) return;
                 }
+                if (tab !== 'global') {
+                    this._globalSettingsSearchAnnouncer?.cancel?.();
+                }
                 this.activeTab = tab;
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
@@ -1687,6 +1744,7 @@
 
             setModelSettingsTab(tab) {
                 if (!['essentials', 'performance', 'experimental'].includes(tab)) return;
+                this._modelSettingsSearchAnnouncer?.cancel?.();
                 this.modelSettingsTab = tab;
                 this.$nextTick(() => {
                     if (this.$refs.modelSettingsBody) this.$refs.modelSettingsBody.scrollTop = 0;
@@ -1824,7 +1882,7 @@
                 if (event.key === 'Escape' && !this.showModelSettingsModal) {
                     if (this.mainTab === 'settings' && this.activeTab === 'global' && this.globalSettingsSearchActive) {
                         event.preventDefault?.();
-                        this.clearGlobalSettingsSearch();
+                        this.clearGlobalSettingsSearch({ restoreFocus: true, announce: true });
                     }
                 }
             },
@@ -1903,11 +1961,97 @@
                 return extra.join(' ');
             },
 
+            _translateSearchStatus(key, fallback) {
+                if (typeof window !== 'undefined' && typeof window.t === 'function') {
+                    const value = window.t(key);
+                    if (value && value !== key) return value;
+                }
+                return fallback;
+            },
+
+            _getSettingsSearchAnnouncer(scope) {
+                const prop = scope === 'model' ? '_modelSettingsSearchAnnouncer' : '_globalSettingsSearchAnnouncer';
+                if (!this[prop]) {
+                    if (typeof window !== 'undefined' && typeof window.omlxCommon?.createDebouncedAnnouncer === 'function') {
+                        this[prop] = window.omlxCommon.createDebouncedAnnouncer({ delayMs: 350, politeness: 'polite' });
+                    } else {
+                        let timer = null;
+                        const cancel = () => {
+                            if (timer !== null) {
+                                clearTimeout(timer);
+                                timer = null;
+                            }
+                        };
+                        const emit = (msg) => {
+                            const text = msg == null ? '' : String(msg).trim();
+                            if (text && typeof window !== 'undefined' && typeof window.omlxAnnounce === 'function') {
+                                window.omlxAnnounce(text, 'polite');
+                            }
+                        };
+                        this[prop] = {
+                            cancel,
+                            schedule(msg) {
+                                cancel();
+                                const text = msg == null ? '' : String(msg).trim();
+                                if (!text) return;
+                                timer = setTimeout(() => {
+                                    timer = null;
+                                    emit(text);
+                                }, 350);
+                            },
+                            announceNow(msg) {
+                                cancel();
+                                emit(msg);
+                            },
+                        };
+                    }
+                }
+                return this[prop];
+            },
+
+            _restoreSettingsSearchFocus(inputId) {
+                const nextTick = typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : null;
+                if (typeof window !== 'undefined' && typeof window.omlxCommon?.restoreFocus === 'function') {
+                    window.omlxCommon.restoreFocus(inputId, { nextTick });
+                    return;
+                }
+                const run = () => {
+                    const el = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+                        ? document.getElementById(inputId)
+                        : null;
+                    el?.focus?.();
+                };
+                if (nextTick) {
+                    nextTick(run);
+                } else {
+                    setTimeout(run, 0);
+                }
+            },
+
+            _formatSettingsSearchStatus(total, query, switchedTab = null) {
+                if (total === 0) {
+                    return this._translateSearchStatus(
+                        'settings.search.status_empty',
+                        'No matching settings for "{query}".',
+                    ).replace('{query}', query);
+                }
+                const countMsg = total === 1
+                    ? this._translateSearchStatus('settings.search.status_one', '{count} matching setting.').replace('{count}', '1')
+                    : this._translateSearchStatus('settings.search.status_many', '{count} matching settings.').replace('{count}', String(total));
+                if (switchedTab) {
+                    const tabLabel = this._translateSearchStatus('modal.model_settings.tab.' + switchedTab, switchedTab);
+                    const tabMsg = this._translateSearchStatus('settings.search.status_switched_tab', 'Switched to {tab}.').replace('{tab}', tabLabel);
+                    return `${countMsg} ${tabMsg}`;
+                }
+                return countMsg;
+            },
+
             applyGlobalSettingsSearch() {
                 const terms = tokenizeSettingsSearchQuery(this.globalSettingsSearch);
                 const hasDom = typeof document !== 'undefined' && typeof document.getElementById === 'function' && Boolean(document.getElementById('settings-server'));
 
                 if (!terms.length) {
+                    this._getSettingsSearchAnnouncer('global').cancel();
                     this.globalSettingsSearchMatches = {};
                     this.globalSettingsSearchTotalMatches = 0;
                     if (this._settingsAdvancedOpenBeforeSearch !== null) {
@@ -1991,11 +2135,24 @@
                     const firstVisible = ALL_GLOBAL_SETTINGS_SECTIONS.find((sid) => (counts[sid] || 0) > 0);
                     if (firstVisible) this.settingsActiveSection = firstVisible;
                 }
+                this._getSettingsSearchAnnouncer('global').schedule(
+                    this._formatSettingsSearchStatus(total, this.globalSettingsSearch.trim()),
+                );
             },
 
-            clearGlobalSettingsSearch() {
+            clearGlobalSettingsSearch(options = {}) {
+                const { restoreFocus = false, announce = false } = options || {};
+                this._getSettingsSearchAnnouncer('global').cancel();
                 this.globalSettingsSearch = '';
                 this.applyGlobalSettingsSearch();
+                if (announce) {
+                    this._getSettingsSearchAnnouncer('global').announceNow(
+                        this._translateSearchStatus('settings.search.status_cleared', 'Search cleared.'),
+                    );
+                }
+                if (restoreFocus) {
+                    this._restoreSettingsSearchFocus('global-settings-search');
+                }
             },
 
             _modelSettingsRowMetadata(tab, sectionId, rowEl) {
@@ -2025,6 +2182,7 @@
                 const tabs = ['essentials', 'performance', 'experimental'];
 
                 if (!terms.length) {
+                    this._getSettingsSearchAnnouncer('model').cancel();
                     this.modelSettingsSearchCounts = { essentials: 0, performance: 0, experimental: 0, presets: 0 };
                     this.modelSettingsSearchTotalMatches = 0;
                     if (hasDom) {
@@ -2104,6 +2262,7 @@
                 this.modelSettingsSearchTotalMatches = counts.essentials + counts.performance + counts.experimental + counts.presets;
 
                 // If the active tab has 0 matches, switch to the first visible tab with matches.
+                let switchedTab = null;
                 if (counts[this.modelSettingsTab] === 0) {
                     const firstMatchingTab = tabs.find((tab) => {
                         if (counts[tab] <= 0) return false;
@@ -2115,13 +2274,31 @@
                     });
                     if (firstMatchingTab) {
                         this.modelSettingsTab = firstMatchingTab;
+                        switchedTab = firstMatchingTab;
                     }
                 }
+                this._getSettingsSearchAnnouncer('model').schedule(
+                    this._formatSettingsSearchStatus(
+                        this.modelSettingsSearchTotalMatches,
+                        this.modelSettingsSearch.trim(),
+                        switchedTab,
+                    ),
+                );
             },
 
-            clearModelSettingsSearch() {
+            clearModelSettingsSearch(options = {}) {
+                const { restoreFocus = false, announce = false } = options || {};
+                this._getSettingsSearchAnnouncer('model').cancel();
                 this.modelSettingsSearch = '';
                 this.applyModelSettingsSearch();
+                if (announce) {
+                    this._getSettingsSearchAnnouncer('model').announceNow(
+                        this._translateSearchStatus('settings.search.status_cleared', 'Search cleared.'),
+                    );
+                }
+                if (restoreFocus) {
+                    this._restoreSettingsSearchFocus('ms-settings-search');
+                }
             },
 
             handleModelSettingsEscape() {
@@ -2135,7 +2312,7 @@
                     return;
                 }
                 if (this.modelSettingsSearchActive) {
-                    this.clearModelSettingsSearch();
+                    this.clearModelSettingsSearch({ restoreFocus: true, announce: true });
                     return;
                 }
                 if (this.presetsDrawerOpen) {
@@ -2234,6 +2411,9 @@
 
             dismissDashboardStatusBanner() {
                 this.dashboardStatusBanner = { visible: false, tone: 'info', message: '' };
+                window.omlxRestoreFocus?.(['#main-content'], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
             dismissModelSettingsStatusBanner() {
@@ -2259,7 +2439,11 @@
                 if (tab === 'uploader') {
                     if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
-                    this.loadUploadTasks();
+                    this.loadUploadTasks().then(() => {
+                        if (this.mainTab === 'models' && this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.startUploadRefresh();
+                        }
+                    });
                 }
                 if (tab === 'downloader' && this.downloaderSource === 'recommended') {
                     this.loadRecommendations();
@@ -2312,6 +2496,9 @@
                 }
                 if (group === 'memory' && key === 'memory_guard_custom_ceiling_gb') {
                     return value === '' || value == null || Number.isNaN(value) ? 0 : Number(value);
+                }
+                if (group === 'mcp' && key === 'config_path') {
+                    return typeof value === 'string' ? value.trim() : '';
                 }
                 return value;
             },
@@ -2475,6 +2662,8 @@
                         'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
+                                'ollama_models_path', 'ollama_models_exists',
+                                'lmstudio_models_path', 'lmstudio_models_exists',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
                                 'api_key', 'api_key_set', 'sub_keys', 'endpoint',
                                 'distributed_inference_active'].includes(key)) continue;
@@ -2597,10 +2786,23 @@
                 }
             },
 
+            get mcpConfigPathDirty() {
+                if (!this.globalSettingsSnapshot) return false;
+                const current = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const saved = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path);
+                return current !== saved;
+            },
+
             async loadMcpStatus() {
                 this.mcpLoading = true;
+                this.mcpLoadFailed = false;
+                this.mcpError = '';
                 try {
-                    const res = await this._apiJson('/admin/api/mcp/status');
+                    const res = await this._apiJson('/admin/api/mcp/status', {
+                        errorField: 'mcpError',
+                        fallbackErrorKey: 'settings.mcp.status_load_failed',
+                        formatError: true,
+                    });
                     if (res.ok && res.data) {
                         this.mcpStatus = {
                             configured: Boolean(res.data.configured),
@@ -2616,13 +2818,16 @@
                             tools: Array.isArray(res.data.tools) ? res.data.tools : [],
                         };
                         this.mcpError = this.mcpStatus.last_error || '';
+                        this.mcpLoadFailed = false;
+                    } else if (!res.redirected) {
+                        this.mcpLoadFailed = true;
                     }
                 } finally {
                     this.mcpLoading = false;
                 }
             },
 
-            async _mcpAction(url, { body, fallbackErrorKey, successToastKey } = {}) {
+            async _mcpAction(url, { body, fallbackErrorKey, successToastKey, successToastMessage, onSuccess } = {}) {
                 this.mcpError = '';
                 const res = await this._apiJson(url, {
                     method: 'POST',
@@ -2639,7 +2844,13 @@
                         tools: Array.isArray(data.tools) ? data.tools : [],
                     };
                     this.mcpError = data.last_error || '';
-                    if (successToastKey) window.omlxToast?.('success', window.t(successToastKey));
+                    this.mcpLoadFailed = false;
+                    if (onSuccess) onSuccess(data);
+                    if (!data.last_error) {
+                        const toastMsg = successToastMessage
+                            || (successToastKey ? window.t(successToastKey) : '');
+                        if (toastMsg) window.omlxToast?.('success', toastMsg);
+                    }
                     return true;
                 }
                 if (res.error) console.error(`MCP action failed (${url}):`, res.error);
@@ -2650,25 +2861,92 @@
             async reloadMcp() {
                 if (this.mcpReloading) return;
                 this.mcpReloading = true;
+                const currentPath = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const savedPath = this.globalSettingsSnapshot
+                    ? this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path)
+                    : currentPath;
+                const shouldPersist = Boolean(this.globalSettingsSnapshot) && currentPath !== savedPath;
+                const body = shouldPersist ? { config_path: currentPath, persist: true } : {};
                 try {
                     await this._mcpAction('/admin/api/mcp/reload', {
-                        body: {},
+                        body,
                         fallbackErrorKey: 'settings.mcp.reload_failed',
-                        successToastKey: 'settings.mcp.reload_success',
+                        successToastKey: shouldPersist ? 'settings.mcp.save_reload_success' : 'settings.mcp.reload_success',
+                        onSuccess: (data) => {
+                            if (shouldPersist) {
+                                const persistedPath = typeof data.config_path === 'string'
+                                    ? data.config_path.trim()
+                                    : currentPath;
+                                if (this.globalSettings.mcp) {
+                                    this.globalSettings.mcp.config_path = persistedPath;
+                                }
+                                if (this.globalSettingsSnapshot?.mcp) {
+                                    this.globalSettingsSnapshot.mcp.config_path = persistedPath;
+                                }
+                            }
+                        },
                     });
                 } finally {
                     this.mcpReloading = false;
                 }
             },
 
+            announceMcpSuccess(message) {
+                const text = String(message ?? '').trim();
+                if (!text) return;
+                if (typeof window.omlxToast === 'function') {
+                    window.omlxToast('success', text);
+                } else {
+                    window.omlxAnnounce?.(text, 'polite');
+                }
+            },
+
+            mcpToolsToggleLabel(srv) {
+                const count = Number(srv?.tools_count || 0);
+                const name = srv?.name || '';
+                const template = window.t?.('settings.mcp.tools_toggle_label');
+                if (template && template !== 'settings.mcp.tools_toggle_label') {
+                    return template.replace('{count}', count).replace('{server}', name);
+                }
+                return `${count} tools for ${name}`;
+            },
+
+            mcpReconnectButtonLabel(serverName) {
+                const name = serverName || '';
+                if (this.mcpReconnecting[name]) {
+                    const template = window.t?.('settings.mcp.reconnecting_server_label');
+                    if (template && template !== 'settings.mcp.reconnecting_server_label') {
+                        return template.replace('{server}', name);
+                    }
+                    return `Reconnecting ${name}…`;
+                }
+                const template = window.t?.('settings.mcp.reconnect_server_label');
+                if (template && template !== 'settings.mcp.reconnect_server_label') {
+                    return template.replace('{server}', name);
+                }
+                return `Reconnect ${name}`;
+            },
+
             async reconnectMcpServer(serverName) {
                 if (!serverName || this.mcpReconnecting[serverName]) return;
                 this.mcpReconnecting = { ...this.mcpReconnecting, [serverName]: true };
                 try {
-                    await this._mcpAction('/admin/api/mcp/reconnect', {
+                    const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
+                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
+                    if (ok) {
+                        const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
+                        if (!this.mcpError && (!updated || (!updated.error && updated.state !== 'error'))) {
+                            const stateLabel = this.mcpStateLabel(updated?.state || 'connected');
+                            const template = window.t?.('settings.mcp.reconnect_success');
+                            const msg = (template && template !== 'settings.mcp.reconnect_success')
+                                ? template.replace('{server}', serverName).replace('{state}', stateLabel)
+                                : `Reconnected ${serverName} (${stateLabel}).`;
+                            this.announceMcpSuccess(msg);
+                        }
+                    }
                 } finally {
                     const next = { ...this.mcpReconnecting };
                     delete next[serverName];
@@ -2680,9 +2958,18 @@
                 if (this.mcpRefreshingTools) return;
                 this.mcpRefreshingTools = true;
                 try {
-                    await this._mcpAction('/admin/api/mcp/refresh-tools', {
+                    const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
+                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
+                    if (ok && !this.mcpError) {
+                        const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
+                        const template = window.t?.('settings.mcp.refresh_tools_success');
+                        const msg = (template && template !== 'settings.mcp.refresh_tools_success')
+                            ? template.replace('{count}', count)
+                            : `MCP tools refreshed (${count} tools).`;
+                        this.announceMcpSuccess(msg);
+                    }
                 } finally {
                     this.mcpRefreshingTools = false;
                 }
@@ -3679,6 +3966,7 @@
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+                    skip_vision_encoder: s.skip_vision_encoder === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -5111,6 +5399,9 @@
                 if (this.showsA8Prefill(this.selectedModel)) {
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
+                }
+                if (this.selectedModel?.skip_vision_encoder_supported) {
+                    payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
                     Object.assign(payload, {
@@ -6737,34 +7028,90 @@
                 this.avgPrefillTps = avg('prefill');
             },
 
-            async _clearCache(url, confirmField, errKey) {
+            async _clearCache(url, confirmField, errKey, sourceEl = null) {
+                const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
                     method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
                 });
                 this[confirmField] = false;
                 if (res.ok) await this.loadStats();
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    '#main-content',
+                ], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
-            async clearStats() {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm');
+            async clearStats(sourceEl = null) {
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
             },
 
-            async clearAlltimeStats() {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm');
+            async clearAlltimeStats(sourceEl = null) {
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
             },
 
-            async clearSsdCache() {
-                await this._clearCache('/admin/api/ssd-cache/clear', 'showClearSsdCacheConfirm', 'js.error.clear_ssd_cache_failed');
+            async clearSsdCache(sourceEl = null) {
+                await this._clearCache('/admin/api/ssd-cache/clear', 'showClearSsdCacheConfirm', 'js.error.clear_ssd_cache_failed', sourceEl);
             },
 
-            async clearHotCache() {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm');
+            async clearHotCache(sourceEl = null) {
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
+            },
+
+            isTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.isTelemetryPaused === 'function') {
+                    return window.omlxCommon.isTelemetryPaused();
+                }
+                return Boolean(this.telemetryPaused);
+            },
+
+            syncTelemetryPaused(paused) {
+                this.telemetryPaused = Boolean(paused);
+                if (this.telemetryPaused) {
+                    this.stopStatsRefresh();
+                } else if (this.mainTab === 'status' && !document.hidden) {
+                    this.startStatsRefresh();
+                }
+            },
+
+            toggleTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.toggleTelemetryPaused === 'function') {
+                    window.omlxCommon.toggleTelemetryPaused({ source: 'status' });
+                    return;
+                }
+                this.syncTelemetryPaused(!this.telemetryPaused);
+            },
+
+            async refreshStatusTelemetry() {
+                if (this.telemetryRefreshing) return;
+                this.telemetryRefreshing = true;
+                try {
+                    if (window.omlxCommon && typeof window.omlxCommon.requestTelemetryRefresh === 'function') {
+                        window.omlxCommon.requestTelemetryRefresh('status');
+                    }
+                    await this.loadStats(true);
+                    this._statsLoadedOnce = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('live_updates.announced.refreshed'), 'polite');
+                    }
+                } finally {
+                    this.telemetryRefreshing = false;
+                }
             },
 
             startStatsRefresh() {
                 this.stopStatsRefresh();
+                if (this.isTelemetryPaused()) {
+                    return;
+                }
                 this.loadStats();
+                this._statsLoadedOnce = true;
                 this._statsRefreshTimer = setInterval(() => {
+                    if (this.isTelemetryPaused()) {
+                        this.stopStatsRefresh();
+                        return;
+                    }
                     this.loadStats(false);
                 }, 500);
             },
@@ -7189,6 +7536,8 @@
                 this.benchBatchResults = [];
                 this.benchError = '';
                 this.benchBenchId = null;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchUploadResults = [];
                 this.benchUploadDone = null;
                 this.benchUploading = false;
@@ -7210,21 +7559,30 @@
                 });
                 if (!res.ok) {
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     return;
                 }
                 if (res.data.status === 'queued') {
                     // Another tab started a run first; attach to it.
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     this.benchQueue = res.data.queue || [];
                     await this.loadBenchState();
                     if (!this.benchRunning) this._benchFollowQueue();
                     return;
                 }
                 this.benchBenchId = res.data.bench_id;
+                this.connectBenchSSE(res.data.bench_id);
+                if (this.benchCancelPending) {
+                    this.benchCancelPending = false;
+                    await this.cancelBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('bench.progress.starting'), 'polite');
                 }
-                this.connectBenchSSE(res.data.bench_id);
             },
 
             _benchArchive() {
@@ -7352,6 +7710,8 @@
                             this.benchUploadDone = data.data;
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7365,6 +7725,8 @@
                             };
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7375,6 +7737,8 @@
                         } else if (data.type === 'error') {
                             this.benchError = data.message;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             this.loadModels();
@@ -7385,25 +7749,63 @@
                         if (this.benchRunning) {
                             this.benchError = window.t('js.error.benchmark_connection_lost');
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelBenchmark() {
-                if (!this.benchBenchId) return;
-                const res = await this._apiJson(`/admin/api/bench/${this.benchBenchId}/cancel`, {
+            async _cancelBenchmarkRun({
+                url,
+                cancellingField,
+                errorField,
+                fallbackErrorKey = 'js.error.cancel_benchmark_failed',
+                onSuccess = null,
+                clearCancellingOnSuccess = false,
+            }) {
+                this[cancellingField] = true;
+                this[errorField] = '';
+                const res = await this._apiJson(url, {
                     method: 'POST',
-                    fallbackErrorKey: 'js.error.cancel_benchmark_failed',
+                    errorField,
+                    fallbackErrorKey,
+                    formatError: true,
                     alertError: true,
+                    redirectOn401: false,
                 });
                 if (!res.ok) {
-                    if (res.error) console.error('Failed to cancel benchmark:', res.error);
+                    this[cancellingField] = false;
+                    return false;
+                }
+                if (typeof onSuccess === 'function') {
+                    onSuccess(res);
+                }
+                if (clearCancellingOnSuccess) {
+                    this[cancellingField] = false;
+                }
+                return true;
+            },
+
+            async cancelBenchmark({ fromPending = false } = {}) {
+                if (this.benchCancelling && !fromPending) return;
+                if (!this.benchBenchId) {
+                    if (this.benchRunning) {
+                        this.benchCancelPending = true;
+                        this.benchCancelling = true;
+                    }
                     return;
                 }
-                this.benchQueue = [];
-                if (typeof window.omlxAnnounce === 'function') {
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/${this.benchBenchId}/cancel`,
+                    cancellingField: 'benchCancelling',
+                    errorField: 'benchError',
+                    onSuccess: () => {
+                        this.benchQueue = [];
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when error/done event arrives
@@ -7417,6 +7819,8 @@
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.ctxBenchBenchId = null;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 const res = await this._apiJson('/admin/api/bench/context/start', {
                     method: 'POST',
                     body: { model_id: this.ctxBenchModelId, target_tokens: this.ctxBenchTarget },
@@ -7425,13 +7829,20 @@
                 });
                 if (!res.ok) {
                     this.ctxBenchRunning = false;
+                    this.ctxBenchCancelling = false;
+                    this.ctxBenchCancelPending = false;
                     return;
                 }
                 this.ctxBenchBenchId = res.data.bench_id;
+                this.connectContextBenchSSE(res.data.bench_id);
+                if (this.ctxBenchCancelPending) {
+                    this.ctxBenchCancelPending = false;
+                    await this.cancelContextBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.starting'), 'polite');
                 }
-                this.connectContextBenchSSE(res.data.bench_id);
             },
 
             connectContextBenchSSE(benchId) {
@@ -7449,6 +7860,8 @@
                             this.ctxBenchResult = data.data;
                         } else if (data.type === 'done') {
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7459,6 +7872,8 @@
                         } else if (data.type === 'error') {
                             this.ctxBenchError = data.message;
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             this.loadModels();
@@ -7468,16 +7883,29 @@
                         if (this.ctxBenchRunning) {
                             this.ctxBenchError = window.t('js.error.benchmark_connection_lost');
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelContextBenchmark() {
-                if (!this.ctxBenchBenchId) return;
-                await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
-                if (typeof window.omlxAnnounce === 'function') {
+            async cancelContextBenchmark({ fromPending = false } = {}) {
+                if (this.ctxBenchCancelling && !fromPending) return;
+                if (!this.ctxBenchBenchId) {
+                    if (this.ctxBenchRunning) {
+                        this.ctxBenchCancelPending = true;
+                        this.ctxBenchCancelling = true;
+                    }
+                    return;
+                }
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`,
+                    cancellingField: 'ctxBenchCancelling',
+                    errorField: 'ctxBenchError',
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when the error event arrives
@@ -7492,6 +7920,8 @@
                 this.ctxBenchModelId = data.model_id;
                 if (data.target_tokens) this.ctxBenchTarget = data.target_tokens;
                 this.ctxBenchRunning = true;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.connectContextBenchSSE(data.bench_id);
@@ -7770,6 +8200,8 @@
                 this.benchBenchId = data.bench_id;
                 this._restoreBenchRunSource(data);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchOtherActive = null;
                 this.connectBenchSSE(data.bench_id);
             },
@@ -7837,6 +8269,8 @@
                 this.benchBenchId = other.bench_id;
                 this._restoreBenchRunSource(other, keepForm);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchSingleResults = [];
                 this.benchBatchResults = [];
                 this.benchUploadResults = [];
@@ -7855,6 +8289,9 @@
                 // the run is still active. Use case: user wants to keep
                 // reviewing their previous result for a moment.
                 this.benchOtherActive = null;
+                window.omlxRestoreFocus?.(['#bench-model-select', '#main-content'], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
             // Bench sub-tab
@@ -8035,6 +8472,7 @@
                 const data = res.data;
                 this.accQueue = data.queue || [];
                 this.accRunning = data.running || false;
+                this.accCancelling = false;
                 this.accCurrentModel = data.current_model || '';
                 if (data.last_progress) this.accProgress = data.last_progress;
 
@@ -8104,6 +8542,7 @@
                                 break;
                             case 'done':
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 if (typeof window.omlxAnnounce === 'function') {
                                     window.omlxAnnounce(window.t('acc_bench.progress.completed'), 'polite');
@@ -8114,6 +8553,7 @@
                             case 'error':
                                 this.accError = data.message;
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 this.loadAccQueueStatus();
                                 break;
@@ -8164,16 +8604,26 @@
             },
 
             async cancelAccuracyBenchmark() {
-                await this._apiJson('/admin/api/bench/accuracy/cancel', { method: 'POST', redirectOn401: false });
-                this.accRunning = false;
-                this.accProgress = null;
-                this.accQueue = [];
-                this.accCurrentModel = '';
-                if (this.accEventSource) {
-                    this.accEventSource.close();
-                    this.accEventSource = null;
-                }
-                if (typeof window.omlxAnnounce === 'function') {
+                if (this.accCancelling) return;
+                const ok = await this._cancelBenchmarkRun({
+                    url: '/admin/api/bench/accuracy/cancel',
+                    cancellingField: 'accCancelling',
+                    errorField: 'accError',
+                    clearCancellingOnSuccess: true,
+                    onSuccess: () => {
+                        this._stopAccPolling();
+                        this.accRunning = false;
+                        this.accProgress = null;
+                        this.accQueue = [];
+                        this.accCurrentModel = '';
+                        this.accCurrentBenchId = null;
+                        if (this.accEventSource) {
+                            this.accEventSource.close();
+                            this.accEventSource = null;
+                        }
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('acc_bench.progress.cancelled'), 'polite');
                 }
             },
@@ -9535,6 +9985,20 @@
             },
 
             resetThemeToken(mode, token) {
+                const hexInput = typeof document !== 'undefined'
+                    ? document.getElementById(`theme-token-${mode}-${token}`)
+                    : null;
+                const activeCell = typeof document !== 'undefined'
+                    ? document.activeElement?.closest?.('.theme-token-cell')
+                    : null;
+                const cell = (activeCell && (!hexInput || activeCell.contains(hexInput)))
+                    ? activeCell
+                    : hexInput?.closest?.('.theme-token-cell');
+                window.omlxRestoreFocus?.([
+                    () => cell?.querySelector('input[type="color"]'),
+                    () => cell?.querySelector('.theme-hex-input'),
+                    hexInput,
+                ], { immediate: true });
                 this.customThemeDraft[mode][token] = this.customThemeDefaults[mode][token];
             },
 
@@ -10016,6 +10480,18 @@
                 }
             },
 
+            async pauseHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { hf_token: this.hfToken || '' },
+                });
+            },
+
             async cancelHFDownload(taskId) {
                 return this._hubTaskAction('hf', 'POST', `cancel/${taskId}`);
             },
@@ -10030,8 +10506,19 @@
                 return this._hubTaskAction('hf', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
-            async deleteHFModel(modelName) {
+            async deleteHFModel(modelName, sourceEl = null) {
+                const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
+                const row = sourceEl?.closest?.('[data-model-row]') || null;
+                const listEl = row?.closest?.('[data-model-list]')
+                    || (typeof document !== 'undefined' ? document.querySelector('[data-model-list]') : null);
+                const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
+                const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
+                const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
                 this.hfDeleteConfirm = null;
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    '#main-content',
+                ], { nextTick });
                 try {
                     const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
@@ -10048,6 +10535,18 @@
                     this.hfError = window.t('js.error.delete_model_connection');
                     setTimeout(() => { this.hfError = ''; }, 5000);
                 }
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    () => {
+                        if (!listEl) return null;
+                        const rows = Array.from(listEl.querySelectorAll('[data-model-row]'));
+                        if (!rows.length) return null;
+                        const idx = deletedIndex >= 0 ? Math.min(deletedIndex, rows.length - 1) : 0;
+                        return rows[idx]?.querySelector('button, a[href]');
+                    },
+                    '[data-clearable-search-input]',
+                    '#main-content',
+                ], { nextTick });
             },
 
             startHFRefresh() {
@@ -10100,20 +10599,32 @@
             // =================================================================
 
             async loadOQModels() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
-                if (ok) {
-                    this.oqModels = data.models || [];
-                    this.oqAllModels = data.all_models || [];
-                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
-                        this.symPresets = data.sym_presets;
+                if (this.oqModelsLoading) return;
+                this.oqModelsLoading = true;
+                this.oqModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/oq/models', {
+                        redirectOn401: false,
+                        errorField: 'oqModelsError',
+                        fallbackErrorKey: 'js.error.load_oq_models_failed',
+                    });
+                    if (ok) {
+                        this.oqModelsError = '';
+                        this.oqModels = data.models || [];
+                        this.oqAllModels = data.all_models || [];
+                        if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                            this.symPresets = data.sym_presets;
+                        }
+                        this.oqModelsLoaded = true;
                     }
-                    this.oqModelsLoaded = true;
-                }
-                if (this.symPresets.length === 0) {
-                    await this.loadSymPresets();
-                }
-                if (this.symPresets.length === 0) {
-                    this.symPresets = this.symPresetList();
+                    if (this.symPresets.length === 0) {
+                        await this.loadSymPresets();
+                    }
+                    if (this.symPresets.length === 0) {
+                        this.symPresets = this.symPresetList();
+                    }
+                } finally {
+                    this.oqModelsLoading = false;
                 }
             },
 
@@ -10309,8 +10820,13 @@
             },
 
             async loadOQTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', {
+                    redirectOn401: false,
+                    errorField: 'oqTasksError',
+                    fallbackErrorKey: 'js.error.load_oq_tasks_failed',
+                });
                 if (!ok) return;
+                this.oqTasksError = '';
                 this.oqTasks = data.tasks || [];
                 const hasActive = this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                 if (!hasActive) {
@@ -10323,18 +10839,52 @@
             },
 
             async cancelOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.cancel_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             async removeOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.remove_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             startOQRefresh() {
                 this.stopOQRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._oqRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadOQTasks();
                 }, 2000);
             },
@@ -10538,11 +11088,23 @@
             },
 
             async loadUploadOqModels() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', { redirectOn401: false });
-                if (ok) {
-                    this.uploadOqModels = data.oq_models || [];
-                    this.uploadAllModels = data.all_models || [];
-                    this.uploadOqModelsLoaded = true;
+                if (this.uploadModelsLoading) return;
+                this.uploadModelsLoading = true;
+                this.uploadModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', {
+                        redirectOn401: false,
+                        errorField: 'uploadModelsError',
+                        fallbackErrorKey: 'js.error.load_upload_models_failed',
+                    });
+                    if (ok) {
+                        this.uploadModelsError = '';
+                        this.uploadOqModels = data.oq_models || [];
+                        this.uploadAllModels = data.all_models || [];
+                        this.uploadOqModelsLoaded = true;
+                    }
+                } finally {
+                    this.uploadModelsLoading = false;
                 }
             },
 
@@ -10590,8 +11152,13 @@
             },
 
             async loadUploadTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', {
+                    redirectOn401: false,
+                    errorField: 'uploadTasksError',
+                    fallbackErrorKey: 'js.error.load_upload_tasks_failed',
+                });
                 if (!ok) return;
+                this.uploadTasksError = '';
                 this.uploadTasks = data.tasks || [];
                 if (!this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                     this.stopUploadRefresh();
@@ -10599,18 +11166,52 @@
             },
 
             async cancelUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.cancel_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             async removeUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.remove_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             startUploadRefresh() {
                 this.stopUploadRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._uploadRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadUploadTasks();
                 }, 2000);
             },
@@ -11385,6 +11986,18 @@
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
+
+            async pauseMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || '' },
+                });
+            },
 
             async cancelMSDownload(taskId) {
                 return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);

@@ -186,6 +186,26 @@ struct ServerScreen: View {
                     RowSwitch(isOn: $vm.hfCacheEnabled)
                 }
                 Row(
+                    label: String(localized: "server.row.ollama_models",
+                                  defaultValue: "Use Ollama model store",
+                                  comment: "Row label for enabling read-only Ollama model store discovery"),
+                    sublabel: String(localized: "server.row.ollama_models.sub",
+                                     defaultValue: "Discover GGUF models read-only from \(vm.ollamaModelsPath).",
+                                     comment: "Sublabel for enabling Ollama model store discovery")
+                ) {
+                    RowSwitch(isOn: $vm.ollamaModelsEnabled)
+                }
+                Row(
+                    label: String(localized: "server.row.lmstudio_models",
+                                  defaultValue: "Use LM Studio model store",
+                                  comment: "Row label for enabling read-only LM Studio model store discovery"),
+                    sublabel: String(localized: "server.row.lmstudio_models.sub",
+                                     defaultValue: "Discover GGUF models read-only from \(vm.lmstudioModelsPath).",
+                                     comment: "Sublabel for enabling LM Studio model store discovery")
+                ) {
+                    RowSwitch(isOn: $vm.lmstudioModelsEnabled)
+                }
+                Row(
                     label: String(localized: "server.row.hf_token",
                                   defaultValue: "Hugging Face token",
                                   comment: "Row label for the write-only Hugging Face access token input"),

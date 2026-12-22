@@ -131,3 +131,48 @@ test('_submitHubDownload handles HTTP error detail and AbortError timeout', asyn
     assert.equal(timeoutApp.msError, 'js.error.ms_timeout');
     assert.equal(timeoutApp.msDownloading, false);
 });
+
+test('pause and resume helpers call HF and MS pause/resume endpoints', async () => {
+    const calls = [];
+    const { app } = createHarness(async (url, opts) => {
+        calls.push({ url, opts });
+        return { ok: true, status: 200, json: async () => ({ success: true, tasks: [] }) };
+    });
+    let hfRefreshed = false;
+    let msRefreshed = false;
+    app._loadHubTasks = async () => {};
+    app.startHFRefresh = () => { hfRefreshed = true; };
+    app.startMSRefresh = () => { msRefreshed = true; };
+    app.hfToken = 'hf_tok';
+    app.msToken = 'ms_tok';
+
+    await app.pauseHFDownload('hf-1');
+    await app.resumeHFDownload('hf-1');
+    await app.pauseMSDownload('ms-1');
+    await app.resumeMSDownload('ms-1');
+
+    assert.deepEqual(
+        calls.map(c => [c.opts.method, c.url]),
+        [
+            ['POST', '/admin/api/hf/pause/hf-1'],
+            ['POST', '/admin/api/hf/resume/hf-1'],
+            ['POST', '/admin/api/ms/pause/ms-1'],
+            ['POST', '/admin/api/ms/resume/ms-1'],
+        ],
+    );
+    assert.deepEqual(JSON.parse(calls[1].opts.body), { hf_token: 'hf_tok' });
+    assert.deepEqual(JSON.parse(calls[3].opts.body), { ms_token: 'ms_tok' });
+    assert.equal(hfRefreshed, true);
+    assert.equal(msRefreshed, true);
+});
+
+test('_models.html wires paused badge, frozen progress bar, and pause/resume controls for HF and MS', () => {
+    const modelsHtml = fs.readFileSync(
+        path.join(root, 'omlx_web/templates/dashboard/_models.html'),
+        'utf8',
+    );
+    assert.match(modelsHtml, /bg-amber-50 text-amber-700 border border-amber-200.*task\.status === 'paused'/);
+    assert.match(modelsHtml, /task\.status === 'downloading' \|\| task\.status === 'paused'/);
+    assert.match(modelsHtml, /'pauseHFDownload', 'resumeHFDownload', 'cancelHFDownload'/);
+    assert.match(modelsHtml, /'pauseMSDownload', 'resumeMSDownload', 'cancelMSDownload'/);
+});

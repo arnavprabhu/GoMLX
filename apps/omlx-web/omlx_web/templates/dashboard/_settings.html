@@ -44,28 +44,15 @@
                     ] %}
                     <div class="settings-layout" x-init="settingsWatchScroll()">
                         <aside class="settings-rail" aria-label="{{ t('settings.sections.label') }}">
-                            <div class="settings-rail__search">
-                                <i data-lucide="search" class="settings-rail__search-icon w-4 h-4" aria-hidden="true"></i>
-                                <input id="global-settings-search"
-                                       type="text"
-                                       x-model="globalSettingsSearch"
-                                       @input="applyGlobalSettingsSearch()"
-                                       @keydown.escape="if (globalSettingsSearch.trim()) { $event.preventDefault(); $event.stopPropagation(); clearGlobalSettingsSearch(); }"
-                                       placeholder="{{ t('settings.search.placeholder') }}"
-                                       aria-label="{{ t('settings.search.aria_label') }}"
-                                       autocomplete="off"
-                                       spellcheck="false"
-                                       class="settings-rail__search-input">
-                                <button type="button"
-                                        x-show="globalSettingsSearch.trim().length > 0"
-                                        x-cloak
-                                        @click="clearGlobalSettingsSearch()"
-                                        aria-label="{{ t('settings.search.clear') }}"
-                                        title="{{ t('settings.search.clear') }}"
-                                        class="settings-rail__search-clear">
-                                    <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
-                                </button>
-                            </div>
+                            {{ ui.settings_search_field(
+                                'global-settings-search',
+                                'globalSettingsSearch',
+                                'applyGlobalSettingsSearch()',
+                                'clearGlobalSettingsSearch({ restoreFocus: true, announce: true })',
+                                placeholder=t('settings.search.placeholder'),
+                                aria_label=t('settings.search.aria_label'),
+                                clear_label=t('settings.search.clear')
+                            ) }}
                             <nav class="settings-rail__nav" aria-label="{{ t('settings.sections.label') }}">
                                 {%- for sid, title in settings_rail %}
                                 <a href="#{{ sid }}" class="settings-rail__item"
@@ -414,6 +401,18 @@
                                        x-text="globalSettings.huggingface.hf_cache_path"></p>
                                 {% endset %}
                                 {{ ui.setting_switch('settings.model.hf_cache', 'globalSettings.huggingface.hf_cache_enabled', 'settings.model.hf_cache_desc', input_id='settings-model-hf-cache', hint_html=hf_cache_path_hint) }}
+                                {% set ollama_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.ollama_models_path"
+                                       x-text="globalSettings.model.ollama_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.ollama_models', 'globalSettings.model.ollama_models_enabled', 'settings.model.ollama_models_desc', input_id='settings-model-ollama', hint_html=ollama_models_path_hint) }}
+                                {% set lmstudio_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.lmstudio_models_path"
+                                       x-text="globalSettings.model.lmstudio_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.lmstudio_models', 'globalSettings.model.lmstudio_models_enabled', 'settings.model.lmstudio_models_desc', input_id='settings-model-lmstudio', hint_html=lmstudio_models_path_hint) }}
                                 {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"
@@ -683,11 +682,28 @@
                             {% endcall %}
                             <div class="divide-y divide-neutral-100">
                                 <div class="px-4 sm:px-6 py-4">
-                                    {% call(input_id, label_id) ui.setting_row('settings.mcp.config_path', 'settings.mcp.config_path_hint', row_cls='', gap='gap-2', input_id='settings-mcp-config-path') %}
-                                        <input id="{{ input_id }}" type="text" x-model="globalSettings.mcp.config_path" placeholder="{{ t('settings.mcp.config_placeholder') }}"
-                                               class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                    {% call(input_id, label_id) ui.setting_row('settings.mcp.config_path', 'settings.mcp.config_path_hint', row_cls='', gap='gap-3', input_id='settings-mcp-config-path', label_wrap_cls='sm:max-w-sm', hint_id='settings-mcp-config-path-hint') %}
+                                        <div class="w-full sm:w-auto sm:min-w-[22rem] sm:max-w-lg flex-1 sm:flex-initial">
+                                            <div class="flex flex-col sm:flex-row sm:items-center gap-2">
+                                                <input id="{{ input_id }}" type="text" x-model="globalSettings.mcp.config_path" placeholder="{{ t('settings.mcp.config_placeholder') }}"
+                                                       {{ ui.error_attrs('', 'settings-mcp-env-override', error_expr='mcpStatus.env_override', hint_id='settings-mcp-config-path-hint') }}
+                                                       :class="mcpConfigPathDirty ? 'border-neutral-900 ring-2 ring-neutral-900/15' : 'border-neutral-200'"
+                                                       class="w-full sm:flex-1 px-3 py-2 text-xs border rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono">
+                                                <button type="button"
+                                                        x-show="mcpConfigPathDirty" x-cloak
+                                                        @click="reloadMcp()"
+                                                        :disabled="mcpReloading"
+                                                        class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-neutral-900 text-white hover:bg-neutral-800 transition-colors disabled:opacity-50 flex-shrink-0">
+                                                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5" :class="mcpReloading ? 'animate-spin' : ''" aria-hidden="true"></i>
+                                                    <span x-text="mcpReloading ? window.t('settings.mcp.reloading') : window.t('settings.mcp.save_and_reload')">{{ t('settings.mcp.save_and_reload') }}</span>
+                                                </button>
+                                            </div>
+                                            <p x-show="mcpConfigPathDirty" x-cloak class="mt-1.5 text-xs text-amber-700">
+                                                {{ t('settings.mcp.unsaved_path_hint') }}
+                                            </p>
+                                        </div>
                                     {% endcall %}
-                                    <p x-show="mcpStatus.env_override" x-cloak class="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                    <p id="settings-mcp-env-override" x-show="mcpStatus.env_override" x-cloak class="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                                         <span x-text="window.t('settings.mcp.env_override_note').replace('{path}', mcpStatus.env_override || '')"></span>
                                     </p>
                                 </div>
@@ -695,13 +711,24 @@
                                 <div class="px-4 sm:px-6 py-4 space-y-3">
                                     {% call ui.status_banner('mcpError', kind='alert', cls='flex items-center gap-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700') %}
                                         <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-red-500 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
-                                        <span class="font-mono break-words" x-text="mcpError"></span>
+                                        <span class="font-mono break-words flex-1" x-text="mcpError"></span>
+                                        <button type="button"
+                                                x-show="mcpLoadFailed" x-cloak
+                                                @click="loadMcpStatus()"
+                                                :disabled="mcpLoading"
+                                                class="ml-auto flex-shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium border border-red-200 bg-white text-red-700 hover:bg-red-100 transition-colors disabled:opacity-50">
+                                            {{ t('settings.mcp.retry') }}
+                                        </button>
                                     {% endcall %}
                                     <div class="flex items-center justify-between gap-2">
-                                        <span class="text-sm font-medium text-neutral-700"
+                                        <span id="settings-mcp-servers-heading"
+                                              role="status"
+                                              aria-live="polite"
+                                              aria-atomic="true"
+                                              class="text-sm font-medium text-neutral-700"
                                               x-text="mcpStatus.total_count > 0 ? window.t('settings.mcp.servers_summary').replace('{connected}', mcpStatus.connected_count).replace('{total}', mcpStatus.total_count) : window.t('settings.mcp.servers_heading')">{{ t('settings.mcp.servers_heading') }}</span>
                                         <button type="button"
-                                                x-show="mcpStatus.configured && mcpStatus.total_count > 0" x-cloak
+                                                x-show="!mcpLoading && mcpStatus.configured && mcpStatus.total_count > 0" x-cloak
                                                 @click="refreshMcpTools()"
                                                 :disabled="mcpRefreshingTools"
                                                 class="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-900 transition-colors disabled:opacity-50">
@@ -709,18 +736,24 @@
                                             <span x-text="mcpRefreshingTools ? window.t('settings.mcp.refreshing_tools') : window.t('settings.mcp.refresh_tools')">{{ t('settings.mcp.refresh_tools') }}</span>
                                         </button>
                                     </div>
-                                    <div x-show="!mcpStatus.configured && mcpStatus.servers.length === 0" x-cloak
+                                    <div x-show="mcpLoading" x-cloak
+                                         class="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-500 flex items-center gap-2">
+                                        <i data-lucide="loader-2" class="w-3.5 h-3.5 animate-spin text-neutral-400" aria-hidden="true"></i>
+                                        <span>{{ t('settings.mcp.loading_status') }}</span>
+                                    </div>
+                                    <div x-show="!mcpLoading && !mcpLoadFailed && !mcpStatus.configured && mcpStatus.servers.length === 0" x-cloak
                                          class="rounded-xl border border-dashed border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-500">
                                         {{ t('settings.mcp.empty_unconfigured') }}
                                     </div>
-                                    <div x-show="mcpStatus.configured && mcpStatus.servers.length === 0" x-cloak
+                                    <div x-show="!mcpLoading && !mcpLoadFailed && mcpStatus.configured && mcpStatus.servers.length === 0" x-cloak
                                          class="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-500">
                                         {{ t('settings.mcp.empty_no_servers') }}
                                     </div>
-                                    <div x-show="mcpStatus.servers.length > 0" x-cloak
-                                         class="border border-neutral-200 rounded-xl divide-y divide-neutral-200 bg-white overflow-hidden">
+                                    <ul x-show="!mcpLoading && mcpStatus.servers.length > 0" x-cloak
+                                        aria-labelledby="settings-mcp-servers-heading"
+                                        class="border border-neutral-200 rounded-xl divide-y divide-neutral-200 bg-white overflow-hidden">
                                         <template x-for="srv in mcpStatus.servers" :key="srv.name">
-                                            <div class="p-4">
+                                            <li class="p-4">
                                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                                     <div class="flex flex-wrap items-center gap-2 min-w-0">
                                                         <span class="text-sm font-semibold text-neutral-900" x-text="srv.name"></span>
@@ -734,39 +767,45 @@
                                                         </span>
                                                     </div>
                                                     <div class="flex items-center gap-2 flex-shrink-0">
-                                                        <button type="button"
-                                                                x-show="srv.tools_count > 0" x-cloak
-                                                                @click="toggleMcpServerTools(srv.name)"
-                                                                :aria-expanded="Boolean(mcpExpandedServers[srv.name])"
-                                                                class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors">
+                                                        {% call ui.disclosure_button(
+                                                            'mcpExpandedServers[srv.name]',
+                                                            'toggleMcpServerTools(srv.name)',
+                                                            cls='inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors',
+                                                            controls_expr="window.omlxCommon.domId('mcp-server-tools', srv.name)",
+                                                            show_expr='srv.tools_count > 0',
+                                                            aria_label_expr='mcpToolsToggleLabel(srv)',
+                                                            attrs='x-cloak'
+                                                        ) %}
                                                             <span x-text="window.t('settings.mcp.tools_count').replace('{count}', srv.tools_count)"></span>
                                                             <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5 transition-transform duration-150" :class="mcpExpandedServers[srv.name] ? 'rotate-180' : ''" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-                                                        </button>
+                                                        {% endcall %}
                                                         <button type="button"
                                                                 @click="reconnectMcpServer(srv.name)"
                                                                 :disabled="Boolean(mcpReconnecting[srv.name])"
+                                                                :aria-label="mcpReconnectButtonLabel(srv.name)"
                                                                 class="px-2.5 py-1 rounded-lg text-xs font-medium border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-50 hover:text-neutral-900 transition-colors disabled:opacity-50"
                                                                 x-text="mcpReconnecting[srv.name] ? window.t('settings.mcp.reconnecting') : window.t('settings.mcp.reconnect')"></button>
                                                     </div>
                                                 </div>
-                                                <div x-show="mcpExpandedServers[srv.name] && srv.tools && srv.tools.length > 0" x-cloak
+                                                <div :id="window.omlxCommon.domId('mcp-server-tools', srv.name)"
+                                                     x-show="mcpExpandedServers[srv.name] && srv.tools && srv.tools.length > 0" x-cloak
                                                      class="mt-3 ml-1 pl-3 border-l-2 border-neutral-200">
-                                                    <div class="bg-neutral-50 border border-neutral-200 rounded-lg px-3 py-2 divide-y divide-neutral-200">
+                                                    <ul class="bg-neutral-50 border border-neutral-200 rounded-lg px-3 py-2 divide-y divide-neutral-200">
                                                         <template x-for="tool in srv.tools" :key="tool.name">
-                                                            <div class="py-1.5 flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-3">
+                                                            <li class="py-1.5 flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-3">
                                                                 <code class="font-mono text-xs font-medium text-neutral-900 flex-shrink-0" x-text="tool.name"></code>
                                                                 <span class="text-xs text-neutral-500 break-words" x-text="tool.description"></span>
-                                                            </div>
+                                                            </li>
                                                         </template>
-                                                    </div>
+                                                    </ul>
                                                 </div>
                                                 {% call ui.status_banner('srv.error', kind='alert', wrapper_cls='mt-2.5', cls='flex items-center gap-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs font-mono text-red-700 break-words') %}
                                                     <svg aria-hidden="true" focusable="false" class="w-4 h-4 text-red-500 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
                                                     <span x-text="srv.error"></span>
                                                 {% endcall %}
-                                            </div>
+                                            </li>
                                         </template>
-                                    </div>
+                                    </ul>
                                 </div>
                             </div>
                         </div>
@@ -976,19 +1015,13 @@
                         </div>
 
                         <!-- Search Empty State -->
-                        <div x-show="globalSettingsSearchActive && globalSettingsSearchTotalMatches === 0"
-                             x-cloak
-                             class="settings-search-empty">
-                            <i data-lucide="search" class="w-6 h-6 text-neutral-400" aria-hidden="true"></i>
-                            <p class="text-sm font-semibold text-neutral-900">{{ t('settings.search.empty_title') }}</p>
-                            <p class="text-xs text-neutral-500"
-                               x-text="window.t('settings.search.empty_hint').replace('{query}', globalSettingsSearch.trim())"></p>
-                            <button type="button"
-                                    @click="clearGlobalSettingsSearch()"
-                                    class="mt-2 px-4 py-1.5 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 rounded-full hover:bg-neutral-50 transition-colors">
-                                {{ t('settings.search.clear') }}
-                            </button>
-                        </div>
+                        {{ ui.settings_search_empty(
+                            'globalSettingsSearchActive && globalSettingsSearchTotalMatches === 0',
+                            t('settings.search.empty_title'),
+                            "window.t('settings.search.empty_hint').replace('{query}', globalSettingsSearch.trim())",
+                            'clearGlobalSettingsSearch({ restoreFocus: true, announce: true })',
+                            clear_label=t('settings.search.clear')
+                        ) }}
 
                         <!-- Persistent live region for unsaved-changes and save-error announcements -->
                         {% call ui.status_banner('globalSettingsDirty || saveError', kind='status', wrapper_cls='sr-only', attrs='x-text="saveError || globalSettingsDirtySummary"') %}{% endcall %}
@@ -1609,16 +1642,16 @@
                                                 </div>
                                                 <template x-for="mode in ['light', 'dark']" :key="mode">
                                                     <div class="theme-token-cell theme-mode-cell" :style="themeModeCellStyle(mode)">
-                                                        <button type="button" @click="resetThemeToken(mode, token)"
+                                                        <button type="button" data-theme-token-reset @click="resetThemeToken(mode, token)"
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
                                                                 :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
-                                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5" aria-hidden="true"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
-                                                            <input type="color" :value="themeTokenColor(mode, token)"
+                                                            <input type="color" data-theme-token-color :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
                                                                    :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>

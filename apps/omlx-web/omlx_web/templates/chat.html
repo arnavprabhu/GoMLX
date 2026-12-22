@@ -1503,8 +1503,8 @@
                     autocomplete='current-password',
                     aria_label=t('login.login.label_api_key'),
                     placeholder=t('chat.api_key_placeholder'),
-                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong disabled:opacity-60 disabled:cursor-not-allowed',
-                    disabled_expr='apiKeyVerifying',
+                    cls='w-full px-4 py-3 border border-line rounded-xl mb-4 focus:border-line-strong read-only:opacity-60 read-only:cursor-not-allowed disabled:opacity-60 disabled:cursor-not-allowed',
+                    readonly_expr='apiKeyVerifying',
                     invalid_expr='apiKeyError',
                     error_id='chat_api_key_error',
                     input_expr="apiKeyError = ''",
@@ -1512,8 +1512,9 @@
                     attrs='x-ref="apiKeyInput" autofocus @keydown.enter="saveApiKey"'
                 ) }}
                 <button type="button" @click="saveApiKey"
-                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
-                    :disabled="apiKeyVerifying || !apiKeyInput.trim()"
+                    class="w-full inline-flex items-center justify-center gap-2 bg-accent text-accent-fg px-6 py-3 rounded-xl font-medium transition-all hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
+                    :disabled="!apiKeyInput.trim()"
+                    :aria-disabled="apiKeyVerifying ? 'true' : null"
                     :aria-busy="apiKeyVerifying ? 'true' : 'false'">
                     <svg x-show="apiKeyVerifying" x-cloak class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
@@ -1580,15 +1581,23 @@
                 {{ t('chat.new_chat') }}
             </button>
             <!-- Search chats -->
-            <div x-show="chatHistory.length > 0" class="relative">
-                <i data-lucide="search" class="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--text-tertiary);"></i>
-                <input type="text" x-model="chatSearchQuery" :placeholder="window.t('chat.search_chats_placeholder')"
-                    aria-label="{{ t('chat.search_chats_placeholder') }}"
-                    x-ref="chatSearchInput"
-                    class="w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:border-line-strong"
-                    style="color: var(--text-primary);">
-                {{ ui.icon_button('x', "chatSearchQuery = ''", aria_label_expr="window.t('chat.clear_search')", title_expr="window.t('chat.clear_search')", show_expr='chatSearchQuery', cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt', icon_cls='w-3 h-3', icon_style='color: var(--text-tertiary);') }}
-            </div>
+            {{ ui.clearable_search(
+                'chatSearchQuery',
+                aria_label=t('chat.search_chats_placeholder'),
+                placeholder_expr="window.t('chat.search_chats_placeholder')",
+                wrapper_cls='relative',
+                show_expr='chatHistory.length > 0',
+                input_ref='chatSearchInput',
+                input_cls='w-full pl-9 pr-9 py-1.5 text-xs border border-line rounded-lg bg-surface-muted focus:border-line-strong',
+                input_style='color: var(--text-primary);',
+                search_icon_cls='w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none',
+                search_icon_style='color: var(--text-tertiary);',
+                clear_aria_label_expr="window.t('chat.clear_search')",
+                clear_title_expr="window.t('chat.clear_search')",
+                clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded hover:bg-surface-alt',
+                clear_icon_cls='w-3 h-3',
+                clear_icon_style='color: var(--text-tertiary);'
+            ) }}
         </div>
 
         <!-- Chat History -->
@@ -2501,9 +2510,9 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary') %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
-                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);"></i>
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
                             <span class="font-semibold flex-shrink-0" style="color: var(--text-primary);">{{ t('chat.recovery.refresh_failed_title') }}</span>
                             <span class="truncate" x-text="modelsRefreshError"></span>
@@ -2514,14 +2523,9 @@
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
                         </button>
-                        <button type="button" @click="modelsRefreshError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
-                        </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2533,11 +2537,6 @@
                         <button type="button" @click="_adminModelsList = null; selectModel(currentModel)"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.models_retry') }}
-                        </button>
-                        <button type="button" @click="modelSwitchError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -3096,9 +3095,9 @@
             <div x-show="rightSidebarTab === 'profile'" class="px-4 py-3 space-y-3">
 
                 <!-- Profile list -->
-                <div class="space-y-0.5">
+                <div data-prompt-profile-list class="space-y-0.5">
                     <template x-for="p in promptProfiles" :key="p.name">
-                        <div>
+                        <div data-prompt-profile-row>
                             <!-- Normal row -->
                             <template x-if="!(editingPromptProfileName && activePromptProfile === p.name)">
                                 <div class="flex items-center gap-2 px-3 py-2 rounded-lg group transition-colors"
@@ -3118,27 +3117,32 @@
                                             aria-label="{{ t('chat.profile_rename_tooltip') }}">
                                             <i data-lucide="pencil" class="w-3 h-3" style="color: var(--text-tertiary);"></i>
                                         </button>
-                                        <template x-if="profileDeleteConfirm !== p.name && p.name !== 'System Default'">
-                                            <button type="button" @click.stop="profileDeleteConfirm = p.name"
-                                                class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded hover:bg-red-50 transition-colors" title="{{ t('chat.profile_delete_tooltip') }}"
-                                                aria-label="{{ t('chat.profile_delete_tooltip') }}">
-                                                <i data-lucide="trash-2" class="w-3 h-3 text-danger"></i>
-                                            </button>
-                                        </template>
-                                        <template x-if="profileDeleteConfirm === p.name">
-                                            <span class="flex items-center gap-1">
-                                                <button type="button" @click.stop="deletePromptProfile(p.name)"
-                                                    aria-label="{{ t('chat.profile_delete_tooltip') }}"
-                                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-green-600 hover:bg-surface-muted rounded">
-                                                    <i data-lucide="check" class="w-3 h-3"></i>
-                                                </button>
-                                                <button type="button" @click.stop="profileDeleteConfirm = null"
-                                                    aria-label="{{ t('chat.system_prompt.cancel') }}"
-                                                    class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-red-500 hover:bg-surface-muted rounded">
-                                                    <i data-lucide="x" class="w-3 h-3"></i>
-                                                </button>
-                                            </span>
-                                        </template>
+                                        {{ ui.inline_confirm(
+                                            is_open_expr='profileDeleteConfirm === p.name',
+                                            trigger_show_expr="profileDeleteConfirm !== p.name && p.name !== 'System Default'",
+                                            open_expr='profileDeleteConfirm = p.name',
+                                            confirm_expr='deletePromptProfile(p.name)',
+                                            cancel_expr='profileDeleteConfirm = null',
+                                            trigger_cls='min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded hover:bg-red-50 transition-colors',
+                                            trigger_icon='trash-2',
+                                            trigger_icon_cls='w-3 h-3 text-danger',
+                                            trigger_title=t('chat.profile_delete_tooltip'),
+                                            trigger_aria_label=t('chat.profile_delete_tooltip'),
+                                            confirm_icon='check',
+                                            confirm_icon_cls='w-3 h-3',
+                                            confirm_aria_label=t('chat.profile_delete_tooltip'),
+                                            confirm_cls='min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-green-600 hover:bg-surface-muted rounded',
+                                            cancel_icon='x',
+                                            cancel_icon_cls='w-3 h-3',
+                                            cancel_aria_label=t('chat.system_prompt.cancel'),
+                                            cancel_cls='min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-red-500 hover:bg-surface-muted rounded',
+                                            container_tag='span',
+                                            container_cls='inline-flex items-center',
+                                            confirm_group_tag='span',
+                                            confirm_group_cls='flex items-center gap-1',
+                                            use_if=True,
+                                            click_stop=True
+                                        ) }}
                                     </div>
                                 </div>
                             </template>
@@ -6750,8 +6754,25 @@
             this.apiKeyError = e?.message || window.t('chat.models_error_description');
         } finally {
             this.apiKeyVerifying = false;
+            if (!this.apiKeySet) {
+                this.$nextTick?.(() => {
+                    const target = this.$refs?.apiKeyInput || '#chat_api_key';
+                    if (window.omlxCommon?.focusFirstAvailable) {
+                        window.omlxCommon.focusFirstAvailable([target, '#chat_api_key']);
+                    } else {
+                        this.$refs?.apiKeyInput?.focus?.();
+                    }
+                });
+            }
         }
         if (this.apiKeySet) {
+            this.$nextTick?.(() => {
+                if (window.omlxCommon?.focusFirstAvailable) {
+                    window.omlxCommon.focusFirstAvailable([this.$refs?.messageInput]);
+                } else if (this.$refs?.messageInput && !this.$refs.messageInput.disabled) {
+                    this.$refs.messageInput.focus?.();
+                }
+            });
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -7342,6 +7363,9 @@
 
     deletePromptProfile(name) {
         if (name === 'System Default') return;
+        const deletedIndex = this.promptProfiles.findIndex(p => p.name === name);
+        const listEl = document.activeElement?.closest?.('[data-prompt-profile-list]')
+            || document.querySelector('[data-prompt-profile-list]');
         this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
         if (this.activePromptProfile === name) {
             this.activePromptProfile = null;
@@ -7354,6 +7378,17 @@
                 'polite'
             );
         }
+        window.omlxRestoreFocus?.([
+            () => {
+                if (!listEl) return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-prompt-profile-row]'));
+                if (!rows.length) return null;
+                const idx = deletedIndex >= 0 ? Math.min(deletedIndex, rows.length - 1) : 0;
+                return rows[idx]?.querySelector('button');
+            },
+            () => listEl?.querySelector('button'),
+            '#main-content',
+        ], { nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined });
     },
 
     startRenamingPromptProfile() {
