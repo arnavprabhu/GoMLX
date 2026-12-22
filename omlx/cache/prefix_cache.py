@@ -1705,15 +1705,9 @@ class BlockAwarePrefixCache:
                 first_new_block_idx = len(block_table.block_ids)
             block = self.paged_cache.allocate_block()
             if not block:
-                # Retry once: a concurrent free() could have returned a
-                # block to the pool between the first attempt and here.
-                # There is no other source of capacity to fall back to --
-                # the free_block_queue only ever holds blocks already
-                # eligible for allocation, so a bare retry sees everything
-                # the old handle_memory_pressure/evict_lru_blocks pair
-                # could (they only recycled blocks already in that same
-                # free queue, never anything held by a live request).
-                # See docs/qwen35-hardening-and-optimization.md F3.
+                # Retry once in case a concurrent release or free made a block
+                # available; allocate_block already grows the pool and reclaims
+                # idle (ref_count == 0) blocks when at capacity.
                 block = self.paged_cache.allocate_block()
                 if not block:
                     logger.warning(f"Cannot allocate block for {request_id}")
@@ -2610,6 +2604,7 @@ class BlockAwarePrefixCache:
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
+            token_count = int(meta.get("token_count") or self.block_size)
             new_data: list[Any] = []
             replaced_indices: list[int] = []
             for i, layer in enumerate(data):
@@ -2650,6 +2645,21 @@ class BlockAwarePrefixCache:
                     if subs is None:
                         return True
                     new_data.append(("__cache_list__", subs))
+                elif type_name == "DeepseekV41Cache":
+                    state = compact_v41_state(
+                        snap_state,
+                        snap_layer.get("meta_state", ()),
+                        boundary_tc - token_count,
+                        boundary_tc,
+                    )
+                    marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
+                    new_data.append(
+                        (
+                            "__nstate__",
+                            marker_class,
+                            [self._clone_tensor(elem) for elem in state],
+                        )
+                    )
                 else:
                     return True
                 replaced_indices.append(i)

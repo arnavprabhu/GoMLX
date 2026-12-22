@@ -150,20 +150,108 @@ def test_image_processor_patch_layout_and_grid(applied):
     np.testing.assert_array_equal(first[0], first[1])
 
 
-def test_position_grid_swaps_axes_for_non_square_images(applied):
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, [0.5, 2.5, 10.5, 12.5, 20.5, 22.5, 30.5, 32.5]),
+        ({"use_ij_pos_encoding": True}, [5, 6, 7, 8, 25, 26, 27, 28]),
+    ],
+)
+def test_position_grid_for_non_square_images(applied, options, expected):
     import mlx.core as mx
+    from mlx_vlm.models.muse_glimmer.config import ModelConfig
     from mlx_vlm.models.muse_glimmer.vision import PatchEmbedder
 
-    config = SimpleNamespace(
-        patch_temporal=1, patch_size=1, hidden_size=1, pos_emb_height=4, pos_emb_width=4
-    )
-    embedder = PatchEmbedder(config)
+    vision = dict(hidden_size=1, pos_emb_height=4, pos_emb_width=4, **options)
+    config = ModelConfig.from_dict({"vision_config": vision})
+    embedder = PatchEmbedder(config.vision_config)
     table = 10.0 * mx.arange(4)[:, None] + mx.arange(4)[None]
     embedder.position_embedding_table.weight = table.reshape(16, 1)
-    # grid_sample with meshgrid(pos_h, pos_w, indexing="xy") on a 2x4 grid.
-    expected = [0.5, 2.5, 10.5, 12.5, 20.5, 22.5, 30.5, 32.5]
     actual = embedder._position_embeddings([(1, 2, 4)]).reshape(-1)
     assert mx.allclose(actual, mx.array(expected)).item()
+
+
+def test_position_grid_non_square_hypothesis(applied):
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    from mlx_vlm.models.muse_glimmer.config import ModelConfig
+    from mlx_vlm.models.muse_glimmer.vision import PatchEmbedder
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        temporal=st.integers(min_value=1, max_value=3),
+        height=st.integers(min_value=1, max_value=8),
+        width=st.integers(min_value=1, max_value=8),
+    )
+    def _check(temporal: int, height: int, width: int):
+        xy_cfg = ModelConfig.from_dict(
+            {
+                "vision_config": {
+                    "hidden_size": 1,
+                    "pos_emb_height": 4,
+                    "pos_emb_width": 4,
+                }
+            }
+        )
+        ij_cfg = ModelConfig.from_dict(
+            {
+                "vision_config": {
+                    "hidden_size": 1,
+                    "pos_emb_height": 4,
+                    "pos_emb_width": 4,
+                    "use_ij_pos_encoding": True,
+                }
+            }
+        )
+        xy_embedder = PatchEmbedder(xy_cfg.vision_config)
+        ij_embedder = PatchEmbedder(ij_cfg.vision_config)
+        table = (10.0 * mx.arange(4)[:, None] + mx.arange(4)[None]).reshape(16, 1)
+        xy_embedder.position_embedding_table.weight = table
+        ij_embedder.position_embedding_table.weight = table
+
+        ij_out = ij_embedder._position_embeddings([(temporal, height, width)])
+        xy_swapped = xy_embedder._position_embeddings([(temporal, width, height)])
+        mx.eval(ij_out, xy_swapped)
+        assert ij_out.shape == (temporal * height * width, 1)
+        assert bool(mx.isfinite(ij_out).all().item())
+        assert bool(mx.allclose(ij_out, xy_swapped).item())
+        if height == width:
+            xy_same = xy_embedder._position_embeddings([(temporal, height, width)])
+            mx.eval(xy_same)
+            assert bool(mx.allclose(ij_out, xy_same).item())
+
+    _check()
+
+
+def test_use_ij_pos_encoding_patch_is_noop_when_native():
+    from dataclasses import dataclass
+
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import _patch_use_ij_pos_encoding
+
+    @dataclass
+    class NativeVisionConfig:
+        pos_emb_height: int = 4
+        use_ij_pos_encoding: bool = False
+
+    class NativePatchEmbedder:
+        def __init__(self, config):
+            self.use_ij_pos_encoding = config.use_ij_pos_encoding
+
+        def _position_embeddings(self, grid):
+            return grid
+
+    orig_vc_init = NativeVisionConfig.__init__
+    orig_pe_init = NativePatchEmbedder.__init__
+    orig_pos = NativePatchEmbedder._position_embeddings
+
+    _patch_use_ij_pos_encoding(
+        SimpleNamespace(VisionConfig=NativeVisionConfig),
+        SimpleNamespace(PatchEmbedder=NativePatchEmbedder),
+    )
+
+    assert NativeVisionConfig.__init__ is orig_vc_init
+    assert NativePatchEmbedder.__init__ is orig_pe_init
+    assert NativePatchEmbedder._position_embeddings is orig_pos
 
 
 def test_nope_layers_skip_rope(applied):

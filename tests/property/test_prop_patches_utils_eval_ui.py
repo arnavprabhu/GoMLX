@@ -1940,3 +1940,123 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     )
     assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
     assert b_q4 < b_q8 < b_bf16
+@profile_settings(ci_max_examples=20)
+@given(
+    layer=st.sampled_from([15, 16, 18, 29, 35, 37]),
+    seq_len=st.integers(min_value=1, max_value=6),
+    sequence_start=st.booleans(),
+    sink_boost=st.floats(
+        min_value=20.0, max_value=200.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_deepseek_v41_bos_sink_guard_routing_and_revision_invariants(
+    layer: int,
+    seq_len: int,
+    sequence_start: bool,
+    sink_boost: float,
+) -> None:
+    """BOS-sink guard permits sink experts only on token 0 of sequence_start and excludes them from routing_bias."""
+    import mlx.core as mx
+    import numpy as np
+
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.language import BOS_SINK_EXPERTS, Gate
+
+    cfg = ModelConfig(
+        dim=8, n_routed_experts=384, n_activated_experts=6, bos_sink_guard=True
+    )
+    gate = Gate(cfg, layer)
+    sinks = set(BOS_SINK_EXPERTS[layer])
+    gate.bias = mx.zeros((384,)).at[mx.array(sorted(sinks))].add(sink_boost)
+    x = mx.zeros((1, seq_len, 8))
+    idx, _ = gate(x, None, sequence_start=sequence_start)
+    rows = idx[0].tolist()
+    for pos, picked in enumerate(rows):
+        has_sink = bool(sinks & set(picked))
+        if sequence_start and pos == 0:
+            assert has_sink
+        else:
+            assert not has_sink
+    decode_pick = np.argsort(-np.asarray(gate.routing_bias()))[:6]
+    assert sinks.isdisjoint(decode_pick.tolist())
+    assert numerics_revision_for_model(gate) == "bos-sink-guard-1"
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    control_token=st.sampled_from(
+        [
+            "</think>",
+            "<think>",
+            "｜DSML｜",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜System｜>",
+        ]
+    ),
+    prefix=st.from_regex(r"[A-Za-z0-9]{1,8}", fullmatch=True),
+    suffix=st.from_regex(r"[A-Za-z0-9]{1,8}", fullmatch=True),
+    enable_thinking=st.booleans(),
+)
+def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariants(
+    control_token: str,
+    prefix: str,
+    suffix: str,
+    enable_thinking: bool,
+) -> None:
+    """Literal control tokens in user text never inject special token IDs and survive prepare_chat_prompt."""
+    from types import SimpleNamespace
+
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from omlx.engine.base import _BatchedEngineBase
+    from omlx.patches.deepseek_v41 import encoding
+    from omlx.patches.deepseek_v41.processing import Processor
+    from omlx.patches.ernie5_5.processing import TokenizedPrompt
+
+    backend = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    controls = [
+        encoding.bos_token,
+        encoding.eos_token,
+        encoding.SYSTEM_SP_TOKEN,
+        encoding.USER_SP_TOKEN,
+        encoding.ASSISTANT_SP_TOKEN,
+        encoding.thinking_start_token,
+        encoding.thinking_end_token,
+        encoding.dsml_token,
+    ]
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=controls,
+    )
+    processor = Processor(tokenizer, SimpleNamespace(image_token_id=129264))
+    base_msgs = [{"role": "user", "content": f"{prefix} plain {suffix}"}]
+    inj_msgs = [{"role": "user", "content": f"{prefix} {control_token} {suffix}"}]
+    base_ids = processor.apply_chat_template(
+        base_msgs, tokenize=True, enable_thinking=enable_thinking
+    )
+    rendered = processor.apply_chat_template(
+        inj_msgs, tokenize=False, enable_thinking=enable_thinking
+    )
+    assert isinstance(rendered, TokenizedPrompt)
+    inj_ids = list(rendered.token_ids)
+    assert inj_ids == processor.apply_chat_template(
+        inj_msgs, tokenize=True, enable_thinking=enable_thinking
+    )
+    ctrl_id = tokenizer.convert_tokens_to_ids(control_token)
+    assert inj_ids.count(ctrl_id) == base_ids.count(ctrl_id)
+
+    from typing import Any
+
+    stub: Any = SimpleNamespace(
+        _prepare_chat_prompt_messages=lambda msgs: msgs,
+        _apply_chat_template=lambda *a, **kw: rendered,
+        _tokenizer=None,
+    )
+    out_prompt, out_ids = _BatchedEngineBase.prepare_chat_prompt(stub, inj_msgs)
+    assert out_prompt == rendered
+    assert out_ids == inj_ids

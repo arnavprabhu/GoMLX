@@ -1042,7 +1042,7 @@ private struct WelcomeStarterModelBody: View {
 
     private var hardwareSubtitle: String {
         if let rec = vm.starterRecommendations {
-            let usable = formatBytes(rec.memory.scenarios.now.usableBytes)
+            let usable = ByteFormat.binary(rec.memory.scenarios.now.usableBytes)
             return String(
                 localized: "welcome.starter.subtitle_matched",
                 defaultValue: "Matched to your \(rec.device.chip) (\(usable) usable memory)",
@@ -1241,7 +1241,7 @@ private struct StarterModelCard: View {
         } else {
             contextLabel = item.displayQuantLabel
         }
-        return "\(formatBytes(sizeBytes)) · \(contextLabel)"
+        return "\(ByteFormat.binary(sizeBytes)) · \(contextLabel)"
     }
 
     var body: some View {

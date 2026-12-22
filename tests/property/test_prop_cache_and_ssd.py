@@ -45,7 +45,7 @@ from omlx.cache.paged_ssd_cache import (
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.patches.kv_roll import reserve_append_room
-from omlx.turboquant_kv import BatchTurboQuantKVCache
+from omlx.turboquant_kv import BatchTurboQuantKVCache, _state_length
 
 from .conftest import profile_settings
 
@@ -1103,16 +1103,17 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         self.heads = 1
 
     @initialize(
+        init_lp=st.sampled_from([[0], [2], [0, 2, 1], [2, 4, 1]]),
         bits=st.sampled_from([2.0, 3.0, 4.0]),
         dim=st.sampled_from([32, 72, 80]),
         seed=st.integers(min_value=0, max_value=2**31 - 1),
     )
-    def init_cache(self, bits: float, dim: int, seed: int) -> None:
+    def init_cache(self, init_lp: list[int], bits: float, dim: int, seed: int) -> None:
         self.bits = bits
         self.dim = dim
         self.seed = seed
-        self.left_padding = [0, 2, 1]
-        self.row_ends = [0, 0, 0]
+        self.left_padding = list(init_lp)
+        self.row_ends = [0] * len(init_lp)
         self.offsets = [-p for p in self.left_padding]
         self.has_stepped = False
         self.cache = BatchTurboQuantKVCache(
@@ -1146,6 +1147,9 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         for i in range(b):
             self.row_ends[i] += n_new
             self.offsets[i] += n_new
+        phys = max(self.row_ends)
+        assert _state_length(self.cache._unwrap(out_k)) == phys
+        assert _state_length(self.cache._unwrap(out_v)) == phys
 
     @precondition(lambda self: len(self.row_ends) > 0)
     @rule(
@@ -1164,6 +1168,9 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         for i in range(b):
             self.row_ends[i] += n_new
             self.offsets[i] += n_new
+        phys = max(self.row_ends)
+        assert _state_length(self.cache._unwrap(out_k)) == phys
+        assert _state_length(self.cache._unwrap(out_v)) == phys
         self.cache.finalize()
         if max(rp) > 0:
             phys = max(self.row_ends)
@@ -1173,20 +1180,40 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
                 self.offsets[i] -= rp[i]
                 self.row_ends[i] = phys
 
-    @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
-    @rule(
-        trim_fracs=st.lists(
-            st.integers(min_value=0, max_value=4), min_size=6, max_size=6
-        )
-    )
-    def trim_rows(self, trim_fracs: list[int]) -> None:
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(n=st.integers(min_value=0, max_value=8))
+    def trim_uniform(self, n: int) -> None:
         b = len(self.row_ends)
-        counts = [min(trim_fracs[i], max(0, self.offsets[i])) for i in range(b)]
-        if any(c > 0 for c in counts):
-            self.cache.trim_rows(counts)
+        trimmed = self.cache.trim(n)
+        if len(set(self.row_ends)) > 1:
+            counts = [min(n, max(0, self.offsets[i])) for i in range(b)]
+            assert trimmed == max(counts)
             for i in range(b):
                 self.row_ends[i] -= counts[i]
                 self.offsets[i] -= counts[i]
+        else:
+            expected = max(0, min(n, max(self.row_ends), min(self.offsets)))
+            assert trimmed == expected
+            for i in range(b):
+                self.row_ends[i] -= expected
+                self.offsets[i] -= expected
+
+    @precondition(lambda self: len(self.row_ends) > 0)
+    @rule(
+        trim_fracs=st.lists(
+            st.integers(min_value=0, max_value=6), min_size=6, max_size=6
+        ),
+        uniform_raw=st.booleans(),
+    )
+    def trim_rows(self, trim_fracs: list[int], uniform_raw: bool) -> None:
+        b = len(self.row_ends)
+        raw_counts = [trim_fracs[0]] * b if uniform_raw else trim_fracs[:b]
+        clamped = [min(raw_counts[i], max(0, self.offsets[i])) for i in range(b)]
+        trimmed = self.cache.trim_rows(raw_counts)
+        assert trimmed == max(clamped)
+        for i in range(b):
+            self.row_ends[i] -= clamped[i]
+            self.offsets[i] -= clamped[i]
 
     @precondition(lambda self: self.has_stepped and len(self.row_ends) > 0)
     @rule()
@@ -1199,9 +1226,8 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
             self.row_ends[i] = phys
 
     @precondition(
-        lambda self: self.has_stepped
-        and len(self.row_ends) > 1
-        and max(self.row_ends) > max(self.left_padding, default=0)
+        lambda self: len(self.row_ends) > 1
+        and (not self.has_stepped or all(o >= 0 for o in self.offsets))
     )
     @rule(keep_mask=st.lists(st.booleans(), min_size=6, max_size=6))
     def filter_rows(self, keep_mask: list[bool]) -> None:
@@ -1210,8 +1236,12 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         assume(len(keep_indices) >= 1)
         old_min = min(self.left_padding[i] for i in keep_indices)
         self.cache.filter(keep_indices)
-        self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
-        self.offsets = [self.offsets[i] for i in keep_indices]
+        if self.has_stepped:
+            self.row_ends = [self.row_ends[i] - old_min for i in keep_indices]
+            self.offsets = [self.offsets[i] for i in keep_indices]
+        else:
+            self.row_ends = [0 for _ in keep_indices]
+            self.offsets = [self.offsets[i] + old_min for i in keep_indices]
         self.left_padding = [self.left_padding[i] - old_min for i in keep_indices]
 
     @precondition(lambda self: len(self.row_ends) <= 4)
@@ -1282,8 +1312,17 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
         b = len(self.row_ends)
         ends = self.cache._ends()
         assert len(ends) == b
+        phys = max(self.row_ends) if b > 0 else 0
+        assert self.cache._idx == phys
+        assert int(self.cache.meta_state[0]) == phys
         if self.has_stepped:
             assert self.cache._head_dim == self.dim
+            ks, vs = self.cache.state
+            assert ks is not None and vs is not None
+            assert _state_length(ks) == phys
+            assert _state_length(vs) == phys
+        else:
+            assert self.cache.state == (None, None)
         for i in range(b):
             lp_val = int(self.cache.left_padding[i].item())
             assert lp_val == self.left_padding[i]
@@ -1293,9 +1332,8 @@ class BatchQuantizedKVCacheStateMachine(RuleBasedStateMachine):
                 else int(self.cache.offset[i].item())
             )
             assert off_val == self.offsets[i]
-            if self.has_stepped:
-                assert ends[i] == self.row_ends[i]
-                assert lp_val + off_val == ends[i]
+            assert ends[i] == self.row_ends[i]
+            assert lp_val + off_val == ends[i]
         if b > 0 and self.has_stepped and max(self.row_ends) > 0:
             mask = self.cache.make_mask(N=1, return_array=True)
             if any(p > 0 for p in self.left_padding) or len(set(ends)) > 1:
@@ -1318,12 +1356,25 @@ def test_batch_turboquant_filter_before_first_step_preserves_non_negative_ends(
     idx = keep_idx % len(pads)
     cache = BatchTurboQuantKVCache(left_padding=pads, bits=4.0, seed=seed)
     cache.filter([idx])
-    assert all(e >= 0 for e in cache._ends())
+    assert cache._ends() == [0]
+    assert cache._idx == 0
+    assert int(cache.left_padding[0].item()) + int(cache.offset[0].item()) == (
+        cache._phys_end
+    )
+    assert cache.state == (None, None)
     out_k, _ = cache.update_and_fetch(
         mx.ones((1, 1, 2, 32), dtype=mx.float32),
         mx.ones((1, 1, 2, 32), dtype=mx.float32),
     )
     mx.eval(out_k)
+    assert cache._ends() == [2]
+    assert cache._idx == 2
+    assert int(cache.left_padding[0].item()) + int(cache.offset[0].item()) == (
+        cache._phys_end
+    )
+    ks, vs = cache.state
+    assert ks is not None and vs is not None
+    assert _state_length(ks) == 2 and _state_length(vs) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1789,6 +1840,8 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
     def allocate(self, token_count: int, register_hash: bool) -> None:
         block = self.mgr.allocate_block()
         if block is None:
+            assert len(self.mgr.blocks) == self.mgr.max_blocks
+            assert all(b.ref_count > 0 for b in self.mgr.blocks if not b.is_null)
             return
         block.token_count = token_count
         self.mgr.stats.total_tokens_cached += token_count
@@ -2194,3 +2247,420 @@ def test_qsa_quantized_cache_merge_extract_trim_and_handler_roundtrip(
         ext_after = merged.extract(idx)
         expected_after = max(0, orig_len - clamped_trim)
         assert ext_after.offset == expected_after
+@profile_settings(ci_max_examples=25)
+@given(
+    self_pid=st.integers(min_value=100, max_value=50000),
+    peer_pid=st.integers(min_value=100, max_value=50000),
+    peer_alive=st.booleans(),
+    block_size=st.integers(min_value=2, max_value=8),
+    block_index=st.integers(min_value=1, max_value=4),
+)
+def test_boundary_snapshot_live_peer_ownership_and_v41_backfill_compaction(
+    self_pid: int,
+    peer_pid: int,
+    peer_alive: bool,
+    block_size: int,
+    block_index: int,
+) -> None:
+    """Live peer snapshots survive reset_boundary_snapshot_root, and V4.1 backfill compaction bounds match [boundary_tc - token_count, boundary_tc]."""
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import mlx.core as mx
+
+    from omlx.cache.boundary_snapshot_store import (
+        _owned_by_live_peer,
+        reset_boundary_snapshot_root,
+    )
+    from omlx.cache.deepseek_v41_delta import compact_state, is_delta
+
+    with (
+        patch("omlx.cache.boundary_snapshot_store.os.getpid", return_value=self_pid),
+        patch(
+            "omlx.cache.boundary_snapshot_store._pid_alive",
+            side_effect=lambda pid: pid == peer_pid and peer_alive,
+        ),
+    ):
+        expected_keep = peer_pid != self_pid and peer_alive
+        assert _owned_by_live_peer(f"{peer_pid}-session") is expected_keep
+        assert _owned_by_live_peer(f"{self_pid}-session") is False
+        assert _owned_by_live_peer("no-pid-prefix") is False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root = base / "_boundary_snapshots"
+            promote = root / "_promote"
+            promote.mkdir(parents=True)
+            peer_session = root / f"{peer_pid}-session"
+            peer_session.mkdir()
+            (peer_session / "1024.safetensors").write_text("state", encoding="utf-8")
+            peer_promote = promote / f"{peer_pid}-session-a.safetensors"
+            peer_promote.write_text("state", encoding="utf-8")
+            orphan = root / "orphan-session"
+            orphan.mkdir()
+
+            reset_boundary_snapshot_root(base)
+
+            assert not orphan.exists()
+            assert peer_session.exists() is expected_keep
+            assert peer_promote.exists() is expected_keep
+
+    boundary_tc = block_index * block_size
+    start = boundary_tc - block_size
+    state = (
+        mx.array([boundary_tc], mx.int32),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    compacted = compact_state(state, ("deepseek_v41", "3", "1"), start, boundary_tc)
+    assert is_delta(compacted)
+    assert int(compacted[7][1].item()) == start
+    assert int(compacted[7][2].item()) == boundary_tc
+# ---------------------------------------------------------------------------
+# Family 2.5: VisionFeatureSSDCache Unlocked Lifecycle, Paged Index Sync &
+#             Guarded Unlink Races, and Safetensors Header Scan Fuzzing
+# ---------------------------------------------------------------------------
+
+
+@profile_settings(ci_max_examples=20, ci_stateful_step_count=15)
+class VisionFeatureSSDCacheLifecycleStateMachine(RuleBasedStateMachine):
+    """Stateful model exercising VisionFeatureSSDCache unlocked put, eviction, write, and EIO races."""
+
+    keys = Bundle("vision_keys")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_vfc_"))
+        self.cache = VisionFeatureSSDCache(
+            cache_dir=self.tmp_dir,
+            max_size_bytes=512,
+            max_memory_entries=0,
+            max_memory_bytes=0,
+        )
+        # Stop the daemon thread so rules drive real _writer_loop deterministically.
+        self.cache._writer_shutdown.set()
+        self.cache._write_queue.put(None)
+        self.cache._writer_thread.join(timeout=5.0)
+        self.seq = 0
+
+    def _drain_one_queued_item(self, fail_fsync: bool = False) -> None:
+        import errno as _errno
+        import queue as _queue
+
+        import omlx.cache.vision_feature_cache as vfc_mod
+
+        try:
+            item = self.cache._write_queue.get_nowait()
+        except _queue.Empty:
+            return
+        if item is None:
+            return
+
+        # Re-insert this single item followed by a sentinel, keeping remaining items aside.
+        rest: list[object] = []
+        while True:
+            try:
+                rest.append(self.cache._write_queue.get_nowait())
+            except _queue.Empty:
+                break
+        self.cache._write_queue.put(item)
+        self.cache._write_queue.put(None)
+
+        if fail_fsync:
+            with patch.object(
+                vfc_mod,
+                "_fsync_parent_dir",
+                side_effect=OSError(_errno.EIO, "injected fsync error"),
+            ):
+                self.cache._writer_loop()
+        else:
+            self.cache._writer_loop()
+
+        for remaining in rest:
+            if remaining is not None:
+                self.cache._write_queue.put(remaining)
+
+    @rule(target=keys, val=st.integers(min_value=1, max_value=100))
+    def put_new_key(self, val: int) -> str:
+        self.seq += 1
+        img_hash = f"img_{self.seq:04d}"
+        arr = mx.full((4, 8), float(val), dtype=mx.float32)
+        mx.eval(arr)
+        self.cache.put(img_hash, "m_prop", arr)
+        return img_hash
+
+    @rule(img_hash=keys, val=st.integers(min_value=1, max_value=100))
+    def re_put_key(self, img_hash: str, val: int) -> None:
+        arr = mx.full((4, 8), float(val), dtype=mx.float32)
+        mx.eval(arr)
+        self.cache.put(img_hash, "m_prop", arr)
+
+    @rule(max_bytes=st.integers(min_value=64, max_value=2048))
+    def adjust_budget_and_evict(self, max_bytes: int) -> None:
+        with self.cache._ssd_lock:
+            self.cache._max_size_bytes = max_bytes
+            evicted = self.cache._evict_ssd_if_needed()
+        for evicted_key, oldest in evicted:
+            self.cache._unlink_ssd_file_guarded(evicted_key, oldest.file_path)
+
+    @rule(fail_fsync=st.booleans())
+    def step_writer(self, fail_fsync: bool) -> None:
+        self._drain_one_queued_item(fail_fsync=fail_fsync)
+
+    @invariant()
+    def check_accounting_and_no_dangling_committed_entries(self) -> None:
+        with self.cache._ssd_lock:
+            entries = dict(self.cache._ssd_index)
+            total = self.cache._ssd_total_size
+            with self.cache._pending_lock:
+                pending = set(self.cache._pending_write_keys)
+        assert total == sum(e.file_size for e in entries.values())
+        for k, entry in entries.items():
+            if k not in pending:
+                assert entry.file_path.exists()
+
+    def teardown(self) -> None:
+        try:
+            # Drain all queued writes and verify zero orphan files remain on disk.
+            while not self.cache._write_queue.empty():
+                self._drain_one_queued_item(fail_fsync=False)
+            with self.cache._ssd_lock:
+                tracked = {e.file_path for e in self.cache._ssd_index.values()}
+                total = self.cache._ssd_total_size
+                expected_total = sum(
+                    e.file_size for e in self.cache._ssd_index.values()
+                )
+            disk_files = set(self.tmp_dir.rglob("*.safetensors"))
+            assert disk_files == tracked
+            assert total == expected_total
+        finally:
+            self.cache.close()
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+
+TestVisionFeatureSSDCacheLifecycleStateMachine = (
+    VisionFeatureSSDCacheLifecycleStateMachine.TestCase
+)
+
+
+@profile_settings(ci_max_examples=25, ci_stateful_step_count=15)
+class PagedSSDCacheIndexSyncAndGuardedUnlinkStateMachine(RuleBasedStateMachine):
+    """Stateful model testing PagedSSDCacheIndex.add(sync_directory=False) and _unlink_block_file_guarded."""
+
+    hashes = Bundle("paged_hashes")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_sync_"))
+        self.mgr = PagedSSDCacheManager(
+            cache_dir=self.tmp_dir,
+            max_size_bytes=64 << 20,
+            expected_model_name="prop-sync",
+        )
+        self.seq = 0
+
+    @rule(target=hashes, size=st.integers(min_value=16, max_value=1024))
+    def create_hash(self, size: int) -> bytes:
+        self.seq += 1
+        h = f"sync-{self.seq:06d}".encode().ljust(32, b"0")
+        p = self.mgr._get_file_path(h)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\x00" * size)
+        meta = PagedSSDBlockMetadata(
+            block_hash=h,
+            file_path=p,
+            file_size=size,
+            token_count=16,
+            created_at=float(self.seq),
+            last_access=float(self.seq),
+            num_layers=1,
+            model_name="prop-sync",
+            block_size=16,
+        )
+        self.mgr._directory_index.add(meta)
+        return h
+
+    @rule(
+        h=hashes,
+        sync_directory=st.booleans(),
+        size=st.integers(min_value=16, max_value=1024),
+    )
+    def add_to_view(self, h: bytes, sync_directory: bool, size: int) -> None:
+        p = self.mgr._get_file_path(h)
+        meta = PagedSSDBlockMetadata(
+            block_hash=h,
+            file_path=p,
+            file_size=size,
+            token_count=16,
+            created_at=1.0,
+            last_access=1.0,
+            num_layers=1,
+            model_name="prop-sync",
+            block_size=16,
+        )
+        in_dir_before = self.mgr._directory_index.contains(h)
+        self.mgr._index.add(meta, sync_directory=sync_directory)
+        if not sync_directory and not in_dir_before:
+            assert not self.mgr._index.contains(h)
+
+    @rule(h=hashes)
+    def remove_from_directory(self, h: bytes) -> None:
+        self.mgr._directory_index.remove(h)
+
+    @rule(h=hashes, pending=st.booleans())
+    def toggle_pending(self, h: bytes, pending: bool) -> None:
+        with self.mgr._pending_write_hashes_lock:
+            if pending:
+                self.mgr._pending_write_hashes.add(h)
+            else:
+                self.mgr._pending_write_hashes.discard(h)
+
+    @rule(h=hashes)
+    def guarded_unlink(self, h: bytes) -> None:
+        p = self.mgr._get_file_path(h)
+        with self.mgr._pending_write_hashes_lock:
+            is_pending = h in self.mgr._pending_write_hashes
+        in_dir = self.mgr._directory_index.contains(h)
+        existed_before = p.exists()
+        assert self.mgr._unlink_block_file_guarded(h, p) is True
+        if existed_before and (is_pending or in_dir):
+            assert p.exists()
+        if not is_pending and not in_dir:
+            assert not p.exists()
+
+    @invariant()
+    def check_view_subset_and_totals(self) -> None:
+        dir_keys = set(self.mgr._directory_index._index.keys())
+        view_keys = set(self.mgr._index._index.keys())
+        assert view_keys <= dir_keys
+        assert self.mgr._index.total_size == sum(
+            m.file_size for m in self.mgr._index._index.values()
+        )
+        assert self.mgr._directory_index.total_size == sum(
+            m.file_size for m in self.mgr._directory_index._index.values()
+        )
+
+    def teardown(self) -> None:
+        try:
+            self.mgr.close()
+        finally:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+
+TestPagedSSDCacheIndexSyncAndGuardedUnlinkStateMachine = (
+    PagedSSDCacheIndexSyncAndGuardedUnlinkStateMachine.TestCase
+)
+
+
+@profile_settings(ci_max_examples=50)
+@given(
+    raw_bytes=st.binary(min_size=0, max_size=256),
+    valid_dtype=st.sampled_from(["F16", "F32", "BF16", "I8", "I32", "U8", "BOOL"]),
+    shape=st.lists(st.integers(min_value=0, max_value=8), min_size=0, max_size=3),
+    meta_val=st.text(
+        alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+        min_size=0,
+        max_size=24,
+    ),
+    malformed_kind=st.sampled_from(
+        [
+            "zero_tensors",
+            "non_dict_tensor",
+            "missing_dtype",
+            "bad_dtype",
+            "negative_shape",
+            "bool_shape",
+            "oob_offsets",
+            "inverted_offsets",
+        ]
+    ),
+)
+def test_prop_read_safetensors_metadata_no_mx_fuzz(
+    raw_bytes: bytes,
+    valid_dtype: str,
+    shape: list[int],
+    meta_val: str,
+    malformed_kind: str,
+) -> None:
+    import json
+    import struct
+
+    from omlx.cache.paged_ssd_cache import (
+        _read_safetensors_metadata_no_mx,
+        _write_safetensors_no_mx,
+    )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_hdr_"))
+    try:
+        # 1. Arbitrary raw bytes never raise and either return None or valid (dict[str, str], stat).
+        fuzz_path = tmp_dir / "fuzz.safetensors"
+        fuzz_path.write_bytes(raw_bytes)
+        res = _read_safetensors_metadata_no_mx(fuzz_path)
+        if res is not None:
+            meta, st_res = res
+            assert isinstance(meta, dict)
+            assert all(isinstance(v, str) for v in meta.values())
+            assert st_res.st_size == len(raw_bytes)
+
+        # 2. Structured malformed headers are always rejected.
+        bad_header: dict[str, object] = {"__metadata__": {"k": meta_val}}
+        body = b"\x00" * 8
+        if malformed_kind == "non_dict_tensor":
+            bad_header["t"] = [0, 4]
+        elif malformed_kind == "missing_dtype":
+            bad_header["t"] = {"shape": [1], "data_offsets": [0, 4]}
+        elif malformed_kind == "bad_dtype":
+            bad_header["t"] = {
+                "dtype": "INVALID_DTYPE",
+                "shape": [1],
+                "data_offsets": [0, 4],
+            }
+        elif malformed_kind == "negative_shape":
+            bad_header["t"] = {
+                "dtype": valid_dtype,
+                "shape": [-1],
+                "data_offsets": [0, 4],
+            }
+        elif malformed_kind == "bool_shape":
+            bad_header["t"] = {
+                "dtype": valid_dtype,
+                "shape": [True],
+                "data_offsets": [0, 4],
+            }
+        elif malformed_kind == "oob_offsets":
+            bad_header["t"] = {
+                "dtype": valid_dtype,
+                "shape": [1],
+                "data_offsets": [0, 16],
+            }
+        elif malformed_kind == "inverted_offsets":
+            bad_header["t"] = {
+                "dtype": valid_dtype,
+                "shape": [1],
+                "data_offsets": [4, 2],
+            }
+        bad_bytes = json.dumps(bad_header).encode("utf-8")
+        bad_path = tmp_dir / "bad.safetensors"
+        bad_path.write_bytes(struct.pack("<Q", len(bad_bytes)) + bad_bytes + body)
+        assert _read_safetensors_metadata_no_mx(bad_path) is None
+
+        # 3. Valid files written by _write_safetensors_no_mx always round-trip metadata.
+        valid_path = tmp_dir / "valid.safetensors"
+        expected_meta = {"k": meta_val}
+        _write_safetensors_no_mx(
+            str(valid_path),
+            {"t0": (b"\x00" * 8, valid_dtype, shape)},
+            metadata=expected_meta,
+        )
+        parsed = _read_safetensors_metadata_no_mx(valid_path)
+        assert parsed is not None
+        parsed_meta, parsed_stat = parsed
+        assert parsed_meta == expected_meta
+        assert parsed_stat.st_size == valid_path.stat().st_size
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

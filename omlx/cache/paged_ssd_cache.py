@@ -382,7 +382,7 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
     # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-xy-1",
+    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
@@ -441,6 +441,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("ced-prefill-2")
+    if any(
+        type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
+        and getattr(getattr(module, "_config", None), "bos_sink_guard", False)
+        for module in modules
+    ):
+        revisions.add("bos-sink-guard-1")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).
@@ -1211,6 +1217,9 @@ def _write_safetensors_no_mx(
 
 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+_VALID_SAFETENSORS_DTYPES = frozenset(_ST_DTYPE_TO_NP) | frozenset(
+    {"F64", "F8_E4M3", "F8_E5M2"}
+)
 
 
 def _read_safetensors_metadata_no_mx(
@@ -1247,18 +1256,31 @@ def _read_safetensors_metadata_no_mx(
         if type(val) is not str:
             return None
 
-    payload_size = file_stat.st_size - (8 + header_size)
-    try:
-        for info in header.values():
-            start, end = info["data_offsets"]
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not (0 <= start <= end <= payload_size)
-            ):
-                return None
-    except (KeyError, TypeError, ValueError):
+    if not header:
         return None
+
+    payload_size = file_stat.st_size - (8 + header_size)
+    for info in header.values():
+        if type(info) is not dict:
+            return None
+        dtype = info.get("dtype")
+        if type(dtype) is not str or dtype not in _VALID_SAFETENSORS_DTYPES:
+            return None
+        shape = info.get("shape")
+        if type(shape) is not list or any(
+            type(dim) is not int or dim < 0 for dim in shape
+        ):
+            return None
+        offsets = info.get("data_offsets")
+        if type(offsets) is not list or len(offsets) != 2:
+            return None
+        start, end = offsets
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not (0 <= start <= end <= payload_size)
+        ):
+            return None
 
     return metadata, file_stat
 
