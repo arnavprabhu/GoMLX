@@ -178,11 +178,90 @@
         };
     }
 
+    function isFocusCandidateEligible(el) {
+        if (!el || typeof el.focus !== 'function') return false;
+        if (el.isConnected === false) return false;
+        if (el.disabled) return false;
+        if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+        if (typeof getComputedStyle === 'function') {
+            const style = getComputedStyle(el);
+            if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+        }
+        return true;
+    }
+
+    function resolveFocusCandidates(candidates, root) {
+        const list = Array.isArray(candidates) ? candidates : [candidates];
+        const queryRoot = root || (typeof document !== 'undefined' ? document : null);
+        const resolved = [];
+        for (const item of list) {
+            if (!item) continue;
+            if (typeof item === 'function') {
+                try {
+                    const result = item();
+                    if (result) {
+                        resolved.push(...resolveFocusCandidates(result, queryRoot));
+                    }
+                } catch (_) {
+                    // Skip stale or throwing candidate getters.
+                }
+            } else if (typeof item === 'string') {
+                if (!queryRoot) continue;
+                if (typeof queryRoot.querySelectorAll === 'function') {
+                    resolved.push(...Array.from(queryRoot.querySelectorAll(item)));
+                } else if (typeof queryRoot.querySelector === 'function') {
+                    const found = queryRoot.querySelector(item);
+                    if (found) resolved.push(found);
+                }
+            } else if (Array.isArray(item)) {
+                resolved.push(...resolveFocusCandidates(item, queryRoot));
+            } else {
+                resolved.push(item);
+            }
+        }
+        return resolved;
+    }
+
+    function omlxRestoreFocus(candidates, options) {
+        const opts = options || {};
+        const run = () => {
+            const elements = resolveFocusCandidates(candidates, opts.root);
+            for (const el of elements) {
+                if (isFocusCandidateEligible(el)) {
+                    if (opts.preventScroll) {
+                        el.focus({ preventScroll: true });
+                    } else {
+                        el.focus();
+                    }
+                    return el;
+                }
+            }
+            return null;
+        };
+
+        if (opts.immediate) {
+            return run();
+        }
+        const hasRaf = typeof global !== 'undefined' && typeof global.requestAnimationFrame === 'function';
+        const schedule = () => (hasRaf ? global.requestAnimationFrame(run) : run());
+        if (typeof opts.nextTick === 'function') {
+            opts.nextTick(schedule);
+            return null;
+        }
+        if (hasRaf) {
+            global.requestAnimationFrame(run);
+            return null;
+        }
+        return run();
+    }
+
     if (global) {
         global.syncModalDialog = syncModalDialog;
         global.trapDialogFocus = trapDialogFocus;
         global.createDisclosureFocusManager = createDisclosureFocusManager;
         global.restoreFocusToTarget = restoreFocusToTarget;
+        global.omlxRestoreFocus = omlxRestoreFocus;
     }
 
     if (typeof module !== 'undefined' && module.exports) {
@@ -191,6 +270,7 @@
             trapDialogFocus,
             createDisclosureFocusManager,
             restoreFocusToTarget,
+            omlxRestoreFocus,
         };
     }
 })(typeof window !== 'undefined' ? window : globalThis);

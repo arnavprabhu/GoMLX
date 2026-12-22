@@ -8,25 +8,24 @@
     </div>
     <span class="text-xs font-medium text-neutral-500 {{ 'whitespace-nowrap' if nowrap else 'min-w-0 break-words' }}"
           x-text="{{ stats_text }}"></span>
-    <div class="flex items-center gap-1.5">
-        <button type="button" x-show="!{{ confirm_var }} && ({{ count_expr }}) > 0"
-                @click="{{ confirm_var }} = true"
-                class="p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all"
-                {% if label_expr %}:title="{{ label_expr }}" :aria-label="{{ label_expr }}"{% else %}title="{{ label_text }}" aria-label="{{ label_text }}"{% endif %}>
-            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-        </button>
-        <div x-show="{{ confirm_var }}" x-cloak class="flex items-center gap-1.5">
-            {{ confirm_body | safe }}
-            <button @click="{{ clear_fn }}()"
-                    class="px-2.5 py-1 text-xs font-medium solid-danger rounded-full transition-all">
-                {{ t('status.clear_yes') }}
-            </button>
-            <button @click="{{ confirm_var }} = false"
-                    class="px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all">
-                {{ t('status.clear_cancel') }}
-            </button>
-        </div>
-    </div>
+    {{ ui.inline_confirm(
+        is_open_expr=confirm_var,
+        trigger_show_expr='!' ~ confirm_var ~ ' && (' ~ count_expr ~ ') > 0',
+        open_expr=confirm_var ~ ' = true',
+        confirm_expr=clear_fn ~ '($el)',
+        cancel_expr=confirm_var ~ ' = false',
+        trigger_cls='p-1 text-neutral-400 hover:text-red-500 hover:bg-neutral-200 rounded-lg transition-all',
+        trigger_icon='trash-2',
+        trigger_title='' if label_expr else label_text,
+        trigger_aria_label='' if label_expr else label_text,
+        trigger_title_expr=label_expr,
+        trigger_aria_label_expr=label_expr,
+        prompt_html=confirm_body,
+        confirm_label=t('status.clear_yes'),
+        confirm_cls='px-2.5 py-1 text-xs font-medium solid-danger rounded-full transition-all',
+        cancel_label=t('status.clear_cancel'),
+        cancel_cls='px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-100 rounded-full transition-all'
+    ) }}
 </div>
 {% endmacro %}
 {% set mem_stats = "formatSizeBytes(stats.runtime_cache.hot_cache_size_bytes) + ' / ' + formatSizeBytes(stats.runtime_cache.hot_cache_max_bytes) + ' · ' + (stats.runtime_cache.hot_cache_entries || 0) + ' entries'" %}

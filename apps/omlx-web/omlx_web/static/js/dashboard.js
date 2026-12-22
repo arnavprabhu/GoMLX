@@ -2411,6 +2411,9 @@
 
             dismissDashboardStatusBanner() {
                 this.dashboardStatusBanner = { visible: false, tone: 'info', message: '' };
+                window.omlxRestoreFocus?.(['#main-content'], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
             dismissModelSettingsStatusBanner() {
@@ -6975,28 +6978,35 @@
                 this.avgPrefillTps = avg('prefill');
             },
 
-            async _clearCache(url, confirmField, errKey) {
+            async _clearCache(url, confirmField, errKey, sourceEl = null) {
+                const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
                     method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
                 });
                 this[confirmField] = false;
                 if (res.ok) await this.loadStats();
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    '#main-content',
+                ], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
-            async clearStats() {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm');
+            async clearStats(sourceEl = null) {
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
             },
 
-            async clearAlltimeStats() {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm');
+            async clearAlltimeStats(sourceEl = null) {
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
             },
 
-            async clearSsdCache() {
-                await this._clearCache('/admin/api/ssd-cache/clear', 'showClearSsdCacheConfirm', 'js.error.clear_ssd_cache_failed');
+            async clearSsdCache(sourceEl = null) {
+                await this._clearCache('/admin/api/ssd-cache/clear', 'showClearSsdCacheConfirm', 'js.error.clear_ssd_cache_failed', sourceEl);
             },
 
-            async clearHotCache() {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm');
+            async clearHotCache(sourceEl = null) {
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
             },
 
             isTelemetryPaused() {
@@ -8229,6 +8239,9 @@
                 // the run is still active. Use case: user wants to keep
                 // reviewing their previous result for a moment.
                 this.benchOtherActive = null;
+                window.omlxRestoreFocus?.(['#bench-model-select', '#main-content'], {
+                    nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+                });
             },
 
             // Bench sub-tab
@@ -9922,6 +9935,20 @@
             },
 
             resetThemeToken(mode, token) {
+                const hexInput = typeof document !== 'undefined'
+                    ? document.getElementById(`theme-token-${mode}-${token}`)
+                    : null;
+                const activeCell = typeof document !== 'undefined'
+                    ? document.activeElement?.closest?.('.theme-token-cell')
+                    : null;
+                const cell = (activeCell && (!hexInput || activeCell.contains(hexInput)))
+                    ? activeCell
+                    : hexInput?.closest?.('.theme-token-cell');
+                window.omlxRestoreFocus?.([
+                    () => cell?.querySelector('input[type="color"]'),
+                    () => cell?.querySelector('.theme-hex-input'),
+                    hexInput,
+                ], { immediate: true });
                 this.customThemeDraft[mode][token] = this.customThemeDefaults[mode][token];
             },
 
@@ -10429,8 +10456,19 @@
                 return this._hubTaskAction('hf', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
-            async deleteHFModel(modelName) {
+            async deleteHFModel(modelName, sourceEl = null) {
+                const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
+                const row = sourceEl?.closest?.('[data-model-row]') || null;
+                const listEl = row?.closest?.('[data-model-list]')
+                    || (typeof document !== 'undefined' ? document.querySelector('[data-model-list]') : null);
+                const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
+                const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
+                const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
                 this.hfDeleteConfirm = null;
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    '#main-content',
+                ], { nextTick });
                 try {
                     const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
@@ -10447,6 +10485,18 @@
                     this.hfError = window.t('js.error.delete_model_connection');
                     setTimeout(() => { this.hfError = ''; }, 5000);
                 }
+                window.omlxRestoreFocus?.([
+                    () => container?.querySelector('[data-inline-confirm-trigger]'),
+                    () => {
+                        if (!listEl) return null;
+                        const rows = Array.from(listEl.querySelectorAll('[data-model-row]'));
+                        if (!rows.length) return null;
+                        const idx = deletedIndex >= 0 ? Math.min(deletedIndex, rows.length - 1) : 0;
+                        return rows[idx]?.querySelector('button, a[href]');
+                    },
+                    '[data-clearable-search-input]',
+                    '#main-content',
+                ], { nextTick });
             },
 
             startHFRefresh() {

@@ -2926,6 +2926,110 @@ def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
         assert f':title="{expr}"' in tag
 
 
+def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
+    dialog_focus = (ROOT / "omlx_web/static/js/dialog_focus.js").read_text(
+        encoding="utf-8"
+    )
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(
+        encoding="utf-8"
+    )
+    assert "function omlxRestoreFocus(" in dialog_focus
+    assert "global.omlxRestoreFocus = omlxRestoreFocus;" in dialog_focus
+    assert (
+        "module.exports = { syncModalDialog, trapDialogFocus, omlxRestoreFocus };"
+        in dialog_focus
+    )
+
+    # Shared macros in components/ui.html
+    assert "{% macro inline_confirm(" in UI_MACROS
+    assert "{% macro clearable_search(" in UI_MACROS
+    assert "dismiss_focus_fallback=" in UI_MACROS
+    assert "data-inline-confirm-cancel" in UI_MACROS
+    assert "data-inline-confirm-trigger" in UI_MACROS
+    assert "data-clearable-search-input" in UI_MACROS
+
+    # 1. Serving Stats inline confirm
+    serving_stats = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_serving_stats.html"
+    ).read_text(encoding="utf-8")
+    assert "ui.inline_confirm(" in serving_stats
+    assert "clearStats($el)" in serving_stats
+    assert "clearAlltimeStats($el)" in serving_stats
+
+    # 2. Runtime Cache Observability (Memory & SSD) inline confirm
+    cache_obs = (
+        ROOT / "omlx_web/templates/dashboard/blocks/_cache_observability.html"
+    ).read_text(encoding="utf-8")
+    assert '{% import "components/ui.html" as ui %}' in cache_obs
+    assert "ui.inline_confirm(" in cache_obs
+    assert "clear_fn ~ '($el)'" in cache_obs
+
+    # 3 & 5. Models Manager search clear and hfDeleteConfirm inline confirm
+    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
+        encoding="utf-8"
+    )
+    assert "ui.clearable_search(" in models
+    assert "ui.inline_confirm(" in models
+    assert "deleteHFModel(model.name, $el)" in models
+    assert "data-model-list" in models
+    assert "data-model-row" in models
+
+    # 4 & 6. Chat sidebar search clear and prompt profile deletion inline confirm
+    assert "ui.clearable_search(" in CHAT
+    assert "ui.inline_confirm(" in CHAT
+    assert "deletePromptProfile(p.name)" in CHAT
+    assert "data-prompt-profile-list" in CHAT
+    assert "data-prompt-profile-row" in CHAT
+    assert "window.omlxRestoreFocus?." in CHAT
+
+    # 7. Settings custom theme token reset
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    assert "data-theme-token-reset" in settings
+    assert "data-theme-token-color" in settings
+    assert "window.omlxRestoreFocus?." in dashboard_js
+
+    # 8. Dashboard status banner dismiss fallback via status_banner macro
+    dashboard_tpl = (ROOT / "omlx_web/templates/dashboard.html").read_text(
+        encoding="utf-8"
+    )
+    assert "dismiss_expr='dismissDashboardStatusBanner()'" in dashboard_tpl
+    assert "dismiss_focus_fallback=\"'#main-content'\"" in dashboard_tpl
+
+    # 9. Status tab dismissible banners (kernel warning + onboarding first & ready)
+    status_tpl = (ROOT / "omlx_web/templates/dashboard/_status.html").read_text(
+        encoding="utf-8"
+    )
+    for state_var in (
+        "kernelWarningDismissed = true",
+        "onboardingDismissed = true",
+        "onboardingReadyDismissed = true",
+    ):
+        assert re.search(
+            rf"{re.escape(state_var)};\s*window\.omlxRestoreFocus\?\.\(\['#main-content'\]",
+            status_tpl,
+        ), f"Missing omlxRestoreFocus handoff for {state_var}"
+
+    # 10. Benchmark other-active banner dismiss handoff
+    assert re.search(
+        r"dismissOtherBench\(\);\s*window\.omlxRestoreFocus\?\.\(\['#bench-model-select', '#main-content'\]",
+        BENCH,
+    )
+
+    # 11. Rendered dashboard and chat templates contain scoped focus markers
+    rendered_dashboard = _render_template("dashboard.html")
+    assert "data-inline-confirm" in rendered_dashboard
+    assert "data-inline-confirm-cancel" in rendered_dashboard
+    assert "data-clearable-search" in rendered_dashboard
+    assert "clearModelActionError(" in rendered_dashboard
+    assert "window.omlxRestoreFocus?." in rendered_dashboard
+
+    rendered_chat = _render_template("chat.html")
+    assert "data-inline-confirm" in rendered_chat
+    assert "data-inline-confirm-cancel" in rendered_chat
+    assert "data-clearable-search" in rendered_chat
+
 def test_dashboard_read_only_scrollable_regions_adopt_macro_and_inset_focus():
     # _cache_observability.html must render cleanly standalone via its own ui import.
     cache_block = _render_template("dashboard/blocks/_cache_observability.html")

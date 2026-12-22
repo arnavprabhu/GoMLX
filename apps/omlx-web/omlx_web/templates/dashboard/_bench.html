@@ -57,11 +57,11 @@
                             </div>
                         </div>
                         <div class="flex items-center gap-2 flex-shrink-0">
-                            <button @click="acceptOtherBench()"
+                            <button type="button" @click="acceptOtherBench(); window.omlxRestoreFocus?.(['#bench-model-select', '#main-content'], { nextTick: $nextTick })"
                                     class="px-3 py-1.5 solid-warning text-xs font-medium rounded-full transition-all">
                                 {{ t('bench.other_active.view_live') }}
                             </button>
-                            <button @click="dismissOtherBench()"
+                            <button type="button" @click="dismissOtherBench(); window.omlxRestoreFocus?.(['#bench-model-select', '#main-content'], { nextTick: $nextTick })"
                                     class="px-3 py-1.5 text-amber-700 text-xs font-medium hover:text-amber-900 transition-all">
                                 {{ t('bench.other_active.dismiss') }}
                             </button>

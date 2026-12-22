@@ -1642,16 +1642,16 @@
                                                 </div>
                                                 <template x-for="mode in ['light', 'dark']" :key="mode">
                                                     <div class="theme-token-cell theme-mode-cell" :style="themeModeCellStyle(mode)">
-                                                        <button type="button" @click="resetThemeToken(mode, token)"
+                                                        <button type="button" data-theme-token-reset @click="resetThemeToken(mode, token)"
                                                                 :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
                                                                 class="theme-cell-reset p-1.5 rounded-lg transition-colors"
                                                                 :title="window.t('settings.theme.reset_token')"
                                                                 :aria-label="window.t('settings.theme.reset_token') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
-                                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5" aria-hidden="true"></i>
                                                         </button>
                                                         <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
                                                             <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
-                                                            <input type="color" :value="themeTokenColor(mode, token)"
+                                                            <input type="color" data-theme-token-color :value="themeTokenColor(mode, token)"
                                                                    @input="customThemeDraft[mode][token] = $event.target.value"
                                                                    :aria-label="window.t('settings.theme.pick_color') + ' · ' + window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')">
                                                         </label>
