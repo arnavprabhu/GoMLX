@@ -2158,6 +2158,80 @@ def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
         restore_chain([block[mid]], [metas[mid]], block_size, replay=None)
 
 
+@profile_settings(ci_max_examples=25)
+@given(
+    self_pid=st.integers(min_value=100, max_value=50000),
+    peer_pid=st.integers(min_value=100, max_value=50000),
+    peer_alive=st.booleans(),
+    block_size=st.integers(min_value=2, max_value=8),
+    block_index=st.integers(min_value=1, max_value=4),
+)
+def test_boundary_snapshot_live_peer_ownership_and_v41_backfill_compaction(
+    self_pid: int,
+    peer_pid: int,
+    peer_alive: bool,
+    block_size: int,
+    block_index: int,
+) -> None:
+    """Live peer snapshots survive reset_boundary_snapshot_root, and V4.1 backfill compaction bounds match [boundary_tc - token_count, boundary_tc]."""
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import mlx.core as mx
+
+    from omlx.cache.boundary_snapshot_store import (
+        _owned_by_live_peer,
+        reset_boundary_snapshot_root,
+    )
+    from omlx.cache.deepseek_v41_delta import compact_state, is_delta
+
+    with (
+        patch("omlx.cache.boundary_snapshot_store.os.getpid", return_value=self_pid),
+        patch(
+            "omlx.cache.boundary_snapshot_store._pid_alive",
+            side_effect=lambda pid: pid == peer_pid and peer_alive,
+        ),
+    ):
+        expected_keep = peer_pid != self_pid and peer_alive
+        assert _owned_by_live_peer(f"{peer_pid}-session") is expected_keep
+        assert _owned_by_live_peer(f"{self_pid}-session") is False
+        assert _owned_by_live_peer("no-pid-prefix") is False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root = base / "_boundary_snapshots"
+            promote = root / "_promote"
+            promote.mkdir(parents=True)
+            peer_session = root / f"{peer_pid}-session"
+            peer_session.mkdir()
+            (peer_session / "1024.safetensors").write_text("state", encoding="utf-8")
+            peer_promote = promote / f"{peer_pid}-session-a.safetensors"
+            peer_promote.write_text("state", encoding="utf-8")
+            orphan = root / "orphan-session"
+            orphan.mkdir()
+
+            reset_boundary_snapshot_root(base)
+
+            assert not orphan.exists()
+            assert peer_session.exists() is expected_keep
+            assert peer_promote.exists() is expected_keep
+
+    boundary_tc = block_index * block_size
+    start = boundary_tc - block_size
+    state = (
+        mx.array([boundary_tc], mx.int32),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    compacted = compact_state(state, ("deepseek_v41", "3", "1"), start, boundary_tc)
+    assert is_delta(compacted)
+    assert int(compacted[7][1].item()) == start
+    assert int(compacted[7][2].item()) == boundary_tc
 # ---------------------------------------------------------------------------
 # Family 2.5: VisionFeatureSSDCache Unlocked Lifecycle, Paged Index Sync &
 #             Guarded Unlink Races, and Safetensors Header Scan Fuzzing

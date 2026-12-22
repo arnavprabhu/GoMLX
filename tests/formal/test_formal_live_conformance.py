@@ -8777,14 +8777,14 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
-def test_live_inv_a28_sensitivity_bit_allocation_budget_and_routed_tiebreak():
-    """INV-A28 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
+def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
     from omlx.oqh import targets as oqh_targets
 
     s = z3.Solver()
     d0, d1, r0, r1 = z3.Ints("d0 d1 r0 r1")
     s.add(d0 >= 1, d1 > d0, d1 <= 100, r1 >= 1, r0 > r1, r0 <= 100)
-    m = assert_sat_counterexample(s, "INV-A28-live-synth")
+    m = assert_sat_counterexample(s, "INV-A30-live-synth")
     dense_scores = {"0": float(eval_int(m, d0)), "1": float(eval_int(m, d1))}
     routed_scores = {"0": float(eval_int(m, r0)), "1": float(eval_int(m, r1))}
 
@@ -8879,6 +8879,120 @@ def test_live_inv_a29_context_scoped_native_dispatch_bypass_restoration():
         assert not qmm_fast.is_native_dispatch_bypassed()
         assert qmm_fast.has_symbol("affine_qmm_t") is True
         assert worker_seen == [True]
+def test_live_inv_cac_13_boundary_snapshot_live_peer_pid_isolation(tmp_path):
+    """INV-CAC-13 live: _owned_by_live_peer and reset_boundary_snapshot_root preserve live peers and reclaim self/dead/unprefixed entries."""
+    import os
+    from unittest.mock import patch
+
+    from omlx.cache.boundary_snapshot_store import (
+        _owned_by_live_peer,
+        reset_boundary_snapshot_root,
+    )
+
+    self_pid = os.getpid()
+    live_peer = self_pid + 101
+    dead_peer = self_pid + 202
+    root = tmp_path / "_boundary_snapshots"
+    promote = root / "_promote"
+    promote.mkdir(parents=True)
+
+    for name in (
+        f"{live_peer}-sess",
+        f"{dead_peer}-sess",
+        f"{self_pid}-sess",
+        "unprefixed",
+    ):
+        d = root / name
+        d.mkdir()
+        (d / "1024.safetensors").write_text("s", encoding="utf-8")
+        (promote / f"{name}-p.safetensors").write_text("s", encoding="utf-8")
+
+    with patch(
+        "omlx.cache.boundary_snapshot_store._pid_alive",
+        side_effect=lambda pid: pid in (self_pid, live_peer),
+    ):
+        assert _owned_by_live_peer(f"{live_peer}-sess") is True
+        assert _owned_by_live_peer(f"{self_pid}-sess") is False
+        assert _owned_by_live_peer(f"{dead_peer}-sess") is False
+        assert _owned_by_live_peer("unprefixed") is False
+
+        reset_boundary_snapshot_root(tmp_path)
+
+    assert sorted(p.name for p in root.iterdir()) == sorted(
+        ["_promote", f"{live_peer}-sess"]
+    )
+    assert [p.name for p in promote.iterdir()] == [f"{live_peer}-sess-p.safetensors"]
+
+
+def test_live_inv_ds41_04_v41_dedup_backfill_compaction_span_bounds():
+    """INV-DS41-04 live: BlockAwarePrefixCache._maybe_backfill_dedup_block_payload compacts DeepseekV41Cache placeholders into DeepseekV41Delta."""
+    import mlx.core as mx
+
+    from omlx.cache.deepseek_v41_delta import DELTA_CLASS
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.patches.deepseek_v41 import apply_patch
+
+    apply_patch()
+    block_size = 4
+    boundary_tc = 8
+    block_hash = b"\xab" * 32
+
+    placeholder_layer = [
+        mx.zeros((1,), mx.int32),
+        mx.zeros((1, 0, 8), mx.uint8),
+        mx.zeros((1, 0, 8), mx.uint8),
+        mx.zeros((1, 0, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    ]
+    snap_state = (
+        mx.array([boundary_tc], mx.int32),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    meta = {
+        "layer_cache_types": ["DeepseekV41Cache"],
+        "layer_meta_states": [("deepseek_v41", "3", "1")],
+        "token_count": block_size,
+        "model_name": "deepseek-v41-live",
+    }
+    rewritten: list[tuple] = []
+
+    cache_mgr = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    assert isinstance(cache_mgr, BlockAwarePrefixCache)
+    cache_mgr.block_size = block_size
+    cache_mgr.paged_ssd_cache = SimpleNamespace(
+        load_block_with_metadata=lambda h, promote_to_hot_cache=False: (
+            [placeholder_layer],
+            meta,
+        )
+    )
+    cache_mgr._is_placeholder_state = lambda layer: True
+    cache_mgr._clone_tensor = lambda t: t
+    cache_mgr._rewrite_ssd_block = lambda bh, nd, m, **kw: (
+        rewritten.append((bh, nd, kw)) or True
+    )
+
+    ok = BlockAwarePrefixCache._maybe_backfill_dedup_block_payload(
+        cache_mgr,
+        block_hash,
+        boundary_tc,
+        [{"state": snap_state, "meta_state": ("deepseek_v41", "3", "1")}],
+        hot_cache_write_back=False,
+    )
+    assert ok is True
+    assert len(rewritten) == 1
+    _, new_data, _ = rewritten[0]
+    marker, cls_name, tensors = new_data[0]
+    assert marker == "__nstate__"
+    assert cls_name == DELTA_CLASS
+    assert int(tensors[7][1].item()) == boundary_tc - block_size
+    assert int(tensors[7][2].item()) == boundary_tc
 def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
     """INV-A28 live: tensor_bytes and _Reader enforce header, alignment, offset, and EOF bounds."""
     import io
@@ -8926,7 +9040,7 @@ def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
         size1_z >= 32,
         size1_z <= 256,
     )
-    m = assert_sat_counterexample(s, "INV-A28-live-synth")
+    m = assert_sat_counterexample(s, "INV-A30-live-synth")
     align_val = eval_int(m, align_z)
     size0 = eval_int(m, size0_z)
     size1 = eval_int(m, size1_z)
@@ -9008,14 +9122,14 @@ def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
     with pytest.raises(GgufError):
         r_sc.value(9, keep=False)
     assert r_sc._stream.tell() <= len(scalar_arr)
-def test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
-    """Live conformance for INV-CAC-13: striped lock mapping, guarded unlink, and evicted write cleanup."""
+def test_live_inv_cac_18_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
+    """Live conformance for INV-CAC-18: striped lock mapping, guarded unlink, and evicted write cleanup."""
     from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheManager
 
     s = z3.Solver()
     seed = z3.Int("seed_c13")
     s.add(seed >= 1, seed <= 255)
-    m = assert_sat_counterexample(s, "INV-CAC-13-live-synth")
+    m = assert_sat_counterexample(s, "INV-CAC-18-live-synth")
     seed_val = eval_int(m, seed)
     block_hash = bytes([seed_val]) * 32
 

@@ -5434,8 +5434,8 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
     )
 
 
-def test_inv_a28_sensitivity_bit_allocation_budget_and_routed_tiebreak():
-    """INV-A28: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
+def test_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A30: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
     budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")
     dense_0, dense_1, routed_0, routed_1 = z3.Ints("dense_0 dense_1 routed_0 routed_1")
     premises = [
@@ -5482,7 +5482,7 @@ def test_inv_a28_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     )
 
     assert_proven_invariant(
-        name="INV-A28-bit-allocation-budget-and-routed-tiebreak",
+        name="INV-A30-bit-allocation-budget-and-routed-tiebreak",
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
