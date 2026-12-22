@@ -838,7 +838,7 @@ private struct WelcomeIntroBody: View {
 private struct WelcomeSetupBody: View {
     @Bindable var vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
-    @State private var keyCopied: Bool = false
+    @State private var keyCopyFeedback = CopyFeedbackState()
 
     private var trimmedKey: String {
         vm.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -973,13 +973,13 @@ private struct WelcomeSetupBody: View {
                                 Button {
                                     copyApiKey()
                                 } label: {
-                                    Image(systemName: keyCopied ? "checkmark" : "document.on.document")
+                                    Image(systemName: keyCopyFeedback.isCopied ? "checkmark" : "document.on.document")
                                         .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(keyCopied ? Color(nsColor: .systemGreen) : WelcomeStyle.muted)
+                                        .foregroundStyle(keyCopyFeedback.isCopied ? Color(nsColor: .systemGreen) : WelcomeStyle.muted)
                                 }
                                 .buttonStyle(.omlx(.plain, size: .small))
                                 .disabled(vm.isStarting || trimmedKey.isEmpty)
-                                .help(keyCopied
+                                .help(keyCopyFeedback.isCopied
                                       ? String(localized: "welcome.api_key.copied",
                                                defaultValue: "Copied!",
                                                comment: "Tooltip shown after copying the API key")
@@ -990,7 +990,7 @@ private struct WelcomeSetupBody: View {
                                 Button {
                                     vm.apiKey = APIKeyGenerator.random()
                                     keyVisible = true
-                                    keyCopied = false
+                                    keyCopyFeedback.reset()
                                 } label: {
                                     Label(String(localized: "welcome.api_key.generate_button",
                                                  defaultValue: "Generate",
@@ -1032,13 +1032,7 @@ private struct WelcomeSetupBody: View {
     private func copyApiKey() {
         let value = trimmedKey
         guard !value.isEmpty else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-        keyCopied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            keyCopied = false
-        }
+        keyCopyFeedback.copy(value)
     }
 }
 
@@ -1349,7 +1343,7 @@ private struct StarterModelCard: View {
 private struct WelcomeCompleteBody: View {
     let vm: WelcomeViewModel
     @State private var keyVisible: Bool = false
-    @State private var keyCopied: Bool = false
+    @State private var keyCopyFeedback = CopyFeedbackState()
 
     var body: some View {
         VStack(spacing: 20) {
@@ -1409,14 +1403,14 @@ private struct WelcomeCompleteBody: View {
                         Button {
                             copyKey(configuredKey)
                         } label: {
-                            Label(keyCopied
+                            Label(keyCopyFeedback.isCopied
                                   ? String(localized: "welcome.api_key.copied",
                                            defaultValue: "Copied!",
                                            comment: "Button label shown after copying the API key")
                                   : String(localized: "welcome.api_key.copy_button",
                                            defaultValue: "Copy",
                                            comment: "Button label to copy the API key on the Welcome completion page"),
-                                  systemImage: keyCopied ? "checkmark" : "document.on.document")
+                                  systemImage: keyCopyFeedback.isCopied ? "checkmark" : "document.on.document")
                                 .labelStyle(.titleAndIcon)
                         }
                         .buttonStyle(.omlx(.normal, size: .small))
@@ -1459,13 +1453,7 @@ private struct WelcomeCompleteBody: View {
     }
 
     private func copyKey(_ value: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-        keyCopied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            keyCopied = false
-        }
+        keyCopyFeedback.copy(value)
     }
 }
 

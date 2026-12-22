@@ -33,6 +33,7 @@ import mlx.core as mx
 from .paged_ssd_cache import (
     _extract_tensors_bytes_batch,
     _fsync_parent_dir,
+    _read_safetensors_metadata_no_mx,
     _unique_tmp_path,
     _write_safetensors_no_mx,
 )
@@ -543,55 +544,70 @@ class VisionFeatureSSDCache:
 
         for subdir_char in _SUBDIR_CHARS:
             subdir_path = self._cache_dir / subdir_char
-            if not subdir_path.exists():
+            try:
+                dir_iter = os.scandir(subdir_path)
+            except OSError:
                 continue
 
-            for file_path in subdir_path.glob("*.safetensors"):
-                scanned += 1
-                try:
-                    _, metadata = mx.load(str(file_path), return_metadata=True)
-                    image_hash = metadata.get("image_hash", "")
-                    model_name = metadata.get("model_name", "")
-                    num_tensors = int(metadata.get("num_tensors", "1"))
-
-                    if not image_hash or not model_name:
-                        errors += 1
+            with dir_iter:
+                for dir_entry in dir_iter:
+                    if not dir_entry.name.endswith(".safetensors"):
                         continue
+                    scanned += 1
+                    try:
+                        parsed_meta = _read_safetensors_metadata_no_mx(dir_entry.path)
+                        if parsed_meta is None:
+                            logger.debug(
+                                "Failed to read vision cache file %s", dir_entry.path
+                            )
+                            errors += 1
+                            continue
+                        metadata, file_stat = parsed_meta
+                        image_hash = metadata.get("image_hash", "")
+                        model_name = metadata.get("model_name", "")
+                        num_tensors = int(metadata.get("num_tensors", "1"))
 
-                    key = _composite_key(model_name, image_hash)
-                    file_stat = file_path.stat()
+                        if not image_hash or not model_name:
+                            errors += 1
+                            continue
 
-                    grid = None
-                    grid_raw = metadata.get("grid_thw")
-                    if grid_raw:
-                        try:
-                            parsed = json.loads(grid_raw)
-                            if (
-                                isinstance(parsed, list)
-                                and len(parsed) == 3
-                                and all(isinstance(v, int) for v in parsed)
-                            ):
-                                grid = parsed
-                        except (ValueError, TypeError):
-                            grid = None
+                        key = _composite_key(model_name, image_hash)
 
-                    entry = VisionFeatureSSDEntry(
-                        image_hash=image_hash,
-                        model_name=model_name,
-                        file_path=file_path,
-                        file_size=file_stat.st_size,
-                        created_at=file_stat.st_ctime,
-                        last_access=file_stat.st_mtime,
-                        num_tensors=num_tensors,
-                        grid=grid,
-                    )
-                    self._ssd_index[key] = entry
-                    self._ssd_total_size += file_stat.st_size
-                    indexed += 1
+                        grid = None
+                        grid_raw = metadata.get("grid_thw")
+                        if grid_raw:
+                            try:
+                                parsed = json.loads(grid_raw)
+                                if (
+                                    isinstance(parsed, list)
+                                    and len(parsed) == 3
+                                    and all(isinstance(v, int) for v in parsed)
+                                ):
+                                    grid = parsed
+                            except (ValueError, TypeError):
+                                grid = None
 
-                except Exception as e:
-                    logger.debug("Failed to read vision cache file %s: %s", file_path, e)
-                    errors += 1
+                        entry = VisionFeatureSSDEntry(
+                            image_hash=image_hash,
+                            model_name=model_name,
+                            file_path=Path(dir_entry.path),
+                            file_size=file_stat.st_size,
+                            created_at=file_stat.st_ctime,
+                            last_access=file_stat.st_mtime,
+                            num_tensors=num_tensors,
+                            grid=grid,
+                        )
+                        self._ssd_index[key] = entry
+                        self._ssd_total_size += file_stat.st_size
+                        indexed += 1
+
+                    except Exception as e:
+                        logger.debug(
+                            "Failed to read vision cache file %s: %s",
+                            dir_entry.path,
+                            e,
+                        )
+                        errors += 1
 
         if scanned > 0:
             logger.info(
