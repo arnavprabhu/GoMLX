@@ -2,6 +2,152 @@
 /* Shared browser helpers for the dashboard and chat pages. */
 (function () {
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
+    const TELEMETRY_PAUSE_STORAGE_KEY = 'omlx-telemetry-paused';
+    const TELEMETRY_PAUSE_EVENT = 'omlx:telemetry-pause-change';
+    const TELEMETRY_REFRESH_EVENT = 'omlx:telemetry-refresh';
+
+    let telemetryPausedMemory = false;
+    let telemetryPausedInitialized = false;
+    const telemetryPauseFallbackListeners = new Set();
+    const telemetryRefreshFallbackListeners = new Set();
+
+    function readTelemetryPausedStorage() {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+                const raw = localStorage.getItem(TELEMETRY_PAUSE_STORAGE_KEY);
+                if (raw === 'true') {
+                    telemetryPausedMemory = true;
+                    telemetryPausedInitialized = true;
+                    return true;
+                }
+                if (raw === 'false') {
+                    telemetryPausedMemory = false;
+                    telemetryPausedInitialized = true;
+                    return false;
+                }
+            }
+        } catch (err) {
+            // Fall back to in-memory state when storage is blocked (e.g. private browsing).
+        }
+        telemetryPausedInitialized = true;
+        return telemetryPausedMemory;
+    }
+
+    function isTelemetryPaused() {
+        if (!telemetryPausedInitialized) {
+            return readTelemetryPausedStorage();
+        }
+        return readTelemetryPausedStorage();
+    }
+
+    function dispatchWindowEvent(eventName, detail, fallbackListeners, ...fallbackArgs) {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            let evt;
+            if (typeof CustomEvent === 'function') {
+                evt = new CustomEvent(eventName, { detail });
+            } else {
+                evt = { type: eventName, detail };
+            }
+            window.dispatchEvent(evt);
+            return;
+        }
+        fallbackListeners.forEach((fn) => {
+            try {
+                fn(...fallbackArgs);
+            } catch (err) {
+                // Ignore subscriber errors so other listeners still run.
+            }
+        });
+    }
+
+    function announceTelemetryMessage(key, fallbackText) {
+        if (typeof window !== 'undefined' && typeof window.omlxAnnounce === 'function') {
+            const translated = typeof window.t === 'function' ? window.t(key) : key;
+            const msg = translated && translated !== key ? translated : fallbackText;
+            window.omlxAnnounce(msg, 'polite');
+        }
+    }
+
+    function setTelemetryPaused(paused, { source = null, announce = true } = {}) {
+        const prev = isTelemetryPaused();
+        const next = Boolean(paused);
+        telemetryPausedMemory = next;
+        telemetryPausedInitialized = true;
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+                localStorage.setItem(TELEMETRY_PAUSE_STORAGE_KEY, next ? 'true' : 'false');
+            }
+        } catch (err) {
+            // Keep in-memory state when storage writes are blocked.
+        }
+        if (next !== prev) {
+            const detail = { paused: next, source };
+            dispatchWindowEvent(
+                TELEMETRY_PAUSE_EVENT,
+                detail,
+                telemetryPauseFallbackListeners,
+                next,
+                { type: TELEMETRY_PAUSE_EVENT, detail },
+            );
+            if (announce) {
+                announceTelemetryMessage(
+                    next ? 'live_updates.announced.paused' : 'live_updates.announced.resumed',
+                    next ? 'Live updates paused.' : 'Live updates resumed.',
+                );
+            }
+        }
+        return next;
+    }
+
+    function toggleTelemetryPaused(options = {}) {
+        return setTelemetryPaused(!isTelemetryPaused(), options);
+    }
+
+    function onTelemetryPauseChange(listener) {
+        if (typeof listener !== 'function') return () => {};
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            const handler = (event) => {
+                const paused = Boolean(event?.detail?.paused);
+                listener(paused, event);
+            };
+            window.addEventListener(TELEMETRY_PAUSE_EVENT, handler);
+            return () => {
+                if (typeof window.removeEventListener === 'function') {
+                    window.removeEventListener(TELEMETRY_PAUSE_EVENT, handler);
+                }
+            };
+        }
+        telemetryPauseFallbackListeners.add(listener);
+        return () => telemetryPauseFallbackListeners.delete(listener);
+    }
+
+    function requestTelemetryRefresh(scope = null) {
+        const detail = { scope };
+        dispatchWindowEvent(
+            TELEMETRY_REFRESH_EVENT,
+            detail,
+            telemetryRefreshFallbackListeners,
+            scope,
+            { type: TELEMETRY_REFRESH_EVENT, detail },
+        );
+    }
+
+    function onTelemetryRefresh(listener) {
+        if (typeof listener !== 'function') return () => {};
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            const handler = (event) => {
+                listener(event?.detail?.scope ?? null, event);
+            };
+            window.addEventListener(TELEMETRY_REFRESH_EVENT, handler);
+            return () => {
+                if (typeof window.removeEventListener === 'function') {
+                    window.removeEventListener(TELEMETRY_REFRESH_EVENT, handler);
+                }
+            };
+        }
+        telemetryRefreshFallbackListeners.add(listener);
+        return () => telemetryRefreshFallbackListeners.delete(listener);
+    }
 
     async function checkForUpdate(ctx) {
         try {
@@ -217,6 +363,15 @@
     }
 
     window.omlxCommon = {
+        TELEMETRY_PAUSE_STORAGE_KEY,
+        TELEMETRY_PAUSE_EVENT,
+        TELEMETRY_REFRESH_EVENT,
+        isTelemetryPaused,
+        setTelemetryPaused,
+        toggleTelemetryPaused,
+        onTelemetryPauseChange,
+        requestTelemetryRefresh,
+        onTelemetryRefresh,
         checkForUpdate,
         startUpdateCheckTimer,
         copyFallback,

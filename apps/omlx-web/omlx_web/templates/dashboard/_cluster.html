@@ -10,11 +10,12 @@
     <div class="animate-fade-in-up">
 
         <!-- Header: outcome-first title. -->
-        <div class="mb-6">
-            <div>
+        <div class="mb-6 flex flex-wrap items-start justify-between gap-4">
+            <div class="min-w-0">
                 <h2 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('cluster.header.title') }}</h2>
                 <p class="text-sm text-neutral-500 mt-2 max-w-2xl whitespace-pre-line">{{ t('cluster.header.subtitle') }}</p>
             </div>
+            {{ ui.live_updates_control('telemetryPaused', 'toggleTelemetryPaused()', 'refreshClusterTelemetry()', id_prefix='cluster', refreshing_expr='telemetryRefreshing') }}
         </div>
 
         <div x-show="pairedDevices().length || configuredDeployment()" x-cloak class="mb-4 flex flex-wrap gap-2">

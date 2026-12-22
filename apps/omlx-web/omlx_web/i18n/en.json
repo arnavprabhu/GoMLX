@@ -2952,5 +2952,12 @@
   "bench.progress.cancelling": "Cancelling...",
   "bench.progress.starting_badge": "Starting",
   "ctx_bench.progress.cancelling": "Cancelling...",
-  "acc_bench.progress.cancelling": "Cancelling..."
+  "acc_bench.progress.cancelling": "Cancelling...",
+  "live_updates.pause": "Pause updates",
+  "live_updates.resume": "Resume updates",
+  "live_updates.pause_aria_label": "Pause live updates",
+  "live_updates.refresh": "Refresh",
+  "live_updates.announced.paused": "Live updates paused.",
+  "live_updates.announced.resumed": "Live updates resumed.",
+  "live_updates.announced.refreshed": "Telemetry refreshed."
 }

@@ -561,6 +561,40 @@
 <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
 {%- endmacro %}
 
+{#- Accessible live-updates pause/resume toggle and on-demand manual refresh button (WCAG 2.2 SC 2.2.2).
+    Uses a stable accessible name paired with aria-pressed so assistive technologies announce state cleanly. -#}
+{% macro live_updates_control(paused_expr, toggle_expr, refresh_expr, id_prefix='', refreshing_expr='', cls='inline-flex flex-wrap items-center gap-2', btn_cls='flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border transition-colors disabled:opacity-50 disabled:cursor-not-allowed') -%}
+<div class="{{ cls }}" data-live-updates-control{% if id_prefix %} data-live-updates-scope="{{ id_prefix }}"{% endif %}>
+    <button type="button"
+            {% if id_prefix %}id="{{ id_prefix }}-live-updates-toggle"{% endif %}
+            @click="{{ toggle_expr }}"
+            aria-label="{{ t('live_updates.pause_aria_label') }}"
+            :aria-pressed="({{ paused_expr }}) ? 'true' : 'false'"
+            :class="({{ paused_expr }}) ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100' : 'border-neutral-200 text-neutral-700 hover:bg-neutral-100'"
+            class="{{ btn_cls }}"
+            data-live-updates-toggle>
+        <span x-show="!({{ paused_expr }})" class="inline-flex items-center gap-1.5">
+            <i data-lucide="pause" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+            <span>{{ t('live_updates.pause') }}</span>
+        </span>
+        <span x-show="{{ paused_expr }}" x-cloak class="inline-flex items-center gap-1.5">
+            <i data-lucide="play" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+            <span>{{ t('live_updates.resume') }}</span>
+        </span>
+    </button>
+    <button type="button"
+            {% if id_prefix %}id="{{ id_prefix }}-live-updates-refresh"{% endif %}
+            x-show="{{ paused_expr }}" x-cloak
+            @click="{{ refresh_expr }}"
+            {% if refreshing_expr %}:disabled="{{ refreshing_expr }}"{% endif %}
+            class="{{ btn_cls }} border-neutral-200 text-neutral-700 hover:bg-neutral-100"
+            data-live-updates-refresh>
+        <i data-lucide="refresh-cw" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+        <span>{{ t('live_updates.refresh') }}</span>
+    </button>
+</div>
+{%- endmacro %}
+
 {#- Accessible data table with required accessible name via `caption`, `caption_expr`,
     `aria_label`, `aria_label_expr`, or `aria_labelledby`. -#}
 {% macro data_table(caption='', caption_expr='', aria_label='', aria_label_expr='', aria_labelledby='', visible_caption=False, caption_cls='', cls='', id_attr='', attrs='') -%}

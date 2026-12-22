@@ -2497,5 +2497,12 @@
   "bench.progress.cancelling": "Rušení...",
   "bench.progress.starting_badge": "Spouštění",
   "ctx_bench.progress.cancelling": "Rušení...",
-  "acc_bench.progress.cancelling": "Rušení..."
+  "acc_bench.progress.cancelling": "Rušení...",
+  "live_updates.pause": "Pozastavit aktualizace",
+  "live_updates.resume": "Obnovit aktualizace",
+  "live_updates.pause_aria_label": "Pozastavit živé aktualizace",
+  "live_updates.refresh": "Obnovit",
+  "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
+  "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
+  "live_updates.announced.refreshed": "Telemetrie obnovena."
 }

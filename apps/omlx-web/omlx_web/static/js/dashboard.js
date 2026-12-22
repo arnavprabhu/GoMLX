@@ -1187,12 +1187,23 @@
             accEventSource: null,
             accShowText: false,
             accCopied: false,
+            telemetryPaused: window.omlxCommon?.isTelemetryPaused?.() || false,
+            telemetryRefreshing: false,
+            _statsLoadedOnce: false,
+            _unsubscribeTelemetryPause: null,
 
             async init() {
                 // Apply theme
                 this.applyTheme();
                 this.applyTabStateFromUrl();
                 localStorage.removeItem('omlx-hf-upload-token');
+
+                this.telemetryPaused = window.omlxCommon?.isTelemetryPaused?.() || false;
+                if (!this._unsubscribeTelemetryPause && window.omlxCommon?.onTelemetryPauseChange) {
+                    this._unsubscribeTelemetryPause = window.omlxCommon.onTelemetryPauseChange((paused) => {
+                        this.syncTelemetryPaused(paused);
+                    });
+                }
 
                 await Promise.all([
                     this.loadGlobalSettings(),
@@ -1291,8 +1302,10 @@
                         this.stopOQRefresh();
                         this.stopUploadRefresh();
                     } else if (this.mainTab === 'status') {
-                        this.loadStats();
-                        this.startStatsRefresh();
+                        if (!this.isTelemetryPaused()) {
+                            this.loadStats();
+                            this.startStatsRefresh();
+                        }
                     } else if (this.mainTab === 'logs') {
                         this.loadLogs();
                         this.startLogRefresh();
@@ -1311,8 +1324,13 @@
 
             async handleMainTabChange(value) {
                 if (value === 'status') {
-                    await this.loadStats();
-                    this.startStatsRefresh();
+                    if (!this.isTelemetryPaused() || !this._statsLoadedOnce) {
+                        await this.loadStats();
+                        this._statsLoadedOnce = true;
+                    }
+                    if (!this.isTelemetryPaused()) {
+                        this.startStatsRefresh();
+                    }
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
                     this.stopStatsRefresh();
@@ -6811,10 +6829,59 @@
                 await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm');
             },
 
+            isTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.isTelemetryPaused === 'function') {
+                    return window.omlxCommon.isTelemetryPaused();
+                }
+                return Boolean(this.telemetryPaused);
+            },
+
+            syncTelemetryPaused(paused) {
+                this.telemetryPaused = Boolean(paused);
+                if (this.telemetryPaused) {
+                    this.stopStatsRefresh();
+                } else if (this.mainTab === 'status' && !document.hidden) {
+                    this.startStatsRefresh();
+                }
+            },
+
+            toggleTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.toggleTelemetryPaused === 'function') {
+                    window.omlxCommon.toggleTelemetryPaused({ source: 'status' });
+                    return;
+                }
+                this.syncTelemetryPaused(!this.telemetryPaused);
+            },
+
+            async refreshStatusTelemetry() {
+                if (this.telemetryRefreshing) return;
+                this.telemetryRefreshing = true;
+                try {
+                    if (window.omlxCommon && typeof window.omlxCommon.requestTelemetryRefresh === 'function') {
+                        window.omlxCommon.requestTelemetryRefresh('status');
+                    }
+                    await this.loadStats(true);
+                    this._statsLoadedOnce = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('live_updates.announced.refreshed'), 'polite');
+                    }
+                } finally {
+                    this.telemetryRefreshing = false;
+                }
+            },
+
             startStatsRefresh() {
                 this.stopStatsRefresh();
+                if (this.isTelemetryPaused()) {
+                    return;
+                }
                 this.loadStats();
+                this._statsLoadedOnce = true;
                 this._statsRefreshTimer = setInterval(() => {
+                    if (this.isTelemetryPaused()) {
+                        this.stopStatsRefresh();
+                        return;
+                    }
                     this.loadStats(false);
                 }, 500);
             },

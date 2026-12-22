@@ -261,6 +261,9 @@ function clusterWizard() {
 
         pollTimer: null,
         tickBusy: false,
+        telemetryPaused: window.omlxCommon?.isTelemetryPaused?.() || false,
+        telemetryRefreshing: false,
+        _unsubscribeTelemetryPause: null,
         devicesRevision: 0,
         runtimeRevision: 0,
         choosingModel: false,
@@ -275,10 +278,75 @@ function clusterWizard() {
         // =====================================================================
         // Lifecycle
         // =====================================================================
-        init() {
-            if (this.pollTimer !== null) return;
-            this.tick();
+        isTelemetryPaused() {
+            if (window.omlxCommon && typeof window.omlxCommon.isTelemetryPaused === 'function') {
+                return window.omlxCommon.isTelemetryPaused();
+            }
+            return Boolean(this.telemetryPaused);
+        },
+
+        startPolling() {
+            if (this.pollTimer !== null || this.isTelemetryPaused()) return;
             this.pollTimer = setInterval(() => this.tick(), CLUSTER_POLL_MS);
+        },
+
+        stopPolling() {
+            if (this.pollTimer !== null) {
+                clearInterval(this.pollTimer);
+                this.pollTimer = null;
+            }
+        },
+
+        syncTelemetryPaused(paused) {
+            this.telemetryPaused = Boolean(paused);
+            if (this.telemetryPaused) {
+                this.stopPolling();
+            } else {
+                if (this.wizardVisible()) this.tick({ force: true });
+                this.startPolling();
+            }
+        },
+
+        toggleTelemetryPaused() {
+            if (window.omlxCommon && typeof window.omlxCommon.toggleTelemetryPaused === 'function') {
+                window.omlxCommon.toggleTelemetryPaused({ source: 'cluster' });
+                return;
+            }
+            this.syncTelemetryPaused(!this.telemetryPaused);
+        },
+
+        async refreshClusterTelemetry() {
+            if (this.telemetryRefreshing) return;
+            this.telemetryRefreshing = true;
+            try {
+                await this.tick({ force: true });
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('live_updates.announced.refreshed'), 'polite');
+                }
+            } finally {
+                this.telemetryRefreshing = false;
+            }
+        },
+
+        init() {
+            this.telemetryPaused = this.isTelemetryPaused();
+            if (!this._unsubscribeTelemetryPause && window.omlxCommon?.onTelemetryPauseChange) {
+                this._unsubscribeTelemetryPause = window.omlxCommon.onTelemetryPauseChange((paused) => {
+                    this.syncTelemetryPaused(paused);
+                });
+            }
+            if (typeof this.$watch === 'function') {
+                this.$watch('mainTab', (tab) => {
+                    if (tab === 'cluster' && this.tickCount === 0) {
+                        this.tick({ force: true });
+                    }
+                });
+            }
+            if (this.pollTimer !== null) return;
+            this.tick({ force: true });
+            if (!this.telemetryPaused) {
+                this.startPolling();
+            }
         },
 
         wizardVisible() {
@@ -286,7 +354,8 @@ function clusterWizard() {
         },
 
         async tick() {
-            if (!this.wizardVisible() || this.tickBusy) return;
+            const force = Boolean(arguments[0] && arguments[0].force);
+            if ((!force && this.isTelemetryPaused()) || !this.wizardVisible() || this.tickBusy) return;
             this.tickBusy = true;
             try {
                 this.tickCount += 1;
@@ -311,8 +380,11 @@ function clusterWizard() {
         },
 
         destroy() {
-            if (this.pollTimer !== null) clearInterval(this.pollTimer);
-            this.pollTimer = null;
+            this.stopPolling();
+            if (this._unsubscribeTelemetryPause) {
+                this._unsubscribeTelemetryPause();
+                this._unsubscribeTelemetryPause = null;
+            }
             this.devicesRevision += 1;
             this.runtimeRevision += 1;
             this.dismissStaging();

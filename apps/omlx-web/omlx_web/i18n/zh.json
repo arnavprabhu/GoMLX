@@ -2648,5 +2648,12 @@
   "bench.progress.cancelling": "正在取消...",
   "bench.progress.starting_badge": "启动中",
   "ctx_bench.progress.cancelling": "正在取消...",
-  "acc_bench.progress.cancelling": "正在取消..."
+  "acc_bench.progress.cancelling": "正在取消...",
+  "live_updates.pause": "暂停更新",
+  "live_updates.resume": "恢复更新",
+  "live_updates.pause_aria_label": "暂停实时更新",
+  "live_updates.refresh": "刷新",
+  "live_updates.announced.paused": "实时更新已暂停。",
+  "live_updates.announced.resumed": "实时更新已恢复。",
+  "live_updates.announced.refreshed": "遥测数据已刷新。"
 }

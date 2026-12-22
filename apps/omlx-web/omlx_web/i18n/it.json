@@ -2622,5 +2622,12 @@
   "bench.progress.cancelling": "Annullamento...",
   "bench.progress.starting_badge": "Avvio",
   "ctx_bench.progress.cancelling": "Annullamento...",
-  "acc_bench.progress.cancelling": "Annullamento..."
+  "acc_bench.progress.cancelling": "Annullamento...",
+  "live_updates.pause": "Metti in pausa",
+  "live_updates.resume": "Riprendi aggiornamenti",
+  "live_updates.pause_aria_label": "Metti in pausa gli aggiornamenti in tempo reale",
+  "live_updates.refresh": "Aggiorna",
+  "live_updates.announced.paused": "Aggiornamenti in tempo reale in pausa.",
+  "live_updates.announced.resumed": "Aggiornamenti in tempo reale ripresi.",
+  "live_updates.announced.refreshed": "Telemetria aggiornata."
 }

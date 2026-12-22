@@ -2498,5 +2498,12 @@
   "bench.progress.cancelling": "Wird abgebrochen...",
   "bench.progress.starting_badge": "Wird gestartet",
   "ctx_bench.progress.cancelling": "Wird abgebrochen...",
-  "acc_bench.progress.cancelling": "Wird abgebrochen..."
+  "acc_bench.progress.cancelling": "Wird abgebrochen...",
+  "live_updates.pause": "Updates pausieren",
+  "live_updates.resume": "Updates fortsetzen",
+  "live_updates.pause_aria_label": "Live-Updates pausieren",
+  "live_updates.refresh": "Aktualisieren",
+  "live_updates.announced.paused": "Live-Updates pausiert.",
+  "live_updates.announced.resumed": "Live-Updates fortgesetzt.",
+  "live_updates.announced.refreshed": "Telemetrie aktualisiert."
 }
