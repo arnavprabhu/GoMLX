@@ -485,6 +485,7 @@
                 tools: [],
             },
             mcpLoading: false,
+            mcpLoadFailed: false,
             mcpReloading: false,
             mcpRefreshingTools: false,
             mcpReconnecting: {},
@@ -2370,6 +2371,9 @@
                 if (group === 'memory' && key === 'memory_guard_custom_ceiling_gb') {
                     return value === '' || value == null || Number.isNaN(value) ? 0 : Number(value);
                 }
+                if (group === 'mcp' && key === 'config_path') {
+                    return typeof value === 'string' ? value.trim() : '';
+                }
                 return value;
             },
 
@@ -2656,10 +2660,23 @@
                 }
             },
 
+            get mcpConfigPathDirty() {
+                if (!this.globalSettingsSnapshot) return false;
+                const current = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const saved = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path);
+                return current !== saved;
+            },
+
             async loadMcpStatus() {
                 this.mcpLoading = true;
+                this.mcpLoadFailed = false;
+                this.mcpError = '';
                 try {
-                    const res = await this._apiJson('/admin/api/mcp/status');
+                    const res = await this._apiJson('/admin/api/mcp/status', {
+                        errorField: 'mcpError',
+                        fallbackErrorKey: 'settings.mcp.status_load_failed',
+                        formatError: true,
+                    });
                     if (res.ok && res.data) {
                         this.mcpStatus = {
                             configured: Boolean(res.data.configured),
@@ -2675,13 +2692,16 @@
                             tools: Array.isArray(res.data.tools) ? res.data.tools : [],
                         };
                         this.mcpError = this.mcpStatus.last_error || '';
+                        this.mcpLoadFailed = false;
+                    } else if (!res.redirected) {
+                        this.mcpLoadFailed = true;
                     }
                 } finally {
                     this.mcpLoading = false;
                 }
             },
 
-            async _mcpAction(url, { body, fallbackErrorKey, successToastKey } = {}) {
+            async _mcpAction(url, { body, fallbackErrorKey, successToastKey, successToastMessage, onSuccess } = {}) {
                 this.mcpError = '';
                 const res = await this._apiJson(url, {
                     method: 'POST',
@@ -2698,7 +2718,13 @@
                         tools: Array.isArray(data.tools) ? data.tools : [],
                     };
                     this.mcpError = data.last_error || '';
-                    if (successToastKey) window.omlxToast?.('success', window.t(successToastKey));
+                    this.mcpLoadFailed = false;
+                    if (onSuccess) onSuccess(data);
+                    if (!data.last_error) {
+                        const toastMsg = successToastMessage
+                            || (successToastKey ? window.t(successToastKey) : '');
+                        if (toastMsg) window.omlxToast?.('success', toastMsg);
+                    }
                     return true;
                 }
                 if (res.error) console.error(`MCP action failed (${url}):`, res.error);
@@ -2709,11 +2735,30 @@
             async reloadMcp() {
                 if (this.mcpReloading) return;
                 this.mcpReloading = true;
+                const currentPath = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const savedPath = this.globalSettingsSnapshot
+                    ? this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path)
+                    : currentPath;
+                const shouldPersist = Boolean(this.globalSettingsSnapshot) && currentPath !== savedPath;
+                const body = shouldPersist ? { config_path: currentPath, persist: true } : {};
                 try {
                     await this._mcpAction('/admin/api/mcp/reload', {
-                        body: {},
+                        body,
                         fallbackErrorKey: 'settings.mcp.reload_failed',
-                        successToastKey: 'settings.mcp.reload_success',
+                        successToastKey: shouldPersist ? 'settings.mcp.save_reload_success' : 'settings.mcp.reload_success',
+                        onSuccess: (data) => {
+                            if (shouldPersist) {
+                                const persistedPath = typeof data.config_path === 'string'
+                                    ? data.config_path.trim()
+                                    : currentPath;
+                                if (this.globalSettings.mcp) {
+                                    this.globalSettings.mcp.config_path = persistedPath;
+                                }
+                                if (this.globalSettingsSnapshot?.mcp) {
+                                    this.globalSettingsSnapshot.mcp.config_path = persistedPath;
+                                }
+                            }
+                        },
                     });
                 } finally {
                     this.mcpReloading = false;
@@ -2763,6 +2808,7 @@
                     const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
+                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
                     if (ok) {
                         const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
@@ -2788,6 +2834,7 @@
                 try {
                     const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
+                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
                     if (ok && !this.mcpError) {
                         const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);

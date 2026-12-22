@@ -10987,6 +10987,7 @@ class MCPReloadRequest(BaseModel):
     """Optional request body for POST /admin/api/mcp/reload."""
 
     config_path: str | None = None
+    persist: bool = False
 
 
 class MCPReconnectRequest(BaseModel):
@@ -11102,6 +11103,27 @@ async def reload_mcp_config(
         raise HTTPException(
             status_code=400, detail=f"Failed to reload MCP config: {exc}"
         ) from exc
+
+    if request is not None and request.persist and global_settings is not None:
+        previous_mcp_config = global_settings.mcp.config_path
+        normalized_mcp_config = (target_path or "").strip() or None
+        global_settings.mcp.config_path = normalized_mcp_config
+
+        errors = global_settings.validate()
+        if errors:
+            global_settings.mcp.config_path = previous_mcp_config
+            with suppress(Exception):
+                await reload_mcp(previous_mcp_config)
+            raise HTTPException(status_code=400, detail=errors)
+        try:
+            await _save_global_settings_async(global_settings)
+        except Exception as exc:
+            global_settings.mcp.config_path = previous_mcp_config
+            with suppress(Exception):
+                await reload_mcp(previous_mcp_config)
+            raise HTTPException(
+                status_code=500, detail=f"Failed to save settings: {exc}"
+            ) from exc
 
     return _build_mcp_status_payload()
 
