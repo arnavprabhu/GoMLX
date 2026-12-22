@@ -4267,3 +4267,123 @@ def test_inv_ds41_04_v41_dedup_backfill_compaction_span_bounds():
         mutated_violation=violation_mutated,
     )
 
+
+def test_inv_qsa_01_quantized_batch_left_padding_and_trim_bounds():
+    """INV-QSA-01: BatchQSAQuantizedKVCache merge, trim, and extract keep non-negative in-bounds slices."""
+
+    def build_model(*, guard_empty_extract: bool):
+        tag = "safe" if guard_empty_extract else "mut"
+        l0 = z3.Int(f"l0_{tag}")
+        l1 = z3.Int(f"l1_{tag}")
+        step = z3.Int(f"step_{tag}")
+        trim_k = z3.Int(f"trim_k_{tag}")
+
+        max_len = z3_max(l0, l1)
+        pad0 = max_len - l0
+        pad1 = max_len - l1
+        end = max_len + step - trim_k
+
+        premises = [
+            l0 >= 0,
+            l1 >= 0,
+            l0 <= 4096,
+            l1 <= 4096,
+            step >= 0,
+            step <= 64,
+            trim_k >= 0,
+            trim_k <= max_len + step,
+        ]
+
+        if guard_empty_extract:
+            ext0 = z3.If(pad0 >= end, 0, end - pad0)
+            ext1 = z3.If(pad1 >= end, 0, end - pad1)
+        else:
+            ext0 = end - pad0
+            ext1 = end - pad1
+
+        violation = z3.Or(
+            pad0 < 0,
+            pad1 < 0,
+            pad0 + l0 != max_len,
+            pad1 + l1 != max_len,
+            ext0 < 0,
+            ext1 < 0,
+            ext0 > end,
+            ext1 > end,
+            ext0 != z3_max(0, l0 + step - trim_k),
+            ext1 != z3_max(0, l1 + step - trim_k),
+        )
+        return premises, violation
+
+    premises, violation = build_model(guard_empty_extract=True)
+    mut_premises, mut_violation = build_model(guard_empty_extract=False)
+    assert_proven_invariant(
+        name="INV-QSA-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
+    """INV-QSA-02: _select_per_thread and qsa_verify partition nmax >= 1 with full block coverage and in-bounds token spans."""
+
+    def build_model(*, use_ceil_div: bool):
+        tag = "ceil" if use_ceil_div else "floor"
+        threads = 1024
+        max_per_thread = 32
+        ratio = 4
+
+        nmax = z3.Int(f"nmax_{tag}")
+        width = z3.Int(f"width_{tag}")
+        pad = z3.Int(f"pad_{tag}")
+        tail = z3.Int(f"tail_{tag}")
+        block_idx = z3.Int(f"block_idx_{tag}")
+        lane = z3.Int(f"lane_{tag}")
+
+        premises = [
+            nmax >= 1,
+            nmax <= 262144,
+            width >= 0,
+            width <= 262144,
+            pad >= 0,
+            tail >= 0,
+            pad + tail <= width,
+            lane >= 0,
+            lane < ratio,
+        ]
+
+        per_thread = (nmax + threads - 1) / threads if use_ceil_div else nmax / threads
+        fast_handles = per_thread <= max_per_thread
+        long_handles = nmax > threads * max_per_thread
+
+        # Completed blocks for a row: (width - pad - tail) // ratio
+        completed_blocks = (width - pad - tail) / ratio
+        token_pos = pad + block_idx * ratio + lane
+        in_block_range = z3.And(block_idx >= 0, block_idx < completed_blocks)
+
+        violation = z3.Or(
+            # Coverage gap or overlap between fast selector and qsa_verify handoff
+            z3.And(z3.Not(fast_handles), z3.Not(long_handles)),
+            z3.And(fast_handles, long_handles),
+            # Fast selector must cover all nmax blocks when selected
+            z3.And(fast_handles, per_thread * threads < nmax),
+            # Every token in every completed block must lie within [pad, width - tail)
+            z3.And(
+                in_block_range,
+                z3.Or(token_pos < pad, token_pos >= width - tail),
+            ),
+        )
+        return premises, violation
+
+    premises, violation = build_model(use_ceil_div=True)
+    mut_premises, mut_violation = build_model(use_ceil_div=False)
+    assert_proven_invariant(
+        name="INV-QSA-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
