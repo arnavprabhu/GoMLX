@@ -1405,14 +1405,23 @@ def _k2_horizon_marker_ids(tokenizer: Any) -> dict[str, int]:
 
 _ERNIE55_THINK_START = "<ernie:think>"
 _ERNIE55_THINK_END = "</ernie:think>"
+_MISTRAL5_THINK_START = "[THINK]"
+_MISTRAL5_THINK_END = "[/THINK]"
 
 
 class Ernie55OutputParserSession(_BaseThinkMarkerParserSession):
-    """Normalize ERNIE 5.5 think markers; leave tool parsing to the shared API path."""
+    """Normalize token-based think markers; leave tool parsing to the shared API path."""
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
-        open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
-        close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        *,
+        open_marker: str = _ERNIE55_THINK_START,
+        close_marker: str = _ERNIE55_THINK_END,
+    ):
+        open_id = _token_id_for_text(tokenizer, open_marker)
+        close_id = _token_id_for_text(tokenizer, close_marker)
         super().__init__(
             tokenizer,
             open_ids={open_id} if open_id is not None else set(),
@@ -1492,6 +1501,20 @@ def detect_output_parser(
             thinking_start_text=_ERNIE55_THINK_START,
             thinking_start_output_text="<think>",
             thinking_end_text=_ERNIE55_THINK_END,
+        )
+
+    if model_type == "mistral_large5":
+        return OutputParserFactory(
+            kind="mistral_large5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer,
+                model_path=session_model_path,
+                open_marker=_MISTRAL5_THINK_START,
+                close_marker=_MISTRAL5_THINK_END,
+            ),
+            thinking_start_text=_MISTRAL5_THINK_START,
+            thinking_start_output_text="<think>\n",
+            thinking_end_text=_MISTRAL5_THINK_END,
         )
 
     if is_harmony_model(model_name, model_config):

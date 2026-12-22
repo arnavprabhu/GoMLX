@@ -623,6 +623,7 @@ class ModelSettingsRequest(BaseModel):
     is_favorite: bool | None = None
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
+    skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
 
@@ -2964,6 +2965,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
+    if model_type == "mistral_large5":
+        return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -3246,6 +3249,21 @@ async def list_models(is_admin: AdminDep):
             "hy4_engram_ssd_offload_supported": probe[
                 "hy4_engram_ssd_offload_supported"
             ],
+            "skip_vision_encoder_supported": (
+                model_info.get("config_model_type") == "mistral_large5"
+                and (model_info.get("text_only_size") or 0) > 0
+                and (
+                    model_info["estimated_size"]
+                    - (model_info.get("text_only_size") or 0)
+                )
+                > 0
+            ),
+            "vision_encoder_bytes": (
+                model_info["estimated_size"] - (model_info.get("text_only_size") or 0)
+                if model_info.get("config_model_type") == "mistral_large5"
+                and (model_info.get("text_only_size") or 0) > 0
+                else 0
+            ),
             "is_paroquant": probe["is_paroquant"],
             "paroquant_reason": probe["paroquant_reason"],
             "activation_fp16_supported": probe["activation_fp16_supported"],
@@ -3730,6 +3748,7 @@ _MODEL_BOOL_FIELDS = (
     "loopcd_skip_thinking",
     "guided_grammar_enabled",
     "trust_remote_code",
+    "skip_vision_encoder",
     "embedding_audio_enabled",
 )
 

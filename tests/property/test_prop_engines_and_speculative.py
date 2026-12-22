@@ -2070,6 +2070,105 @@ def test_deepseek_v41_dspark_batched_offset_forwarding_invariants(
         assert rejected is None
 
 
+@profile_settings(ci_max_examples=12)
+@given(
+    accepted=st.integers(min_value=0, max_value=2),
+    seed=st.integers(min_value=0, max_value=1000),
+)
+def test_mistral_large5_gdp_depth3_rollback_matches_serial(
+    accepted: int,
+    seed: int,
+) -> None:
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    mx.random.seed(seed)
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=8,
+        v_head_dim=8,
+        layer_types=[
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "moe", "moe"],
+        index_topk_pattern=["D", "D", "D", "F"],
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        moe_latent_size=16,
+        n_shared_experts=1,
+    )
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 4, 7, 11]], dtype=mx.int32)
+    block = [20, 21, 22, 23]  # depth = 3, block_size = 4
+    follow_tok = mx.array([[30]], dtype=mx.int32)
+
+    spec_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=spec_cache).logits, spec_cache)
+    v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+    mx.eval(v_out.logits, spec_cache)
+    assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+    lm.rollback_speculative_cache(spec_cache, v_out.gdn_states, accepted, len(block))
+    spec_next = lm(follow_tok, cache=spec_cache).logits
+    mx.eval(spec_next, spec_cache)
+
+    ser_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=ser_cache).logits, ser_cache)
+    for tok in block[: accepted + 1]:
+        mx.eval(
+            lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache).logits, ser_cache
+        )
+    ser_next = lm(follow_tok, cache=ser_cache).logits
+    mx.eval(ser_next, ser_cache)
+
+    for sc, rc in zip(spec_cache, ser_cache):
+        if isinstance(sc, ArraysCache):
+            assert (
+                mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+            assert (
+                mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+        elif isinstance(sc, KVCache):
+            assert sc.offset == rc.offset
+        elif isinstance(sc, CacheList):
+            for s_sub, r_sub in zip(sc.caches, rc.caches):
+                assert s_sub.offset == r_sub.offset
+    assert (
+        mx.max(
+            mx.abs(spec_next.astype(mx.float32) - ser_next.astype(mx.float32))
+        ).item()
+        < 1e-3
+    )
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     ok_steps=st.integers(min_value=1, max_value=4),
