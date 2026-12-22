@@ -440,6 +440,7 @@ class DownloadStatus(StrEnum):
 
     PENDING = "pending"
     DOWNLOADING = "downloading"
+    PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -501,7 +502,12 @@ class DownloadTask:
             "gguf_model_id": next(iter(models.values()), None),
             "partial_bytes_on_disk": (
                 int(self.partial_bytes_on_disk or 0)
-                if self.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED)
+                if self.status
+                in (
+                    DownloadStatus.FAILED,
+                    DownloadStatus.CANCELLED,
+                    DownloadStatus.PAUSED,
+                )
                 else 0
             ),
         }
@@ -1219,7 +1225,11 @@ def _write_tasks_file(path: Path, tasks) -> None:
             row["token"] = (
                 task.token
                 if task.status
-                in (DownloadStatus.PENDING, DownloadStatus.DOWNLOADING)
+                in (
+                    DownloadStatus.PENDING,
+                    DownloadStatus.DOWNLOADING,
+                    DownloadStatus.PAUSED,
+                )
                 else ""
             )
             payload.append(row)
@@ -1289,6 +1299,8 @@ class _BaseDownloader:
         self._progress_tasks: dict[str, asyncio.Task] = {}
         self._on_complete = on_complete
         self._cancelled: set[str] = set()
+        self._paused: set[str] = set()
+        self._resumed: set[str] = set()
         self._peer_downloaders: list[_BaseDownloader] = []
         self._init_queue(tasks_file)
         self._download_sem = asyncio.Semaphore(1)
@@ -1365,7 +1377,11 @@ class _BaseDownloader:
         return False
 
     def _compute_partial_bytes(self, task: DownloadTask) -> int:
-        if task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        if task.status not in (
+            DownloadStatus.FAILED,
+            DownloadStatus.CANCELLED,
+            DownloadStatus.PAUSED,
+        ):
             return 0
         try:
             resolved = self._resolve_task_target_dir(task)
@@ -1385,7 +1401,11 @@ class _BaseDownloader:
         *,
         completed_model_paths: set[Path] | None = None,
     ) -> int:
-        if task.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        if task.status not in (
+            DownloadStatus.FAILED,
+            DownloadStatus.CANCELLED,
+            DownloadStatus.PAUSED,
+        ):
             raise ValueError("Cannot delete files for a completed or active task")
         resolved = self._resolve_task_target_dir(task)
         if self._has_active_download_for_path(resolved, exclude_task_id=task.task_id):
@@ -1445,6 +1465,9 @@ class _BaseDownloader:
     def _on_cancel_active(self) -> None:
         pass
 
+    async def _on_cancel_paused(self, task: DownloadTask) -> None:
+        pass
+
     def _on_shutdown(self) -> None:
         pass
 
@@ -1496,8 +1519,22 @@ class _BaseDownloader:
 
     def _finish_run_finally(self, task_id: str) -> None:
         self._stop_progress_task(task_id)
-        self._active_tasks.pop(task_id, None)
+        if self._active_tasks.get(task_id) is asyncio.current_task():
+            self._active_tasks.pop(task_id, None)
         self._persist()
+
+    async def _run_download(self, task_id: str, token: str) -> None:
+        raise NotImplementedError
+
+    def _spawn_download_task(self, task_id: str, token: str) -> None:
+        active_task = asyncio.create_task(self._run_download(task_id, token))
+
+        def _cleanup_active(done_task: asyncio.Task) -> None:
+            if self._active_tasks.get(task_id) is done_task:
+                self._active_tasks.pop(task_id, None)
+
+        active_task.add_done_callback(_cleanup_active)
+        self._active_tasks[task_id] = active_task
 
     def _enqueue_download(
         self,
@@ -1513,7 +1550,10 @@ class _BaseDownloader:
             if existing_key == target_key and task.status in (
                 DownloadStatus.PENDING,
                 DownloadStatus.DOWNLOADING,
+                DownloadStatus.PAUSED,
             ):
+                if task.status == DownloadStatus.PAUSED:
+                    raise ValueError(f"Download for '{repo_id}' is already paused")
                 raise ValueError(
                     f"Download for '{repo_id}' is already in progress"
                 )
@@ -1521,16 +1561,14 @@ class _BaseDownloader:
         task = DownloadTask(task_id=task_id, repo_id=repo_id, files=files)
         task.token = token or ""
         self._tasks[task_id] = task
-        self._active_tasks[task_id] = asyncio.create_task(
-            self._run_download(task_id, token)
-        )
+        self._spawn_download_task(task_id, token)
         self._persist()
         prefix = f"{self._log_prefix} " if self._log_prefix else ""
         logger.info(f"{prefix}Download queued: {repo_id} (task_id={task_id})")
         return task
 
-    async def cancel_download(self, task_id: str) -> bool:
-        """Cancel an active download."""
+    async def pause_download(self, task_id: str) -> bool:
+        """Pause an active or queued download while preserving partial files."""
         task = self._tasks.get(task_id)
         if task is None or task.status not in (
             DownloadStatus.PENDING,
@@ -1538,8 +1576,69 @@ class _BaseDownloader:
         ):
             return False
         was_downloading = task.status == DownloadStatus.DOWNLOADING
+        self._paused.add(task_id)
+        task.status = DownloadStatus.PAUSED
+        task.speed_bps = 0.0
+        task.eta_speed_bps = 0.0
+        task.partial_bytes_on_disk = None
+        self._persist()
+        if was_downloading:
+            self._on_cancel_active()
+        self._stop_progress_task(task_id)
+        # The task stays in _active_tasks until its worker stops writing.
+        active_task = self._active_tasks.get(task_id)
+        if active_task and not active_task.done():
+            active_task.cancel()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(f"{prefix}Download paused: {task.repo_id} (task_id={task_id})")
+        return True
+
+    async def resume_download(self, task_id: str, token: str = "") -> DownloadTask:
+        """Resume a paused download in place using saved bytes on disk."""
+        task = self._tasks.get(task_id)
+        if task is None:
+            raise ValueError(f"Task not found: {task_id}")
+        if task.status != DownloadStatus.PAUSED:
+            raise ValueError(
+                f"Task {task_id} is not paused (status: {task.status.value})"
+            )
+        active_task = self._active_tasks.get(task_id)
+        if active_task and not active_task.done():
+            await asyncio.gather(active_task, return_exceptions=True)
+        self._paused.discard(task_id)
+        self._cancelled.discard(task_id)
+        self._resumed.add(task_id)
+        if token:
+            task.token = token
+        task.status = DownloadStatus.PENDING
+        task.error = ""
+        task.speed_bps = 0.0
+        task.eta_speed_bps = 0.0
+        task.partial_bytes_on_disk = None
+        self._spawn_download_task(task_id, task.token)
+        self._persist()
+        prefix = f"{self._log_prefix} " if self._log_prefix else ""
+        logger.info(f"{prefix}Download resumed: {task.repo_id} (task_id={task_id})")
+        return task
+
+    async def cancel_download(self, task_id: str) -> bool:
+        """Cancel an active, queued, or paused download."""
+        task = self._tasks.get(task_id)
+        if task is None or task.status not in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.PAUSED,
+        ):
+            return False
+        was_downloading = task.status == DownloadStatus.DOWNLOADING
+        was_paused = task.status == DownloadStatus.PAUSED
+        self._paused.discard(task_id)
+        self._resumed.discard(task_id)
         self._cancelled.add(task_id)
         task.status = DownloadStatus.CANCELLED
+        task.speed_bps = 0.0
+        task.eta_speed_bps = 0.0
+        task.partial_bytes_on_disk = None
         if self._cancel_error is not None:
             task.error = self._cancel_error
         self._persist()
@@ -1550,6 +1649,8 @@ class _BaseDownloader:
         active_task = self._active_tasks.get(task_id)
         if active_task and not active_task.done():
             active_task.cancel()
+        elif was_paused:
+            await self._on_cancel_paused(task)
         prefix = f"{self._log_prefix} " if self._log_prefix else ""
         logger.info(f"{prefix}Download cancelled: {task.repo_id} (task_id={task_id})")
         return True
@@ -1561,12 +1662,19 @@ class _BaseDownloader:
         delete_files: bool = False,
         completed_model_paths: set[Path] | None = None,
     ) -> bool:
-        """Remove a completed, failed, or cancelled task from the list."""
+        """Remove a completed, failed, cancelled, or paused task from the list."""
         task = self._tasks.get(task_id)
         if task is None or task.status in (
             DownloadStatus.PENDING,
             DownloadStatus.DOWNLOADING,
         ):
+            return False
+        active_task = self._active_tasks.get(task_id)
+        if active_task and not active_task.done():
+            if delete_files:
+                raise ValueError(
+                    f"Cannot delete files for '{task.repo_id}' while download worker is stopping"
+                )
             return False
         if delete_files:
             self._delete_partial_files(
@@ -1574,6 +1682,8 @@ class _BaseDownloader:
             )
         del self._tasks[task_id]
         self._cancelled.discard(task_id)
+        self._paused.discard(task_id)
+        self._resumed.discard(task_id)
         self._persist()
         return True
 
@@ -1602,7 +1712,11 @@ class _BaseDownloader:
         """Return all tasks as serializable dicts, ordered by creation time."""
         result = []
         for task in sorted(self._tasks.values(), key=lambda t: t.created_at):
-            if task.status in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+            if task.status in (
+                DownloadStatus.FAILED,
+                DownloadStatus.CANCELLED,
+                DownloadStatus.PAUSED,
+            ):
                 if task.partial_bytes_on_disk is None:
                     task.partial_bytes_on_disk = self._compute_partial_bytes(task)
             else:
@@ -1738,8 +1852,13 @@ class _BaseDownloader:
                     elif status in (
                         DownloadStatus.FAILED,
                         DownloadStatus.CANCELLED,
+                        DownloadStatus.PAUSED,
                     ):
                         task = DownloadTask.from_dict(entry)
+                        task.speed_bps = 0.0
+                        task.eta_speed_bps = 0.0
+                        if status == DownloadStatus.PAUSED:
+                            self._paused.add(task.task_id)
                         self._tasks.setdefault(task.task_id, task)
                 except Exception as exc:
                     logger.warning("Skipping persisted download row: %s", exc)
@@ -2144,6 +2263,12 @@ class HFDownloader(_BaseDownloader):
     def _on_cancel_active(self) -> None:
         abort_xet_session()
 
+    async def _on_cancel_paused(self, task: DownloadTask) -> None:
+        try:
+            await asyncio.to_thread(self._cleanup_partial, task)
+        except Exception as e:
+            logger.error(f"Failed to clean up cancelled download {task.repo_id}: {e}")
+
     def _on_shutdown(self) -> None:
         abort_xet_session()
 
@@ -2286,10 +2411,12 @@ class HFDownloader(_BaseDownloader):
 
         try:
             async with self._download_sem:
-                # Check if cancelled while waiting in queue
-                if task_id in self._cancelled:
+                # Check if cancelled or paused while waiting in queue
+                if task_id in self._cancelled or task_id in self._paused:
                     return
 
+                resuming = task_id in self._resumed
+                self._resumed.discard(task_id)
                 task.status = DownloadStatus.DOWNLOADING
                 task.started_at = time.time()
 
@@ -2299,14 +2426,16 @@ class HFDownloader(_BaseDownloader):
                 target_dir = self._model_dir / task.repo_id
 
                 # Hub never resumes leftover temp files; they only inflate progress.
-                try:
-                    await asyncio.to_thread(
-                        self._cleanup_partial, task, orphans_only=True
-                    )
-                except Exception as e:  # noqa: BLE001 - progress only
-                    logger.warning(
-                        f"Could not clean up partial files for {task.repo_id}: {e}"
-                    )
+                # Keep them when resuming a paused download so HTTP Range can continue.
+                if not resuming:
+                    try:
+                        await asyncio.to_thread(
+                            self._cleanup_partial, task, orphans_only=True
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Could not clean up partial files for {task.repo_id}: {e}"
+                        )
 
                 api, endpoint = _get_hf_api()
 
@@ -2424,38 +2553,51 @@ class HFDownloader(_BaseDownloader):
                     self._poll_progress(task_id, target_dir, wire_counter, stale)
                 )
 
-                payload = asyncio.get_running_loop().run_in_executor(
-                    None,
-                    functools.partial(
-                        snapshot_download,
-                        **dl_kwargs,
-                        tqdm_class=_make_cancellable_tqdm(
-                            lambda: task_id in self._cancelled,
-                            on_wire_bytes=wire_counter.add,
-                        ),
-                    ),
+                resume_via_http = resuming and await asyncio.to_thread(
+                    self._has_partial_incomplete, target_dir
                 )
                 xet_error: Exception | None = None
-                try:
-                    # The HTTP fallback must not overlap this writer.
-                    # A cancel holds the semaphore until the writer stops.
-                    await asyncio.shield(payload)
-                except asyncio.CancelledError:
-                    await self._reap_payload(payload)
-                    raise
-                except Exception as error:
-                    stalled = self._stalled.pop(task_id, None)
-                    if stalled is not None:
-                        xet_error = stalled
-                    elif _is_xet_transport_error(error):
-                        xet_error = error
-                    else:
-                        raise
+                if resume_via_http:
+                    logger.info(
+                        "Resuming partial files for %s over HTTP range requests.",
+                        task.repo_id,
+                    )
+                    await self._run_http_fallback(task_id, dl_kwargs)
                 else:
-                    xet_error = self._stalled.pop(task_id, None)
+                    payload = asyncio.get_running_loop().run_in_executor(
+                        None,
+                        functools.partial(
+                            snapshot_download,
+                            **dl_kwargs,
+                            tqdm_class=_make_cancellable_tqdm(
+                                lambda: (
+                                    task_id in self._cancelled
+                                    or task_id in self._paused
+                                ),
+                                on_wire_bytes=wire_counter.add,
+                            ),
+                        ),
+                    )
+                    try:
+                        # The HTTP fallback must not overlap this writer.
+                        # A cancel holds the semaphore until the writer stops.
+                        await asyncio.shield(payload)
+                    except asyncio.CancelledError:
+                        await self._reap_payload(payload)
+                        raise
+                    except Exception as error:
+                        stalled = self._stalled.pop(task_id, None)
+                        if stalled is not None:
+                            xet_error = stalled
+                        elif _is_xet_transport_error(error):
+                            xet_error = error
+                        else:
+                            raise
+                    else:
+                        xet_error = self._stalled.pop(task_id, None)
 
                 if xet_error is not None:
-                    if task_id in self._cancelled:
+                    if task_id in self._cancelled or task_id in self._paused:
                         raise _DownloadCancelled()
                     logger.warning(
                         "Xet download failed for %s: %s. "
@@ -2483,8 +2625,8 @@ class HFDownloader(_BaseDownloader):
                             f"({fallback_error})"
                         ) from error
 
-                # Check if cancelled while downloading
-                if task_id in self._cancelled:
+                # Check if cancelled or paused while downloading
+                if task_id in self._cancelled or task_id in self._paused:
                     return
 
                 if remote_names is not None:
@@ -2510,17 +2652,23 @@ class HFDownloader(_BaseDownloader):
                 await self._complete_download(task, target_dir, downloaded)
 
         except (_DownloadCancelled, asyncio.CancelledError):
-            if task.status not in (
-                DownloadStatus.CANCELLED,
-                DownloadStatus.FAILED,
-            ):
-                task.status = DownloadStatus.CANCELLED
-            try:
-                await asyncio.to_thread(self._cleanup_partial, task)
-            except Exception as e:
-                logger.error(
-                    f"Failed to clean up cancelled download {task.repo_id}: {e}"
-                )
+            if task_id in self._paused or task.status == DownloadStatus.PAUSED:
+                task.status = DownloadStatus.PAUSED
+                task.speed_bps = 0.0
+                task.eta_speed_bps = 0.0
+                task.partial_bytes_on_disk = None
+            else:
+                if task.status not in (
+                    DownloadStatus.CANCELLED,
+                    DownloadStatus.FAILED,
+                ):
+                    task.status = DownloadStatus.CANCELLED
+                try:
+                    await asyncio.to_thread(self._cleanup_partial, task)
+                except Exception as e:
+                    logger.error(
+                        f"Failed to clean up cancelled download {task.repo_id}: {e}"
+                    )
         # GatedRepoError subclasses RepositoryNotFoundError.
         except GatedRepoError:
             task.status = DownloadStatus.FAILED
@@ -2537,14 +2685,19 @@ class HFDownloader(_BaseDownloader):
             )
             logger.error(f"Repository not found: {task.repo_id}")
         except InsufficientDiskSpaceError as e:
-            if task_id not in self._cancelled and task.status != DownloadStatus.FAILED:
+            if (
+                task_id not in self._cancelled
+                and task_id not in self._paused
+                and task.status != DownloadStatus.FAILED
+            ):
                 task.status = DownloadStatus.FAILED
                 task.error = str(e)
                 logger.warning("Disk preflight failed for %s: %s", task.repo_id, e)
         except Exception as e:
-            # Do not clobber an earlier terminal error or a user cancellation.
+            # Do not clobber an earlier terminal error or a user cancellation/pause.
             if (
                 task_id not in self._cancelled
+                and task_id not in self._paused
                 and task.status != DownloadStatus.FAILED
             ):
                 task.status = DownloadStatus.FAILED
@@ -2782,6 +2935,13 @@ class HFDownloader(_BaseDownloader):
         finally:
             task.speed_bps = 0.0
             task.eta_speed_bps = 0.0
+
+    @staticmethod
+    def _has_partial_incomplete(target_dir: Path) -> bool:
+        staging_dir = target_dir / ".cache" / "huggingface" / "download"
+        if not staging_dir.is_dir():
+            return False
+        return any(staging_dir.rglob("*.incomplete"))
 
     def _cleanup_partial(
         self, task: DownloadTask, *, orphans_only: bool = False

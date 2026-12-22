@@ -361,12 +361,21 @@ def is_gguf_folder(folder: Path) -> bool:
 class _Reader:
     def __init__(self, stream: BinaryIO):
         self._stream = stream
+        pos = stream.tell()
+        stream.seek(0, os.SEEK_END)
+        self._size = stream.tell()
+        stream.seek(pos, os.SEEK_SET)
 
     def take(self, size: int) -> bytes:
         data = self._stream.read(size)
         if len(data) != size:
             raise GgufError("truncated GGUF header")
         return data
+
+    def skip(self, size: int) -> None:
+        if size < 0 or size > self._size - self._stream.tell():
+            raise GgufError("truncated GGUF header")
+        self._stream.seek(size, os.SEEK_CUR)
 
     def scalar(self, fmt: str):
         return struct.unpack(fmt, self.take(struct.calcsize(fmt)))[0]
@@ -382,7 +391,7 @@ class _Reader:
 
     def skip_strings(self, count: int) -> None:
         # A 250K-entry vocabulary spends its time in per-string method calls.
-        read, seek = self._stream.read, self._stream.seek
+        read, skip = self._stream.read, self.skip
         unpack = struct.Struct("<Q").unpack
         for _ in range(count):
             data = read(8)
@@ -391,7 +400,7 @@ class _Reader:
             (size,) = unpack(data)
             if size > _MAX_STRING:
                 raise GgufError("GGUF header length out of range")
-            seek(size, os.SEEK_CUR)
+            skip(size)
 
     def value(self, kind: int, keep: bool):
         if kind in _SCALARS:
@@ -407,10 +416,18 @@ class _Reader:
         if item == _STRING:
             self.skip_strings(count)
         elif item in _SCALARS:
-            self._stream.seek(struct.calcsize(_SCALARS[item]) * count, os.SEEK_CUR)
+            self.skip(struct.calcsize(_SCALARS[item]) * count)
         else:
             raise GgufError(f"unsupported GGUF array of type {item}")
         return ArrayInfo(count)
+
+
+def _check_header(reader: _Reader, path: Path) -> None:
+    if reader.take(4) != GGUF_MAGIC:
+        raise GgufError(f"{path.name} is not a GGUF file")
+    version = reader.scalar("<I")
+    if version < 2:
+        raise GgufError(f"{path.name} uses GGUF version {version}")
 
 
 def read_metadata(
@@ -423,11 +440,7 @@ def read_metadata(
     """
     with open(path, "rb") as stream:
         reader = _Reader(stream)
-        if reader.take(4) != GGUF_MAGIC:
-            raise GgufError(f"{path.name} is not a GGUF file")
-        version = reader.scalar("<I")
-        if version < 2:
-            raise GgufError(f"{path.name} uses GGUF version {version}")
+        _check_header(reader, path)
         reader.scalar("<Q")  # tensor count
         count = reader.length(_MAX_KEYS)
         metadata: dict[str, Any] = {}
@@ -442,24 +455,37 @@ def tensor_bytes(path: Path, name: str) -> int:
     """Bytes a GGUF stores for tensor ``name`` with its padding, or 0."""
     with open(path, "rb") as stream:
         reader = _Reader(stream)
-        reader.take(8)
+        _check_header(reader, path)
         count = reader.length(_MAX_TENSORS)
         alignment = 32
         for _ in range(reader.length(_MAX_KEYS)):
             key = reader.string()
             value = reader.value(reader.scalar("<I"), keep=False)
             if key == "general.alignment":
-                alignment = value
+                aligned = _int(value)
+                if aligned is None or aligned < 1:
+                    raise GgufError(f"{path.name} has invalid GGUF alignment {value!r}")
+                alignment = aligned
         start = None
         offsets = []
         for _ in range(count):
             tensor = reader.string()
-            stream.seek(8 * reader.scalar("<I") + 4, os.SEEK_CUR)
+            reader.skip(8 * reader.scalar("<I") + 4)
             offsets.append(reader.scalar("<Q"))
             if tensor == name:
                 start = offsets[-1]
+        if not offsets:
+            return 0
         header = stream.tell()
-        data = os.fstat(stream.fileno()).st_size - header - -header % alignment
+        padded_header = header + (-header % alignment)
+        data = reader._size - padded_header
+        if data < 0:
+            raise GgufError(f"{path.name} has truncated GGUF tensor data")
+        for offset in offsets:
+            if offset < 0 or offset > data:
+                raise GgufError(
+                    f"{path.name} has out-of-bounds GGUF tensor offset {offset}"
+                )
     if start is None:
         return 0
     return min((offset for offset in offsets if offset > start), default=data) - start

@@ -75,6 +75,7 @@ def _quantized_bf16(linear, bits=4):
     return qlinear
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_qwen35_q_affine_qmm_matches_mlx_quantized_matmul(bits):
     fast = _require_qmm_kernels((bits,))
@@ -106,6 +107,7 @@ def test_qwen35_q_affine_qmm_matches_mlx_quantized_matmul(bits):
     assert rel <= 0.05
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_mlp_patch_routes_prefill_and_skips_decode(monkeypatch):
     fast = _require_q4_kernel()
     import mlx_lm.models.qwen3_5 as qwen35
@@ -142,6 +144,7 @@ def test_qwen35_q4_mlp_patch_routes_prefill_and_skips_decode(monkeypatch):
     assert calls["count"] == 0
 
 
+@pytest.mark.native_kernel
 def test_qwen35_mixed_bit_mlp_patch_routes_5_bit_down_proj(monkeypatch):
     fast = _require_qmm_kernels((4, 5))
     import mlx_lm.models.qwen3_5 as qwen35
@@ -182,6 +185,7 @@ def test_qwen35_mixed_bit_mlp_patch_routes_5_bit_down_proj(monkeypatch):
     assert mx.max(mx.abs(y.astype(mx.float32) - y_ref.astype(mx.float32))).item() <= 1.0
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q8_route_uses_bit_specific_min_tokens():
     _require_qmm_kernels((4, 8))
 
@@ -393,6 +397,7 @@ def test_qwen35_qmm_routing_uses_stock_nax_availability(
     )
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_mlp_patch_prechecks_down_proj_before_gate_up(monkeypatch):
     fast = _require_q4_kernel()
     import mlx_lm.models.qwen3_5 as qwen35
@@ -435,6 +440,7 @@ def test_qwen35_q4_mlp_patch_prechecks_down_proj_before_gate_up(monkeypatch):
     assert calls["count"] == 0
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_prefill_linear_patch_routes_supported_only(monkeypatch):
     fast = _require_q4_kernel()
     import mlx_vlm.models.qwen3_5.language as qwen35_lang
@@ -476,6 +482,7 @@ def test_qwen35_q4_prefill_linear_patch_routes_supported_only(monkeypatch):
     assert calls["count"] == 0
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_prefill_linear_patch_offers_packed_projections(monkeypatch):
     """Packed projections give the prefill backend first refusal, as stock ones do."""
     _require_q4_kernel()
@@ -507,6 +514,7 @@ def test_qwen35_q4_prefill_linear_patch_offers_packed_projections(monkeypatch):
     assert seen == [32, 64]
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q8_backend_offered_below_a16_floor(monkeypatch):
     fast = _require_qmm_kernels([8])
     import mlx_vlm.models.qwen3_5.language as qwen35_lang
@@ -548,6 +556,7 @@ def test_qwen35_q8_backend_offered_below_a16_floor(monkeypatch):
     assert seen == [(8, 128), (8, 96)]
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_lm_attention_uses_sdpa_installed_after_the_patch(monkeypatch):
     """The patch must not freeze the SDPA it saw at install time (issue #2372).
 
@@ -635,6 +644,7 @@ def test_qwen35_q4_lm_attention_uses_sdpa_installed_after_the_patch(monkeypatch)
                 delattr(qwen35.Attention, attr)
 
 
+@pytest.mark.native_kernel
 def test_qwen35_q4_lm_prefill_linear_patch_routes_attention_and_gdn(
     monkeypatch,
 ):
@@ -964,6 +974,7 @@ def test_muse_glimmer_q4_patch_leaves_module_to_vendored_load(monkeypatch):
     assert "mlx_vlm.models.muse_glimmer" not in sys.modules
 
 
+@pytest.mark.native_kernel
 def test_muse_glimmer_q4_mlp_patch_matches_bf16_reference(monkeypatch):
     _muse_applied()
     from mlx_vlm.models.muse_glimmer.language import MLP
@@ -993,6 +1004,7 @@ def test_muse_glimmer_q4_mlp_patch_matches_bf16_reference(monkeypatch):
     assert bool(mx.array_equal(patched_out, orig_out))
 
 
+@pytest.mark.native_kernel
 def test_muse_glimmer_q4_attention_patch_matches_bf16_reference(monkeypatch):
     _muse_applied()
     from mlx_vlm.models.muse_glimmer.language import Attention
@@ -1027,6 +1039,7 @@ def test_muse_glimmer_q4_attention_patch_matches_bf16_reference(monkeypatch):
         assert bool(mx.array_equal(patched_out, orig_out))
 
 
+@pytest.mark.native_kernel
 def test_muse_glimmer_q4_attention_patch_with_cache_and_mask(monkeypatch):
     _muse_applied()
     from mlx_lm.models.base import create_attention_mask

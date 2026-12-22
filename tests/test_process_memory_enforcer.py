@@ -253,9 +253,17 @@ def mock_engine_pool():
         return True
 
     async def _unload_pending_if_idle_locked(model_id):
-        if not _claim_pending_unload_locked(model_id):
+        entry = pool._entries.get(model_id)
+        if (
+            entry is None
+            or getattr(entry, "engine", None) is None
+            or not getattr(entry, "pending_unload_reason", None)
+            or getattr(entry, "is_loading", False)
+            or getattr(entry, "is_pinned", False)
+            or _entry_busy(entry)
+        ):
             return False
-        await pool._unload_engine(model_id)
+        pool._schedule_pending_unload_locked(model_id)
         return True
 
     def _mark_pending_unload_locked(model_id, reason, *, abort_requested=False):
@@ -1811,8 +1819,89 @@ class TestSingleModelMemoryPressure:
         assert entry.abort_requested is True
 
         entry.in_use = 0
-        await enforcer._engine_pool._unload_pending_if_idle_locked("big-model")
+        assert (
+            await enforcer._engine_pool._unload_pending_if_idle_locked("big-model")
+            is True
+        )
+        assert "big-model" in enforcer._engine_pool._scheduled_pending_unloads
+        assert enforcer._engine_pool._claim_pending_unload_locked("big-model") is True
+        await enforcer._engine_pool._unload_engine("big-model")
         enforcer._engine_pool._unload_engine.assert_awaited_once_with("big-model")
+
+    @pytest.mark.asyncio
+    async def test_eviction_abort_failure_still_unloads_without_wedging_model(self):
+        """A failing abort_all_requests() must not leave pending_unload_reason wedged."""
+        from omlx.engine_pool import EngineEntry, EnginePool
+
+        pool = EnginePool()
+        pool._metal_sync_clear_cache = AsyncMock()
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        engine.abort_all_requests = AsyncMock(side_effect=RuntimeError("abort boom"))
+        engine.stop = AsyncMock()
+        entry = EngineEntry(
+            model_id="victim-model",
+            model_path="/tmp/fake/victim-model",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=4 * 1024**3,
+            engine=engine,
+            last_access=1.0,
+        )
+        pool._entries = {"victim-model": entry}
+        pool._current_model_memory = entry.estimated_size
+
+        enforcer = _make_enforcer(pool, ceiling=10 * 1024**3)
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_enforcer_mx,
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            mock_enforcer_mx.get_active_memory.side_effect = lambda: (
+                12 * 1024**3 if entry.engine is not None else 0
+            )
+            await enforcer._check_and_enforce()
+
+        engine.abort_all_requests.assert_awaited_once()
+        engine.stop.assert_awaited_once()
+        assert entry.engine is None
+        assert entry.pending_unload_reason is None
+        assert entry.abort_requested is False
+        assert pool._current_model_memory == 0
+
+    @pytest.mark.asyncio
+    async def test_eviction_abort_and_unload_failure_clears_pending_marker(self):
+        """If both abort and unload raise, finally clears pending_unload_reason."""
+        from omlx.engine_pool import EngineEntry, EnginePool
+
+        pool = EnginePool()
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        engine.abort_all_requests = AsyncMock(side_effect=RuntimeError("abort boom"))
+        entry = EngineEntry(
+            model_id="victim-model",
+            model_path="/tmp/fake/victim-model",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=4 * 1024**3,
+            engine=engine,
+            last_access=1.0,
+        )
+        pool._entries = {"victim-model": entry}
+        pool._current_model_memory = entry.estimated_size
+        pool._unload_engine = AsyncMock(side_effect=RuntimeError("unload boom"))
+
+        enforcer = _make_enforcer(pool, ceiling=10 * 1024**3)
+        with patch("omlx.process_memory_enforcer.mx") as mock_enforcer_mx:
+            mock_enforcer_mx.get_active_memory.return_value = 12 * 1024**3
+            with pytest.raises(RuntimeError, match="unload boom"):
+                await enforcer._check_and_enforce()
+
+        assert entry.pending_unload_reason is None
+        assert entry.abort_requested is False
+        # Subsequent get_engine must not raise ModelBusyError.
+        got = await pool.get_engine("victim-model")
+        assert got is engine
 
     @pytest.mark.asyncio
     async def test_single_busy_model_schedules_retry_when_still_busy_after_abort(

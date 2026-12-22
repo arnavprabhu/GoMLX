@@ -6,6 +6,8 @@ import mlx.core as mx
 
 fast = pytest.importorskip("omlx.custom_kernels.attention.fast")
 
+pytestmark = pytest.mark.native_kernel
+
 @pytest.mark.skipif(
     not fast.NATIVE_AVAILABLE, reason="native extension not built"
 )

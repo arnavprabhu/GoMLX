@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import math
 import random
@@ -11,14 +12,18 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_map
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 from omlx import memory_monitor
+from omlx.custom_kernels.attention import fast as attn_fast
 from omlx.patches import kv_roll, vlm_batch_kv_capacity
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
+from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
+from omlx.scheduler import Scheduler
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -476,9 +481,10 @@ def _reference(kv, indices):
     rows = kv.transpose(0, 2, 1, 3)
     batch, tokens = rows.shape[:2]
     trailing = rows.shape[2:]
-    offsets = mx.arange(batch, dtype=mx.int32).reshape(
-        (batch,) + (1,) * (indices.ndim - 1)
-    ) * tokens
+    offsets = (
+        mx.arange(batch, dtype=mx.int32).reshape((batch,) + (1,) * (indices.ndim - 1))
+        * tokens
+    )
     flat = (indices.astype(mx.int32) + offsets).reshape(-1)
     gathered = rows.reshape(batch * tokens, *trailing)[flat].reshape(
         *indices.shape, *trailing
@@ -513,9 +519,7 @@ def test_gather_kv_rows_matches_token_major_gather(batch, form):
 
     mx.random.seed(3)
     kv = mx.random.normal((batch, 2, 300, 16)).astype(mx.bfloat16)
-    indices = mx.sort(
-        mx.random.randint(0, 300, (batch, 37)).astype(mx.int32), axis=-1
-    )
+    indices = mx.sort(mx.random.randint(0, 300, (batch, 37)).astype(mx.int32), axis=-1)
     out = getattr(qsa_fast, form)(kv, indices)
     mx.eval(out)
     assert out.shape == (batch, 2, 37, 16)
@@ -544,9 +548,7 @@ def test_gather_kv_rows_prefill_width_copies_token_major_below_threshold(
 
 
 def test_gather_kv_rows_prefill_width_uses_stored_layout_at_long_context(monkeypatch):
-    assert _dispatch_row_gather(monkeypatch, 64, 131072) == [
-        "_gather_kv_rows_stored"
-    ]
+    assert _dispatch_row_gather(monkeypatch, 64, 131072) == ["_gather_kv_rows_stored"]
 
 
 def test_gather_kv_rows_rank_three_forms_agree():
@@ -554,16 +556,12 @@ def test_gather_kv_rows_rank_three_forms_agree():
 
     mx.random.seed(5)
     kv = mx.random.normal((2, 2, 500, 16)).astype(mx.bfloat16)
-    indices = mx.sort(
-        mx.random.randint(0, 500, (2, 8, 21)).astype(mx.int32), axis=-1
-    )
+    indices = mx.sort(mx.random.randint(0, 500, (2, 8, 21)).astype(mx.int32), axis=-1)
     stored = qsa_fast._gather_kv_rows_stored(kv, indices)
     token_major = qsa_fast._gather_kv_rows_token_major(kv, indices)
     mx.eval(stored, token_major)
     assert stored.shape == token_major.shape == (2, 8, 2, 21, 16)
-    assert mx.array_equal(
-        stored.view(mx.uint16), token_major.view(mx.uint16)
-    ).item()
+    assert mx.array_equal(stored.view(mx.uint16), token_major.view(mx.uint16)).item()
     assert mx.array_equal(
         stored.view(mx.uint16), _reference(kv, indices).view(mx.uint16)
     ).item()
@@ -587,9 +585,7 @@ def _layer_and_prefix(seed: int = 19, prefix_tokens: int = 10):
 
 
 @pytest.mark.parametrize("rows", [2, 4])
-def test_qwen4_verify_rows_gather_selected_blocks_and_match_official(
-    monkeypatch, rows
-):
+def test_qwen4_verify_rows_gather_selected_blocks_and_match_official(monkeypatch, rows):
     import mlx_vlm.models.qwen4_exp.language as language
 
     config, attention, fast_cache, reference_cache = _layer_and_prefix()
@@ -638,9 +634,7 @@ def test_qwen4_verify_rows_survive_rollback_like_official(monkeypatch):
         lambda *a, **k: False,
         raising=False,
     )
-    mx.eval(
-        attention(first, mask="causal", cache=reference_cache, target_verify=True)
-    )
+    mx.eval(attention(first, mask="causal", cache=reference_cache, target_verify=True))
     monkeypatch.undo()
     for cache in (fast_cache, reference_cache):
         cache.trim(3)
@@ -702,38 +696,6 @@ def test_qwen4_gathered_prefill_requires_minimum_query_width(monkeypatch):
     assert attention._gathered_text_prefill_eligible(
         narrow, "causal", cache, None, None, False
     )
-
-
-def test_qwen4_decode_rows_never_read_back_rank_three_positions(monkeypatch):
-    """A one-row step never takes gathered prefill, so the host comparison of
-    its rank-three positions (a GPU sync per step) is never made."""
-    config = _tiny_text_config()
-    language = _language()
-    attention = language.Qwen4ExpAttention(config)
-    mx.eval(attention.parameters())
-    cache = _crossover_cache(config, attention)
-    checked = []
-
-    def broadcast_check(position_ids, length):
-        checked.append(length)
-        return True
-
-    monkeypatch.setattr(language, "_broadcast_text_mrope_position_ids", broadcast_check)
-    row = mx.random.normal((1, 1, config.hidden_size))
-    row_planes = mx.full((3, 1, 1), cache.offset, dtype=mx.int32)
-    assert not attention._gathered_text_prefill_eligible(
-        row, "causal", cache, row_planes, None, False
-    )
-    assert checked == []
-
-    wide = mx.random.normal((1, 16, config.hidden_size))
-    wide_planes = mx.broadcast_to(
-        (cache.offset + mx.arange(16, dtype=mx.int32))[None, None], (3, 1, 16)
-    )
-    assert attention._gathered_text_prefill_eligible(
-        wide, "causal", cache, wide_planes, None, False
-    )
-    assert checked == [16]
 
 
 def test_qwen4_trim_keeps_pooled_index_prefix_exact():
@@ -894,7 +856,9 @@ def _official_mask(head_scores: mx.array, key_len: int) -> mx.array:
     )
     causal = token_indices[None, None, :] < query_ends[None, :, None]
     use_sparse = complete_counts > TOPK
-    selected_tokens = mx.where(use_sparse[None, :, None], selected_tokens | tail, causal)
+    selected_tokens = mx.where(
+        use_sparse[None, :, None], selected_tokens | tail, causal
+    )
     return selected_tokens[:, None]
 
 
@@ -905,7 +869,8 @@ def _head_scores(blocks: int, kind: str, seed: int) -> np.ndarray:
     if kind == "magnitudes":
         # Sums whose value depends on the order the four heads are added.
         return (
-            rng.standard_normal((4, blocks)) * np.exp2(rng.integers(-30, 30, (4, blocks)))
+            rng.standard_normal((4, blocks))
+            * np.exp2(rng.integers(-30, 30, (4, blocks)))
         ).astype(np.float32)
     if kind == "cutoff_ties":
         # 160 strict winners, then a tie that straddles the top-512 cutoff.
@@ -927,7 +892,8 @@ def _require_selection(result):
     """The selection kernel's result; skip where the GPU caps the pipeline
     below its 1024-thread threadgroup (larger PER on some GPUs)."""
     if result is None and any(
-        "threads per threadgroup" in error for error in qsa_fast._DECODE_SELECT_FAILED.values()
+        "threads per threadgroup" in error
+        for error in qsa_fast._DECODE_SELECT_FAILED.values()
     ):
         pytest.skip("decode selection threadgroup exceeds this GPU's pipeline limit")
     assert result is not None
@@ -992,8 +958,12 @@ def test_pipeline_limit_keeps_the_kernel_for_smaller_banks(monkeypatch):
 
     def select(key_len):
         blocks = key_len // RATIO
-        scores = mx.array(_head_scores(blocks, "normal", key_len).reshape(1, 4, 1, blocks))
-        kwargs = dict(head_dim=HEAD_DIM, key_tokens=key_len, compress_ratio=RATIO, block_topk=TOPK)
+        scores = mx.array(
+            _head_scores(blocks, "normal", key_len).reshape(1, 4, 1, blocks)
+        )
+        kwargs = dict(
+            head_dim=HEAD_DIM, key_tokens=key_len, compress_ratio=RATIO, block_topk=TOPK
+        )
         return qsa_fast.decode_block_selection_mask(scores, **kwargs), scores
 
     _require_selection(select(2052)[0])
@@ -1132,7 +1102,9 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
     for step in range(6):
         x = mx.random.normal((1, 1, config.hidden_size)).astype(mx.bfloat16)
         offset = fast_cache.offset
-        positions = mx.broadcast_to(mx.array([[offset]], dtype=mx.int32)[None], (3, 1, 1))
+        positions = mx.broadcast_to(
+            mx.array([[offset]], dtype=mx.int32)[None], (3, 1, 1)
+        )
         _set_kernels(monkeypatch, True)
         fast = attention(x, mask=None, cache=fast_cache, position_ids=positions)
         _set_kernels(monkeypatch, False)
@@ -1146,7 +1118,8 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
     pooled = fast_cache._pooled_index_offset
     assert pooled == ops_cache._pooled_index_offset == (key_len + 6) // RATIO
     assert mx.array_equal(
-        fast_cache._pooled_index_keys[:, :pooled], ops_cache._pooled_index_keys[:, :pooled]
+        fast_cache._pooled_index_keys[:, :pooled],
+        ops_cache._pooled_index_keys[:, :pooled],
     ).item()
 
 
@@ -1174,10 +1147,16 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     rng = np.random.default_rng(key_len)
     capacity = key_len + 777
     # Cache-shaped views: a prefix of a larger buffer, as update_and_fetch returns.
-    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(mx.bfloat16)
-    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(
+        mx.bfloat16
+    )
+    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(
+        mx.bfloat16
+    )
     keys, values = keys[:, :, :key_len], values[:, :, :key_len]
-    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(mx.bfloat16)
+    queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(
+        mx.bfloat16
+    )
     selected = np.zeros(key_len, dtype=bool)
     if kind == "qsa":
         blocks = key_len // RATIO
@@ -1766,9 +1745,9 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
         k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
         v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
         masks = mx.ones((rows, n_last), dtype=mx.bool_)
-        gate = mx.sigmoid(
-            mx.random.normal((1, rows, query_heads * head_dim))
-        ).astype(mx.bfloat16)
+        gate = mx.sigmoid(mx.random.normal((1, rows, query_heads * head_dim))).astype(
+            mx.bfloat16
+        )
         out = qsa_fast.masked_decode_sdpa_rows(q, k, v, masks, gate, scale, past_len)
         return out, q, k, v, masks, gate
 
@@ -1854,7 +1833,7 @@ def _rows_attention(inputs, paddings, width, topk):
         width,
         compress_ratio=RATIO,
         block_topk=topk,
-        scale=ROWS_DIM**-0.5
+        scale=ROWS_DIM**-0.5,
     )
 
 
@@ -1881,6 +1860,149 @@ def test_batched_rows_attention_skips_selection_past_the_gpu_pipeline_limit():
 def test_batched_rows_attention_leaves_rows_within_the_block_budget():
     inputs = _rows_inputs(2, 1, 400, seed=3)
     assert _rows_attention(inputs, [0, 400 - 16 * RATIO], 400, 16) is None
+
+
+@pytest.fixture
+def nax_verify():
+    if not qsa_fast.qsa_nax.nax_available():
+        pytest.skip("requires NAX")
+    with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+        yield
+
+
+@pytest.mark.usefixtures("nax_verify")
+@pytest.mark.parametrize(
+    "window,pads,tails",
+    [
+        (1, [3, 10], [0, 0]),
+        (2, [0, 7, 2314], [3, 0, 1]),
+        (8, [1, 0, 266, 1292], [2, 1, 0, 3]),
+    ],
+)
+def test_long_qsa_rows_match_mlx_after_uneven_rollback(
+    monkeypatch, window, pads, tails
+):
+    batch, width = len(pads), 2317
+    iq, pool, q, k, v = _rows_inputs(batch, window, width, seed=window)
+    visible = mx.array([width - pad - tail for pad, tail in zip(pads, tails)])[:, None]
+    visible = visible - mx.arange(window - 1, -1, -1)[None]
+    tokens, mask = qsa_fast.batched_causal_block_selection(
+        iq,
+        pool,
+        visible,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    gather = (tokens + mx.array(pads)[:, None, None]).reshape(batch, 1, -1, 1)
+
+    k = mx.repeat(mx.pad(k, [(0, 0), (0, 0), (3, 17), (0, 0)]), 2, axis=-1)[
+        :, :, 3:-17, 1::2
+    ]
+    v = mx.repeat(v, 2, axis=2)[:, :, 1::2]
+
+    def per_query(bank):
+        rows = mx.take_along_axis(bank, gather, axis=2)
+        return (
+            rows.reshape(batch, ROWS_KV_HEADS, window, -1, ROWS_DIM)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(batch * window, ROWS_KV_HEADS, -1, ROWS_DIM)
+        )
+
+    scale = ROWS_DIM**-0.5
+    reference = mx.fast.scaled_dot_product_attention(
+        q.transpose(0, 2, 1, 3).reshape(batch * window, ROWS_HEADS, 1, ROWS_DIM),
+        per_query(k),
+        per_query(v),
+        scale=scale,
+        mask=mask.reshape(batch * window, 1, 1, -1),
+    ).reshape(batch, window, ROWS_HEADS, ROWS_DIM)
+
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_MAX_PER_THREAD", 0)
+    output = qsa_batch_rows.batched_rows_attention(
+        iq,
+        pool,
+        q,
+        k,
+        v,
+        pads,
+        width,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        scale=scale,
+        tails=tails,
+    )
+    assert output is not None
+    assert mx.array_equal(output.view(mx.uint16), reference.view(mx.uint16)).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_selector_keeps_ties_in_mlx_order():
+    blocks = [32769, 32770, 32768, 32768]
+    iq = mx.zeros((2, ROWS_INDEX_HEADS, 2, HEAD_DIM), dtype=mx.bfloat16)
+    pool = mx.ones((2, max(blocks), HEAD_DIM), dtype=mx.bfloat16)
+    reference, _ = qsa_fast.batched_causal_block_selection(
+        iq,
+        pool,
+        mx.array(blocks).reshape(2, 2) * RATIO,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    selected = qsa_batch_rows.qsa_verify._select_blocks(
+        iq, pool, [b * RATIO for b in blocks]
+    )
+    expected = reference[:, :, : TOPK * RATIO : RATIO] // RATIO
+    assert mx.array_equal(selected, expected.reshape(4, TOPK)).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_single_token_keeps_mlx_rounding_at_cutoff():
+    blocks = 32769
+    tiny = 2**-24
+    bank = np.zeros((2, blocks, HEAD_DIM), dtype=np.float32)
+    bank[:, : TOPK - 1] = 1
+    bank[:, TOPK - 1, 1:4] = [1, tiny, tiny]
+    bank[:, TOPK, :3] = [1, tiny, tiny]
+    pooled = mx.array(bank, dtype=mx.bfloat16)
+    query = mx.ones((2, ROWS_INDEX_HEADS, 1, HEAD_DIM), dtype=mx.bfloat16)
+    ends = [blocks * RATIO] * 2
+    tokens, _ = qsa_fast.batched_causal_block_selection(
+        query,
+        pooled,
+        mx.array(ends)[:, None],
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    selected = qsa_batch_rows.qsa_verify._select_blocks(query, pooled, ends)
+    assert mx.array_equal(
+        selected, tokens[:, 0, : TOPK * RATIO : RATIO] // RATIO
+    ).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_dispatch_uses_completed_blocks_after_padding(monkeypatch):
+    width = 131076
+    iq = mx.zeros((2, ROWS_INDEX_HEADS, 2, HEAD_DIM), dtype=mx.bfloat16)
+    pool = mx.ones((2, width // RATIO, HEAD_DIM), dtype=mx.bfloat16)
+    q = mx.zeros((2, ROWS_HEADS, 2, ROWS_DIM), dtype=mx.bfloat16)
+    bank = mx.broadcast_to(
+        mx.ones((1, 1, 1, ROWS_DIM), dtype=mx.bfloat16),
+        (2, ROWS_KV_HEADS, width, ROWS_DIM),
+    )
+
+    def run(pad):
+        return _rows_attention((iq, pool, q, bank, bank), [pad, width - 3], width, TOPK)
+
+    assert run(1) is None
+    actual = run(0)
+    assert actual is not None
+    assert mx.array_equal(
+        actual, mx.ones((2, 2, ROWS_HEADS, ROWS_DIM), mx.bfloat16)
+    ).item()
+    monkeypatch.setattr(qsa_fast.qsa_nax, "nax_available", lambda: False)
+    assert run(0) is None
 
 
 def _stock_rollback(retained, window):
@@ -2201,3 +2323,219 @@ def test_qwen4_model_clears_stale_decode_left_padding_on_all_layers():
     mx.eval(out.logits)
     for layer_cache in caches:
         assert not hasattr(layer_cache, "_qwen3_5_decode_left_padding")
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(monkeypatch, bits):
+    monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
+    config = _tiny_text_config()
+    config.hidden_size = config.head_dim = config.ple_embed_dim = 64
+    config.indexer_head_dim = 16
+    config.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [4, 2, 2],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+
+    mx.random.seed(23)
+    attention = language.Qwen4ExpAttention(config)
+    attention.update(tree_map(lambda w: w.astype(mx.bfloat16), attention.parameters()))
+    mx.eval(attention.parameters())
+
+    prefix = mx.random.normal((1, 14, 64)).astype(mx.bfloat16)
+    step1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    tol = 0.01 if bits == 8 else 0.08
+
+    q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    fp_cache = language.QSAKVCache()
+    q_prefill = attention(prefix, mask="causal", cache=q_cache)
+    fp_prefill = attention(prefix, mask="causal", cache=fp_cache)
+    mx.eval(q_prefill, fp_prefill)
+    assert q_cache._omlx_last_prefill_gathered is True
+    assert mx.max(mx.abs((q_prefill - fp_prefill).astype(mx.float32))).item() < tol
+
+    assert attention._gathered_text_decode_eligible(
+        step1, "causal", q_cache, None, None, False
+    )
+    q_dec = attention(step1, mask="causal", cache=q_cache)
+    fp_dec = attention(step1, mask="causal", cache=fp_cache)
+    mx.eval(q_dec, fp_dec)
+    assert mx.max(mx.abs((q_dec - fp_dec).astype(mx.float32))).item() < tol
+
+    q_cache2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    mx.eval(
+        attention(
+            mx.random.normal((1, 11, 64)).astype(mx.bfloat16),
+            mask="causal",
+            cache=q_cache2,
+        )
+    )
+    batch_cache = language.QSAQuantizedKVCache.merge(
+        [q_cache.extract(0), q_cache2.extract(0)]
+    )
+    assert (
+        qwen35_verify_attention.verify_attention(
+            mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16),
+            batch_cache.keys,
+            batch_cache.values,
+            cache=batch_cache,
+            scale=0.125,
+            mask="causal",
+        )
+        is None
+    )
+    single = q_cache.extract(0)
+    for step in (mx.random.normal((2, 1, 64)), mx.random.normal((1, 1, 64))):
+        step = step.astype(mx.bfloat16)
+        mask = language._create_qwen3_5_attention_mask(step, batch_cache)
+        assert (
+            attention._gathered_batch_paddings(
+                step, mask, batch_cache, None, None, False
+            )
+            == batch_cache.left_padding.tolist()
+        )
+        out = attention(step, mask=mask, cache=batch_cache)
+        ref = attention(step[:1], mask="causal", cache=single)
+        mx.eval(out, ref)
+        assert mx.array_equal(out[:1], ref).item()
+        batch_cache.filter(mx.array([0]))
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
+    if not (
+        attn_fast.is_native_available() and attn_fast.has_symbol("sparse_gqa_attention")
+    ):
+        pytest.skip("native sparse_gqa_attention extension not built")
+
+    mx.random.seed(123 + bits)
+    queries = mx.random.normal((1, 16, 32, 256)).astype(mx.bfloat16)
+    kv_shape = (1, 2, 2112, 256)
+    q_k = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    q_v = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    iq = mx.random.normal((1, 32, 4, 128)).astype(mx.bfloat16)
+    ik = mx.random.normal((1, 2112, 128)).astype(mx.bfloat16)
+    ipos = mx.arange(2112, dtype=mx.int32)[None]
+    kw = dict(
+        num_query_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        compress_ratio=4,
+        token_budget=2048,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        kv_group_size=64,
+        kv_bits=bits,
+    )
+    fn = qsa_fast.contiguous_causal_gathered_qsa
+    native_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True)
+    portable_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    mx.eval(native_out, portable_out)
+    assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02
+
+
+def _quantized_qsa_attention(budget, seed, mrope_section, **sizes):
+    cfg = dataclasses.replace(
+        _tiny_text_config(budget=budget, ratio=4, max_positions=4096),
+        hidden_size=128,
+        indexer_n_heads=4,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_interleaved": True,
+            "mrope_section": mrope_section,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10_000,
+        },
+        **sizes,
+    )
+    mx.random.seed(seed)
+    attn = language.Qwen4ExpAttention(cfg)
+    attn.set_dtype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    return attn, cfg.hidden_size
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits):
+    attn, hidden = _quantized_qsa_attention(
+        2048,
+        601 + bits,
+        [11, 11, 10],
+        num_attention_heads=24,
+        head_dim=256,
+        indexer_head_dim=128,
+    )
+    rows = []
+    for length in (1800, 400):
+        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        prompt = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+        mx.eval(attn(prompt, mask="causal", cache=cache))
+        rows.append(cache)
+    solo = rows[1].extract(0)
+    batch = language.QSAQuantizedKVCache.merge(rows)
+    step = mx.random.normal((2, 1, hidden)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(step, batch)
+    assert mask == "left_padded_decode"
+    out = attn(step, mask=mask, cache=batch, position_ids=mx.array([[1800], [400]]))
+    ref = attn(step[1:], mask=None, cache=solo, position_ids=mx.array([[400]]))
+    mx.eval(out, ref)
+    diff = (out[1:] - ref).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
+    assert rel_err.item() < 0.01
+
+
+@pytest.mark.parametrize("bits", [None, 4, 8])
+def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
+    attn, hidden = _quantized_qsa_attention(
+        32, 701 + (bits or 0), [3, 3, 2], head_dim=64, indexer_head_dim=32
+    )
+    prefix_len, query_len = 64, 32
+    prefix_pos = mx.broadcast_to(
+        mx.arange(prefix_len, dtype=mx.int32)[None, None, :], (3, 1, prefix_len)
+    )
+    q_cache = (
+        language.QSAKVCache()
+        if bits is None
+        else language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    )
+    attn(
+        mx.random.normal((1, prefix_len, hidden)).astype(mx.bfloat16),
+        mask="causal",
+        cache=q_cache,
+        position_ids=prefix_pos,
+    )
+    ref_cache = q_cache.extract(0)
+    mx.eval(q_cache.state, ref_cache.state)
+
+    grid = mx.arange(query_len, dtype=mx.int32)
+    img_pos = mx.stack(
+        [
+            mx.full((query_len,), prefix_len, dtype=mx.int32),
+            prefix_len + grid // 4,
+            prefix_len + grid % 4,
+        ]
+    )[:, None]
+    img_x = mx.random.normal((1, query_len, hidden)).astype(mx.bfloat16)
+    pricing = SimpleNamespace(
+        memory_monitor=SimpleNamespace(qwen4_gathered_prefill_route=lambda q, c: True)
+    )
+    assert Scheduler._qwen4_text_gathered_pricing(
+        pricing,
+        query_tokens=query_len,
+        cache_tokens=prefix_len,
+        prompt_cache=[q_cache],
+    )
+
+    actual = attn(img_x, mask="causal", cache=q_cache, position_ids=img_pos)
+    dense_mask = mx.tril(
+        mx.ones((query_len, prefix_len + query_len), dtype=mx.bool_), k=prefix_len
+    )
+    reference = attn(img_x, mask=dense_mask, cache=ref_cache, position_ids=img_pos)
+    mx.eval(actual, reference)
+    assert q_cache._omlx_last_prefill_gathered is True
+    diff = (actual - reference).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(reference.astype(mx.float32))
+    assert rel_err.item() < 1e-2

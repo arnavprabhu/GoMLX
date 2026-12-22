@@ -13,6 +13,10 @@ const logsSource = fs.readFileSync(
     path.join(__dirname, '../omlx_web/static/js/logs.js'),
     'utf8'
 );
+const dialogFocusSource = fs.readFileSync(
+    path.join(__dirname, '../omlx_web/static/js/dialog_focus.js'),
+    'utf8'
+);
 
 function makeHeaders(map = {}) {
     const lower = Object.fromEntries(
@@ -314,4 +318,177 @@ test('visibilitychange pauses log polling when hidden and resumes on visible in 
     triggerVisibility(false);
     assert.equal(loadLogsCalls, callsOnModels);
     assert.equal(app.logAutoRefresh, false);
+});
+
+test('logs search, clear, level filter, and detail panel manage focus and polite announcements without polling noise', async () => {
+    const announcements = [];
+    const timeouts = new Map();
+    let nextTimerId = 1;
+    let activeEl = null;
+
+    function makeEl(name, { connected = true, tabIndex = 0 } = {}) {
+        return {
+            name,
+            isConnected: connected,
+            tabIndex,
+            focusedCount: 0,
+            setAttribute() {},
+            focus() {
+                this.focusedCount += 1;
+                activeEl = this;
+            },
+            getClientRects() {
+                return [{}];
+            },
+        };
+    }
+
+    const body = { name: 'body', isConnected: true };
+    activeEl = body;
+    const searchInput = makeEl('logs-search-input');
+    const detailClose = makeEl('log-detail-close');
+    const detailPanel = {
+        ...makeEl('logs-detail-panel', { tabIndex: -1 }),
+        contains(node) {
+            return node === this || node === detailClose;
+        },
+        querySelectorAll() {
+            return [detailClose];
+        },
+    };
+    const rowTriggers = new Map();
+    const logViewport = {
+        ...makeEl('log-viewport', { tabIndex: -1 }),
+        scrollTop: 0,
+        scrollHeight: 600,
+        clientHeight: 400,
+        querySelector(sel) {
+            const m = sel.match(/data-log-key="([^"]+)"/);
+            return m ? (rowTriggers.get(m[1]) || null) : null;
+        },
+    };
+
+    const doc = {
+        hidden: false,
+        body,
+        get activeElement() { return activeEl; },
+        set activeElement(v) { activeEl = v; },
+        addEventListener() {},
+        querySelector() { return null; },
+        getElementById(id) {
+            return id === 'logs-search-input' ? searchInput : null;
+        },
+    };
+
+    const win = {
+        t: (key) => ({
+            'logs.showing_lines': 'Showing {lines} of {total} lines',
+            'logs.showing_lines_filtered': 'Showing {lines} of {total} lines (filtered)',
+            'logs.empty_filtered': 'No lines at this level.',
+            'logs.empty_file': 'This log file is empty.',
+        }[key] || key),
+        omlxAnnounce(message, politeness) {
+            announcements.push({ message, politeness });
+        },
+        location: { href: '/admin/dashboard', pathname: '/admin/dashboard', search: '', hash: '' },
+        history: { replaceState() {}, pushState() {} },
+        addEventListener() {},
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+
+    const sampleLogs = [
+        '2026-10-08 10:00:01,000 - omlx.server - INFO - [-] - boot ok',
+        '2026-10-08 10:00:02,000 - omlx.server - ERROR - [-] - disk full',
+    ].join('\n') + '\n';
+
+    const context = {
+        window: win,
+        document: doc,
+        getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        console: { error() {}, warn() {}, log() {} },
+        URL,
+        URLSearchParams,
+        fetch: async () => ({
+            ok: true,
+            status: 200,
+            headers: makeHeaders({ ETag: '"etag-poll"' }),
+            json: async () => ({
+                logs: sampleLogs,
+                total_lines: 2,
+                log_file: 'server.log',
+                available_files: ['server.log'],
+            }),
+        }),
+        setInterval: () => 0,
+        clearInterval() {},
+        setTimeout(fn, ms) {
+            const id = nextTimerId++;
+            timeouts.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout(id) {
+            timeouts.delete(id);
+        },
+        Date,
+    };
+
+    vm.runInNewContext(dialogFocusSource, context);
+    vm.runInNewContext(logsSource, context);
+    const dashboardFactory = vm.runInNewContext(dashboardSource + '\n dashboard;', context);
+    const app = dashboardFactory();
+    app.$refs = { logViewport, logSearchInput: searchInput, logDetailPanel: detailPanel, logDetailClose: detailClose };
+    app.$nextTick = (cb) => { if (cb) cb(); };
+
+    // Background poll must emit zero announcements
+    await app.loadLogs({ background: true });
+    assert.equal(app.logRows.length, 2);
+    assert.equal(announcements.length, 0);
+
+    // Search input debounces announcements by 300ms
+    app.logSearch = 'disk';
+    app.onLogSearchInput();
+    assert.equal(announcements.length, 0);
+    assert.equal(timeouts.size, 1);
+    const [timer] = timeouts.values();
+    assert.equal(timer.ms, 300);
+    timer.fn();
+    assert.equal(announcements.length, 1);
+    assert.equal(announcements[0].politeness, 'polite');
+    assert.equal(announcements[0].message, 'Showing 1 of 2 lines (filtered)');
+
+    // Clear search announces immediately and restores focus to #logs-search-input
+    activeEl = body;
+    app.clearLogSearch();
+    assert.equal(app.logSearch, '');
+    assert.equal(activeEl, searchInput);
+    assert.equal(announcements.length, 2);
+    assert.equal(announcements[1].message, 'Showing 2 of 2 lines');
+
+    // Level filter announces immediately
+    app.setLogMinLevel('ERROR');
+    assert.equal(announcements.length, 3);
+    assert.equal(announcements[2].message, 'Showing 1 of 2 lines (filtered)');
+
+    // Selecting a row moves focus into detail panel; Escape restores opener
+    const row = app.logRows[0];
+    const trigger = makeEl('row-trigger');
+    rowTriggers.set(row.key, trigger);
+    app.selectLogRow(row, trigger);
+    assert.equal(app.logSelectedKey, row.key);
+    assert.equal(activeEl, detailClose);
+
+    app.handleLogDetailEscape({ key: 'Escape', defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    assert.equal(app.logSelectedKey, '');
+    assert.equal(activeEl, trigger);
+
+    // If opener is virtualized out before close, focus falls back to logViewport (never body)
+    app.selectLogRow(row, trigger);
+    assert.equal(activeEl, detailClose);
+    trigger.isConnected = false;
+    rowTriggers.delete(row.key);
+    app.closeLogDetail();
+    assert.equal(app.logSelectedKey, '');
+    assert.equal(activeEl, logViewport);
 });
