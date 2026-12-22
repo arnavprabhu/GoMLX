@@ -1530,6 +1530,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1621,7 +1622,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1635,14 +1640,77 @@ class ClientDisconnectTrackingMiddleware:
             route_group=classify_route_group(scope.get("path", ""))
         )
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        loop = asyncio.get_running_loop()
+        loop_time = loop.time
+        stall_s = _CLIENT_WRITE_STALL_S
+        stalled = False
+        in_send = False
+        send_deadline = 0.0
+        send_task: asyncio.Task[object] | None = None
+        timed_out_send = False
+        watchdog: asyncio.TimerHandle | None = None
+
+        def check_stall() -> None:
+            nonlocal watchdog, stalled, timed_out_send
+            watchdog = None
+            if stalled:
+                return
+            if in_send:
+                remaining = send_deadline - loop_time()
+                if remaining <= 0.0:
+                    stalled = True
+                    logger.warning(
+                        "Client stopped reading for %.0fs, treating it as disconnected",
+                        stall_s,
+                    )
+                    signal.disconnect()
+                    if send_task is not None and not send_task.done():
+                        timed_out_send = True
+                        send_task.cancel()
+                    return
+                watchdog = loop.call_later(remaining, check_stall)
+            else:
+                watchdog = loop.call_later(stall_s, check_stall)
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal in_send, send_deadline, send_task, timed_out_send, watchdog
+            if stalled:
+                return
+            if watchdog is None:
+                watchdog = loop.call_later(stall_s, check_stall)
+            task = asyncio.current_task()
+            send_task = task
+            send_deadline = loop_time() + stall_s
+            in_send = True
+            try:
+                await send(message)
+            except asyncio.CancelledError:
+                if not timed_out_send:
+                    raise
+                timed_out_send = False
+                if task is not None and task.uncancel() > 0:
+                    raise
+            finally:
+                in_send = False
+                send_task = None
+                if timed_out_send:
+                    timed_out_send = False
+                    if task is not None:
+                        task.uncancel()
+
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -2008,6 +2076,15 @@ def _serving_attribution(
     return resolved_model
 
 
+async def _apply_request_residency(
+    model_id: str | None,
+    residency_seconds: int | None,
+) -> None:
+    if model_id is None or residency_seconds is None:
+        return
+    await get_engine_pool().apply_request_residency(model_id, residency_seconds)
+
+
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
@@ -2045,7 +2122,11 @@ async def get_reranker_engine(model: str) -> RerankerEngine:
 
 
 @asynccontextmanager
-async def acquire_embedding_engine(model: str):
+async def acquire_embedding_engine(
+    model: str,
+    *,
+    residency_seconds: int | None = None,
+):
     """Acquire an embedding engine with an atomic, eviction-proof in-use lease.
 
     Resolves + loads + validates exactly like get_embedding_engine, but holds
@@ -2058,6 +2139,8 @@ async def acquire_embedding_engine(model: str):
         model, EngineType.EMBEDDING, _lease=True, _leased_out=leased
     )
     try:
+        if leased:
+            await _apply_request_residency(leased[0], residency_seconds)
         yield engine
     finally:
         if leased:
@@ -4610,8 +4693,17 @@ async def create_embeddings(
 
     async def _build_embeddings():
         start_time = time.perf_counter()
+        residency_seconds = request.resolved_residency_seconds()
+        acquire_ctx = (
+            acquire_embedding_engine(request.model)
+            if residency_seconds is None
+            else acquire_embedding_engine(
+                request.model,
+                residency_seconds=residency_seconds,
+            )
+        )
         try:
-            async with acquire_embedding_engine(request.model) as engine:
+            async with acquire_ctx as engine:
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
@@ -5919,6 +6011,9 @@ async def create_completion(
         model_load_duration = time.perf_counter() - load_start
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         # Handle single prompt or list of prompts
         prompts = (
@@ -6320,6 +6415,9 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
         serving_attribution = _serving_attribution(resolved_model, request.model)
 
         # Get per-model settings
@@ -8843,6 +8941,9 @@ async def create_anthropic_message(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         prompt = await _prepare_anthropic_prompt(request, engine, resolved_model)
         messages = prompt.messages
@@ -9340,6 +9441,9 @@ async def create_response(
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         resolved_model = _serving_model_id(lease, request.model)
+        await _apply_request_residency(
+            resolved_model, request.resolved_residency_seconds()
+        )
 
         # Images in function_call_output lists survive only for engines that
         # can extract them; text engines get a placeholder instead so base64
