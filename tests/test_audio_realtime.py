@@ -1131,6 +1131,339 @@ class TestQwen3TokenIdStreaming:
         assert model.calls[0]["language"] == "korean"
         assert "".join(c["text"] for c in chunks) == "안 하세요"
 
+    @pytest.mark.asyncio
+    async def test_bpe_streaming_detokenizer_handles_split_cjk_and_emoji(
+        self, monkeypatch, tmp_path
+    ):
+        from mlx_lm.tokenizer_utils import _byte_decoder
+
+        import omlx.engine.stt as stt_mod
+
+        (tmp_path / "tokenizer.json").write_text(
+            json.dumps({"decoder": {"type": "ByteLevel"}}),
+            encoding="utf-8",
+        )
+        byte_enc = {v: k for k, v in _byte_decoder().items()}
+
+        def bpe_str(raw: bytes) -> str:
+            return "".join(byte_enc[b] for b in raw)
+
+        cjk_2split = "你".encode()
+        cjk_3split = "好".encode()
+        emoji_4split = "😀".encode()
+        vocab = [
+            bpe_str(b"language "),
+            bpe_str(b"Chinese"),
+            "<asr_text>",
+            bpe_str(cjk_2split[:1]),
+            bpe_str(cjk_2split[1:]),
+            bpe_str(cjk_3split[:1]),
+            bpe_str(cjk_3split[1:2]),
+            bpe_str(cjk_3split[2:]),
+            bpe_str(b" "),
+            bpe_str(emoji_4split[:1]),
+            bpe_str(emoji_4split[1:2]),
+            bpe_str(emoji_4split[2:3]),
+            bpe_str(emoji_4split[3:]),
+        ]
+
+        decode_calls = 0
+
+        class _BpeTokenizer:
+            def __len__(self):
+                return len(vocab)
+
+            def convert_ids_to_tokens(self, ids):
+                return [vocab[i] for i in ids]
+
+            def decode(self, ids):
+                nonlocal decode_calls
+                decode_calls += 1
+                raise AssertionError("decode() should not run on BPE streaming path")
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        model = _FakeQwen3Model(list(range(len(vocab))), lambda ids: "")
+        model._tokenizer = _BpeTokenizer()
+        extract_calls = 0
+        orig_extract = model.extract_language
+
+        def counting_extract(text):
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(text)
+
+        model.extract_language = counting_extract
+        engine = STTEngine(str(tmp_path))
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav")]
+        texts = [c["text"] for c in chunks if c["text"]]
+
+        assert "".join(texts) == "你好 😀"
+        assert all("\ufffd" not in t for t in texts)
+        assert chunks[0]["language"] == "Chinese"
+        assert chunks[-1]["generation_tokens"] == len(vocab)
+        assert decode_calls == 0
+        assert extract_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_bounded_fallback_handles_split_cjk_emoji_and_split_marker(
+        self, monkeypatch
+    ):
+        import omlx.engine.stt as stt_mod
+
+        cjk = "語".encode()
+        emoji = "🚀".encode()
+        token_bytes = {
+            1: b"language ",
+            2: b"Japanese",
+            3: b"<asr_",
+            4: b"text>",
+            5: cjk[:1],
+            6: cjk[1:2],
+            7: cjk[2:],
+            8: b" ",
+            9: emoji[:1],
+            10: emoji[1:2],
+            11: emoji[2:3],
+            12: emoji[3:],
+        }
+
+        def byte_decode(ids):
+            return b"".join(token_bytes[i] for i in ids).decode(
+                "utf-8", errors="replace"
+            )
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        model = _FakeQwen3Model(list(range(1, 13)), byte_decode)
+        extract_calls = 0
+        orig_extract = model.extract_language
+
+        def counting_extract(text):
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(text)
+
+        model.extract_language = counting_extract
+        engine = STTEngine("qwen3-fallback")
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav")]
+        texts = [c["text"] for c in chunks if c["text"]]
+
+        assert "".join(texts) == "語 🚀"
+        assert all("\ufffd" not in t for t in texts)
+        assert chunks[0]["language"] == "Japanese"
+        assert chunks[-1]["generation_tokens"] == 12
+        assert extract_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_missing_asr_marker_releases_prefix_gate_after_16_tokens(
+        self, monkeypatch
+    ):
+        import omlx.engine.stt as stt_mod
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        tokens = list(range(1, 21))
+        table = {i: f"w{i} " for i in tokens}
+        model = _FakeQwen3Model(tokens, lambda ids: "".join(table[i] for i in ids))
+        extract_calls = 0
+        orig_extract = model.extract_language
+
+        def counting_extract(text):
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(text)
+
+        model.extract_language = counting_extract
+        engine = STTEngine("qwen3-no-marker")
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav")]
+        texts = [c["text"] for c in chunks if c["text"]]
+
+        assert "".join(texts) == "".join(f"w{i} " for i in tokens)
+        # First emitted chunk contains the 17 buffered tokens once gate opens.
+        assert texts[0] == "".join(f"w{i} " for i in range(1, 18))
+        assert texts[1:] == ["w18 ", "w19 ", "w20 "]
+        assert chunks[0]["language"] is None
+        assert chunks[-1]["generation_tokens"] == 20
+        assert extract_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_explicit_language_bypasses_prefix_gate_and_extract_language(
+        self, monkeypatch
+    ):
+        import omlx.engine.stt as stt_mod
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        table = {1: "hello", 2: " world"}
+        model = _FakeQwen3Model([1, 2], lambda ids: "".join(table[i] for i in ids))
+        extract_calls = 0
+
+        def fail_extract(text):
+            nonlocal extract_calls
+            extract_calls += 1
+            raise AssertionError("extract_language should not run with explicit hint")
+
+        model.extract_language = fail_extract
+        engine = STTEngine("qwen3-explicit-lang")
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav", language="en")]
+        texts = [c["text"] for c in chunks if c["text"]]
+
+        assert texts == ["hello", " world"]
+        assert chunks[0]["language"] == "en"
+        assert chunks[-1]["generation_tokens"] == 2
+        assert extract_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_multichunk_accumulates_generation_tokens_with_fresh_detokenizers(
+        self, monkeypatch
+    ):
+        from mlx_audio.stt.models.qwen3_asr import qwen3_asr
+
+        import omlx.engine.stt as stt_mod
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        monkeypatch.setattr(
+            qwen3_asr,
+            "split_audio_into_chunks",
+            lambda samples, sr=16000: [
+                (np.zeros(SR, dtype=np.float32), 0.0),
+                (np.zeros(SR, dtype=np.float32), 1.0),
+            ],
+        )
+
+        scripts = [[1, 2, 3], [4, 5]]
+        table = {
+            1: "language English<asr_text>",
+            2: "first",
+            3: " chunk",
+            4: "language Korean<asr_text>",
+            5: " 안녕",
+        }
+        created_detokenizers = []
+        orig_factory = stt_mod._create_stt_streaming_detokenizer
+
+        def tracking_factory(tokenizer, model_path):
+            detok = orig_factory(tokenizer, model_path)
+            created_detokenizers.append(detok)
+            return detok
+
+        monkeypatch.setattr(
+            stt_mod, "_create_stt_streaming_detokenizer", tracking_factory
+        )
+
+        class _MultiChunkQwen3(_FakeQwen3Model):
+            def __init__(self):
+                super().__init__([], lambda ids: "".join(table[i] for i in ids))
+                self._idx = 0
+
+            def stream_generate(self, audio, **kwargs):
+                self.calls.append(kwargs)
+                script = scripts[self._idx]
+                self._idx += 1
+                for tok in script:
+                    yield tok, None
+
+        model = _MultiChunkQwen3()
+        engine = STTEngine("qwen3-multichunk")
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav")]
+        texts = [c["text"] for c in chunks if c["text"]]
+        gen_counts = [c["generation_tokens"] for c in chunks if c["generation_tokens"]]
+
+        assert "".join(texts) == "first chunk 안녕"
+        assert gen_counts == [3, 5]
+        assert len(created_detokenizers) == 2
+        assert created_detokenizers[0] is not created_detokenizers[1]
+
+    @pytest.mark.asyncio
+    async def test_newline_free_stream_decodes_linear_token_entries(self, monkeypatch):
+        import omlx.engine.stt as stt_mod
+
+        monkeypatch.setattr(
+            stt_mod,
+            "_load_audio_samples",
+            lambda path: np.zeros(3 * SR, dtype=np.float32),
+        )
+        n_tokens = 1000
+        cjk = "한".encode()
+        # Include token 0 so create_streaming_detokenizer returns a naive
+        # detokenizer that must be rejected in favor of the bounded fallback.
+        token_bytes = {
+            0: b"a",
+            1: b"language Korean<asr_text>",
+            2: cjk[:1],
+            3: cjk[1:2],
+            4: cjk[2:],
+            5: b" world ",
+        }
+        script = [1]
+        while len(script) < n_tokens:
+            script.extend([2, 3, 4, 5])
+        script = script[:n_tokens]
+
+        decoded_entries = 0
+
+        def counting_decode(ids):
+            nonlocal decoded_entries
+            decoded_entries += len(ids)
+            return b"".join(token_bytes[i] for i in ids).decode(
+                "utf-8", errors="replace"
+            )
+
+        model = _FakeQwen3Model(script, counting_decode)
+        extract_calls = 0
+        orig_extract = model.extract_language
+
+        def counting_extract(text):
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(text)
+
+        model.extract_language = counting_extract
+        engine = STTEngine("qwen3-linear-regression")
+        engine._model = model
+
+        chunks = [c async for c in engine.transcribe_stream("/fake.wav")]
+        texts = [c["text"] for c in chunks if c["text"]]
+
+        expected_full = b"".join(token_bytes[i] for i in script).decode(
+            "utf-8", errors="replace"
+        )
+        expected_lang, expected_text = orig_extract(expected_full)
+
+        assert "".join(texts) == expected_text.replace("\ufffd", "")
+        assert all("\ufffd" not in t for t in texts)
+        assert chunks[0]["language"] == expected_lang
+        assert chunks[-1]["generation_tokens"] == n_tokens
+        assert extract_calls == 1
+        assert decoded_entries <= 8 * n_tokens
+
 
 class TestSegmentedTranscribeStreamLanguage:
     @pytest.mark.asyncio
