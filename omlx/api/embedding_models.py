@@ -10,6 +10,16 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, model_validator
 
+from omlx.api.shared_models import ResidencyMixin
+
+__all__ = [
+    "EmbeddingData",
+    "EmbeddingInputItem",
+    "EmbeddingRequest",
+    "EmbeddingResponse",
+    "EmbeddingUsage",
+]
+
 
 class EmbeddingInputItem(BaseModel):
     """Structured input item for multimodal embeddings."""
@@ -37,7 +47,7 @@ class EmbeddingInputItem(BaseModel):
         return self
 
 
-class EmbeddingRequest(BaseModel):
+class EmbeddingRequest(ResidencyMixin):
     """
     Request for creating embeddings.
 

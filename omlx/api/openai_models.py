@@ -25,6 +25,7 @@ from pydantic import (
 from omlx.api.shared_models import (
     BaseUsage,
     IDPrefix,
+    ResidencyMixin,
     generate_id,
     get_unix_timestamp,
 )
@@ -356,7 +357,7 @@ def _check_ngram_window(size: int | None, window: int | None) -> None:
         raise ValueError("ngram_window must be 0 or at least no_repeat_ngram_size")
 
 
-class ChatCompletionRequest(BaseModel):
+class ChatCompletionRequest(ResidencyMixin):
     """Request for chat completion."""
 
     model: str
@@ -572,7 +573,7 @@ class ChatCompletionResponse(BaseModel):
 # =============================================================================
 
 
-class CompletionRequest(BaseModel):
+class CompletionRequest(ResidencyMixin):
     """Request for text completion."""
 
     model: str
