@@ -93,4 +93,37 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertTrue(out == "12.5" || out == "12.6",
                       "Unexpected rounding output: \(out)")
     }
+
+    // MARK: - Memory sample math
+
+    func testMemorySampleFromPagesComputesBreakdownAndUsedBytes() {
+        let sample = SystemMetricsPoller.MemorySample.fromPages(
+            wired: 100,
+            active: 250,
+            compressed: 50,
+            pageSize: 16_384
+        )
+        XCTAssertEqual(sample.wiredBytes, 1_638_400)
+        XCTAssertEqual(sample.activeBytes, 4_096_000)
+        XCTAssertEqual(sample.compressedBytes, 819_200)
+        XCTAssertEqual(sample.usedBytes, 6_553_600)
+    }
+
+    func testMemorySampleFromPagesHandlesZeroCounts() {
+        let sample = SystemMetricsPoller.MemorySample.fromPages(
+            wired: 0,
+            active: 0,
+            compressed: 0,
+            pageSize: 16_384
+        )
+        XCTAssertEqual(
+            sample,
+            SystemMetricsPoller.MemorySample(
+                wiredBytes: 0,
+                activeBytes: 0,
+                compressedBytes: 0
+            )
+        )
+        XCTAssertEqual(sample.usedBytes, 0)
+    }
 }

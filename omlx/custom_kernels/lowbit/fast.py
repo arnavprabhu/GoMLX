@@ -16,7 +16,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from .._loader import load_extension
+from .._loader import ext_has_symbol, load_extension, require_symbol
 
 _ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
 
@@ -41,7 +41,7 @@ def import_error() -> Exception | None:
 
 
 def has_symbol(name: str) -> bool:
-    return _ext is not None and hasattr(_ext, name)
+    return ext_has_symbol(_ext, name)
 
 
 # ---------------------------------------------------------------------------
@@ -67,12 +67,12 @@ def t5_qmv(
     w      : [..., N, n_groups*bpg]     uint8 t5 weight bytes
     scales : [..., N, n_groups]         scale per group (float16 or bfloat16)
     """
-    if _ext is not None and has_symbol("t5_qmv"):
-        return _ext.t5_qmv(x, w, scales, stream=stream)
-    raise RuntimeError(
+    return require_symbol(
+        _ext,
+        "t5_qmv",
         "t5_qmv: native extension unavailable. "
-        "Rebuild the bonsai extension to use t5-format weights."
-    )
+        "Rebuild the bonsai extension to use t5-format weights.",
+    )(x, w, scales, stream=stream)
 
 
 def t5_qmv_wide(
@@ -82,8 +82,9 @@ def t5_qmv_wide(
     stream=None,
 ) -> mx.array:
     """t5 base-3 ternary wide decode (M=2..5, I-D + I-C)."""
-    if _ext is not None and has_symbol("t5_qmv_wide"):
-        return _ext.t5_qmv_wide(x, w, scales, stream=stream)
+    fn = None if _ext is None else getattr(_ext, "t5_qmv_wide", None)
+    if fn is not None:
+        return fn(x, w, scales, stream=stream)
     return t5_qmv(x, w, scales, stream=stream)
 
 
@@ -105,9 +106,8 @@ def t5_qmm(
     scales : [N, n_groups]           scale per group
     Returns [M, N].
     """
-    if _ext is not None and has_symbol("t5_qmm"):
-        return _ext.t5_qmm(x, w, scales, stream=stream)
-    raise RuntimeError(
-        "t5_qmm: native extension unavailable. "
-        "Rebuild the bonsai extension."
-    )
+    return require_symbol(
+        _ext,
+        "t5_qmm",
+        "t5_qmm: native extension unavailable. Rebuild the bonsai extension.",
+    )(x, w, scales, stream=stream)

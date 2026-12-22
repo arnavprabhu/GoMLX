@@ -200,3 +200,87 @@ def test_fold_aware_build_receives_mask_kwargs(monkeypatch):
     )
     assert seen.get("mask_ratio") == 4
     assert seen.get("mask_q_offset") == 256
+
+
+def test_require_symbol_returns_present_symbol_without_calling_error_factory():
+    calls = []
+
+    def factory(name: str) -> RuntimeError:
+        calls.append(name)
+        return RuntimeError(f"unexpected: {name}")
+
+    def kernel(x):
+        return x + 1
+
+    ext = type("Ext", (), {"my_kernel": staticmethod(kernel)})()
+    resolved = _loader.require_symbol(ext, "my_kernel", error_factory=factory)
+    assert resolved is kernel
+    assert calls == []
+
+
+def test_require_symbol_missing_ext_or_symbol_raises_default_and_custom():
+    with pytest.raises(RuntimeError, match="^missing_op native kernel is unavailable$"):
+        _loader.require_symbol(None, "missing_op")
+
+    empty_ext = type("EmptyExt", (), {})()
+    with pytest.raises(RuntimeError, match="^missing_op native kernel is unavailable$"):
+        _loader.require_symbol(empty_ext, "missing_op")
+
+    with pytest.raises(RuntimeError, match="^custom unavailable message$"):
+        _loader.require_symbol(empty_ext, "missing_op", "custom unavailable message")
+
+
+def test_require_symbol_error_factory_invoked_lazily_on_missing():
+    seen = []
+
+    def exc_factory(name: str) -> RuntimeError:
+        seen.append(name)
+        return RuntimeError(f"{name}: custom factory error")
+
+    with pytest.raises(RuntimeError, match="^sym_op: custom factory error$"):
+        _loader.require_symbol(None, "sym_op", error_factory=exc_factory)
+    assert seen == ["sym_op"]
+
+    with pytest.raises(RuntimeError, match="^sym_op: string factory error$"):
+        _loader.require_symbol(
+            None,
+            "sym_op",
+            error_factory=lambda name: f"{name}: string factory error",
+        )
+
+
+def test_call_bool_probe_handles_missing_and_present_probes():
+    assert _loader.call_bool_probe(None, "ane_available") is False
+    assert _loader.call_bool_probe(type("Empty", (), {})(), "ane_available") is False
+
+    truthy = type("Truthy", (), {"ane_available": staticmethod(lambda: 1)})()
+    falsy = type("Falsy", (), {"ane_available": staticmethod(lambda: 0)})()
+    assert _loader.call_bool_probe(truthy, "ane_available") is True
+    assert _loader.call_bool_probe(falsy, "ane_available") is False
+
+
+def test_ext_has_symbol_getattr_and_dir():
+    assert _loader.ext_has_symbol(None, "__str__") is False
+    assert _loader.ext_has_symbol(None, "foo") is False
+
+    ext = type("Ext", (), {"foo": 42, "none_attr": None})()
+    assert _loader.ext_has_symbol(ext, "foo") is True
+    assert _loader.ext_has_symbol(ext, "missing") is False
+
+    assert _loader.ext_getattr(ext, "demo.mod", "foo") == 42
+    assert _loader.ext_getattr(ext, "demo.mod", "none_attr") is None
+    with pytest.raises(
+        AttributeError, match="module 'demo.mod' has no attribute 'missing'"
+    ):
+        _loader.ext_getattr(ext, "demo.mod", "missing")
+    with pytest.raises(
+        AttributeError, match="module 'demo.mod' has no attribute 'foo'"
+    ):
+        _loader.ext_getattr(None, "demo.mod", "foo")
+
+    names_none = _loader.ext_dir({"b": 1, "a": 2}, None)
+    assert names_none == ["a", "b"]
+    names_ext = _loader.ext_dir({"local_sym": 1}, ext)
+    assert "local_sym" in names_ext
+    assert "foo" in names_ext
+    assert names_ext == sorted(names_ext)

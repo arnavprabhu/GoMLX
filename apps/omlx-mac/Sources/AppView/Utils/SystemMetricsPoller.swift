@@ -19,6 +19,27 @@ enum ThermalSeverity: String, Equatable, Sendable {
 @MainActor
 @Observable
 final class SystemMetricsPoller {
+    struct MemorySample: Equatable, Sendable {
+        let wiredBytes: UInt64
+        let activeBytes: UInt64
+        let compressedBytes: UInt64
+
+        var usedBytes: UInt64 { wiredBytes + activeBytes + compressedBytes }
+
+        static func fromPages(
+            wired: UInt64,
+            active: UInt64,
+            compressed: UInt64,
+            pageSize: UInt64
+        ) -> MemorySample {
+            MemorySample(
+                wiredBytes: wired * pageSize,
+                activeBytes: active * pageSize,
+                compressedBytes: compressed * pageSize
+            )
+        }
+    }
+
     var ramUsedBytes: UInt64?
     var ramTotalBytes: UInt64?
     var gpuUsage: Double?
@@ -49,18 +70,18 @@ final class SystemMetricsPoller {
         gpuUsage = SystemStatsSampler.gpuUsage
         thermalState = ProcessInfo.processInfo.thermalState
         ramTotalBytes = ProcessInfo.processInfo.physicalMemory
-        if let used = Self.readRamUsedBytes() {
-            ramUsedBytes = used
+        if let sample = Self.readMemorySample() {
+            ramUsedBytes = sample.usedBytes
         }
     }
 
     // MARK: - Mach
 
-    /// Reads (active + wired + compressor) page counts and multiplies by
+    /// Reads wired, active, and compressor page counts and multiplies by
     /// the kernel page size. This is the closest analogue to Activity
     /// Monitor's "Memory Used" without parsing memory_pressure or shelling
     /// to `vm_stat`.
-    nonisolated private static func readRamUsedBytes() -> UInt64? {
+    nonisolated static func readMemorySample() -> MemorySample? {
         var size = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
         )
@@ -79,10 +100,12 @@ final class SystemMetricsPoller {
         guard host_page_size(mach_host_self(), &pageSize) == KERN_SUCCESS else {
             return nil
         }
-        let pages = UInt64(stats.active_count)
-            + UInt64(stats.wire_count)
-            + UInt64(stats.compressor_page_count)
-        return pages * UInt64(pageSize)
+        return MemorySample.fromPages(
+            wired: UInt64(stats.wire_count),
+            active: UInt64(stats.active_count),
+            compressed: UInt64(stats.compressor_page_count),
+            pageSize: UInt64(pageSize)
+        )
     }
 
     // MARK: - Helpers (exposed for tests + view layer)

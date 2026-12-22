@@ -145,9 +145,7 @@ final class LogsScreenVM {
     }
 
     func copyToPasteboard() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(viewMode == .raw ? rawText : logText, forType: .string)
+        Clipboard.copy(viewMode == .raw ? rawText : logText)
     }
 
     func exportDiagnostics() async {

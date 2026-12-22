@@ -216,6 +216,7 @@ struct ServerScreen: View {
                         }
                     }
                 }
+                .id(ServerAnchor.hfToken.rawValue)
             }
             ServerAdvancedSection(vm: vm)
 

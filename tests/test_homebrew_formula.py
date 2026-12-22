@@ -25,12 +25,20 @@ assertions that the guards stay present.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from tests.test_distribution_identity import (
+    LEGACY_FORMULA_SOURCE_URL,
+    assert_valid_formula_source_url,
+    extract_top_level_formula_url,
+    find_forbidden_upstream_references,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FORMULA_PATH = REPO_ROOT / "Formula" / "omlx.rb"
@@ -41,7 +49,52 @@ UPDATER_SCRIPT_PATH = REPO_ROOT / ".github" / "scripts" / "update_formula.py"
 
 MACOS_27_GUARD = 'MacOS.version >= "27"'
 SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
+LEGACY_FORMULA_SOURCE_SHA256 = (
+    "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"
+)
+TOP_LEVEL_FORMULA_SHA256_RE = re.compile(r'^  sha256 "([^"\n]+)"$')
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 VALID_SHA256 = "a" * 64
+
+
+def _parse_top_level_source_fields(formula_text: str) -> tuple[str, str]:
+    url = extract_top_level_formula_url(formula_text)
+    sha_matches = [
+        match.group(1)
+        for line in formula_text.splitlines()
+        if (match := TOP_LEVEL_FORMULA_SHA256_RE.fullmatch(line)) is not None
+    ]
+    assert (
+        len(sha_matches) == 1
+    ), f"Expected exactly 1 top-level formula sha256 line, found {len(sha_matches)}"
+    return url, sha_matches[0]
+
+
+def assert_valid_formula_source(formula_text: str) -> tuple[str, str]:
+    """Validate top-level homepage, head, source url, and sha256 invariants."""
+    assert '  homepage "https://github.com/arnavprabhu/GoMLX"' in formula_text
+    assert (
+        '  head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"'
+        in formula_text
+    )
+    assert "arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz" not in formula_text
+
+    url, sha256 = _parse_top_level_source_fields(formula_text)
+    assert_valid_formula_source_url(formula_text)
+
+    if url == LEGACY_FORMULA_SOURCE_URL:
+        assert (
+            sha256 == LEGACY_FORMULA_SOURCE_SHA256
+        ), "Legacy upstream v0.8.6rc1 tarball must keep its exact sha256"
+    else:
+        assert (
+            SHA256_HEX_RE.fullmatch(sha256) is not None
+        ), f"Top-level sha256 must be a 64-char lowercase hex digest, got {sha256!r}"
+        assert (
+            sha256 != LEGACY_FORMULA_SOURCE_SHA256
+        ), "GoMLX release tarball must not reuse the legacy upstream sha256"
+
+    return url, sha256
 
 
 @pytest.fixture(scope="module")
@@ -207,33 +260,107 @@ class TestFormulaReleaseUpdate:
 
         assert f'sha256 "{SPACY_MODEL_SHA256}"' in resource_block
 
+    def test_updated_gomlx_release_formula_passes_source_and_identity_validators(
+        self, formula, tmp_path
+    ):
+        """A formula rewritten by update_formula.py for a GoMLX release passes CI invariants."""
+        formula_copy = tmp_path / "omlx.rb"
+        formula_copy.write_text(formula, encoding="utf-8")
+
+        result = _run_updater(
+            formula_copy,
+            repo="arnavprabhu/GoMLX",
+            tag="v0.9.0",
+            sha256=VALID_SHA256,
+        )
+        assert result.returncode == 0, result.stderr
+
+        updated_formula = formula_copy.read_text(encoding="utf-8")
+        url, sha256 = assert_valid_formula_source(updated_formula)
+        assert (
+            url
+            == "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.9.0.tar.gz"
+        )
+        assert sha256 == VALID_SHA256
+        assert assert_valid_formula_source_url(updated_formula) == url
+        assert (
+            find_forbidden_upstream_references("Formula/omlx.rb", updated_formula) == []
+        )
+
+        ruby = shutil.which("ruby")
+        if ruby is not None:
+            syntax = subprocess.run(
+                [ruby, "-c", str(formula_copy)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert syntax.returncode == 0, syntax.stderr or syntax.stdout
+
+    @pytest.mark.parametrize(
+        ("url_line", "sha_line"),
+        [
+            (
+                '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz"',
+                f'  sha256 "{VALID_SHA256}"',
+            ),
+            (
+                '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.9.0.tar.gz"',
+                f'  sha256 "{LEGACY_FORMULA_SOURCE_SHA256}"',
+            ),
+            (
+                '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/0.9.0.tar.gz"',
+                f'  sha256 "{VALID_SHA256}"',
+            ),
+            (
+                '  url "https://example.com/arnavprabhu/GoMLX/v0.9.0.tar.gz"',
+                f'  sha256 "{VALID_SHA256}"',
+            ),
+            (
+                '  url "https://github.com/jundot/omlx/archive/refs/tags/v0.9.0.tar.gz"',
+                f'  sha256 "{VALID_SHA256}"',
+            ),
+            (
+                f'  url "{LEGACY_FORMULA_SOURCE_URL}"',
+                f'  sha256 "{VALID_SHA256}"',
+            ),
+            (
+                '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.9.0.tar.gz"',
+                '  sha256 "not-a-valid-sha256"',
+            ),
+            (
+                '  url "https://github.com/arnavprabhu/GoMLX/archive/refs/tags/v0.9.0.tar.gz"',
+                f'  sha256 "{"A" * 64}"',
+            ),
+        ],
+    )
+    def test_source_validators_reject_invalid_url_or_checksum_pairs(
+        self, formula, url_line, sha_line
+    ):
+        lines = formula.splitlines()
+        assert lines[3].startswith('  url "')
+        assert lines[4].startswith('  sha256 "')
+        lines[3] = url_line
+        lines[4] = sha_line
+        mutated = "\n".join(lines) + "\n"
+
+        with pytest.raises(AssertionError):
+            assert_valid_formula_source(mutated)
+
+        if (
+            sha_line == f'  sha256 "{VALID_SHA256}"'
+            and url_line != f'  url "{LEGACY_FORMULA_SOURCE_URL}"'
+        ):
+            with pytest.raises(AssertionError):
+                assert_valid_formula_source_url(mutated)
+
 
 class TestFormulaSourceUrl:
     def test_source_tarball_is_a_published_release_with_matching_checksum(
         self, formula
     ):
-        """The packaged url/sha256 pair must name a tarball that exists.
-
-        GoMLX has no release tag yet, so a GoMLX tarball URL (e.g. for
-        upstream tag v0.8.6rc1) returns 404 and must not be paired with
-        upstream's sha256. Until the update-formula workflow publishes a
-        real GoMLX tag, keep origin/main's working upstream tarball while
-        homepage/head still point at GoMLX.
-        """
-        assert '  homepage "https://github.com/arnavprabhu/GoMLX"' in formula
-        assert (
-            '  head "https://github.com/arnavprabhu/GoMLX.git", branch: "main"'
-            in formula
-        )
-        assert (
-            '  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"'
-            in formula
-        )
-        assert (
-            '  sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"'
-            in formula
-        )
-        assert "arnavprabhu/GoMLX/archive/refs/tags/v0.8.6rc1.tar.gz" not in formula
+        """The packaged url/sha256 pair must satisfy the release source invariants."""
+        assert_valid_formula_source(formula)
 
 
 class TestFormulaService:
