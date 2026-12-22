@@ -857,6 +857,153 @@ class TestVisionCacheLockRelease:
         finally:
             cache.close()
 
+    def test_pending_eviction_during_write_leaves_zero_orphan_files(self, tmp_path):
+        """Evicting a pending key before writer rename must unlink the file and keep total size exact."""
+        cache_dir = tmp_path / "vision_pending_evict"
+        cache = VisionFeatureSSDCache(
+            cache_dir=cache_dir,
+            max_size_bytes=1024 * 1024,
+            max_memory_entries=0,
+            max_memory_bytes=0,
+        )
+        try:
+            write_started = threading.Event()
+            release_write = threading.Event()
+            real_write = vfc_mod._write_safetensors_no_mx
+
+            def blocking_write(path, tensors_raw, metadata):
+                if metadata.get("image_hash") == "img_evict_pending":
+                    write_started.set()
+                    release_write.wait(timeout=5.0)
+                return real_write(path, tensors_raw, metadata)
+
+            with patch.object(
+                vfc_mod, "_write_safetensors_no_mx", side_effect=blocking_write
+            ):
+                f1 = mx.ones((8, 8))
+                mx.eval(f1)
+                cache.put("img_evict_pending", "model_a", f1)
+                assert write_started.wait(timeout=5.0)
+
+                # Shrink budget and insert a second entry so img_evict_pending is evicted while pending.
+                evicted_key = _composite_key("model_a", "img_evict_pending")
+                evicted_path = cache._ssd_index[evicted_key].file_path
+                cache._max_size_bytes = 256
+                f2 = mx.full((8, 8), 2.0)
+                mx.eval(f2)
+                cache.put("img_survivor", "model_a", f2)
+                assert evicted_key not in cache._ssd_index
+
+                release_write.set()
+                assert _wait_until(
+                    lambda: _write_finished(cache, "img_evict_pending", "model_a")
+                    and _write_finished(cache, "img_survivor", "model_a")
+                )
+
+            assert not evicted_path.exists()
+            tracked_paths = {e.file_path for e in cache._ssd_index.values()}
+            disk_files = set(cache_dir.rglob("*.safetensors"))
+            assert disk_files == tracked_paths
+            assert cache._ssd_total_size == sum(
+                e.file_size for e in cache._ssd_index.values()
+            )
+        finally:
+            cache.close()
+
+    def test_fsync_eio_after_rename_holds_lock_and_preserves_readded_entry(
+        self, tmp_path
+    ):
+        """EIO in _fsync_parent_dir must hold _file_op_lock_for_key on cleanup and preserve re-added keys."""
+        import errno as _errno
+
+        cache_dir = tmp_path / "vision_fsync_eio"
+        cache = VisionFeatureSSDCache(
+            cache_dir=cache_dir,
+            max_size_bytes=1024 * 1024,
+            max_memory_entries=0,
+            max_memory_bytes=0,
+        )
+        try:
+            # Case 1: normal EIO without re-add -> lock held during unlink, index cleaned up.
+            key1 = _composite_key("model_a", "img_eio_plain")
+            path1 = cache._file_path_for_key(key1)
+            unlink_lock_held: list[bool] = []
+            real_unlink = Path.unlink
+
+            def spy_unlink(self_path, *args, **kwargs):
+                if self_path == path1:
+                    unlink_lock_held.append(
+                        not self._is_lock_free(cache._file_op_lock_for_key(key1))
+                    )
+                return real_unlink(self_path, *args, **kwargs)
+
+            with (
+                patch.object(
+                    vfc_mod,
+                    "_fsync_parent_dir",
+                    side_effect=OSError(_errno.EIO, "disk I/O error"),
+                ),
+                patch.object(Path, "unlink", autospec=True, side_effect=spy_unlink),
+            ):
+                f1 = mx.ones((8, 8))
+                mx.eval(f1)
+                cache.put("img_eio_plain", "model_a", f1)
+                assert _wait_until(
+                    lambda: _write_finished(cache, "img_eio_plain", "model_a")
+                    and cache._stats["errors"] >= 1
+                )
+
+            assert unlink_lock_held == [True]
+            assert key1 not in cache._ssd_index
+            assert not path1.exists()
+            assert cache._ssd_total_size == 0
+
+            # Case 2: EIO after rename while another request concurrently re-adds the same key.
+            key2 = _composite_key("model_a", "img_eio_readd")
+            path2 = cache._file_path_for_key(key2)
+            injected_once = False
+            real_fsync = vfc_mod._fsync_parent_dir
+
+            def failing_fsync_with_readd(p):
+                nonlocal injected_once
+                if p == path2 and not injected_once:
+                    injected_once = True
+                    # Simulate eviction + concurrent re-add before the old write's fsync fails.
+                    with cache._ssd_lock:
+                        old = cache._ssd_index.pop(key2, None)
+                        if old is not None:
+                            cache._ssd_total_size -= old.file_size
+                    f_new = mx.full((8, 8), 9.0)
+                    mx.eval(f_new)
+                    cache.put("img_eio_readd", "model_a", f_new)
+                    raise OSError(_errno.EIO, "transient fsync error")
+                return real_fsync(p)
+
+            with patch.object(
+                vfc_mod, "_fsync_parent_dir", side_effect=failing_fsync_with_readd
+            ):
+                f_old = mx.full((8, 8), 1.0)
+                mx.eval(f_old)
+                cache.put("img_eio_readd", "model_a", f_old)
+                assert _wait_until(
+                    lambda: injected_once
+                    and _write_finished(cache, "img_eio_readd", "model_a")
+                    and path2.exists()
+                    and key2 in cache._ssd_index
+                    and cache._ssd_index[key2].file_size == path2.stat().st_size
+                )
+
+            assert key2 in cache._ssd_index
+            assert path2.exists()
+            loaded = cache.get("img_eio_readd", "model_a")
+            assert loaded is not None
+            assert loaded[0, 0].item() == 9.0
+            assert cache._ssd_total_size == sum(
+                e.file_size for e in cache._ssd_index.values()
+            )
+        finally:
+            cache.close()
+
 
 class TestHeaderOnlyStartupScan:
     """Tests for header-only safetensors scanning and non-blocking startup."""

@@ -5679,6 +5679,86 @@ class TestFastHeaderScanAndIndexSkip:
                         body=b"\x00" * 16,
                     ),
                 ),
+                write_raw(
+                    "zero_tensors.safetensors",
+                    pack_header({"__metadata__": valid_meta}),
+                ),
+                write_raw(
+                    "non_dict_tensor.safetensors",
+                    pack_header({"__metadata__": valid_meta, "t": [0, 2]}),
+                ),
+                write_raw(
+                    "missing_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "non_str_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": 16, "shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "invalid_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "BOGUS",
+                                "shape": [1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "missing_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": "F16", "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "negative_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [-1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "bool_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [True],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
             ]
             for path in cases:
                 assert mgr._read_file_metadata(path) is None, path.name

@@ -21,7 +21,9 @@ logger = logging.getLogger(__name__)
 _EXPERTS = ("w1", "w3", "w2")
 
 
-def plan_widths(inventory, allocation, layer_scores) -> dict[str, int]:
+def plan_widths(
+    inventory, allocation, layer_scores, routed_scores=None
+) -> dict[str, int]:
     """{module: bits} of the routed experts within their affine plan's bytes."""
     shapes, planned = {}, {}
     for name, spec in allocation.items():
@@ -32,7 +34,7 @@ def plan_widths(inventory, allocation, layer_scores) -> dict[str, int]:
             continue
         shapes[name] = shape
         planned[name] = spec
-    return targets.reinvest(shapes, planned, layer_scores)
+    return targets.reinvest(shapes, planned, layer_scores, routed_scores=routed_scores)
 
 
 def planned_bytes(inventory, allocation, names) -> int:

@@ -413,11 +413,21 @@ def from_tensors(prefix: str, weights: dict[str, mx.array]) -> nn.Module:
     """Build the module whose tensors sit under ``prefix`` in a checkpoint."""
     w = weights[f"{prefix}.weight"]
     signs = weights[f"{prefix}.oqh_signs"]
+    if w.ndim not in (2, 3):
+        raise ValueError(
+            f"oQh {prefix}: weight must be 2D or 3D, got {w.ndim}D shape {w.shape}"
+        )
+    if signs.ndim != 2:
+        raise ValueError(
+            f"oQh {prefix}: oqh_signs must be 2D, got {signs.ndim}D shape {signs.shape}"
+        )
     block = int(signs.shape[-1])
     if block <= 0 or block > fmt.MAX_BLOCK:
         raise ValueError(
             f"oQh {prefix}: rotation block {block} out of range (1..{fmt.MAX_BLOCK})"
         )
+    if (block & (block - 1)) != 0:
+        raise ValueError(f"oQh {prefix}: rotation block {block} must be a power of two")
     in_dims = int(signs.size)
     if in_dims <= 0:
         raise ValueError(f"oQh {prefix}: input width must be positive, got {in_dims}")
@@ -434,6 +444,21 @@ def from_tensors(prefix: str, weights: dict[str, mx.array]) -> nn.Module:
     scales = weights.get(f"{prefix}.oqh_scales")
     bias = f"{prefix}.bias" in weights
     if scales is not None:
+        biases = weights.get(f"{prefix}.oqh_biases")
+        if biases is None:
+            raise ValueError(
+                f"oQh {prefix}: missing oqh_biases for affine oQh checkpoint"
+            )
+        if scales.shape[:-1] != w.shape[:-1]:
+            raise ValueError(
+                f"oQh {prefix}: oqh_scales leading shape {scales.shape[:-1]} "
+                f"does not match weight leading shape {w.shape[:-1]}"
+            )
+        if biases.shape != scales.shape:
+            raise ValueError(
+                f"oQh {prefix}: oqh_biases shape {biases.shape} "
+                f"does not match oqh_scales shape {scales.shape}"
+            )
         n_groups = int(scales.shape[-1])
         if n_groups <= 0 or in_dims % n_groups != 0:
             raise ValueError(
@@ -445,6 +470,14 @@ def from_tensors(prefix: str, weights: dict[str, mx.array]) -> nn.Module:
                 in_dims, int(w.shape[1]), int(w.shape[0]), bits, group_size, block
             )
         return OqhAffineLinear(in_dims, int(w.shape[0]), bits, group_size, block, bias)
+    rscale = weights.get(f"{prefix}.rscale")
+    if rscale is None:
+        raise ValueError(f"oQh {prefix}: missing rscale for row-scale oQh checkpoint")
+    if rscale.shape != w.shape[:-1]:
+        raise ValueError(
+            f"oQh {prefix}: rscale shape {rscale.shape} "
+            f"does not match weight leading shape {w.shape[:-1]}"
+        )
     if w.ndim == 3:
         return OqhSwitchLinear(in_dims, int(w.shape[1]), int(w.shape[0]), bits, block)
     return OqhLinear(in_dims, int(w.shape[0]), bits, block, bias=bias)
