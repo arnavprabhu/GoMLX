@@ -16,7 +16,6 @@
 // plaintext.
 
 import SwiftUI
-import AppKit
 
 struct SecurityScreen: View {
     @Environment(AppServices.self) private var services
@@ -66,7 +65,7 @@ private struct APIKeyEditorRow: View {
     @State private var draft: String = ""
     @State private var revealedStored: String = ""
     @State private var showKey: Bool = false
-    @State private var copied: Bool = false
+    @State private var copyFeedback = CopyFeedbackState()
     @State private var saving: Bool = false
 
     @Environment(\.omlxTheme) private var theme
@@ -124,11 +123,11 @@ private struct APIKeyEditorRow: View {
                     revealedStored = ""
                     showKey = true
                 }
-                iconButton(systemName: copied ? "checkmark" : "document.on.document",
+                iconButton(systemName: copyFeedback.isCopied ? "checkmark" : "document.on.document",
                            help: String(localized: "security.api_key.copy",
                                         defaultValue: "Copy to clipboard",
                                         comment: "Tooltip on the API key copy button"),
-                           tint: copied ? theme.successText : theme.textSecondary,
+                           tint: copyFeedback.isCopied ? theme.successText : theme.textSecondary,
                            disabled: draft.isEmpty && !vm.apiKeySet) {
                     Task { await copyToClipboard() }
                 }
@@ -196,11 +195,7 @@ private struct APIKeyEditorRow: View {
                 return
             }
         }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+        copyFeedback.copy(value)
     }
 
     private func save() async {

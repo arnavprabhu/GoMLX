@@ -15,7 +15,6 @@ import pytest
 from omlx.cache.type_handlers import (
     ArraysCacheHandler,
     CacheListHandler,
-    CacheStateInfo,
     CacheType,
     DefaultCacheHandler,
     KVCacheHandler,
@@ -62,37 +61,6 @@ class TestCacheTypeEnum:
         assert len(values) == len(set(values))
 
 
-class TestCacheStateInfo:
-    """Tests for CacheStateInfo dataclass."""
-
-    def test_creation(self):
-        """Test creating CacheStateInfo."""
-        info = CacheStateInfo(
-            cache_type="KVCache",
-            state_keys=("keys", "values"),
-            meta_state_keys=("offset",),
-            supports_block_slicing=True,
-        )
-
-        assert info.cache_type == "KVCache"
-        assert info.state_keys == ("keys", "values")
-        assert info.meta_state_keys == ("offset",)
-        assert info.supports_block_slicing is True
-        assert info.is_full_state is False
-
-    def test_with_full_state(self):
-        """Test CacheStateInfo with is_full_state."""
-        info = CacheStateInfo(
-            cache_type="ArraysCache",
-            state_keys=("states",),
-            meta_state_keys=(),
-            supports_block_slicing=False,
-            is_full_state=True,
-        )
-
-        assert info.is_full_state is True
-
-
 class TestKVCacheHandler:
     """Tests for KVCacheHandler."""
 
@@ -124,42 +92,6 @@ class TestKVCacheHandler:
         assert state["values"] is mock_values
         assert state["offset"] == 64
         assert state["cache_type"] == "KVCache"
-
-    def test_get_seq_len(self, handler):
-        """Test getting sequence length."""
-        mock_keys = MagicMock()
-        mock_keys.shape = (1, 8, 128, 64)
-
-        state = {"keys": mock_keys, "offset": 100}
-
-        seq_len = handler.get_seq_len(state)
-        assert seq_len == 128
-
-    def test_get_seq_len_from_offset(self, handler):
-        """Test getting sequence length from offset when keys unavailable."""
-        state = {"keys": None, "offset": 50}
-
-        seq_len = handler.get_seq_len(state)
-        assert seq_len == 50
-
-    def test_get_state_info(self, handler):
-        """Test getting state info."""
-        info = handler.get_state_info()
-
-        assert isinstance(info, CacheStateInfo)
-        assert info.cache_type == "KVCache"
-        assert info.supports_block_slicing is True
-        assert info.state_keys == ("keys", "values")
-
-    def test_default_state_keys(self, handler):
-        """Test default state keys."""
-        keys = handler._get_state_keys()
-        assert keys == ("keys", "values")
-
-    def test_default_meta_state_keys(self, handler):
-        """Test default meta state keys."""
-        keys = handler._get_meta_state_keys()
-        assert keys == ("offset",)
 
 
 class TestKVCacheHandlerWithMLX:
@@ -415,17 +347,6 @@ class TestMiniMaxM3CacheHandlers:
 
         handler = MiniMaxM3BatchKVCacheHandler()
 
-        assert handler.get_state_info().state_keys == tuple(
-            info.name for info in handler.get_state_axis_info()
-        )
-        assert handler.get_state_info().state_keys == (
-            "keys",
-            "values",
-            "offset",
-            "left_padding",
-            "index_keys",
-        )
-
         extracted = handler.extract_state(cache)
         assert extracted == {
             "keys": keys,
@@ -537,12 +458,6 @@ class TestRotatingKVCacheHandler:
         assert state["_idx"] == 100
         assert state["cache_type"] == "RotatingKVCache"
 
-    def test_get_seq_len(self, handler):
-        """Test getting sequence length (returns offset)."""
-        state = {"offset": 500}
-        seq_len = handler.get_seq_len(state)
-        assert seq_len == 500
-
     def test_concatenate_states_uses_latest(self, handler):
         """Test concatenate uses most recent state."""
         states = [
@@ -555,11 +470,6 @@ class TestRotatingKVCacheHandler:
         # Should use last state
         assert result["keys"] is states[-1]["keys"]
         assert result["is_full_state"] is True
-
-    def test_meta_state_keys(self, handler):
-        """Test meta_state keys for RotatingKVCache."""
-        keys = handler._get_meta_state_keys()
-        assert keys == ("keep", "max_size", "offset", "_idx")
 
 
 class TestRotatingKVCacheHandlerWithMLX:
@@ -739,11 +649,6 @@ class TestArraysCacheHandler:
         assert len(state["states"]) == 3
         assert state["is_full_state"] is True
 
-    def test_get_seq_len(self, handler):
-        """Test getting sequence length."""
-        state = {"token_count": 256}
-        assert handler.get_seq_len(state) == 256
-
     def test_concatenate_states(self, handler):
         """Test concatenate uses latest state."""
         states = [
@@ -767,10 +672,6 @@ class TestArraysCacheHandler:
         assert len(restored.cache) == 4
         for expected, actual in zip(elements, restored.cache):
             assert mx.array_equal(expected, actual).item()
-
-    def test_state_keys(self, handler):
-        """Test state keys."""
-        assert handler._get_state_keys() == ("states",)
 
 
 class TestDefaultCacheHandler:
@@ -1197,24 +1098,6 @@ class TestCacheListHandler:
         assert state["sub_class_names"] == []
         assert state["sub_meta_states"] == []
 
-    def test_get_seq_len_from_4d_tensor(self, handler):
-        """Test getting seq_len from 4D tensor sub-states."""
-        mock_keys = MagicMock()
-        mock_keys.shape = (1, 8, 128, 64)
-        mock_values = MagicMock()
-
-        state = {
-            "sub_states": [(mock_keys, mock_values)],
-        }
-
-        seq_len = handler.get_seq_len(state)
-        assert seq_len == 128
-
-    def test_get_seq_len_no_4d_tensors(self, handler):
-        """Test get_seq_len returns 0 when no 4D tensors."""
-        state = {"sub_states": []}
-        assert handler.get_seq_len(state) == 0
-
     def test_concatenate_states_uses_latest(self, handler):
         """Test concatenate_states returns latest state."""
         states = [
@@ -1249,35 +1132,6 @@ class TestCacheListHandler:
 
         result = handler.reconstruct_cache(state, meta_state)
         assert result is None
-
-    def test_get_state_keys(self, handler):
-        """Test state keys."""
-        keys = handler._get_state_keys()
-        assert "sub_states" in keys
-        assert "sub_class_names" in keys
-
-    def test_get_meta_state_keys(self, handler):
-        """Test meta state keys."""
-        keys = handler._get_meta_state_keys()
-        assert "class_names" in keys
-        assert "sub_meta_states" in keys
-
-    def test_get_seq_len_max_across_sub_caches(self, handler):
-        """Test get_seq_len returns max seq_len across multiple sub-caches."""
-        mock_keys1 = MagicMock()
-        mock_keys1.shape = (1, 8, 64, 64)
-        mock_keys2 = MagicMock()
-        mock_keys2.shape = (1, 8, 256, 64)
-
-        state = {
-            "sub_states": [
-                (mock_keys1, MagicMock()),
-                (mock_keys2, MagicMock()),
-            ],
-        }
-
-        seq_len = handler.get_seq_len(state)
-        assert seq_len == 256
 
 
 class TestCacheListHandlerWithMLX:
