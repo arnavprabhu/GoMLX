@@ -7,7 +7,11 @@ import json
 import re
 from typing import Any
 
-from ..api.utils import _PRESERVE_BOUNDARY_KEY
+from ..api.utils import (
+    _PRESERVE_BOUNDARY_KEY,
+    _extract_media_parts,
+    _flush_pending_tool_images,
+)
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import OutputParserFinalizeResult, OutputParserTokenResult
 
@@ -130,10 +134,13 @@ def extract_gemma4_messages(
                 }
             )
 
+    tool_media: list[dict[str, object]] = []
     i = 0
     while i < len(raw):
         msg = raw[i]
         role = msg.get("role", "user")
+        if role != "tool":
+            _flush_pending_tool_images(processed, tool_media)
 
         if role == "developer":
             role = "system"
@@ -144,6 +151,7 @@ def extract_gemma4_messages(
             tool_call_id = msg.get("tool_call_id", "")
             content = msg.get("content", "")
             if isinstance(content, list):
+                tool_media += _extract_media_parts(content)
                 content = _extract_text_from_content_list(content)
             if max_tool_result_tokens and tokenizer and content:
                 from ..api.anthropic_utils import truncate_tool_result
@@ -235,6 +243,7 @@ def extract_gemma4_messages(
                 tc_id = tr.get("tool_call_id", "")
                 tr_content = tr.get("content", "")
                 if isinstance(tr_content, list):
+                    tool_media += _extract_media_parts(tr_content)
                     tr_content = _extract_text_from_content_list(tr_content)
                 if max_tool_result_tokens and tokenizer and tr_content:
                     from ..api.anthropic_utils import truncate_tool_result
@@ -277,6 +286,8 @@ def extract_gemma4_messages(
         out: dict = {"role": role, "content": content if content is not None else ""}
         processed.append(out)
         i += 1
+
+    _flush_pending_tool_images(processed, tool_media)
 
     # Standard cleanup passes shared with other extractors
     from ..api.utils import (
