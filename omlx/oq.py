@@ -5244,6 +5244,15 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
     def stored(x):
         return x.astype(dtype).astype(mx.float32)
 
+    scale_floor = stored(
+        mx.array(2.0**-24 if dtype == mx.float16 else 1e-7, mx.float32)
+    )
+
+    def stored_scale(x):
+        s = stored(x)
+        floor = mx.where(x < 0, -scale_floor, scale_floor)
+        return mx.where(s == 0, floor, s)
+
     def fit(s, b):
         codes = mx.clip(mx.round((grouped - b) / s), 0, n_bins)
         err = mx.sum(imp * (grouped - (codes * s + b)) ** 2, axis=-1, keepdims=True)
@@ -5251,7 +5260,7 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
 
     total = mx.sum(imp, axis=-1, keepdims=True)
     sum_v = mx.sum(imp * grouped, axis=-1, keepdims=True)
-    best_s, best_b = stored(scales), stored(biases)
+    best_s, best_b = stored_scale(scales), stored(biases)
     _, best_err = fit(best_s, best_b)
     w_min = mx.min(grouped, axis=-1, keepdims=True)
     w_max = mx.max(grouped, axis=-1, keepdims=True)
@@ -5260,10 +5269,10 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
         s = mx.maximum((w_max - w_min) * factor / n_bins, tiny)
         starts.append((s, (w_max + w_min) * 0.5 - n_bins * 0.5 * s))
     for s, b in starts:
-        s, b = stored(s), stored(b)
+        s, b = stored_scale(s), stored(b)
         for _ in range(_LSQ_ROUNDS):
             codes, err = fit(s, b)
-            take = err < best_err
+            take = mx.isfinite(err) & ((err < best_err) | ~mx.isfinite(best_err))
             best_err = mx.where(take, err, best_err)
             best_s = mx.where(take, s, best_s)
             best_b = mx.where(take, b, best_b)
@@ -5273,13 +5282,29 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
             denom = sum_cc - sum_c * sum_c / total
             safe = mx.where(denom > 0, denom, mx.array(1.0, mx.float32))
             new_s = (sum_cv - sum_c * sum_v / total) / safe
-            ok = (denom > 0) & (mx.abs(new_s) > tiny)
             new_b = (sum_v - new_s * sum_c) / total
-            s = stored(mx.where(ok, new_s, s))
-            b = stored(mx.where(ok, new_b, b))
+            cand_s = stored(new_s)
+            cand_b = stored(new_b)
+            ok = (
+                (denom > 0)
+                & (mx.abs(new_s) > tiny)
+                & mx.isfinite(cand_s)
+                & (cand_s != 0)
+                & mx.isfinite(cand_b)
+            )
+            s = stored_scale(mx.where(ok, cand_s, s))
+            b = mx.where(ok, cand_b, b)
         mx.eval(best_s, best_b, best_err)
     return best_s, best_b
 
+
+_LSQ_REFIT_HEADER = """
+template <typename T>
+inline float _lsq_stored_scale(float x, float floor_val) {
+    const float v = float(T(x));
+    return (v == 0.0f) ? (x < 0.0f ? -floor_val : floor_val) : v;
+}
+"""
 
 # One simdgroup per quantization group; the same steps as _weighted_lsq_refit.
 _LSQ_REFIT_SOURCE = """
@@ -5292,6 +5317,8 @@ _LSQ_REFIT_SOURCE = """
     }
     const float nb = float(NB);
     const float tiny = 1e-7f;
+    const float scale_floor =
+        (float(T(0x1p-25f)) == 0.0f) ? float(T(0x1p-24f)) : float(T(tiny));
     float v[VPL];
     float w[VPL];
     float lo = INFINITY;
@@ -5312,7 +5339,7 @@ _LSQ_REFIT_SOURCE = """
     const float total = simd_sum(part_w);
     const float sum_v = simd_sum(part_v);
 
-    float best_s = float(T(s0[g]));
+    float best_s = _lsq_stored_scale<T>(s0[g], scale_floor);
     float best_b = float(T(b0[g]));
     float part = 0.0f;
     for (int k = 0; k < VPL; ++k) {
@@ -5331,7 +5358,7 @@ _LSQ_REFIT_SOURCE = """
             s = max((w_max - w_min) * FACTORS[start - 1] / nb, tiny);
             b = (w_max + w_min) * 0.5f - nb * 0.5f * s;
         }
-        s = float(T(s));
+        s = _lsq_stored_scale<T>(s, scale_floor);
         b = float(T(b));
         for (int round = 0; round < ROUNDS; ++round) {
             float pe = 0.0f;
@@ -5347,7 +5374,7 @@ _LSQ_REFIT_SOURCE = """
                 pcv += w[k] * c * v[k];
             }
             const float err = simd_sum(pe);
-            if (err < best_err) {
+            if (isfinite(err) && (err < best_err || !isfinite(best_err))) {
                 best_err = err;
                 best_s = s;
                 best_b = b;
@@ -5359,8 +5386,12 @@ _LSQ_REFIT_SOURCE = """
             const float new_s =
                 (sum_cv - sum_c * sum_v / total) / (denom > 0.0f ? denom : 1.0f);
             if (denom > 0.0f && fabs(new_s) > tiny) {
-                s = float(T(new_s));
-                b = float(T((sum_v - new_s * sum_c) / total));
+                const float cand_s = float(T(new_s));
+                const float cand_b = float(T((sum_v - new_s * sum_c) / total));
+                if (isfinite(cand_s) && cand_s != 0.0f && isfinite(cand_b)) {
+                    s = _lsq_stored_scale<T>(cand_s, scale_floor);
+                    b = cand_b;
+                }
             }
         }
     }
@@ -5377,6 +5408,7 @@ def _lsq_refit_kernel():
         name="oq_weighted_lsq_refit",
         input_names=["x", "imp", "s0", "b0", "meta"],
         output_names=["s_out", "b_out"],
+        header=_LSQ_REFIT_HEADER,
         source=_LSQ_REFIT_SOURCE,
     )
 

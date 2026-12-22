@@ -268,10 +268,9 @@ def collect_diff_scope(
             [
                 "diff",
                 "--unified=0",
+                "--no-color",
                 "--diff-filter=CMR",
                 *diff_args,
-                "--",
-                *modified_candidates,
             ],
             repo_root,
         )
