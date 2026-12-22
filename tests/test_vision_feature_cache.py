@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for VisionFeatureSSDCache (memory LRU + SSD persistence)."""
 
+import asyncio
+import json
 import logging
+import struct
 import threading
 import time
 from pathlib import Path
@@ -853,3 +856,236 @@ class TestVisionCacheLockRelease:
             assert loaded[0, 0].item() == 5.0
         finally:
             cache.close()
+
+
+class TestHeaderOnlyStartupScan:
+    """Tests for header-only safetensors scanning and non-blocking startup."""
+
+    @staticmethod
+    def _write_raw_safetensors(
+        path: Path, header_obj: dict[str, object], payload: bytes = b""
+    ) -> None:
+        header_bytes = json.dumps(header_obj).encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + payload)
+
+    def test_startup_scan_skips_mx_load_and_preserves_metadata(self, tmp_cache_dir):
+        cache1 = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_memory_entries=4)
+        try:
+            single = mx.ones((4, 8), dtype=mx.float32)
+            multi = [
+                mx.ones((2, 4), dtype=mx.float32),
+                mx.full((3, 4), 2.0, dtype=mx.float32),
+            ]
+            mx.eval(single, *multi)
+            cache1.put("img_single", "model_a", single, grid=[1, 6, 8])
+            cache1.put("img_multi", "model_a", multi)
+            assert _wait_until(
+                lambda: _write_finished(cache1, "img_single", "model_a")
+                and _write_finished(cache1, "img_multi", "model_a")
+            )
+            single_key = _composite_key("model_a", "img_single")
+            multi_key = _composite_key("model_a", "img_multi")
+            single_path = cache1._file_path_for_key(single_key)
+            multi_path = cache1._file_path_for_key(multi_key)
+            single_size = single_path.stat().st_size
+            multi_size = multi_path.stat().st_size
+        finally:
+            cache1.close()
+
+        with patch.object(
+            vfc_mod.mx,
+            "load",
+            side_effect=AssertionError("mx.load must not run during startup scan"),
+        ):
+            cache2 = VisionFeatureSSDCache(
+                cache_dir=tmp_cache_dir, max_memory_entries=4
+            )
+        try:
+            assert set(cache2._ssd_index.keys()) == {single_key, multi_key}
+            single_entry = cache2._ssd_index[single_key]
+            multi_entry = cache2._ssd_index[multi_key]
+
+            assert single_entry.num_tensors == 1
+            assert single_entry.grid == [1, 6, 8]
+            assert single_entry.file_size == single_size
+            assert single_entry.file_path == single_path
+
+            assert multi_entry.num_tensors == 2
+            assert multi_entry.grid is None
+            assert multi_entry.file_size == multi_size
+            assert multi_entry.file_path == multi_path
+
+            assert cache2._ssd_total_size == single_size + multi_size
+            assert cache2.get_grid("img_single", "model_a") == [1, 6, 8]
+            assert cache2.get_grid("img_multi", "model_a") is None
+        finally:
+            cache2.close()
+
+    def test_startup_scan_edge_cases(self, tmp_cache_dir, caplog):
+        cache1 = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_memory_entries=2)
+        try:
+            valid_feat = mx.ones((2, 4), dtype=mx.float32)
+            mx.eval(valid_feat)
+            cache1.put("img_valid", "model_a", valid_feat, grid=[1, 2, 2])
+            assert _wait_until(lambda: _write_finished(cache1, "img_valid", "model_a"))
+            valid_key = _composite_key("model_a", "img_valid")
+            valid_path = cache1._file_path_for_key(valid_key)
+            valid_size = valid_path.stat().st_size
+        finally:
+            cache1.close()
+
+        subdir = tmp_cache_dir / "0"
+        subdir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Truncated header (fewer than 8 bytes).
+        truncated = subdir / "truncated.safetensors"
+        truncated.write_bytes(b"\x10\x00\x00")
+
+        # 2. Corrupt tensor data_offsets extending beyond file payload.
+        corrupt_offsets = subdir / "corrupt_offsets.safetensors"
+        self._write_raw_safetensors(
+            corrupt_offsets,
+            {
+                "__metadata__": {
+                    "image_hash": "bad_offsets",
+                    "model_name": "model_a",
+                    "num_tensors": "1",
+                },
+                "feature": {
+                    "dtype": "F32",
+                    "shape": [2, 2],
+                    "data_offsets": [0, 9999],
+                },
+            },
+            payload=b"\x00" * 16,
+        )
+
+        # 3. Missing required metadata keys (image_hash / model_name).
+        missing_meta = subdir / "missing_meta.safetensors"
+        self._write_raw_safetensors(
+            missing_meta,
+            {
+                "__metadata__": {"model_name": "model_a", "num_tensors": "1"},
+                "feature": {
+                    "dtype": "F32",
+                    "shape": [1],
+                    "data_offsets": [0, 4],
+                },
+            },
+            payload=b"\x00" * 4,
+        )
+
+        # 4. Non-integer num_tensors metadata value.
+        bad_num_tensors = subdir / "bad_num_tensors.safetensors"
+        self._write_raw_safetensors(
+            bad_num_tensors,
+            {
+                "__metadata__": {
+                    "image_hash": "bad_count",
+                    "model_name": "model_a",
+                    "num_tensors": "three",
+                },
+                "feature": {
+                    "dtype": "F32",
+                    "shape": [1],
+                    "data_offsets": [0, 4],
+                },
+            },
+            payload=b"\x00" * 4,
+        )
+
+        # 5. Temp file in hex subdirectory should be ignored entirely.
+        tmp_file = subdir / "in_flight.tmp"
+        tmp_file.write_bytes(b"partial")
+
+        with caplog.at_level(logging.DEBUG, logger=vfc_mod.__name__):
+            cache2 = VisionFeatureSSDCache(
+                cache_dir=tmp_cache_dir, max_memory_entries=2
+            )
+        try:
+            assert list(cache2._ssd_index.keys()) == [valid_key]
+            assert cache2._ssd_total_size == valid_size
+
+            # Startup scan must not delete invalid or .tmp files on disk.
+            for path in (
+                valid_path,
+                truncated,
+                corrupt_offsets,
+                missing_meta,
+                bad_num_tensors,
+                tmp_file,
+            ):
+                assert path.exists()
+
+            assert any(
+                r.levelno == logging.INFO
+                and "scanned=5, indexed=1, errors=4" in r.getMessage()
+                for r in caplog.records
+            )
+        finally:
+            cache2.close()
+
+    async def test_async_to_thread_init_allows_event_loop_heartbeat(
+        self, tmp_cache_dir
+    ):
+        num_entries = 12
+        cache1 = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_memory_entries=16)
+        try:
+            for i in range(num_entries):
+                feat = mx.full((4, 8), float(i), dtype=mx.float32)
+                mx.eval(feat)
+                cache1.put(f"img_{i}", "model_a", feat, grid=[1, 4, 4])
+            assert _wait_until(
+                lambda: all(
+                    _write_finished(cache1, f"img_{i}", "model_a")
+                    for i in range(num_entries)
+                )
+            )
+        finally:
+            cache1.close()
+
+        loop_thread_id = threading.get_ident()
+        scan_thread_ids: list[int] = []
+        scan_started = threading.Event()
+        heartbeat_progressed = threading.Event()
+        heartbeat_ticks = 0
+        real_reader = vfc_mod._read_safetensors_metadata_no_mx
+
+        def gated_reader(file_path):
+            scan_thread_ids.append(threading.get_ident())
+            if not scan_started.is_set():
+                scan_started.set()
+                assert heartbeat_progressed.wait(timeout=5.0)
+            return real_reader(file_path)
+
+        async def heartbeat():
+            nonlocal heartbeat_ticks
+            while not heartbeat_progressed.is_set():
+                await asyncio.sleep(0)
+                if scan_started.is_set():
+                    heartbeat_ticks += 1
+                    if heartbeat_ticks >= 5:
+                        heartbeat_progressed.set()
+
+        with patch.object(
+            vfc_mod, "_read_safetensors_metadata_no_mx", side_effect=gated_reader
+        ):
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                cache2 = await asyncio.to_thread(
+                    VisionFeatureSSDCache,
+                    cache_dir=tmp_cache_dir,
+                    max_memory_entries=16,
+                )
+            finally:
+                heartbeat_progressed.set()
+                await hb_task
+
+        try:
+            assert heartbeat_ticks >= 5
+            assert len(scan_thread_ids) == num_entries
+            assert all(tid != loop_thread_id for tid in scan_thread_ids)
+            assert len(cache2._ssd_index) == num_entries
+        finally:
+            cache2.close()

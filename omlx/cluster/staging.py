@@ -23,6 +23,7 @@ import shlex
 import struct
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -35,6 +36,8 @@ from .worker_shim import CLUSTER_PYTHON_SHIM
 _LAYER = re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)")
 _MAX_HEADER_BYTES = 64 * 1024 * 1024
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_MAX_MANIFEST_WORKERS = 8
+_MAX_FABRIC_PROBE_WORKERS = 8
 
 # Every running oMLX installation publishes this interpreter shim. Keep the
 # peer-home form so the remote shell expands it for the authenticated user.
@@ -532,7 +535,8 @@ def stage_manifest(
     # already-present model reads as entirely missing and a full re-copy is
     # (needlessly, and here fatally) proposed.
     portable = home_relative_model_path(str(model_path))
-    present_by_node = {}
+    present_by_node: dict[str, dict[str, int]] = {}
+    remote_targets: list[tuple[str, str, str]] = []
     for assignment in assignments:
         ssh_target = hosts_by_node.get(assignment.node_id)
         if not ssh_target:
@@ -547,12 +551,29 @@ def stage_manifest(
                 if path.is_file()
             }
         else:
-            peer_dir = remote_model_dir(
-                ssh_target, (path_map or {}).get(assignment.node_id, portable)
+            remote_targets.append(
+                (
+                    assignment.node_id,
+                    ssh_target,
+                    (path_map or {}).get(assignment.node_id, portable),
+                )
             )
-            present_by_node[assignment.node_id] = remote_file_sizes(
-                ssh_target, peer_dir
-            )
+
+    def _probe_remote_peer(item: tuple[str, str, str]) -> tuple[str, dict[str, int]]:
+        node_id, ssh_target, target_path = item
+        peer_dir = remote_model_dir(ssh_target, target_path)
+        return node_id, remote_file_sizes(ssh_target, peer_dir)
+
+    if len(remote_targets) == 1:
+        node_id, present = _probe_remote_peer(remote_targets[0])
+        present_by_node[node_id] = present
+    elif remote_targets:
+        workers = min(_MAX_MANIFEST_WORKERS, len(remote_targets))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_probe_remote_peer, item) for item in remote_targets]
+            for future in futures:
+                node_id, present = future.result()
+                present_by_node[node_id] = present
 
     plans = (
         plan_cluster_staging(
@@ -723,14 +744,23 @@ def fabric_transfer_address(ssh_target: str, addresses: Sequence[str]) -> str | 
     first. One is used only when SSH answers there with the paired host key.
     """
 
+    paired_host = ssh_target.rpartition("@")[2]
+    candidates: list[str] = []
+    seen: set[str] = set()
     for address in addresses:
         try:
             if ipaddress.ip_address(address).version != 4:
                 continue
         except ValueError:
             continue
-        if address == ssh_target.rpartition("@")[2]:
+        if address == paired_host or address in seen:
             continue
+        seen.add(address)
+        candidates.append(address)
+    if not candidates:
+        return None
+
+    def _probe(address: str) -> bool:
         target, route_options = _fabric_route(ssh_target, address)
         try:
             probe = run_ssh_command(
@@ -741,8 +771,18 @@ def fabric_transfer_address(ssh_target: str, addresses: Sequence[str]) -> str | 
                 timeout=15,
             )
         except (OSError, subprocess.SubprocessError):
-            continue
-        if probe.returncode == 0:
+            return False
+        return probe.returncode == 0
+
+    if len(candidates) == 1:
+        return candidates[0] if _probe(candidates[0]) else None
+
+    workers = min(_MAX_FABRIC_PROBE_WORKERS, len(candidates))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_probe, address) for address in candidates]
+        results = [future.result() for future in futures]
+    for address, reachable in zip(candidates, results):
+        if reachable:
             return address
     return None
 
@@ -955,7 +995,6 @@ def _execute_and_verify_staging(
     clock: Any,
 ) -> StagingResult:
     import time
-    from concurrent.futures import ThreadPoolExecutor
 
     clock = clock or time.perf_counter
     started = clock()
