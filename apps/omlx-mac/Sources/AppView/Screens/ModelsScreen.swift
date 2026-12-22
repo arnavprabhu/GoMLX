@@ -137,7 +137,7 @@ private struct ActiveModelsSection: View {
                                     defaultValue: "Active Models",
                                     comment: "Section heading for the list of currently-loaded models"),
                       subtitle: String(localized: "models.active.subtitle",
-                                       defaultValue: "\(models.count) loaded · \(formatBytes(memoryFootprint))",
+                                       defaultValue: "\(models.count) loaded · \(ByteFormat.binary(memoryFootprint))",
                                        comment: "Subtitle for the Active Models section. Placeholders: count of loaded models, total memory footprint"))
 
         ListGroup {
@@ -174,7 +174,7 @@ private struct ActiveModelsSection: View {
                                 }
                                 Spacer(minLength: 8)
                                 ActiveBadge(model: m)
-                                Text(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))
+                                Text(m.estimatedSizeFormatted ?? ByteFormat.binary(m.estimatedSize))
                                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                     .foregroundStyle(theme.textSecondary)
                                     .frame(minWidth: 60, alignment: .trailing)
@@ -282,7 +282,7 @@ private struct LibrarySection: View {
                                     defaultValue: "Model Library",
                                     comment: "Section heading for the on-disk model library"),
                       subtitle: String(localized: "models.library.subtitle",
-                                       defaultValue: "Models: \(models.count) · \(formatBytes(totalSize)) on disk",
+                                       defaultValue: "Models: \(models.count) · \(ByteFormat.binary(totalSize)) on disk",
                                        comment: "Subtitle for the Model Library section. Placeholders: model count, total bytes on disk")) {
             Button(action: onCheckUpdates) {
                 HStack(spacing: 5) {
@@ -505,7 +505,7 @@ private struct LibraryRow: View {
         if let type = ModelSettingsScreenVM.modelTypeOptions.first(where: { $0.0 == model.modelType && !$0.0.isEmpty }) {
             tags.append((type.1, nil))
         }
-        tags.append((model.estimatedSizeFormatted ?? formatBytes(model.estimatedSize), nil))
+        tags.append((model.estimatedSizeFormatted ?? ByteFormat.binary(model.estimatedSize), nil))
         if model.isInHFCache {
             tags.append((String(localized: "models.library.hf_cache.badge",
                                 defaultValue: "HF cache",
@@ -557,7 +557,7 @@ private struct LibraryRow: View {
             }
             .buttonStyle(.plain)
             .help(String(localized: "models.updates.details",
-                         defaultValue: "\(update.files) files · \(formatBytes(update.size))"))
+                         defaultValue: "\(update.files) files · \(ByteFormat.binary(update.size))"))
             .accessibilityLabel(String(localized: "models.updates.preview_label",
                                        defaultValue: "Review update for \(model.displayTitle)"))
         }
@@ -831,15 +831,4 @@ extension ModelDTO {
         let title = displayTitle
         return title == id || title.hasSuffix("/\(id)") ? nil : id
     }
-}
-
-func formatBytes(_ bytes: Int64) -> String {
-    var v = Double(bytes)
-    let units = ["B", "KB", "MB", "GB", "TB"]
-    var i = 0
-    while v >= 1024 && i < units.count - 1 {
-        v /= 1024
-        i += 1
-    }
-    return String(format: v < 10 && i > 0 ? "%.2f %@" : "%.1f %@", v, units[i])
 }

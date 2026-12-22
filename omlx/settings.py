@@ -614,8 +614,7 @@ VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"
 SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
-# `splash serve --max-concurrent-requests` accepts 1-8.
-SPLASH_MAX_CONCURRENT_REQUESTS = 8
+SPLASH_MAX_CONCURRENT_REQUESTS = 64
 
 
 @dataclass
@@ -1581,9 +1580,6 @@ class GlobalSettings:
             self.memory.prefill_memory_guard = True
 
         # Cache settings
-        if hasattr(args, "cache_enabled") and args.cache_enabled is not None:
-            self.cache.enabled = args.cache_enabled
-
         # ``paged_ssd_cache_*`` are the public CLI names. Keep the older
         # internal names as fallbacks for callers that still build a namespace
         # directly.
@@ -1609,6 +1605,8 @@ class GlobalSettings:
             and args.initial_cache_blocks is not None
         ):
             self.cache.initial_cache_blocks = args.initial_cache_blocks
+        if getattr(args, "cache_enabled", None) is not None:
+            self.cache.enabled = bool(args.cache_enabled)
         if getattr(args, "no_cache", False):
             self.cache.enabled = False
 
@@ -1649,6 +1647,8 @@ class GlobalSettings:
         if hasattr(args, "tls_key") and args.tls_key is not None:
             self.tls.key_file = normalize_tls_path(args.tls_key)
             self.tls.enabled = True
+        if getattr(args, "no_tls", False):
+            self.tls.enabled = False
 
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
