@@ -22,7 +22,14 @@ from mlx_lm.utils import load_model
 from ...patches.inkling2 import cache as windows
 from ...patches.inkling2 import model as inkling2
 from ...utils.model_loading import maybe_apply_pre_load_patches
-from ..adapter import Arrays, Capture, HostArrays, StageAdapter
+from ..adapter import (
+    Arrays,
+    Capture,
+    HostArrays,
+    StageAdapter,
+    collect_prefix_state,
+    raise_for_missing_parameters,
+)
 
 # Source names (model.llm.*) and the runtime names oQ writes (model.*).
 _ROOTS = ("model.llm.", "model.")
@@ -31,10 +38,6 @@ _LAYER = re.compile(r"^layers\.(\d+)\.")
 # Source attention-residual queries: attn_queries[i] belongs to layer i + 1.
 _QUERY = re.compile(r"^attn_res\.(attn|mlp)_queries\.(\d+)$")
 _CONV_SLOTS = 4
-
-
-def _layers(lm: Any) -> list:
-    return lm.model.layers
 
 
 def _local_name(tensor: str) -> str:
@@ -115,16 +118,13 @@ class Inkling2Adapter(StageAdapter):
         # Text-only conversions run on the LLM engine, which has no helper.
         return engine_type == "vlm"
 
-    def layer_count(self, lm: Any) -> int:
-        return len(_layers(lm))
-
     def resident(self, tensor: str) -> bool:
         # The embedding and the layers; the head, the final mix and norm,
         # vision and the draft model stay on this Mac.
         return _owner(tensor) is not False
 
     def keep_first(self, lm: Any, k: int) -> None:
-        lm.model.layers = _layers(lm)[:k]
+        super().keep_first(lm, k)
         for name in ("lm_head", "vision_tower"):
             if name in lm:
                 del lm[name]
@@ -158,12 +158,9 @@ class Inkling2Adapter(StageAdapter):
             strict=False,
             get_model_classes=lambda config: (First, inkling2.ModelArgs),
         )
-        missing = [n for n, _ in tree_flatten(lm.parameters()) if n not in loaded]
-        if missing:
-            raise ValueError(
-                f"{len(missing)} parameters of the helper's layers are not in "
-                f"the checkpoint, such as {missing[0]}"
-            )
+        raise_for_missing_parameters(
+            [n for n, _ in tree_flatten(lm.parameters()) if n not in loaded]
+        )
         mx.eval(lm.parameters())
         return lm
 
@@ -178,7 +175,7 @@ class Inkling2Adapter(StageAdapter):
     ) -> tuple[Arrays, Arrays]:
         visits = lm.model.visit_caches(cache)
         h = lm.model.embed_norm(lm.model.embed(tokens))
-        h, entered = _run_layers(h, [], _layers(lm), visits, capture=capture)
+        h, entered = _run_layers(h, [], lm.model.layers, visits, capture=capture)
         boundary = {"h": h, **{f"blk.{i}": v for i, v in entered.items()}}
         state: Arrays = {}
         for i, visit in enumerate(visits):
@@ -199,7 +196,7 @@ class Inkling2Adapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        layers = _layers(lm)
+        layers = lm.model.layers
         below = sorted(int(n[4:]) for n in boundary if n.startswith("blk."))
         blocks = [_unit_rms(boundary[f"blk.{i}"]) for i in below]
         visits = lm.model.visit_caches(cache)[k:]
@@ -229,12 +226,12 @@ class Inkling2Adapter(StageAdapter):
                     conv[base + slot] = value
 
     def prefix_state(self, cache: list, k: int) -> Arrays:
-        state: Arrays = {}
-        for i, visit in enumerate(windows.visits(cache)[:k]):
-            held = _cache_state(i, visit, None)
-            state.update({n: v for n, v in held.items() if v is not None})
-        mx.eval(list(state.values()))
-        return state
+        return collect_prefix_state(
+            windows.visits(cache),
+            k,
+            lambda i, visit: _cache_state(i, visit, None),
+            drop_none=True,
+        )
 
     def load_prefix(self, cache: list, state: Arrays) -> None:
         self.apply_state(cache, len(windows.visits(cache)), state)

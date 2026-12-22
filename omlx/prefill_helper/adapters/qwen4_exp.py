@@ -16,26 +16,25 @@ import importlib
 import sys
 from collections.abc import Callable
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-import mlx_vlm.utils as vlm_utils
 import numpy as np
 
 from ...patches.mlx_lm_mtp import prompt_priming
 from ...patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
-from ...utils.model_loading import maybe_apply_pre_load_patches
 from .. import wire
 from ..adapter import (
     Arrays,
     Capture,
     HostArrays,
     StageAdapter,
-    expanded_vlm_load_config,
-    language_tensor,
+    capture_mtp_prompt_priming,
+    collect_prefix_state,
+    load_vlm_first,
+    resident_language_tensor,
 )
 from .qwen3_5 import apply_qwen35_prefill_patches
 
@@ -45,10 +44,6 @@ _WARM = object()
 def _language(lm: Any) -> Any:
     """The vendored language module (loaded only after the compat patch)."""
     return sys.modules[type(lm.model).__module__]
-
-
-def _layers(lm: Any) -> list:
-    return lm.model.layers
 
 
 def _is_qsa(item: Any) -> bool:
@@ -223,15 +218,36 @@ def _no_ple_fuse(module: Any):
         module.fuse_resident_ple_embeddings = fuse
 
 
+@contextmanager
+def _qwen4_load_context(path: str):
+    # Resident tables open no PLE files; keep_first drops the table.
+    configure_qwen4_exp_runtime(path, "resident")
+    model_module = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+    with _no_ple_fuse(model_module):
+        yield
+
+
 def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
     """A layer's state after a chunk: QSA rows from ``since``, else every slot."""
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
+    keys, values = (
+        (
+            mx.dequantize(
+                *(p[..., start : item.offset, :] for p in kv),
+                group_size=item.group_size,
+                bits=item.bits,
+            )
+            if isinstance(kv, tuple)
+            else kv[..., start : item.offset, :]
+        )
+        for kv in (item.keys, item.values)
+    )
     positions = item.index_position_ids[..., start:]
     return {
-        f"{i}.k": item.keys[..., start : item.offset, :],
-        f"{i}.v": item.values[..., start : item.offset, :],
+        f"{i}.k": keys,
+        f"{i}.v": values,
         f"{i}.ik": item.index_keys[:, start:],
         # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
         f"{i}.ip": positions[0] if positions.ndim == 3 else positions,
@@ -242,19 +258,14 @@ class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
-    def layer_count(self, lm: Any) -> int:
-        return len(_layers(lm))
-
     def resident(self, tensor: str) -> bool:
         # The PLE table stays on this Mac; vision and MTP never load.
         return (
-            language_tensor(tensor)
-            and ".mtp." not in tensor
-            and ".ngram_embedding.shard" not in tensor
+            resident_language_tensor(tensor) and ".ngram_embedding.shard" not in tensor
         )
 
     def keep_first(self, lm: Any, k: int) -> None:
-        lm.model.layers = _layers(lm)[:k]
+        super().keep_first(lm, k)
         for layer in lm.model.layers:
             if "ple" in layer:
                 embedding = layer.ple.ple_embedding
@@ -264,31 +275,31 @@ class Qwen4ExpAdapter(StageAdapter):
                 )
 
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
-        maybe_apply_pre_load_patches(path, None, for_vlm=True)
-        # Resident tables open no PLE files; keep_first drops the table.
-        configure_qwen4_exp_runtime(path, "resident")
-        model_module = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
-        with expanded_vlm_load_config(), _no_ple_fuse(model_module):
-            model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        lm = model.language_model
-        self.keep_first(lm, k)
-        apply_moe_gate_up_fusion(lm)
-        # The server's engine start installs these prefill kernels.
-        apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
-        mx.eval(lm.parameters())
-        return lm
+
+        def before_eval(model: Any, lm: Any) -> None:
+            apply_moe_gate_up_fusion(lm)
+            # The server's engine start installs these prefill kernels.
+            apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
+
+        return load_vlm_first(
+            self,
+            path,
+            k,
+            extra_contexts=(lambda: _qwen4_load_context(path),),
+            before_eval=before_eval,
+        )
 
     def prefetch(
         self, lm: Any, cache: list, current: Any, following: Any, start: int = 0
     ) -> None:
         # Only an SSD-backed PLE table on this Mac reads ahead.
-        if any("ple" in layer for layer in _layers(lm)[start:]):
+        if any("ple" in layer for layer in lm.model.layers[start:]):
             lm.prefetch_ple(following, current)
 
     def job_feed(
         self, lm: Any, cache: list | None, tokens: np.ndarray, grid: list[int], k: int
     ) -> Callable[[int], HostArrays] | None:
-        layers = _layers(lm)[:k]
+        layers = lm.model.layers[:k]
         index = next((i for i, layer in enumerate(layers) if "ple" in layer), None)
         if index is None:
             return None
@@ -329,7 +340,7 @@ class Qwen4ExpAdapter(StageAdapter):
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
     ) -> tuple[Arrays, Arrays]:
-        layers = _layers(lm)
+        layers = lm.model.layers
         for i, layer in enumerate(layers):
             if "ple" in layer:
                 layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
@@ -352,7 +363,7 @@ class Qwen4ExpAdapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], tokens, _layers(lm)[k:], cache[k:])
+        h = _run_layers(lm, boundary["h"], tokens, lm.model.layers[k:], cache[k:])
         host_ref = getattr(lm.model, "_omlx_mtp_prime_host", None)
         host = host_ref() if host_ref is not None else None
         if host is None or not prompt_priming.capture_eligible(host, cache):
@@ -377,11 +388,7 @@ class Qwen4ExpAdapter(StageAdapter):
     def finish_chunk(self, lm: Any, tokens: mx.array, output: Any, cache: list) -> None:
         if output is not None:
             host, h = output
-            prompt_priming.maybe_capture(host, tokens, h, cache)
+            capture_mtp_prompt_priming(host, tokens, h, cache, ignore_errors=False)
 
     def prefix_state(self, cache: list, k: int) -> Arrays:
-        state: Arrays = {}
-        for i in range(k):
-            state.update(_cache_state(i, cache[i], 0))
-        mx.eval(list(state.values()))
-        return state
+        return collect_prefix_state(cache, k, lambda i, item: _cache_state(i, item, 0))

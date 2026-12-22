@@ -1415,6 +1415,143 @@ def test_bug_q2_and_inv_q9_turboquant_kv_invariants():
         mutated_violation=z3.Or(*[m_off_mut[b] != m_len[b] for b in range(B)]),
     )
 
+    # 8. B=1 left-padded cursor (_idx, state length, meta_state, trim(0)) invariant.
+    b1_lp = z3.Int("b1_lp")
+    b1_step = z3.Int("b1_step")
+    b1_off = -b1_lp + b1_step
+    b1_phys = b1_step
+    b1_idx_fixed = z3.If(b1_lp > 0, b1_phys, b1_off)
+    b1_idx_mut = b1_off
+    b1_phys_after_trim0 = b1_idx_fixed - 0
+    b1_phys_after_trim0_mut = b1_idx_mut - 0
+    assert_proven_invariant(
+        name="INV-Q9-b1-left-padded-cursor",
+        premises=[b1_lp >= 0, b1_step >= 0],
+        violation=z3.Or(
+            b1_idx_fixed != b1_phys,
+            b1_off + b1_lp != b1_phys,
+            b1_phys_after_trim0 != b1_phys,
+        ),
+        mutated_violation=z3.Or(
+            b1_idx_mut != b1_phys,
+            b1_phys_after_trim0_mut != b1_phys,
+        ),
+    )
+
+    # 9. trim(n) logical-offset clamping invariant (B=3, including negative initial offsets).
+    t_lp = [z3.Int(f"t_lp_{b}") for b in range(B)]
+    t_phys = z3.Int("t_phys")
+    t_req = z3.Int("t_req")
+    t_off = [t_phys - t_lp[b] for b in range(B)]
+    t_min_off = z3_min(t_off[0], z3_min(t_off[1], t_off[2]))
+    t_n_fixed = z3_max(0, z3_min(t_req, z3_min(t_phys, t_min_off)))
+    t_n_mut = z3_min(t_phys, z3_max(0, t_req))
+    t_phys_new = t_phys - t_n_fixed
+    t_off_new = [t_off[b] - t_n_fixed for b in range(B)]
+    t_phys_mut = t_phys - t_n_mut
+    t_off_mut = [t_off[b] - t_n_mut for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-trim-logical-clamp",
+        premises=[t_phys >= 0, *[t_lp[b] >= 0 for b in range(B)]],
+        violation=z3.Or(
+            t_n_fixed < 0,
+            t_phys_new < 0,
+            *[
+                z3.Or(
+                    t_off_new[b] + t_lp[b] != t_phys_new,
+                    z3.And(t_off[b] >= 0, t_off_new[b] < 0),
+                    z3.And(t_off[b] < 0, t_n_fixed != 0),
+                )
+                for b in range(B)
+            ],
+        ),
+        mutated_violation=z3.Or(
+            t_phys_mut < 0,
+            *[
+                z3.Or(
+                    z3.And(t_off[b] >= 0, t_off_mut[b] < 0),
+                    z3.And(t_off[b] < 0, t_n_mut != 0),
+                )
+                for b in range(B)
+            ],
+        ),
+    )
+
+    # 10. trim_rows(counts) per-row logical-offset clamping before uniform fast path (B=3).
+    tr_lp = [z3.Int(f"tr_lp_{b}") for b in range(B)]
+    tr_end = [z3.Int(f"tr_end_{b}") for b in range(B)]
+    tr_req = [z3.Int(f"tr_req_{b}") for b in range(B)]
+    tr_off = [tr_end[b] - tr_lp[b] for b in range(B)]
+    tr_c_fixed = [
+        z3_min(z3_max(0, tr_req[b]), z3_max(0, tr_end[b] - tr_lp[b])) for b in range(B)
+    ]
+    tr_c_mut = [z3_min(z3_max(0, tr_req[b]), tr_end[b]) for b in range(B)]
+    tr_end_new = [tr_end[b] - tr_c_fixed[b] for b in range(B)]
+    tr_off_new = [tr_off[b] - tr_c_fixed[b] for b in range(B)]
+    tr_off_mut = [tr_off[b] - tr_c_mut[b] for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-trim-rows-logical-clamp",
+        premises=[c for b in range(B) for c in (tr_lp[b] >= 0, tr_end[b] >= 0)],
+        violation=z3.Or(
+            *[
+                z3.Or(
+                    tr_c_fixed[b] < 0,
+                    tr_end_new[b] < 0,
+                    tr_off_new[b] + tr_lp[b] != tr_end_new[b],
+                    z3.And(tr_off[b] >= 0, tr_off_new[b] < 0),
+                    z3.And(tr_off[b] < 0, tr_c_fixed[b] != 0),
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(
+            *[
+                z3.Or(
+                    z3.And(tr_off[b] >= 0, tr_off_mut[b] < 0),
+                    z3.And(tr_off[b] < 0, tr_c_mut[b] != 0),
+                )
+                for b in range(B)
+            ]
+        ),
+    )
+
+    # 11. Empty-cache filter() invariant (keys is None) before and after update_and_fetch.
+    ef_lp = [z3.Int(f"ef_lp_{b}") for b in range(B)]
+    ef_off = [-ef_lp[b] for b in range(B)]
+    ef_keep = [z3.Bool(f"ef_keep_{b}") for b in range(B)]
+    ef_step = z3.Int("ef_step")
+    ef_big = z3_max(ef_lp[0], z3_max(ef_lp[1], ef_lp[2])) + 1
+    ef_min_lp = z3_min(
+        z3.If(ef_keep[0], ef_lp[0], ef_big),
+        z3_min(
+            z3.If(ef_keep[1], ef_lp[1], ef_big),
+            z3.If(ef_keep[2], ef_lp[2], ef_big),
+        ),
+    )
+    ef_lp_f = [ef_lp[b] - ef_min_lp for b in range(B)]
+    ef_off_f = [ef_off[b] + ef_min_lp for b in range(B)]
+    ef_off_after = [ef_off_f[b] + ef_step for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-empty-filter",
+        premises=[ef_step >= 1, z3.Or(*ef_keep), *[ef_lp[b] >= 0 for b in range(B)]],
+        violation=z3.Or(
+            *[
+                z3.And(
+                    ef_keep[b],
+                    z3.Or(
+                        ef_lp_f[b] < 0,
+                        ef_off_f[b] + ef_lp_f[b] != 0,
+                        ef_off_after[b] + ef_lp_f[b] != ef_step,
+                    ),
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(
+            *[z3.And(ef_keep[b], ef_off[b] + ef_lp_f[b] != 0) for b in range(B)]
+        ),
+    )
+
 
 def test_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
     """INV-Q10: oq_decode4_aligned<BITS> == oq_decode4<BITS> and word bounds < group_words."""
@@ -3346,13 +3483,32 @@ def test_inv_q35_oqh_block_for_power_of_two_sizing():
 
 
 def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
-    """INV-Q36: from_tensors validates positive in_dims, exact bit inference, SUPPORTED_BITS, and groups."""
-    in_dims, packed_cols, n_groups, block = z3.Ints(
-        "in_dims_q36 packed_cols_q36 n_groups_q36 block_q36"
+    """INV-Q36: from_tensors validates ranks, power-of-two block, bit inference, SUPPORTED_BITS, and scale/bias/rscale shapes."""
+    in_dims, packed_cols, n_groups, block, w_ndim, signs_ndim = z3.Ints(
+        "in_dims_q36 packed_cols_q36 n_groups_q36 block_q36 w_ndim_q36 signs_ndim_q36"
     )
-    has_scales = z3.Bool("has_scales_q36")
+    (
+        has_scales,
+        has_biases,
+        has_rscale,
+        scales_lead_match,
+        biases_shape_match,
+        rscale_shape_match,
+    ) = z3.Bools(
+        "has_scales_q36 has_biases_q36 has_rscale_q36 "
+        "scales_lead_match_q36 biases_shape_match_q36 rscale_shape_match_q36"
+    )
     supported = (2, 3, 4, 5, 6, 8)
-    premises = [in_dims >= 0, packed_cols >= 0, n_groups >= 0, block >= 0]
+    premises = [
+        in_dims >= 0,
+        packed_cols >= 0,
+        n_groups >= 0,
+        block >= 0,
+        w_ndim >= 0,
+        signs_ndim >= 0,
+    ]
+    pow2_block = z3.Or(*[block == (1 << k) for k in range(9)])
+    valid_ranks = z3.And(z3.Or(w_ndim == 2, w_ndim == 3), signs_ndim == 2)
 
     def build_loader_violation(strict_validation: bool) -> z3.BoolRef:
         packed_bits = packed_cols * 32
@@ -3361,6 +3517,31 @@ def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
         supported_bits = z3.Or(*[bits == b for b in supported])
         if strict_validation:
             accepted = z3.And(
+                valid_ranks,
+                block >= 1,
+                block <= 256,
+                pow2_block,
+                in_dims > 0,
+                packed_bits % in_dims == 0,
+                supported_bits,
+                z3.Implies(
+                    has_scales,
+                    z3.And(
+                        has_biases,
+                        scales_lead_match,
+                        biases_shape_match,
+                        n_groups > 0,
+                        in_dims % n_groups == 0,
+                    ),
+                ),
+                z3.Implies(
+                    z3.Not(has_scales),
+                    z3.And(has_rscale, rscale_shape_match),
+                ),
+            )
+        else:
+            # Pre-fix from_tensors skipped power-of-two block, rank, rscale, and oqh_biases checks
+            accepted = z3.And(
                 block >= 1,
                 block <= 256,
                 in_dims > 0,
@@ -3368,20 +3549,28 @@ def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
                 supported_bits,
                 z3.Implies(has_scales, z3.And(n_groups > 0, in_dims % n_groups == 0)),
             )
-        else:
-            # Pre-fix from_tensors only checked block <= 256
-            accepted = z3.And(
-                block <= 256, in_dims > 0, z3.Implies(has_scales, n_groups > 0)
-            )
         return z3.And(
             accepted,
             z3.Or(
+                z3.Not(valid_ranks),
                 block < 1,
+                block > 256,
+                z3.Not(pow2_block),
                 bits * in_dims != packed_bits,
                 z3.Not(supported_bits),
                 z3.And(
                     has_scales,
-                    z3.Or(group_size < 1, group_size * n_groups != in_dims),
+                    z3.Or(
+                        z3.Not(has_biases),
+                        z3.Not(scales_lead_match),
+                        z3.Not(biases_shape_match),
+                        group_size < 1,
+                        group_size * n_groups != in_dims,
+                    ),
+                ),
+                z3.And(
+                    z3.Not(has_scales),
+                    z3.Or(z3.Not(has_rscale), z3.Not(rscale_shape_match)),
                 ),
             ),
         )
@@ -3391,6 +3580,275 @@ def test_inv_q36_oqh_from_tensors_bitwidth_and_group_validation():
         premises=premises,
         violation=build_loader_violation(strict_validation=True),
         mutated_violation=build_loader_violation(strict_validation=False),
+    )
+
+
+def test_inv_q45_oqh_dequantize_input_validation():
+    """INV-Q45: dequantize and dequantize_affine validate SUPPORTED_BITS, divisibility, pow2 block, and affine groups."""
+    packed_cols, bits, block, n_groups = z3.Ints(
+        "packed_cols_q45 bits_q45 block_q45 n_groups_q45"
+    )
+    is_affine = z3.Bool("is_affine_q45")
+    supported = (2, 3, 4, 5, 6, 8)
+    premises = [
+        packed_cols >= 0,
+        bits >= 1,
+        bits <= 16,
+        block >= -16,
+        block <= 512,
+        n_groups >= 0,
+    ]
+    pow2_block = z3.Or(*[block == (1 << k) for k in range(10)])
+    supported_bits = z3.Or(*[bits == b for b in supported])
+    packed_bits = packed_cols * 32
+    n_in = packed_bits / bits
+
+    def build_dequant_violation(guarded: bool) -> z3.BoolRef:
+        if guarded:
+            accepted = z3.And(
+                supported_bits,
+                block >= 1,
+                pow2_block,
+                packed_bits > 0,
+                packed_bits % bits == 0,
+                n_in % block == 0,
+                z3.Implies(is_affine, z3.And(n_groups > 0, n_in % n_groups == 0)),
+            )
+        else:
+            # Pre-fix dequantize / dequantize_affine omitted SUPPORTED_BITS, divisibility, and block checks
+            accepted = z3.And(
+                packed_cols >= 1,
+                z3.Implies(is_affine, n_groups >= 1),
+            )
+        return z3.And(
+            accepted,
+            z3.Or(
+                z3.Not(supported_bits),
+                packed_bits <= 0,
+                n_in * bits != packed_bits,
+                block < 1,
+                z3.Not(pow2_block),
+                n_in % block != 0,
+                z3.And(is_affine, z3.Or(n_groups <= 0, n_in % n_groups != 0)),
+            ),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q45-oqh-dequantize-guards",
+        premises=premises,
+        violation=build_dequant_violation(guarded=True),
+        mutated_violation=build_dequant_violation(guarded=False),
+    )
+
+
+def test_inv_q46_oqh_writer_shard_flush_and_manifest_completeness():
+    """INV-Q46: OqhWriter shard flushes preserve monotonic shard indices, weight_map accounting, and manifest completeness."""
+    init_shard = z3.Int("init_shard_q46")
+    max_shard_bytes = z3.Int("max_shard_bytes_q46")
+    emitted = [z3.Bool(f"emitted_q46_{i}") for i in range(3)]
+    sizes = [z3.Int(f"size_q46_{i}") for i in range(3)]
+    premises = [
+        init_shard >= 0,
+        max_shard_bytes >= 1,
+        *[s >= 1 for s in sizes],
+    ]
+
+    def build_writer_violation(complete_finish: bool) -> z3.BoolRef:
+        shard = init_shard
+        buf_count = z3.IntVal(0)
+        buf_bytes = z3.IntVal(0)
+        mapped = z3.IntVal(0)
+        emitted_total = z3.IntVal(0)
+        monotone_ok = z3.BoolVal(True)
+
+        for i in range(3):
+            # Optional emit of target i
+            buf_count = z3.If(emitted[i], buf_count + 1, buf_count)
+            buf_bytes = z3.If(emitted[i], buf_bytes + sizes[i], buf_bytes)
+            emitted_total = z3.If(emitted[i], emitted_total + 1, emitted_total)
+            # layer_done threshold flush
+            do_flush = z3.And(buf_count > 0, buf_bytes >= max_shard_bytes)
+            next_shard = z3.If(do_flush, shard + 1, shard)
+            monotone_ok = z3.And(monotone_ok, next_shard >= shard)
+            shard = next_shard
+            mapped = z3.If(do_flush, mapped + buf_count, mapped)
+            buf_count = z3.If(do_flush, z3.IntVal(0), buf_count)
+            buf_bytes = z3.If(do_flush, z3.IntVal(0), buf_bytes)
+
+        # finish(): flush remaining _out and enforce all target_bits emitted
+        if complete_finish:
+            final_flush = buf_count > 0
+            next_shard = z3.If(final_flush, shard + 1, shard)
+            monotone_ok = z3.And(monotone_ok, next_shard >= shard)
+            shard = next_shard
+            mapped = z3.If(final_flush, mapped + buf_count, mapped)
+            buf_count = z3.If(final_flush, z3.IntVal(0), buf_count)
+            buf_bytes = z3.If(final_flush, z3.IntVal(0), buf_bytes)
+            finish_ok = z3.And(*emitted)
+        else:
+            # Mutation: omit final flush and missing-target check
+            finish_ok = z3.BoolVal(True)
+
+        return z3.And(
+            finish_ok,
+            z3.Or(
+                z3.Not(monotone_ok),
+                buf_count != 0,
+                mapped != emitted_total,
+                z3.Not(z3.And(*emitted)),
+            ),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q46-oqh-writer-flush-manifest",
+        premises=premises,
+        violation=build_writer_violation(complete_finish=True),
+        mutated_violation=build_writer_violation(complete_finish=False),
+    )
+
+
+def test_inv_q47_oqh_runtime_install_release_idempotence_and_handoff():
+    """INV-Q47: runtime _rebase/install idempotence, release_wrapped restoration, and _bind_gated_norm handoff symmetry."""
+    # (a) _rebase and install idempotence + release_wrapped restoration
+    has_oqh = z3.Bool("has_oqh_q47")
+    all_oqh_projs = z3.Bool("all_oqh_projs_q47")
+    premises_a = [z3.BoolVal(True)]
+
+    def build_runtime_violation(guarded: bool) -> z3.BoolRef:
+        # First install
+        installed_1 = has_oqh
+        rebased_depth_1 = z3.If(has_oqh, z3.IntVal(1), z3.IntVal(0))
+        # Second install (must be idempotent: count2 == 0, depth unchanged)
+        if guarded:
+            count_2 = z3.If(
+                z3.And(has_oqh, z3.Not(installed_1)), z3.IntVal(1), z3.IntVal(0)
+            )
+            rebased_depth_2 = z3.If(
+                z3.And(has_oqh, rebased_depth_1 == 0), z3.IntVal(1), rebased_depth_1
+            )
+            # release_wrapped restores base class iff rebased and not all_oqh_projs
+            should_release = z3.And(rebased_depth_2 == 1, z3.Not(all_oqh_projs))
+            depth_after_release = z3.If(should_release, z3.IntVal(0), rebased_depth_2)
+            released_count = z3.If(should_release, z3.IntVal(1), z3.IntVal(0))
+        else:
+            # Mutation: omit _oqh_installed and issubclass guards
+            count_2 = z3.If(has_oqh, z3.IntVal(1), z3.IntVal(0))
+            rebased_depth_2 = z3.If(has_oqh, rebased_depth_1 + 1, rebased_depth_1)
+            depth_after_release = rebased_depth_2
+            released_count = z3.IntVal(0)
+
+        return z3.Or(
+            count_2 != 0,
+            rebased_depth_2 > 1,
+            z3.And(
+                has_oqh,
+                z3.Not(all_oqh_projs),
+                z3.Or(depth_after_release != 0, released_count != 1),
+            ),
+            z3.And(
+                has_oqh,
+                all_oqh_projs,
+                z3.Or(depth_after_release != 1, released_count != 0),
+            ),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q47-runtime-install-release",
+        premises=premises_a,
+        violation=build_runtime_violation(guarded=True),
+        mutated_violation=build_runtime_violation(guarded=False),
+    )
+
+    # (b) _bind_gated_norm handoff key symmetry and preconditions
+    is_oqh_dense, is_norm_mod, has_weight = z3.Bools(
+        "is_oqh_dense_q47 is_norm_mod_q47 has_weight_q47"
+    )
+    weight_size, in_dims, next_key = z3.Ints("weight_size_q47 in_dims_q47 next_key_q47")
+    premises_b = [weight_size >= 0, in_dims >= 0, next_key >= 1]
+
+    def build_handoff_violation(guarded: bool) -> z3.BoolRef:
+        eligible = z3.And(
+            is_oqh_dense,
+            is_norm_mod,
+            has_weight,
+            weight_size == 128,
+            in_dims > 0,
+            in_dims % 128 == 0,
+        )
+        if guarded:
+            bound = eligible
+            norm_key = z3.If(bound, next_key, z3.IntVal(0))
+            proj_key = z3.If(bound, next_key, z3.IntVal(0))
+        else:
+            # Mutation: omit weight_size == 128 check and assign mismatched key
+            bound = z3.And(is_oqh_dense, is_norm_mod, has_weight)
+            norm_key = z3.If(bound, next_key, z3.IntVal(0))
+            proj_key = z3.If(bound, next_key + 1, z3.IntVal(0))
+
+        return z3.Or(
+            z3.And(bound, z3.Not(eligible)),
+            z3.And(bound, norm_key != proj_key),
+            z3.And(bound, norm_key <= 0),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q47-runtime-handoff-keys",
+        premises=premises_b,
+        violation=build_handoff_violation(guarded=True),
+        mutated_violation=build_handoff_violation(guarded=False),
+    )
+
+
+def test_inv_q48_oqh_loading_swap_modules_and_require_native_gating():
+    """INV-Q48: require_native enforces oQh v1 + native availability, and _swap_modules enforces leaf membership."""
+    # (a) require_native version and native kernel gating
+    is_oqh, has_native = z3.Bools("is_oqh_q48 has_native_q48")
+    version = z3.Int("version_q48")
+    premises_a = [version >= 0, version <= 4]
+
+    def build_require_native_violation(strict_v1: bool) -> z3.BoolRef:
+        if strict_v1:
+            allowed = z3.Or(z3.Not(is_oqh), z3.And(version == 1, has_native))
+        else:
+            # Mutation: accept format version 2 or ignore has_native
+            allowed = z3.Or(z3.Not(is_oqh), version == 1, version == 2)
+        unsafe = z3.And(is_oqh, z3.Or(version != 1, z3.Not(has_native)))
+        return z3.And(allowed, unsafe)
+
+    assert_proven_invariant(
+        name="INV-Q48-require-native-v1",
+        premises=premises_a,
+        violation=build_require_native_violation(strict_v1=True),
+        mutated_violation=build_require_native_violation(strict_v1=False),
+    )
+
+    # (b) _swap_modules leaf membership and zero-prefix fast path
+    n_prefixes = z3.Int("n_prefixes_q48")
+    all_in_leaves, all_valid = z3.Bools("all_in_leaves_q48 all_valid_q48")
+    premises_b = [n_prefixes >= 0, n_prefixes <= 64]
+
+    def build_swap_violation(check_leaves: bool) -> z3.BoolRef:
+        if check_leaves:
+            succeeds = z3.Or(n_prefixes == 0, z3.And(all_in_leaves, all_valid))
+        else:
+            # Mutation: skip leaf membership check
+            succeeds = z3.Or(n_prefixes == 0, all_valid)
+        swapped = z3.If(succeeds, n_prefixes, z3.IntVal(0))
+        return z3.Or(
+            z3.And(n_prefixes == 0, z3.Or(z3.Not(succeeds), swapped != 0)),
+            z3.And(
+                n_prefixes > 0,
+                succeeds,
+                z3.Or(z3.Not(all_in_leaves), z3.Not(all_valid)),
+            ),
+            z3.And(n_prefixes > 0, succeeds, swapped != n_prefixes),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q48-swap-modules-leaves",
+        premises=premises_b,
+        violation=build_swap_violation(check_leaves=True),
+        mutated_violation=build_swap_violation(check_leaves=False),
     )
 
 
@@ -3501,6 +3959,121 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
         premises=premises_scale,
         violation=build_scale_violation(guarded=True),
         mutated_violation=build_scale_violation(guarded=False),
+    )
+
+    # (c) Post-cast float16 subnormal underflow, overflow, sign preservation,
+    # and IEEE-754 NaN comparison semantics in err < best_err.
+    fp16_min_subnormal = z3.RealVal("1/16777216")  # 2^-24
+    fp16_underflow_thresh = z3.RealVal("1/33554432")  # 2^-25
+    fp16_max_finite = z3.RealVal(65504)
+
+    s0_fp16 = z3.Real("s0_fp16_q40")
+    err0_fp16 = z3.Real("err0_fp16_q40")
+    start_err_fp16 = z3.Real("start_err_fp16_q40")
+    cand_errs_fp16 = [z3.Real(f"cand_err_fp16_q40_{r}") for r in range(n_rounds)]
+    denoms_fp16 = [z3.Real(f"denom_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_s_fp16 = [z3.Real(f"cand_s_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_b_fin_fp16 = [z3.Bool(f"cand_b_fin_fp16_q40_{r}") for r in range(n_rounds)]
+
+    premises_fp16 = [
+        z3_abs(s0_fp16) <= fp16_max_finite,
+        err0_fp16 >= 0,
+        start_err_fp16 >= 0,
+        *[e >= 0 for e in cand_errs_fp16],
+    ]
+
+    def build_fp16_violation(guarded: bool) -> z3.BoolRef:
+        def cast_fp16_scale(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
+            raw = z3.If(z3_abs(x) <= fp16_underflow_thresh, z3.RealVal(0), x)
+            fin = z3_abs(x) <= fp16_max_finite
+            if guarded:
+                floor = z3.If(x < 0, -fp16_min_subnormal, fp16_min_subnormal)
+                return z3.If(raw == 0, floor, raw), fin
+            return raw, fin
+
+        init_s, init_s_fin = cast_fp16_scale(s0_fp16)
+        best_s = init_s
+        best_s_fin = init_s_fin
+        best_err = err0_fp16
+        init_err_fin = z3.And(best_s_fin, best_s != 0)
+        best_err_fin = init_err_fin
+
+        s = best_s
+        s_fin = best_s_fin
+        invalid_scale = z3.Or(z3.Not(s_fin), s == 0)
+        non_monotonic = z3.BoolVal(False)
+
+        for r in range(n_rounds):
+            err = cand_errs_fp16[r]
+            err_fin = z3.And(s_fin, s != 0)
+            if guarded:
+                take = z3.And(
+                    err_fin,
+                    z3.Or(z3.Not(best_err_fin), err < best_err),
+                )
+            else:
+                # IEEE-754 `<` is always False if either operand is NaN
+                take = z3.And(err_fin, best_err_fin, err < best_err)
+            prev_best_err = best_err
+            prev_best_err_fin = best_err_fin
+            best_err = z3.If(take, err, best_err)
+            best_err_fin = z3.If(take, err_fin, best_err_fin)
+            best_s = z3.If(take, s, best_s)
+            best_s_fin = z3.If(take, s_fin, best_s_fin)
+            non_monotonic = z3.Or(
+                non_monotonic,
+                z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
+            )
+
+            d = denoms_fp16[r]
+            ns = cand_s_fp16[r]
+            nb_fin = cand_b_fin_fp16[r]
+            raw_ns = z3.If(z3_abs(ns) <= fp16_underflow_thresh, z3.RealVal(0), ns)
+            ns_fin = z3_abs(ns) <= fp16_max_finite
+            if guarded:
+                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, nb_fin)
+            else:
+                ok = z3.And(d > 0, z3_abs(ns) > tiny)
+            next_s, next_s_fin = cast_fp16_scale(ns)
+            s = z3.If(ok, next_s, s)
+            s_fin = z3.If(ok, next_s_fin, s_fin)
+            invalid_scale = z3.Or(invalid_scale, z3.Not(s_fin), s == 0)
+
+        # Follow-up start with guaranteed finite non-zero scale
+        start_s = fp16_min_subnormal
+        start_s_fin = z3.BoolVal(True)
+        start_err_fin = z3.BoolVal(True)
+        if guarded:
+            take_start = z3.And(
+                start_err_fin,
+                z3.Or(z3.Not(best_err_fin), start_err_fp16 < best_err),
+            )
+        else:
+            take_start = z3.And(start_err_fin, best_err_fin, start_err_fp16 < best_err)
+        best_err = z3.If(take_start, start_err_fp16, best_err)
+        best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
+        best_s = z3.If(take_start, start_s, best_s)
+        best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+
+        sign_lost = z3.And(
+            s0_fp16 < 0, z3_abs(s0_fp16) <= fp16_underflow_thresh, init_s >= 0
+        )
+        return z3.Or(
+            invalid_scale,
+            sign_lost,
+            z3.Not(best_s_fin),
+            best_s == 0,
+            z3.Not(best_err_fin),
+            non_monotonic,
+            z3.And(init_err_fin, best_err > err0_fp16),
+            best_err > start_err_fp16,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q40-lsq-fp16-underflow-guard",
+        premises=premises_fp16,
+        violation=build_fp16_violation(guarded=True),
+        mutated_violation=build_fp16_violation(guarded=False),
     )
 
 
@@ -3730,6 +4303,44 @@ def test_bug_q12_and_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
         premises=lut_premises,
         violation=_lut_guard_violation(guard_lut=True),
         mutated_violation=_lut_guard_violation(guard_lut=False),
+    )
+
+    # (d) FP16 scale clamping across initial, MSE candidate, and output casts:
+    fp16_max = z3.RealVal(65504)
+    s_init_raw, s_mse_raw, s_out_raw = z3.Reals(
+        "s_init_raw_q31 s_mse_raw_q31 s_out_raw_q31"
+    )
+    fp16_clamp_premises = [
+        s_init_raw >= 0,
+        s_mse_raw >= 0,
+        s_out_raw >= 0,
+    ]
+
+    def _fp16_clamp_violation(*, clamp_fp16: bool):
+        def _cast(raw):
+            return (
+                z3_clamp(raw, z3.RealVal(0), fp16_max)
+                if clamp_fp16
+                else z3_max(raw, z3.RealVal(0))
+            )
+
+        s_init = _cast(s_init_raw)
+        s_mse = _cast(s_mse_raw)
+        s_out = _cast(s_out_raw)
+        return z3.Or(
+            s_init < 0,
+            s_init > fp16_max,
+            s_mse < 0,
+            s_mse > fp16_max,
+            s_out < 0,
+            s_out > fp16_max,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q31-fp16-scale-clamping",
+        premises=fp16_clamp_premises,
+        violation=_fp16_clamp_violation(clamp_fp16=True),
+        mutated_violation=_fp16_clamp_violation(clamp_fp16=False),
     )
 
 
@@ -4821,3 +5432,158 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
         violation=violation,
         mutated_violation=mutated_violation,
     )
+
+
+def test_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A30: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
+    budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")
+    dense_0, dense_1, routed_0, routed_1 = z3.Ints("dense_0 dense_1 routed_0 routed_1")
+    premises = [
+        budget >= 0,
+        delta_0 > 0,
+        delta_1 > 0,
+        delta_0 == delta_1,
+        routed_0 > routed_1,
+        dense_1 > dense_0,
+    ]
+
+    # Exact algorithm: routed targets rank by routed_scores, and upgrades only commit if delta <= remaining.
+    pick_0_first = routed_0 > routed_1
+    first_cost = z3.If(pick_0_first, delta_0, delta_1)
+    second_cost = z3.If(pick_0_first, delta_1, delta_0)
+    take_first = first_cost <= budget
+    rem_after_first = z3.If(take_first, budget - first_cost, budget)
+    take_second = second_cost <= rem_after_first
+    rem_after_second = z3.If(
+        take_second, rem_after_first - second_cost, rem_after_first
+    )
+    used_bytes = budget - rem_after_second
+
+    layer0_upgraded = z3.If(pick_0_first, take_first, take_second)
+    layer1_upgraded = z3.If(pick_0_first, take_second, take_first)
+
+    violation = z3.Or(
+        rem_after_second < 0,
+        used_bytes > budget,
+        z3.And(layer1_upgraded, z3.Not(layer0_upgraded)),
+    )
+
+    # Mutation: rank routed targets by dense layer_scores instead of routed_scores.
+    mut_pick_0_first = dense_0 > dense_1
+    mut_first_cost = z3.If(mut_pick_0_first, delta_0, delta_1)
+    mut_second_cost = z3.If(mut_pick_0_first, delta_1, delta_0)
+    mut_take_first = mut_first_cost <= budget
+    mut_rem_1 = z3.If(mut_take_first, budget - mut_first_cost, budget)
+    mut_take_second = mut_second_cost <= mut_rem_1
+    mut_l0 = z3.If(mut_pick_0_first, mut_take_first, mut_take_second)
+    mut_l1 = z3.If(mut_pick_0_first, mut_take_second, mut_take_first)
+    mutated_violation = z3.Or(
+        z3.And(mut_l1, z3.Not(mut_l0)),
+    )
+
+    assert_proven_invariant(
+        name="INV-A30-bit-allocation-budget-and-routed-tiebreak",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+
+
+def test_inv_a29_context_scoped_native_dispatch_bypass_restoration():
+    """INV-A29: Re-entrant bypass_native_dispatch restores depth and has_symbol on normal or exception exit."""
+    d0 = z3.Int("d0")
+    raised, ext_has_sym = z3.Bools("raised ext_has_sym")
+    premises = [d0 >= 0]
+
+    # Enter scope: depth = d0 + 1; inside scope has_symbol is False regardless of ext_has_sym.
+    d_in = d0 + 1
+    has_sym_in = z3.If(d_in > 0, z3.BoolVal(False), ext_has_sym)
+    # Finally block always restores exact previous depth d0 whether raised is True or False.
+    d_out = d0
+    has_sym_out = z3.If(d_out > 0, z3.BoolVal(False), ext_has_sym)
+    has_sym_before = z3.If(d0 > 0, z3.BoolVal(False), ext_has_sym)
+
+    violation = z3.Or(
+        d_in <= 0,
+        has_sym_in,
+        d_out != d0,
+        has_sym_out != has_sym_before,
+    )
+
+    # Mutation: forget to restore depth when an exception is raised inside the scope.
+    mut_d_out = z3.If(raised, d_in, d0)
+    mut_has_sym_out = z3.If(mut_d_out > 0, z3.BoolVal(False), ext_has_sym)
+    mutated_violation = z3.Or(
+        mut_d_out != d0,
+        mut_has_sym_out != has_sym_before,
+    )
+
+    assert_proven_invariant(
+        name="INV-A29-bypass-native-dispatch-restoration",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mutated_violation,
+    )
+def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
+    """INV-A28: GGUF tensor_bytes alignment padding and offset bounds, plus _Reader.skip stream limit."""
+    # Part 1: alignment padding and non-negative bounded tensor span
+    file_size, header, alignment, start, next_off = z3.Ints(
+        "file_size_a28 header_a28 alignment_a28 start_a28 next_off_a28"
+    )
+    pad = (-header) % alignment
+    padded = header + pad
+    data = file_size - padded
+    base_premises = [
+        file_size >= 0,
+        header >= 0,
+        z3.Or(
+            alignment == 1,
+            alignment == 8,
+            alignment == 16,
+            alignment == 32,
+            alignment == 64,
+            alignment == 128,
+            alignment == 256,
+            alignment == 4096,
+        ),
+        data >= 0,
+        start >= 0,
+        next_off >= 0,
+        next_off <= data,
+    ]
+    span = z3.If(next_off > start, next_off - start, data - start)
+    violation_span = z3.Or(
+        pad < 0,
+        pad >= alignment,
+        padded < header,
+        padded % alignment != 0,
+        span < 0,
+        span > data,
+    )
+    # Mutation (pre-fix): omit start <= data bound -> negative byte count (data - start < 0).
+    m_span = assert_proven_invariant(
+        name="INV-A28-gguf-tensor-bytes-bounds",
+        premises=[*base_premises, start <= data],
+        violation=violation_span,
+        mutated_premises=base_premises,
+    )
+    assert eval_int(m_span, start) > eval_int(m_span, data)
+
+    # Part 2: _Reader.skip never advances past stream_size
+    stream_size, pos, skip_size = z3.Ints("stream_size_a28 pos_a28 skip_size_a28")
+    base_seek = [
+        stream_size >= 0,
+        pos >= 0,
+        pos <= stream_size,
+        skip_size >= 0,
+    ]
+    new_pos = pos + skip_size
+    violation_seek = z3.Or(new_pos < pos, new_pos > stream_size)
+    # Mutation (pre-fix): omit skip_size <= stream_size - pos guard -> seek past EOF.
+    m_seek = assert_proven_invariant(
+        name="INV-A28-gguf-reader-skip-bounds",
+        premises=[*base_seek, skip_size <= stream_size - pos],
+        violation=violation_seek,
+        mutated_premises=base_seek,
+    )
+    assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)

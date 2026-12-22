@@ -2501,3 +2501,197 @@ def test_sym_qmm_t_nax_prefill_dispatch_matches_dequant(bits):
         mx.sqrt(mx.mean((out.astype(mx.float32) - ref) ** 2)) / mx.sqrt(mx.mean(ref**2))
     )
     assert rmse < 0.02
+
+
+def test_plan_sym_bits_by_sensitivity_optional_layer_and_routed_scores():
+    from omlx.sym_block_int import SymSwitchLinear, plan_sym_bits_by_sensitivity
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = nn.Module()
+            w = mx.random.normal((2, 128, 256), key=mx.random.key(7)).astype(mx.float16)
+            experts = [pack_sym_weights(w[e], bits=6, hadamard=False) for e in range(2)]
+            sw = SymSwitchLinear(256, 128, 2, bits=6, hadamard=False)
+            sw.weight = mx.stack([p for p, _ in experts], axis=0)
+            sw.scales = mx.stack([s for _, s in experts], axis=0)
+            self.mlp.switch_mlp.down_proj = sw
+
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = [_Layer(), _Layer()]
+
+    mx.random.seed(11)
+    model = _ToyModel()
+    # Make layer 0 and layer 1 have identical weights & Hessians so only scores break ties.
+    model.model.layers[1].self_attn.q_proj.weight = model.model.layers[
+        0
+    ].self_attn.q_proj.weight
+    model.model.layers[1].mlp.switch_mlp.down_proj.weight = model.model.layers[
+        0
+    ].mlp.switch_mlp.down_proj.weight
+    model.model.layers[1].mlp.switch_mlp.down_proj.scales = model.model.layers[
+        0
+    ].mlp.switch_mlp.down_proj.scales
+    eye = mx.eye(256, dtype=mx.float32)
+    hessians = {
+        "model.layers.0.self_attn.q_proj": eye,
+        "model.layers.1.self_attn.q_proj": eye,
+        "model.layers.0.mlp.switch_mlp.down_proj": eye,
+        "model.layers.1.mlp.switch_mlp.down_proj": eye,
+    }
+
+    # Default YAQA path is identical whether scores are omitted or passed as None.
+    plan_default = plan_sym_bits_by_sensitivity(
+        model, hessians, target_bpw=5.0, hadamard=False
+    )
+    plan_explicit_none = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        target_bpw=5.0,
+        hadamard=False,
+        layer_scores=None,
+        routed_scores=None,
+    )
+    assert plan_default == plan_explicit_none
+
+    # Layer 1 has higher dense score; layer 0 has higher routed score.
+    plan_scored = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        target_bpw=5.0,
+        hadamard=False,
+        layer_scores={"0": 1.0, "1": 10.0},
+        routed_scores={"0": 10.0, "1": 1.0},
+    )
+    assert (
+        plan_scored["model.layers.1.self_attn.q_proj"]
+        >= plan_scored["model.layers.0.self_attn.q_proj"]
+    )
+    assert (
+        plan_scored["model.layers.0.mlp.switch_mlp.down_proj"]
+        >= plan_scored["model.layers.1.mlp.switch_mlp.down_proj"]
+    )
+@pytest.mark.parametrize(
+    "bad_bpw", [0.0, -1.5, float("nan"), float("inf"), float("-inf")]
+)
+def test_estimate_sym_block_int_rejects_nonpositive_or_nonfinite_target_bpw(
+    tmp_path, bad_bpw
+):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    with pytest.raises(ValueError, match="target_bpw"):
+        sbi.estimate_sym_block_int(src, "w6s", target_bpw=bad_bpw)
+
+
+def test_quantize_checkpoint_and_streaming_reject_same_directory(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    src_link = tmp_path / "src-link"
+    src_link.symlink_to(src)
+
+    for target in (src, src_link):
+        with pytest.raises(ValueError, match="must differ"):
+            sbi.quantize_checkpoint(src, target, preset="w6s")
+        with pytest.raises(ValueError, match="must differ"):
+            sbi.quantize_checkpoint_streaming(src, target, preset="w6s")
+
+
+def test_save_sym_block_int_checkpoint_cleans_stale_shards(tmp_path):
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}) + "\n")
+    (src_dir / "tokenizer.json").write_text("{}\n")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "model-00001-of-00003.safetensors").write_bytes(b"stale1")
+    (out_dir / "model-00002-of-00003.safetensors").write_bytes(b"stale2")
+    (out_dir / "model-00001.tmp.safetensors").write_bytes(b"stale-tmp")
+    (out_dir / "model.safetensors.index.json").write_text('{"stale": true}\n')
+    (out_dir / "keep.txt").write_text("preserve\n")
+
+    class _TwoTensorModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w0 = mx.arange(32, dtype=mx.float32)
+            self.w1 = mx.arange(32, 64, dtype=mx.float32)
+
+    model = _TwoTensorModel()
+    qcfg = {"layers": {}, "hadamard": True, "mse_clip": True}
+
+    save_sym_block_int_checkpoint(
+        model, src_dir, out_dir, dict(qcfg), preserve_mtp=False
+    )
+    assert (out_dir / "model.safetensors").exists()
+    assert not (out_dir / "model-00001-of-00003.safetensors").exists()
+    assert not (out_dir / "model-00002-of-00003.safetensors").exists()
+    assert not (out_dir / "model-00001.tmp.safetensors").exists()
+    assert not (out_dir / "model.safetensors.index.json").exists()
+    assert (out_dir / "keep.txt").exists()
+
+    (out_dir / "model-00099.tmp.safetensors").write_bytes(b"stale-tmp-2")
+    save_sym_block_int_checkpoint(
+        model,
+        src_dir,
+        out_dir,
+        dict(qcfg),
+        preserve_mtp=False,
+        max_shard_bytes=128,
+    )
+    assert not (out_dir / "model.safetensors").exists()
+    assert not (out_dir / "model-00099.tmp.safetensors").exists()
+    index = json.loads((out_dir / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"].values()) == {
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    }
+
+
+def test_sharded_safetensors_writer_cleans_stale_shards_before_writing(tmp_path):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "model-00001-of-00002.safetensors").write_bytes(b"stale1")
+    (out_dir / "model-00002-of-00002.safetensors").write_bytes(b"stale2")
+    (out_dir / "model-00001.tmp.safetensors").write_bytes(b"stale-tmp")
+    (out_dir / "model.safetensors.index.json").write_text('{"stale": true}\n')
+    (out_dir / "config.json").write_text("{}\n")
+
+    t0 = mx.arange(32, dtype=mx.float32)
+    t1 = mx.arange(32, 64, dtype=mx.float32)
+    writer = sbi._ShardedSafetensorsWriter(out_dir, max_shard_bytes=10_000)
+    writer.emit("t0.weight", t0)
+    writer.finalize()
+
+    assert (out_dir / "model.safetensors").exists()
+    assert (out_dir / "config.json").exists()
+    assert not (out_dir / "model-00001-of-00002.safetensors").exists()
+    assert not (out_dir / "model-00002-of-00002.safetensors").exists()
+    assert not (out_dir / "model-00001.tmp.safetensors").exists()
+    assert not (out_dir / "model.safetensors.index.json").exists()
+
+    (out_dir / "model-00099.tmp.safetensors").write_bytes(b"stale-tmp-2")
+    multi_writer = sbi._ShardedSafetensorsWriter(out_dir, max_shard_bytes=128)
+    multi_writer.emit("t0.weight", t0)
+    multi_writer.emit("t1.weight", t1)
+    multi_writer.finalize()
+
+    assert not (out_dir / "model.safetensors").exists()
+    assert not (out_dir / "model-00099.tmp.safetensors").exists()
+    assert list(out_dir.glob("*.tmp.safetensors")) == []
+    index = json.loads((out_dir / "model.safetensors.index.json").read_text())
+    assert index["weight_map"] == {
+        "t0.weight": "model-00001-of-00002.safetensors",
+        "t1.weight": "model-00002-of-00002.safetensors",
+    }
+    loaded_t0 = mx.load(str(out_dir / "model-00001-of-00002.safetensors"))["t0.weight"]
+    loaded_t1 = mx.load(str(out_dir / "model-00002-of-00002.safetensors"))["t1.weight"]
+    assert bool(mx.array_equal(loaded_t0, t0).item())
+    assert bool(mx.array_equal(loaded_t1, t1).item())
