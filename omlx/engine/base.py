@@ -624,7 +624,8 @@ class BaseEngine(ABC):
     async def preflight_completion(
         self,
         prompt: str,
-        request_id: Optional[str] = None,
+        request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Optional prefill-memory preflight check for completion requests.
@@ -1445,13 +1446,16 @@ class _BatchedEngineBase(BaseEngine):
         is_partial: bool | None = None,
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
+        *,
+        _messages_prepared: bool = False,
     ) -> tuple[str, list[int]]:
         """Render and tokenize a chat prompt for reuse within one request."""
         from ..api.tool_calling import convert_tools_for_template
         from ..patches.ernie5_5.processing import TokenizedPrompt
         from ..utils.prefix_tokens import encode_prompt
 
-        messages = self._prepare_chat_prompt_messages(messages)
+        if not _messages_prepared:
+            messages = self._prepare_chat_prompt_messages(messages)
         template_tools = convert_tools_for_template(tools) if tools else None
         prompt = self._apply_chat_template(
             messages,
@@ -1474,22 +1478,29 @@ class _BatchedEngineBase(BaseEngine):
         self,
         prompt: str,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls."""
         if not self._loaded:
             await self.start()
-        try:
-            num_tokens = len(self._tokenizer.encode(prompt))
-        except Exception as e:
-            logger.warning(
-                "%s.preflight_completion: tokenizer.encode raised %s; "
-                "skipping prefill memory check, real completion path will "
-                "surface the error",
-                type(self).__name__,
-                type(e).__name__,
-            )
-            return
+        if prompt_token_ids is not None:
+            num_tokens = len(prompt_token_ids)
+        else:
+            try:
+                tokenizer = self._tokenizer
+                if tokenizer is None:
+                    raise RuntimeError("tokenizer is not loaded")
+                num_tokens = len(tokenizer.encode(prompt))
+            except Exception as e:
+                logger.warning(
+                    "%s.preflight_completion: tokenizer.encode raised %s; "
+                    "skipping prefill memory check, real completion path will "
+                    "surface the error",
+                    type(self).__name__,
+                    type(e).__name__,
+                )
+                return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_completion")

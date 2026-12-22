@@ -33,7 +33,6 @@ from .deepseek_v41_delta import is_delta as is_v41_delta
 from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
-from .interface import CacheManager
 from .paged_cache import (
     BlockHash,
     BlockTable,
@@ -353,7 +352,7 @@ class BlockCacheEntry:
     last_access: float
 
 
-class BlockAwarePrefixCache(CacheManager):
+class BlockAwarePrefixCache:
     """
     Prefix cache that uses PagedCacheManager for block-based storage.
 
@@ -362,9 +361,6 @@ class BlockAwarePrefixCache(CacheManager):
     - paged SSD-only storage via PagedSSDCacheManager
     - Hash-based deduplication across requests
     - Reference counting for memory efficiency
-
-    Implements the CacheManager ABC interface for consistency with other
-    cache implementations in oMLX.
 
     In paged SSD-only mode:
     - All KV cache data is stored on paged SSD via PagedSSDCacheManager
@@ -1698,15 +1694,9 @@ class BlockAwarePrefixCache(CacheManager):
                 first_new_block_idx = len(block_table.block_ids)
             block = self.paged_cache.allocate_block()
             if not block:
-                # Retry once: a concurrent free() could have returned a
-                # block to the pool between the first attempt and here.
-                # There is no other source of capacity to fall back to --
-                # the free_block_queue only ever holds blocks already
-                # eligible for allocation, so a bare retry sees everything
-                # the old handle_memory_pressure/evict_lru_blocks pair
-                # could (they only recycled blocks already in that same
-                # free queue, never anything held by a live request).
-                # See docs/qwen35-hardening-and-optimization.md F3.
+                # Retry once in case a concurrent release or free made a block
+                # available; allocate_block already grows the pool and reclaims
+                # idle (ref_count == 0) blocks when at capacity.
                 block = self.paged_cache.allocate_block()
                 if not block:
                     logger.warning(f"Cannot allocate block for {request_id}")
@@ -5335,89 +5325,3 @@ class BlockAwarePrefixCache(CacheManager):
     def __len__(self) -> int:
         """Return number of active request entries."""
         return len(self._request_tables)
-
-    # =========================================================================
-    # CacheManager ABC Interface Implementation
-    # =========================================================================
-
-    def fetch(self, key: Any) -> tuple[Any | None, bool]:
-        """
-        Fetch cached prefix for a request.
-
-        Args:
-            key: Tuple of (request_id: str, tokens: List[int]).
-
-        Returns:
-            Tuple of ((block_table, remaining_tokens), True) if found,
-            (None, False) otherwise.
-        """
-        if not isinstance(key, tuple) or len(key) != 2:
-            return None, False
-
-        request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
-            return None, False
-
-        block_table, remaining = self.fetch_cache(request_id, tokens)
-        if block_table is not None:
-            return (block_table, remaining), True
-        return None, False
-
-    def store(self, key: Any, value: Any) -> bool:
-        """
-        Store cache for a request.
-
-        Args:
-            key: Tuple of (request_id: str, tokens: List[int]).
-            value: Cache data (List[Any]).
-
-        Returns:
-            True if stored successfully.
-        """
-        if not isinstance(key, tuple) or len(key) != 2:
-            return False
-
-        request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
-            return False
-
-        block_table = self.store_cache(request_id, tokens, value)
-        return block_table is not None
-
-    def evict(self, key: Any) -> bool:
-        """
-        Evict cache for a specific request.
-
-        Args:
-            key: Request ID (str) to evict.
-
-        Returns:
-            True if evicted, False if not found.
-        """
-        if not isinstance(key, str):
-            return False
-
-        if key in self._request_tables:
-            self.release_cache(key)
-            return True
-        return False
-
-    @property
-    def size(self) -> int:
-        """
-        Get the current number of cached entries.
-
-        Returns:
-            Number of active request entries.
-        """
-        return len(self._request_tables)
-
-    @property
-    def max_size(self) -> int:
-        """
-        Get the maximum cache capacity.
-
-        Returns:
-            Maximum number of blocks from the underlying PagedCacheManager.
-        """
-        return self.paged_cache.max_blocks

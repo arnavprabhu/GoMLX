@@ -45,7 +45,6 @@ from omlx.config import parse_size as parse_size
 from omlx.utils.formatting import format_bytes
 
 from ..utils.fatal import fatal_exit
-from .interface import CacheManager
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
@@ -381,7 +380,7 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
     # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-xy-1",
+    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
@@ -1212,6 +1211,9 @@ def _write_safetensors_no_mx(
 
 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+_VALID_SAFETENSORS_DTYPES = frozenset(_ST_DTYPE_TO_NP) | frozenset(
+    {"F64", "F8_E4M3", "F8_E5M2"}
+)
 
 
 def _read_safetensors_metadata_no_mx(
@@ -1248,18 +1250,31 @@ def _read_safetensors_metadata_no_mx(
         if type(val) is not str:
             return None
 
-    payload_size = file_stat.st_size - (8 + header_size)
-    try:
-        for info in header.values():
-            start, end = info["data_offsets"]
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not (0 <= start <= end <= payload_size)
-            ):
-                return None
-    except (KeyError, TypeError, ValueError):
+    if not header:
         return None
+
+    payload_size = file_stat.st_size - (8 + header_size)
+    for info in header.values():
+        if type(info) is not dict:
+            return None
+        dtype = info.get("dtype")
+        if type(dtype) is not str or dtype not in _VALID_SAFETENSORS_DTYPES:
+            return None
+        shape = info.get("shape")
+        if type(shape) is not list or any(
+            type(dim) is not int or dim < 0 for dim in shape
+        ):
+            return None
+        offsets = info.get("data_offsets")
+        if type(offsets) is not list or len(offsets) != 2:
+            return None
+        start, end = offsets
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not (0 <= start <= end <= payload_size)
+        ):
+            return None
 
     return metadata, file_stat
 
@@ -2009,7 +2024,7 @@ _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
 _SSD_DIRECTORIES_LOCK = threading.Lock()
 
 
-class PagedSSDCacheManager(CacheManager):
+class PagedSSDCacheManager:
     """
     Manages SSD storage for KV cache blocks.
 
@@ -2017,9 +2032,6 @@ class PagedSSDCacheManager(CacheManager):
     - Block-level safetensors serialization
     - Hash-based subdirectory structure (single level: /a/, /b/, etc.)
     - LRU-based SSD cache size management
-
-    Implements the CacheManager ABC interface for consistency with other
-    cache implementations in oMLX.
 
     Example:
         >>> manager = PagedSSDCacheManager(
@@ -6046,77 +6058,6 @@ class PagedSSDCacheManager(CacheManager):
             f"{format_bytes(self._max_size)}, "
             f"files={self._tracked_ssd_count()})"
         )
-
-    # =========================================================================
-    # CacheManager ABC Interface Implementation
-    # =========================================================================
-
-    def fetch(self, key: Any) -> tuple[Any | None, bool]:
-        """
-        Fetch a cached block from SSD storage.
-
-        Args:
-            key: Block hash (bytes) to look up.
-
-        Returns:
-            Tuple of (cache_data, True) if found, (None, False) otherwise.
-        """
-        if not isinstance(key, bytes):
-            return None, False
-
-        cache_data = self.load_block(key)
-        if cache_data is not None:
-            return cache_data, True
-        return None, False
-
-    def store(self, key: Any, value: Any) -> bool:
-        """
-        Store a block in SSD cache.
-
-        Args:
-            key: Block hash (bytes).
-            value: Tuple of (cache_data, token_count) or just cache_data.
-
-        Returns:
-            True if stored successfully.
-        """
-        if not isinstance(key, bytes):
-            return False
-
-        if isinstance(value, tuple) and len(value) >= 2:
-            cache_data, token_count = value[0], value[1]
-            model_name = value[2] if len(value) > 2 else ""
-        else:
-            cache_data = value
-            token_count = 0
-            model_name = ""
-
-        return self.save_block(key, cache_data, token_count, model_name)
-
-    def evict(self, key: Any) -> bool:
-        """
-        Evict a specific block from SSD cache.
-
-        Args:
-            key: Block hash (bytes) to evict.
-
-        Returns:
-            True if evicted, False if not found.
-        """
-        if not isinstance(key, bytes):
-            return False
-
-        return self.delete_block(key)
-
-    @property
-    def size(self) -> int:
-        """
-        Get the current number of cached blocks.
-
-        Returns:
-            Number of cached blocks.
-        """
-        return self._index.count
 
     @property
     def max_size(self) -> int:

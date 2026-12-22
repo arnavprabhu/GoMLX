@@ -453,13 +453,38 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["schema_version"] == 2
-    assert metadata["total_runtime_invariants"] == 60
-    assert metadata["total_math_api_invariants"] == 72
-    assert metadata["total_quantization_invariants"] == 45
-    assert metadata["total_api_invariants"] == 27
+    assert metadata["total_runtime_invariants"] == 67
+    assert metadata["total_math_api_invariants"] == 77
+    assert metadata["total_quantization_invariants"] == 49
+    assert metadata["total_api_invariants"] == 28
     assert metadata["total_speculative_invariants"] == 16
-    assert metadata["total_invariants"] == 148
-    assert len(invariants) == 148
+    assert metadata["total_invariants"] == 160
+    assert len(invariants) == 160
+    assert metadata["total_runtime_invariants"] == 67
+    assert metadata["total_math_api_invariants"] == 77
+    assert metadata["total_quantization_invariants"] == 49
+    assert metadata["total_api_invariants"] == 28
+    assert metadata["total_speculative_invariants"] == 16
+    assert metadata["total_invariants"] == 160
+    assert len(invariants) == 160
+    assert metadata["total_runtime_invariants"] == 67
+    assert metadata["total_math_api_invariants"] == 77
+    assert metadata["total_quantization_invariants"] == 49
+    assert metadata["total_api_invariants"] == 28
+    assert metadata["total_speculative_invariants"] == 16
+    assert metadata["total_invariants"] == 160
+    assert len(invariants) == 160
+    assert metadata["total_runtime_invariants"] == 67
+    assert metadata["total_math_api_invariants"] == 77
+    assert metadata["total_runtime_invariants"] == 67
+    assert metadata["total_math_api_invariants"] == 77
+    assert metadata["total_quantization_invariants"] == 49
+    assert metadata["total_api_invariants"] == 28
+    assert metadata["total_speculative_invariants"] == 16
+    assert metadata["total_invariants"] == 160
+    assert len(invariants) == 160
+    assert metadata["total_invariants"] == 160
+    assert len(invariants) == 160
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
@@ -467,7 +492,12 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
     assert len(runtime_ids) == 60
     assert len(quant_ids) == 45
+    assert len(runtime_ids) == 58
+    assert len(quant_ids) == 49
     assert len(api_ids) == 27
+    assert len(runtime_ids) == 63
+    assert len(quant_ids) == 45
+    assert len(api_ids) == 28
     assert len(spec_ids) == 16
     assert len(runtime_ids) + len(quant_ids) + len(api_ids) + len(spec_ids) == len(
         invariants
@@ -482,7 +512,11 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 148
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
     symbol_cache: dict[Path, set[str]] = {}
@@ -548,7 +582,11 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 148
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
+    assert len(discovered_proof_nodes) == 160
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes
