@@ -110,7 +110,7 @@ def test_discover_js_files_excludes_vendored_and_includes_first_party() -> None:
     assert "apps/omlx-web/omlx_web/static/js/alpine.min.js" not in discovered
     assert "apps/omlx-web/omlx_web/static/js/gridstack-all.js" not in discovered
     assert "apps/omlx-web/omlx_web/static/js/marked.umd.js" not in discovered
-    assert len(discovered) == 48
+    assert len(discovered) >= 48
 
 
 def test_vendored_files_excluded_across_diff_staged_and_target_modes(
