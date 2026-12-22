@@ -1254,26 +1254,10 @@
 
                 this.$watch('hfModelFormat', (value) => {
                     localStorage.setItem('hfModelFormat', value);
-                    this.hfRecommended = { trending: [], popular: [] };
-                    this.hfRecommendedLoaded = false;
-                    this.hfSearchResults = [];
-                    this.hfSearchLoaded = false;
-                    this.loadRecommendedModels();
-                    if (this.hfSearchQuery.trim()) {
-                        this.searchHFModels();
-                    }
+                    this._resetHubBrowseFilter('hf');
                 });
 
-                this.$watch('msMlxOnly', () => {
-                    this.msRecommended = { trending: [], popular: [] };
-                    this.msRecommendedLoaded = false;
-                    this.msSearchResults = [];
-                    this.msSearchLoaded = false;
-                    this.loadMsRecommendedModels();
-                    if (this.msSearchQuery.trim()) {
-                        this.searchMSModels();
-                    }
-                });
+                this.$watch('msMlxOnly', () => this._resetHubBrowseFilter('ms'));
 
                 window.addEventListener('popstate', async () => {
                     const target = this.tabTargetFromUrl(new URLSearchParams(window.location.search));
@@ -10549,19 +10533,36 @@
                 ], { nextTick });
             },
 
-            startHFRefresh() {
-                this.stopHFRefresh();
-                this._hfRefreshTimer = setInterval(() => {
-                    this.loadHFTasks();
+            _startHubRefresh(kind) {
+                this._stopHubRefresh(kind);
+                const loadFn = kind === 'hf' ? 'loadHFTasks' : 'loadMSTasks';
+                this[`_${kind}RefreshTimer`] = setInterval(() => {
+                    this[loadFn]();
                 }, 500);
             },
 
-            stopHFRefresh() {
-                if (this._hfRefreshTimer) {
-                    clearInterval(this._hfRefreshTimer);
-                    this._hfRefreshTimer = null;
+            _stopHubRefresh(kind) {
+                const timerKey = `_${kind}RefreshTimer`;
+                if (this[timerKey]) {
+                    clearInterval(this[timerKey]);
+                    this[timerKey] = null;
                 }
             },
+
+            _resetHubBrowseFilter(kind) {
+                this[`${kind}Recommended`] = { trending: [], popular: [] };
+                this[`${kind}RecommendedLoaded`] = false;
+                this[`${kind}SearchResults`] = [];
+                this[`${kind}SearchLoaded`] = false;
+                this[kind === 'hf' ? 'loadRecommendedModels' : 'loadMsRecommendedModels']();
+                if (this[`${kind}SearchQuery`].trim()) {
+                    this[kind === 'hf' ? 'searchHFModels' : 'searchMSModels']();
+                }
+            },
+
+            startHFRefresh() { this._startHubRefresh('hf'); },
+
+            stopHFRefresh() { this._stopHubRefresh('hf'); },
 
             formatProgress(task) {
                 const pct = Math.round(task.progress || 0);
@@ -11261,30 +11262,39 @@
                 return null;
             },
 
-            async loadRecommendedModels() {
-                this.hfRecommendedLoading = true;
+            async _loadHubRecommended(kind, url, { timeoutMs, onLoaded } = {}) {
+                this[`${kind}RecommendedLoading`] = true;
                 try {
-                    const data = await this._fetchHubJson(`/admin/api/hf/recommended?model_format=${this.hfModelFormat}`, {
-                        timeoutMs: 15000,
-                        errorField: 'hfError',
+                    const data = await this._fetchHubJson(url, {
+                        ...(timeoutMs ? { timeoutMs } : {}),
+                        errorField: `${kind}Error`,
                         fallbackErrorKey: 'js.error.load_recommended_failed',
-                        timeoutKey: 'js.error.hf_timeout',
-                        connectKey: 'js.error.hf_connect_failed',
+                        timeoutKey: `js.error.${kind}_timeout`,
+                        connectKey: `js.error.${kind}_connect_failed`,
                     });
                     if (!data) return;
-                    this.hfTokenInvalid = !!data.hf_token_invalid;
-                    this.hfRecommended = {
-                        trending: (data.trending || []).map((m, i) => ({ ...m, rank: i + 1 })),
-                        popular: (data.popular || []).map((m, i) => ({ ...m, rank: i + 1 })),
-                    };
-                    this.hfRecommendedLoaded = true;
-                    this.hfPage.trending = 1;
-                    this.hfPage.popular = 1;
-                    this.hfTableSort = 'rank';
-                    this.hfTableSortDir = 'asc';
+                    this[`${kind}Recommended`] = onLoaded ? onLoaded(data) : data;
+                    this[`${kind}RecommendedLoaded`] = true;
+                    this[`${kind}Page`].trending = 1;
+                    this[`${kind}Page`].popular = 1;
                 } finally {
-                    this.hfRecommendedLoading = false;
+                    this[`${kind}RecommendedLoading`] = false;
                 }
+            },
+
+            async loadRecommendedModels() {
+                return this._loadHubRecommended('hf', `/admin/api/hf/recommended?model_format=${this.hfModelFormat}`, {
+                    timeoutMs: 15000,
+                    onLoaded: (data) => {
+                        this.hfTokenInvalid = !!data.hf_token_invalid;
+                        this.hfTableSort = 'rank';
+                        this.hfTableSortDir = 'asc';
+                        return {
+                            trending: (data.trending || []).map((m, i) => ({ ...m, rank: i + 1 })),
+                            popular: (data.popular || []).map((m, i) => ({ ...m, rank: i + 1 })),
+                        };
+                    },
+                });
             },
 
             // The GGUF model files a task fetches, shown beside its repo.
@@ -11678,73 +11688,145 @@
                 }
             },
 
-            // Pagination helpers
-            getPagedModels(tab) {
-                const page = this.hfPage[tab] || 1;
-                const size = this.hfPageSize;
-                let list;
-                if (tab === 'trending') list = this.hfRecommended.trending || [];
-                else if (tab === 'popular') list = this.hfRecommended.popular || [];
-                else list = this.hfSearchResults || [];
-                // Apply table sorting
-                const sorted = this.sortModels(list);
-                return sorted.slice((page - 1) * size, page * size);
+            // Shared hub pagination, search, history, and detail helpers
+            _getHubTabList(kind, tab) {
+                if (tab === 'trending') return this[`${kind}Recommended`].trending || [];
+                if (tab === 'popular') return this[`${kind}Recommended`].popular || [];
+                return this[`${kind}SearchResults`] || [];
             },
 
-            getTotalPages(tab) {
-                let total;
-                if (tab === 'trending') total = (this.hfRecommended.trending || []).length;
-                else if (tab === 'popular') total = (this.hfRecommended.popular || []).length;
-                else total = (this.hfSearchResults || []).length;
+            _getHubPagedModels(kind, tab, { sort = false } = {}) {
+                const page = this[`${kind}Page`][tab] || 1;
+                const size = this[`${kind}PageSize`];
+                const list = this._getHubTabList(kind, tab);
+                const items = sort ? this.sortModels(list) : list;
+                return items.slice((page - 1) * size, page * size);
+            },
+
+            _getHubTotalPages(kind, tab) {
+                const total = this._getHubTabList(kind, tab).length;
                 const maxPages = tab === 'search' ? 10 : 5;
-                return Math.min(Math.ceil(total / this.hfPageSize), maxPages);
+                return Math.min(Math.ceil(total / this[`${kind}PageSize`]), maxPages);
             },
 
-            setPage(tab, page) {
-                this.hfPage[tab] = page;
+            _setHubPage(kind, tab, page) {
+                this[`${kind}Page`][tab] = page;
             },
+
+            async _searchHubModels(kind, { buildParams, timeoutMs, beforeFetch, onLoaded } = {}) {
+                const query = this[`${kind}SearchQuery`].trim();
+                if (!query) return;
+                this[`${kind}SearchLoading`] = true;
+                this[`${kind}RecommendedTab`] = 'search';
+                this[`${kind}Page`].search = 1;
+                if (beforeFetch) beforeFetch();
+                try {
+                    const params = buildParams();
+                    const data = await this._fetchHubJson(`/admin/api/${kind}/search?${params}`, {
+                        ...(timeoutMs ? { timeoutMs } : {}),
+                        errorField: `${kind}Error`,
+                        fallbackErrorKey: 'js.error.search_failed',
+                        timeoutKey: `js.error.${kind}_timeout`,
+                        connectKey: `js.error.${kind}_connect_failed`,
+                    });
+                    if (!data) return;
+                    if (onLoaded) onLoaded(data);
+                    this[`${kind}SearchResults`] = data.models || [];
+                    this[`${kind}SearchLoaded`] = true;
+                    this._addHubSearchHistory(kind, query);
+                } finally {
+                    this[`${kind}SearchLoading`] = false;
+                }
+            },
+
+            _debounceHubSearch(kind) {
+                const timerKey = `${kind}SearchDebounceTimer`;
+                clearTimeout(this[timerKey]);
+                if (!this[`${kind}SearchQuery`].trim()) return;
+                const searchFn = kind === 'hf' ? 'searchHFModels' : 'searchMSModels';
+                this[timerKey] = setTimeout(() => this[searchFn](), 500);
+            },
+
+            _immediateHubSearch(kind) {
+                clearTimeout(this[`${kind}SearchDebounceTimer`]);
+                this[`${kind}SearchHistoryOpen`] = false;
+                this[kind === 'hf' ? 'searchHFModels' : 'searchMSModels']();
+            },
+
+            _addHubSearchHistory(kind, query) {
+                const key = `${kind}SearchHistory`;
+                const history = [query, ...this[key].filter(h => h !== query)].slice(0, 5);
+                this[key] = history;
+                localStorage.setItem(key, JSON.stringify(history));
+            },
+
+            _selectHubSearchHistory(kind, query) {
+                this[`${kind}SearchQuery`] = query;
+                this._immediateHubSearch(kind);
+            },
+
+            _closeHubSearchHistory(kind) {
+                setTimeout(() => { this[`${kind}SearchHistoryOpen`] = false; }, 150);
+            },
+
+            async _openHubModelDetail(kind, repoId, { paramName, timeoutMs, headers, beforeFetch, onError, onLoaded } = {}) {
+                this[`${kind}ModelDetailLoading`] = true;
+                this[`${kind}ModelDetail`] = null;
+                if (beforeFetch) beforeFetch();
+                try {
+                    const params = new URLSearchParams({ [paramName]: repoId });
+                    const data = await this._fetchHubJson(`/admin/api/${kind}/model-info?${params}`, {
+                        ...(timeoutMs ? { timeoutMs } : {}),
+                        ...(onError ? { onError } : { errorField: `${kind}Error` }),
+                        fallbackErrorKey: 'js.error.fetch_model_info_failed',
+                        timeoutKey: `js.error.${kind}_timeout`,
+                        connectKey: `js.error.${kind}_connect_failed`,
+                        ...(headers ? { headers } : {}),
+                    });
+                    if (data) {
+                        this[`${kind}ModelDetail`] = data;
+                        if (onLoaded) onLoaded(data);
+                    }
+                } finally {
+                    this[`${kind}ModelDetailLoading`] = false;
+                }
+            },
+
+            // Pagination helpers
+            getPagedModels(tab) { return this._getHubPagedModels('hf', tab, { sort: true }); },
+
+            getTotalPages(tab) { return this._getHubTotalPages('hf', tab); },
+
+            setPage(tab, page) { this._setHubPage('hf', tab, page); },
 
             // Search
             async searchHFModels() {
-                if (!this.hfSearchQuery.trim()) return;
-                this.hfSearchLoading = true;
-                this.hfRecommendedTab = 'search';
-                this.hfPage.search = 1;
-                this.syncTableSortToDropdown();
-                try {
-                    const params = new URLSearchParams({
-                        q: this.hfSearchQuery,
-                        sort: this.hfSearchSort,
-                        limit: '100',
-                        model_format: this.hfModelFormat,
-                    });
-                    const GIB = 1024 * 1024 * 1024;
-                    if (this.hfSearchMinParams) params.set('min_params', (parseFloat(this.hfSearchMinParams) * 1e9).toString());
-                    if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
-                    if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
-                    if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
-                    if (this.hfSearchSort === 'largest') {
-                        params.set('sort_by_size', 'true');
-                        params.set('sort_ascending', 'false');
-                    } else if (this.hfSearchSort === 'smallest') {
-                        params.set('sort_by_size', 'true');
-                        params.set('sort_ascending', 'true');
-                    }
-                    const data = await this._fetchHubJson(`/admin/api/hf/search?${params}`, {
-                        timeoutMs: 15000,
-                        errorField: 'hfError',
-                        fallbackErrorKey: 'js.error.search_failed',
-                        timeoutKey: 'js.error.hf_timeout',
-                        connectKey: 'js.error.hf_connect_failed',
-                    });
-                    if (!data) return;
-                    this.hfTokenInvalid = !!data.hf_token_invalid;
-                    this.hfSearchResults = data.models || [];
-                    this.hfSearchLoaded = true;
-                    this.addSearchHistory(this.hfSearchQuery.trim());
-                } finally {
-                    this.hfSearchLoading = false;
-                }
+                return this._searchHubModels('hf', {
+                    timeoutMs: 15000,
+                    beforeFetch: () => this.syncTableSortToDropdown(),
+                    buildParams: () => {
+                        const params = new URLSearchParams({
+                            q: this.hfSearchQuery,
+                            sort: this.hfSearchSort,
+                            limit: '100',
+                            model_format: this.hfModelFormat,
+                        });
+                        const GIB = 1024 * 1024 * 1024;
+                        if (this.hfSearchMinParams) params.set('min_params', (parseFloat(this.hfSearchMinParams) * 1e9).toString());
+                        if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
+                        if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
+                        if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
+                        if (this.hfSearchSort === 'largest') {
+                            params.set('sort_by_size', 'true');
+                            params.set('sort_ascending', 'false');
+                        } else if (this.hfSearchSort === 'smallest') {
+                            params.set('sort_by_size', 'true');
+                            params.set('sort_ascending', 'true');
+                        }
+                        return params;
+                    },
+                    onLoaded: (data) => { this.hfTokenInvalid = !!data.hf_token_invalid; },
+                });
             },
 
             clearHFSearchFilters() {
@@ -11755,76 +11837,46 @@
                 if (this.hfSearchQuery.trim()) this.immediateSearch();
             },
 
-            debounceSearch() {
-                clearTimeout(this.hfSearchDebounceTimer);
-                if (!this.hfSearchQuery.trim()) return;
-                this.hfSearchDebounceTimer = setTimeout(() => this.searchHFModels(), 500);
-            },
+            debounceSearch() { this._debounceHubSearch('hf'); },
 
-            immediateSearch() {
-                clearTimeout(this.hfSearchDebounceTimer);
-                this.searchHFModels();
-            },
+            immediateSearch() { this._immediateHubSearch('hf'); },
 
             // Search history
-            addSearchHistory(query) {
-                let history = this.hfSearchHistory.filter(h => h !== query);
-                history.unshift(query);
-                history = history.slice(0, 5);
-                this.hfSearchHistory = history;
-                localStorage.setItem('hfSearchHistory', JSON.stringify(history));
-            },
+            addSearchHistory(query) { this._addHubSearchHistory('hf', query); },
 
-            selectSearchHistory(query) {
-                this.hfSearchQuery = query;
-                this.hfSearchHistoryOpen = false;
-                this.searchHFModels();
-            },
+            selectSearchHistory(query) { this._selectHubSearchHistory('hf', query); },
 
-            closeSearchHistory() {
-                setTimeout(() => { this.hfSearchHistoryOpen = false; }, 150);
-            },
+            closeSearchHistory() { this._closeHubSearchHistory('hf'); },
 
             // Model detail modal
             async openModelDetail(repoId, tab = 'card') {
-                this.hfModelDetailLoading = true;
-                this.hfModelDetail = null;
-                this.hfDetailTab = tab;
-                this.hfSelectedFiles = {};
-                const unavailable = (message, status) => {
-                    if (status === 403) {
-                        this.hfDetailTab = 'files';
+                const token = this.hfToken.trim();
+                return this._openHubModelDetail('hf', repoId, {
+                    paramName: 'repo_id',
+                    timeoutMs: 15000,
+                    headers: token ? { 'x-hf-token': token } : undefined,
+                    beforeFetch: () => {
+                        this.hfDetailTab = tab;
+                        this.hfSelectedFiles = {};
+                    },
+                    onError: (message, status) => {
+                        if (status === 403) {
+                            this.hfDetailTab = 'files';
+                            this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
+                                                   downloads: 0, likes: 0, download_all_size: 0,
+                                                   unavailable: message, gated: true };
+                            return;
+                        }
+                        if (tab !== 'files') {
+                            this.setTimedError('hfError', message);
+                            return;
+                        }
                         this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
                                                downloads: 0, likes: 0, download_all_size: 0,
-                                               unavailable: message, gated: true };
-                        return;
-                    }
-                    if (tab !== 'files') {
-                        this.setTimedError('hfError', message);
-                        return;
-                    }
-                    this.hfModelDetail = { repo_id: repoId, files: [], tags: [], layout: 'other',
-                                           downloads: 0, likes: 0, download_all_size: 0,
-                                           unavailable: message };
-                };
-                try {
-                    const params = new URLSearchParams({ repo_id: repoId });
-                    const token = this.hfToken.trim();
-                    const data = await this._fetchHubJson(`/admin/api/hf/model-info?${params}`, {
-                        timeoutMs: 15000,
-                        fallbackErrorKey: 'js.error.fetch_model_info_failed',
-                        timeoutKey: 'js.error.hf_timeout',
-                        connectKey: 'js.error.hf_connect_failed',
-                        headers: token ? { 'x-hf-token': token } : undefined,
-                        onError: unavailable,
-                    });
-                    if (data) {
-                        this.hfModelDetail = data;
-                        this.resetHfSelection();
-                    }
-                } finally {
-                    this.hfModelDetailLoading = false;
-                }
+                                               unavailable: message };
+                    },
+                    onLoaded: () => this.resetHfSelection(),
+                });
             },
 
             async retryGatedModelDetail() {
@@ -12017,19 +12069,9 @@
                 return this._hubTaskAction('ms', 'DELETE', `task/${taskId}${qs}`, { showError: deleteFiles });
             },
 
-            startMSRefresh() {
-                this.stopMSRefresh();
-                this._msRefreshTimer = setInterval(() => {
-                    this.loadMSTasks();
-                }, 500);
-            },
+            startMSRefresh() { this._startHubRefresh('ms'); },
 
-            stopMSRefresh() {
-                if (this._msRefreshTimer) {
-                    clearInterval(this._msRefreshTimer);
-                    this._msRefreshTimer = null;
-                }
-            },
+            stopMSRefresh() { this._stopHubRefresh('ms'); },
 
             downloadMsModel(repoId) {
                 this.msRepoId = repoId;
@@ -12038,121 +12080,39 @@
 
             // MS Recommended models
             async loadMsRecommendedModels() {
-                this.msRecommendedLoading = true;
-                try {
-                    const data = await this._fetchHubJson(`/admin/api/ms/recommended?mlx_only=${this.msMlxOnly}`, {
-                        errorField: 'msError',
-                        fallbackErrorKey: 'js.error.load_recommended_failed',
-                        timeoutKey: 'js.error.ms_timeout',
-                        connectKey: 'js.error.ms_connect_failed',
-                    });
-                    if (!data) return;
-                    this.msRecommended = data;
-                    this.msRecommendedLoaded = true;
-                    this.msPage.trending = 1;
-                    this.msPage.popular = 1;
-                } finally {
-                    this.msRecommendedLoading = false;
-                }
+                return this._loadHubRecommended('ms', `/admin/api/ms/recommended?mlx_only=${this.msMlxOnly}`);
             },
 
             // MS Pagination helpers
-            getMsPagedModels(tab) {
-                const page = this.msPage[tab] || 1;
-                const size = this.msPageSize;
-                let list;
-                if (tab === 'trending') list = (this.msRecommended.trending || []);
-                else if (tab === 'popular') list = (this.msRecommended.popular || []);
-                else list = this.msSearchResults || [];
-                return list.slice((page - 1) * size, page * size);
-            },
+            getMsPagedModels(tab) { return this._getHubPagedModels('ms', tab); },
 
-            getMsTotalPages(tab) {
-                let total;
-                if (tab === 'trending') total = (this.msRecommended.trending || []).length;
-                else if (tab === 'popular') total = (this.msRecommended.popular || []).length;
-                else total = (this.msSearchResults || []).length;
-                const maxPages = tab === 'search' ? 10 : 5;
-                return Math.min(Math.ceil(total / this.msPageSize), maxPages);
-            },
+            getMsTotalPages(tab) { return this._getHubTotalPages('ms', tab); },
 
-            setMsPage(tab, page) {
-                this.msPage[tab] = page;
-            },
+            setMsPage(tab, page) { this._setHubPage('ms', tab, page); },
 
             // MS Search
             async searchMSModels() {
-                if (!this.msSearchQuery.trim()) return;
-                this.msSearchLoading = true;
-                this.msRecommendedTab = 'search';
-                this.msPage.search = 1;
-                try {
-                    const params = new URLSearchParams({
+                return this._searchHubModels('ms', {
+                    buildParams: () => new URLSearchParams({
                         q: this.msSearchQuery,
                         sort: this.msSearchSort,
                         limit: '50',
                         mlx_only: this.msMlxOnly,
-                    });
-                    const data = await this._fetchHubJson(`/admin/api/ms/search?${params}`, {
-                        errorField: 'msError',
-                        fallbackErrorKey: 'js.error.search_failed',
-                        timeoutKey: 'js.error.ms_timeout',
-                        connectKey: 'js.error.ms_connect_failed',
-                    });
-                    if (!data) return;
-                    this.msSearchResults = data.models || [];
-                    this.msSearchLoaded = true;
-                } finally {
-                    this.msSearchLoading = false;
-                }
+                    }),
+                });
             },
 
-            mImmediateSearch() {
-                const query = this.msSearchQuery.trim();
-                if (query) {
-                    // Save to search history
-                    this.msSearchHistory = [query, ...this.msSearchHistory.filter(h => h !== query)].slice(0, 10);
-                    localStorage.setItem('msSearchHistory', JSON.stringify(this.msSearchHistory));
-                }
-                this.msSearchHistoryOpen = false;
-                this.searchMSModels();
-            },
+            mImmediateSearch() { this._immediateHubSearch('ms'); },
 
-            msDebounceSearch() {
-                clearTimeout(this.msSearchDebounceTimer);
-                this.msSearchDebounceTimer = setTimeout(() => {
-                    if (this.msSearchQuery.trim()) {
-                        this.searchMSModels();
-                    }
-                }, 500);
-            },
+            msDebounceSearch() { this._debounceHubSearch('ms'); },
 
-            closeMsSearchHistory() {
-                setTimeout(() => { this.msSearchHistoryOpen = false; }, 200);
-            },
+            closeMsSearchHistory() { this._closeHubSearchHistory('ms'); },
 
-            selectMsSearchHistory(item) {
-                this.msSearchQuery = item;
-                this.msSearchHistoryOpen = false;
-                this.mImmediateSearch();
-            },
+            selectMsSearchHistory(item) { this._selectHubSearchHistory('ms', item); },
 
             // MS Model detail modal
             async openMsModelDetail(repoId) {
-                this.msModelDetailLoading = true;
-                this.msModelDetail = null;
-                try {
-                    const params = new URLSearchParams({ model_id: repoId });
-                    const data = await this._fetchHubJson(`/admin/api/ms/model-info?${params}`, {
-                        errorField: 'msError',
-                        fallbackErrorKey: 'js.error.fetch_model_info_failed',
-                        timeoutKey: 'js.error.ms_timeout',
-                        connectKey: 'js.error.ms_connect_failed',
-                    });
-                    if (data) this.msModelDetail = data;
-                } finally {
-                    this.msModelDetailLoading = false;
-                }
+                return this._openHubModelDetail('ms', repoId, { paramName: 'model_id' });
             },
         }
     }
