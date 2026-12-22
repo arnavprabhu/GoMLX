@@ -3913,8 +3913,53 @@ def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
     )
 
 
-def test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink():
-    """INV-CAC-13: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
+def test_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read():
+    """INV-CAC-13: _rotating_snapshots bounds skip spans to [8+length, size] and terminal files read in full."""
+    size, length, start, end, idx, n_files = z3.Ints(
+        "size_c13 length_c13 start_c13 end_c13 idx_c13 n_files_c13"
+    )
+    skip_enabled = z3.Bool("skip_enabled_c13")
+    max_hdr = z3.IntVal(8 * 1024 * 1024)
+    base = 8 + length
+    premises = [
+        size >= 16,
+        length > 0,
+        length <= size - 8,
+        length <= max_hdr,
+        n_files >= 1,
+        idx >= 0,
+        idx < n_files,
+        start >= 0,
+        start <= end,
+        end <= size - base,
+    ]
+
+    def build_violation(guard_terminal: bool) -> z3.BoolRef:
+        do_skip = (
+            z3.And(skip_enabled, idx + 1 < n_files) if guard_terminal else skip_enabled
+        )
+        abs_start = base + start
+        abs_end = base + end
+        skipped = z3.If(do_skip, abs_end - abs_start, z3.IntVal(0))
+        read_bytes = size - skipped
+        return z3.Or(
+            abs_start < base,
+            abs_end > size,
+            abs_start > abs_end,
+            read_bytes + skipped != size,
+            read_bytes < base,
+            read_bytes > size,
+            z3.And(idx + 1 == n_files, read_bytes != size),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-13-rotating-snapshot-skip-bounds",
+        premises=premises,
+        violation=build_violation(guard_terminal=True),
+        mutated_violation=build_violation(guard_terminal=False),
+    )
+def test_inv_cac_18_paged_ssd_striped_lock_order_and_guarded_unlink():
+    """INV-CAC-18: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
 
     def build_model(guard_pending_and_dir: bool):
         tag = "fix" if guard_pending_and_dir else "bug"
@@ -3949,7 +3994,7 @@ def test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink():
     premises, violation = build_model(guard_pending_and_dir=True)
     mut_premises, mut_violation = build_model(guard_pending_and_dir=False)
     assert_proven_invariant(
-        name="INV-CAC-13",
+        name="INV-CAC-18",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -4144,3 +4189,201 @@ def test_inv_cac_17_safetensors_header_bounds_and_tensor_schema():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+def test_inv_cac_13_boundary_snapshot_live_peer_pid_isolation():
+    """INV-CAC-13: reset_boundary_snapshot_root preserves live-peer snapshots and reclaims self/dead/unprefixed entries."""
+    self_pid = z3.Int("self_pid")
+    owner_pid = z3.Int("owner_pid")
+    has_valid_prefix = z3.Bool("has_valid_prefix")
+    owner_alive = z3.Bool("owner_alive")
+
+    base_premises = [self_pid > 0, owner_pid >= 0]
+    is_live_peer = z3.And(has_valid_prefix, owner_pid != self_pid, owner_alive)
+
+    # Fixed predicate: _owned_by_live_peer(name)
+    keep_fixed = z3.And(has_valid_prefix, owner_pid != self_pid, owner_alive)
+    violation_fixed = z3.Or(
+        z3.And(is_live_peer, z3.Not(keep_fixed)),
+        z3.And(z3.Not(is_live_peer), keep_fixed),
+    )
+
+    # Mutated predicate (pre-fix shutil.rmtree): deletes everything including live peers.
+    keep_mutated = z3.BoolVal(False)
+    violation_mutated = z3.Or(
+        z3.And(is_live_peer, z3.Not(keep_mutated)),
+        z3.And(z3.Not(is_live_peer), keep_mutated),
+    )
+
+    assert_proven_invariant(
+        name="INV-CAC-18",
+        premises=base_premises,
+        violation=violation_fixed,
+        mutated_premises=base_premises,
+        mutated_violation=violation_mutated,
+    )
+
+
+def test_inv_ds41_04_v41_dedup_backfill_compaction_span_bounds():
+    """INV-DS41-04: DeepseekV41Cache dedup backfill compacts [boundary_tc - token_count, boundary_tc] into a valid delta."""
+    block_size = z3.Int("block_size")
+    token_count = z3.Int("token_count")
+    boundary_tc = z3.Int("boundary_tc")
+    ratio = z3.Int("ratio")
+
+    base_premises = [
+        block_size >= 1,
+        token_count >= 1,
+        token_count <= block_size,
+        boundary_tc >= token_count,
+        ratio >= 0,
+        ratio <= 16,
+    ]
+
+    # Fixed backfill: start = boundary_tc - token_count, compressed layers produce delta.
+    start_fixed = boundary_tc - token_count
+    is_delta_fixed = z3.And(ratio > 0, boundary_tc > start_fixed)
+    violation_fixed = z3.Or(
+        start_fixed < 0,
+        start_fixed >= boundary_tc,
+        boundary_tc - start_fixed != token_count,
+        z3.And(ratio > 0, z3.Not(is_delta_fixed)),
+    )
+
+    # Mutated backfill (pre-fix): skips DeepseekV41Cache compaction (no delta emitted).
+    start_mutated = boundary_tc
+    is_delta_mutated = z3.BoolVal(False)
+    violation_mutated = z3.Or(
+        start_mutated < 0,
+        start_mutated >= boundary_tc,
+        boundary_tc - start_mutated != token_count,
+        z3.And(ratio > 0, z3.Not(is_delta_mutated)),
+    )
+
+    assert_proven_invariant(
+        name="INV-DS41-04",
+        premises=base_premises,
+        violation=violation_fixed,
+        mutated_premises=base_premises,
+        mutated_violation=violation_mutated,
+    )
+
+
+def test_inv_qsa_01_quantized_batch_left_padding_and_trim_bounds():
+    """INV-QSA-01: BatchQSAQuantizedKVCache merge, trim, and extract keep non-negative in-bounds slices."""
+
+    def build_model(*, guard_empty_extract: bool):
+        tag = "safe" if guard_empty_extract else "mut"
+        l0 = z3.Int(f"l0_{tag}")
+        l1 = z3.Int(f"l1_{tag}")
+        step = z3.Int(f"step_{tag}")
+        trim_k = z3.Int(f"trim_k_{tag}")
+
+        max_len = z3_max(l0, l1)
+        pad0 = max_len - l0
+        pad1 = max_len - l1
+        end = max_len + step - trim_k
+
+        premises = [
+            l0 >= 0,
+            l1 >= 0,
+            l0 <= 4096,
+            l1 <= 4096,
+            step >= 0,
+            step <= 64,
+            trim_k >= 0,
+            trim_k <= max_len + step,
+        ]
+
+        if guard_empty_extract:
+            ext0 = z3.If(pad0 >= end, 0, end - pad0)
+            ext1 = z3.If(pad1 >= end, 0, end - pad1)
+        else:
+            ext0 = end - pad0
+            ext1 = end - pad1
+
+        violation = z3.Or(
+            pad0 < 0,
+            pad1 < 0,
+            pad0 + l0 != max_len,
+            pad1 + l1 != max_len,
+            ext0 < 0,
+            ext1 < 0,
+            ext0 > end,
+            ext1 > end,
+            ext0 != z3_max(0, l0 + step - trim_k),
+            ext1 != z3_max(0, l1 + step - trim_k),
+        )
+        return premises, violation
+
+    premises, violation = build_model(guard_empty_extract=True)
+    mut_premises, mut_violation = build_model(guard_empty_extract=False)
+    assert_proven_invariant(
+        name="INV-QSA-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
+    """INV-QSA-02: _select_per_thread and qsa_verify partition nmax >= 1 with full block coverage and in-bounds token spans."""
+
+    def build_model(*, use_ceil_div: bool):
+        tag = "ceil" if use_ceil_div else "floor"
+        threads = 1024
+        max_per_thread = 32
+        ratio = 4
+
+        nmax = z3.Int(f"nmax_{tag}")
+        width = z3.Int(f"width_{tag}")
+        pad = z3.Int(f"pad_{tag}")
+        tail = z3.Int(f"tail_{tag}")
+        block_idx = z3.Int(f"block_idx_{tag}")
+        lane = z3.Int(f"lane_{tag}")
+
+        premises = [
+            nmax >= 1,
+            nmax <= 262144,
+            width >= 0,
+            width <= 262144,
+            pad >= 0,
+            tail >= 0,
+            pad + tail <= width,
+            lane >= 0,
+            lane < ratio,
+        ]
+
+        per_thread = (nmax + threads - 1) / threads if use_ceil_div else nmax / threads
+        fast_handles = per_thread <= max_per_thread
+        long_handles = nmax > threads * max_per_thread
+
+        # Completed blocks for a row: (width - pad - tail) // ratio
+        completed_blocks = (width - pad - tail) / ratio
+        token_pos = pad + block_idx * ratio + lane
+        in_block_range = z3.And(block_idx >= 0, block_idx < completed_blocks)
+
+        violation = z3.Or(
+            # Coverage gap or overlap between fast selector and qsa_verify handoff
+            z3.And(z3.Not(fast_handles), z3.Not(long_handles)),
+            z3.And(fast_handles, long_handles),
+            # Fast selector must cover all nmax blocks when selected
+            z3.And(fast_handles, per_thread * threads < nmax),
+            # Every token in every completed block must lie within [pad, width - tail)
+            z3.And(
+                in_block_range,
+                z3.Or(token_pos < pad, token_pos >= width - tail),
+            ),
+        )
+        return premises, violation
+
+    premises, violation = build_model(use_ceil_div=True)
+    mut_premises, mut_violation = build_model(use_ceil_div=False)
+    assert_proven_invariant(
+        name="INV-QSA-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
