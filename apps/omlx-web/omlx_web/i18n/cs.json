@@ -2491,5 +2491,9 @@
   "chat.structured_output.send_blocked_hint": "Před odesláním opravte chybu JSON schématu nebo přepněte do režimu Text.",
   "chat.structured_output.valid_json": "Platný JSON",
   "chat.structured_output.copy_json": "Kopírovat JSON",
-  "chat.structured_output.copied_json": "Zkopírováno"
+  "chat.structured_output.copied_json": "Zkopírováno",
+  "bench.progress.cancelling": "Rušení...",
+  "bench.progress.starting_badge": "Spouštění",
+  "ctx_bench.progress.cancelling": "Rušení...",
+  "acc_bench.progress.cancelling": "Rušení..."
 }

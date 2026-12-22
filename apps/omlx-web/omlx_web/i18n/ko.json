@@ -1657,5 +1657,9 @@
   "usage.heatmap_tier_3": "높음",
   "usage.heatmap_tier_4": "최대",
   "usage.heatmap_cell_label": "{date} {hour} · {tokens} 토큰 · {tier}",
-  "usage.heatmap_hint": "화살표 키로 시간과 날짜를 확인하고 Escape 키로 세부 정보를 숨깁니다."
+  "usage.heatmap_hint": "화살표 키로 시간과 날짜를 확인하고 Escape 키로 세부 정보를 숨깁니다.",
+  "bench.progress.cancelling": "취소 중...",
+  "bench.progress.starting_badge": "시작 중",
+  "ctx_bench.progress.cancelling": "취소 중...",
+  "acc_bench.progress.cancelling": "취소 중..."
 }

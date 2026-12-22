@@ -2946,5 +2946,9 @@
   "chat.structured_output.send_blocked_hint": "Fix the JSON Schema error or switch to Text mode before sending.",
   "chat.structured_output.valid_json": "Valid JSON",
   "chat.structured_output.copy_json": "Copy JSON",
-  "chat.structured_output.copied_json": "Copied"
+  "chat.structured_output.copied_json": "Copied",
+  "bench.progress.cancelling": "Cancelling...",
+  "bench.progress.starting_badge": "Starting",
+  "ctx_bench.progress.cancelling": "Cancelling...",
+  "acc_bench.progress.cancelling": "Cancelling..."
 }

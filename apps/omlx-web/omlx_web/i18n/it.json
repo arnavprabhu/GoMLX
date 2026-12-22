@@ -2616,5 +2616,9 @@
   "chat.recovery.load_chat_failed_title": "Impossibile aprire la conversazione",
   "chat.recovery.load_chat_failed_description": "Impossibile caricare questa conversazione dall'archivio del server.",
   "chat.recovery.migration_failed_title": "Impossibile importare le chat salvate",
-  "chat.recovery.migration_failed_description": "Le chat salvate nel browser sono state mantenute in locale per riprovare l'importazione."
+  "chat.recovery.migration_failed_description": "Le chat salvate nel browser sono state mantenute in locale per riprovare l'importazione.",
+  "bench.progress.cancelling": "Annullamento...",
+  "bench.progress.starting_badge": "Avvio",
+  "ctx_bench.progress.cancelling": "Annullamento...",
+  "acc_bench.progress.cancelling": "Annullamento..."
 }

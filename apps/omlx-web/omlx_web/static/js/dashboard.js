@@ -1055,6 +1055,8 @@
             benchRunExternal: null,
             benchRunning: false,
             benchBenchId: null,
+            benchCancelling: false,
+            benchCancelPending: false,
             benchProgress: null,
             benchSingleResults: [],
             benchBatchResults: [],
@@ -1095,6 +1097,8 @@
             ctxBenchTarget: 131072,
             ctxBenchRunning: false,
             ctxBenchBenchId: null,
+            ctxBenchCancelling: false,
+            ctxBenchCancelPending: false,
             ctxBenchProgress: null,   // { phase, progress, message }
             ctxBenchResult: null,
             ctxBenchError: '',
@@ -1171,6 +1175,7 @@
             // Local runs: session-only, since a larger limit makes runs much longer.
             accMaxTokens: '',
             accRunning: false,
+            accCancelling: false,
             _managerStatusTimer: null,
             benchConfirm: null,      // 'throughput' | 'accuracy' | 'context' while asking
             accCurrentModel: '',
@@ -7234,6 +7239,8 @@
                 this.benchBatchResults = [];
                 this.benchError = '';
                 this.benchBenchId = null;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchUploadResults = [];
                 this.benchUploadDone = null;
                 this.benchUploading = false;
@@ -7255,21 +7262,30 @@
                 });
                 if (!res.ok) {
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     return;
                 }
                 if (res.data.status === 'queued') {
                     // Another tab started a run first; attach to it.
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     this.benchQueue = res.data.queue || [];
                     await this.loadBenchState();
                     if (!this.benchRunning) this._benchFollowQueue();
                     return;
                 }
                 this.benchBenchId = res.data.bench_id;
+                this.connectBenchSSE(res.data.bench_id);
+                if (this.benchCancelPending) {
+                    this.benchCancelPending = false;
+                    await this.cancelBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('bench.progress.starting'), 'polite');
                 }
-                this.connectBenchSSE(res.data.bench_id);
             },
 
             _benchArchive() {
@@ -7397,6 +7413,8 @@
                             this.benchUploadDone = data.data;
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7410,6 +7428,8 @@
                             };
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7420,6 +7440,8 @@
                         } else if (data.type === 'error') {
                             this.benchError = data.message;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             this.loadModels();
@@ -7430,25 +7452,63 @@
                         if (this.benchRunning) {
                             this.benchError = window.t('js.error.benchmark_connection_lost');
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelBenchmark() {
-                if (!this.benchBenchId) return;
-                const res = await this._apiJson(`/admin/api/bench/${this.benchBenchId}/cancel`, {
+            async _cancelBenchmarkRun({
+                url,
+                cancellingField,
+                errorField,
+                fallbackErrorKey = 'js.error.cancel_benchmark_failed',
+                onSuccess = null,
+                clearCancellingOnSuccess = false,
+            }) {
+                this[cancellingField] = true;
+                this[errorField] = '';
+                const res = await this._apiJson(url, {
                     method: 'POST',
-                    fallbackErrorKey: 'js.error.cancel_benchmark_failed',
+                    errorField,
+                    fallbackErrorKey,
+                    formatError: true,
                     alertError: true,
+                    redirectOn401: false,
                 });
                 if (!res.ok) {
-                    if (res.error) console.error('Failed to cancel benchmark:', res.error);
+                    this[cancellingField] = false;
+                    return false;
+                }
+                if (typeof onSuccess === 'function') {
+                    onSuccess(res);
+                }
+                if (clearCancellingOnSuccess) {
+                    this[cancellingField] = false;
+                }
+                return true;
+            },
+
+            async cancelBenchmark({ fromPending = false } = {}) {
+                if (this.benchCancelling && !fromPending) return;
+                if (!this.benchBenchId) {
+                    if (this.benchRunning) {
+                        this.benchCancelPending = true;
+                        this.benchCancelling = true;
+                    }
                     return;
                 }
-                this.benchQueue = [];
-                if (typeof window.omlxAnnounce === 'function') {
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/${this.benchBenchId}/cancel`,
+                    cancellingField: 'benchCancelling',
+                    errorField: 'benchError',
+                    onSuccess: () => {
+                        this.benchQueue = [];
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when error/done event arrives
@@ -7462,6 +7522,8 @@
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.ctxBenchBenchId = null;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 const res = await this._apiJson('/admin/api/bench/context/start', {
                     method: 'POST',
                     body: { model_id: this.ctxBenchModelId, target_tokens: this.ctxBenchTarget },
@@ -7470,13 +7532,20 @@
                 });
                 if (!res.ok) {
                     this.ctxBenchRunning = false;
+                    this.ctxBenchCancelling = false;
+                    this.ctxBenchCancelPending = false;
                     return;
                 }
                 this.ctxBenchBenchId = res.data.bench_id;
+                this.connectContextBenchSSE(res.data.bench_id);
+                if (this.ctxBenchCancelPending) {
+                    this.ctxBenchCancelPending = false;
+                    await this.cancelContextBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.starting'), 'polite');
                 }
-                this.connectContextBenchSSE(res.data.bench_id);
             },
 
             connectContextBenchSSE(benchId) {
@@ -7494,6 +7563,8 @@
                             this.ctxBenchResult = data.data;
                         } else if (data.type === 'done') {
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7504,6 +7575,8 @@
                         } else if (data.type === 'error') {
                             this.ctxBenchError = data.message;
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             this.loadModels();
@@ -7513,16 +7586,29 @@
                         if (this.ctxBenchRunning) {
                             this.ctxBenchError = window.t('js.error.benchmark_connection_lost');
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelContextBenchmark() {
-                if (!this.ctxBenchBenchId) return;
-                await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
-                if (typeof window.omlxAnnounce === 'function') {
+            async cancelContextBenchmark({ fromPending = false } = {}) {
+                if (this.ctxBenchCancelling && !fromPending) return;
+                if (!this.ctxBenchBenchId) {
+                    if (this.ctxBenchRunning) {
+                        this.ctxBenchCancelPending = true;
+                        this.ctxBenchCancelling = true;
+                    }
+                    return;
+                }
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`,
+                    cancellingField: 'ctxBenchCancelling',
+                    errorField: 'ctxBenchError',
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when the error event arrives
@@ -7537,6 +7623,8 @@
                 this.ctxBenchModelId = data.model_id;
                 if (data.target_tokens) this.ctxBenchTarget = data.target_tokens;
                 this.ctxBenchRunning = true;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.connectContextBenchSSE(data.bench_id);
@@ -7815,6 +7903,8 @@
                 this.benchBenchId = data.bench_id;
                 this._restoreBenchRunSource(data);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchOtherActive = null;
                 this.connectBenchSSE(data.bench_id);
             },
@@ -7882,6 +7972,8 @@
                 this.benchBenchId = other.bench_id;
                 this._restoreBenchRunSource(other, keepForm);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchSingleResults = [];
                 this.benchBatchResults = [];
                 this.benchUploadResults = [];
@@ -8080,6 +8172,7 @@
                 const data = res.data;
                 this.accQueue = data.queue || [];
                 this.accRunning = data.running || false;
+                this.accCancelling = false;
                 this.accCurrentModel = data.current_model || '';
                 if (data.last_progress) this.accProgress = data.last_progress;
 
@@ -8149,6 +8242,7 @@
                                 break;
                             case 'done':
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 if (typeof window.omlxAnnounce === 'function') {
                                     window.omlxAnnounce(window.t('acc_bench.progress.completed'), 'polite');
@@ -8159,6 +8253,7 @@
                             case 'error':
                                 this.accError = data.message;
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 this.loadAccQueueStatus();
                                 break;
@@ -8209,16 +8304,26 @@
             },
 
             async cancelAccuracyBenchmark() {
-                await this._apiJson('/admin/api/bench/accuracy/cancel', { method: 'POST', redirectOn401: false });
-                this.accRunning = false;
-                this.accProgress = null;
-                this.accQueue = [];
-                this.accCurrentModel = '';
-                if (this.accEventSource) {
-                    this.accEventSource.close();
-                    this.accEventSource = null;
-                }
-                if (typeof window.omlxAnnounce === 'function') {
+                if (this.accCancelling) return;
+                const ok = await this._cancelBenchmarkRun({
+                    url: '/admin/api/bench/accuracy/cancel',
+                    cancellingField: 'accCancelling',
+                    errorField: 'accError',
+                    clearCancellingOnSuccess: true,
+                    onSuccess: () => {
+                        this._stopAccPolling();
+                        this.accRunning = false;
+                        this.accProgress = null;
+                        this.accQueue = [];
+                        this.accCurrentModel = '';
+                        this.accCurrentBenchId = null;
+                        if (this.accEventSource) {
+                            this.accEventSource.close();
+                            this.accEventSource = null;
+                        }
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('acc_bench.progress.cancelled'), 'polite');
                 }
             },
