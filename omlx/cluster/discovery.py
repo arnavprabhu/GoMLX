@@ -15,6 +15,8 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
+from ._net_helpers import build_no_redirect_opener, parse_ip_address, strip_ip_scope
+
 _DNS_SD = "/usr/bin/dns-sd"
 
 # oMLX-specific Bonjour service type for richer peer discovery
@@ -578,30 +580,10 @@ def local_addr_dicts() -> list[dict[str, str]]:
     return addrs
 
 
-class _NoProbeRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        # Discovery probes must only contact the announced peer address.
-        return None
-
-
 def _parse_probe_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP literal (stripping any %scope suffix); ``None`` if invalid."""
 
-    if not isinstance(ip, str):
-        return None
-    raw = ip.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(raw)
-    except ValueError:
-        return None
+    return parse_ip_address(ip)
 
 
 def _is_valid_port(port: Any) -> bool:
@@ -645,7 +627,7 @@ def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | 
     host = f"[{normalized_ip}]" if parsed_ip.version == 6 else normalized_ip
     url = f"http://{host}:{port}/api/cluster/node_id"
     _probe_diagnostics.value = {"transport": "direct", "error": ""}
-    opener = urllib.request.build_opener(_NoProbeRedirects())
+    opener = build_no_redirect_opener()
     try:
         with opener.open(url, timeout=timeout) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
@@ -1097,14 +1079,11 @@ class DiscoveryService:
             ):
                 continue
             for raw_ip in record.get("last_addrs") or ():
-                if not isinstance(raw_ip, str):
-                    continue
-                try:
-                    # Scope identifiers are process/interface-local and cannot
-                    # safely survive a reboot. Retain the address itself; a
-                    # routable/manual IPv4 remains the deterministic path.
-                    parsed = ipaddress.ip_address(raw_ip.split("%", 1)[0])
-                except ValueError:
+                # Scope identifiers are process/interface-local and cannot
+                # safely survive a reboot. Retain the address itself; a
+                # routable/manual IPv4 remains the deterministic path.
+                parsed = parse_ip_address(raw_ip)
+                if parsed is None:
                     continue
                 # A persisted IPv6 scope identifier cannot be trusted after
                 # interface renumbering, and link-local IPv6 without a scope is
@@ -1493,9 +1472,7 @@ class DiscoveryService:
         node_id = payload["node_id"]
         if node_id == self.identity.node_id:
             return
-        peer_ip = addr[0] if isinstance(addr, tuple) else str(addr)
-        if "%" in peer_ip:
-            peer_ip = peer_ip.split("%", 1)[0]
+        peer_ip = strip_ip_scope(addr[0] if isinstance(addr, tuple) else str(addr))
         now = self._clock()
         with self._lock:
             peer = self._peers.get(node_id)
@@ -1893,7 +1870,7 @@ class DiscoveryService:
                     "fe80::1"  # skip loopback-ish
                 ):
                     packed.append(
-                        socket.inet_pton(family, sockaddr[0].split("%", 1)[0])
+                        socket.inet_pton(family, strip_ip_scope(str(sockaddr[0])))
                     )
         return packed[:8]
 
@@ -1935,7 +1912,7 @@ class DiscoveryService:
             parsed = getattr(info, "parsed_addresses", None)
             if callable(parsed):
                 addresses = [
-                    a.split("%", 1)[0]
+                    strip_ip_scope(a)
                     for a in parsed()
                     if isinstance(a, str) and _is_allowed_mdns_address(a)
                 ]

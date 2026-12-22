@@ -26,6 +26,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ._net_helpers import parse_ip_address
 from .discovery_routes import ProbeRateLimiter, discovery_service_or_none
 from .pairing import (
     CODE_DIGITS,
@@ -164,9 +165,7 @@ async def cluster_pair_request(body: PairRequestBody, request: Request):
     source = request.client.host if request.client is not None else ""
     if not pair_request_rate_limiter.allow(source or "unknown"):
         raise HTTPException(status_code=429, detail="pair request rate limit exceeded")
-    try:
-        ipaddress.ip_address(source.split("%", 1)[0])
-    except ValueError:
+    if parse_ip_address(source) is None:
         payload["addrs"] = []
     else:
         # Never enroll an arbitrary address supplied in the public JSON body.

@@ -40,7 +40,7 @@ from omlx.engine.vlm import (
 )
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
-from omlx.exceptions import InvalidRequestError
+from omlx.exceptions import InvalidRequestError, ModelBusyError
 from omlx.model_settings import ModelSettings
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
@@ -52,6 +52,7 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
 )
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
+from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.specprefill.draft import _last_reachable_boundary
 from omlx.specprefill.planning import plan_specprefill_target
 from omlx.specprefill.policy import plan_specprefill_scoring
@@ -411,6 +412,274 @@ class EnginePoolResidencyStateMachine(RuleBasedStateMachine):
 
 
 TestEnginePoolResidencyStateMachine = EnginePoolResidencyStateMachine.TestCase
+
+
+class _FakeAbortablePoolEngine(_FakePoolEngine):
+    def __init__(self, *, abort_raises: bool = False) -> None:
+        super().__init__()
+        self.abort_raises = abort_raises
+        self.abort_calls = 0
+
+    async def abort_all_requests(self, **_kwargs: object) -> int:
+        self.abort_calls += 1
+        if self.abort_raises:
+            raise RuntimeError("injected abort failure")
+        return 0
+
+
+class EnginePoolReservationAndTeardownStateMachine(RuleBasedStateMachine):
+    models = Bundle("reservation_models")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop = asyncio.new_event_loop()
+        self.pool = EnginePool()
+        self._patch_stack = ExitStack()
+
+        async def _noop_metal_clear_cache(_model_id: str) -> None:
+            return None
+
+        self._patch_stack.enter_context(
+            patch.object(
+                self.pool, "_metal_sync_clear_cache", new=_noop_metal_clear_cache
+            )
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0)
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0)
+        )
+        self.seq = 0
+        self.abort_raises_map: dict[str, bool] = {}
+
+    def _drain_pending_tasks(self) -> None:
+        async def _drain() -> None:
+            await self.pool._drain_lease_release_tasks()
+            for mid, task in list(self.pool._pending_unload_tasks.items()):
+                entry = self.pool._entries.get(mid)
+                if entry is not None and self.pool._entry_is_quiescent(entry):
+                    await asyncio.wait_for(task, timeout=1.0)
+
+        self.loop.run_until_complete(_drain())
+
+    def teardown(self) -> None:
+        async def _cleanup() -> None:
+            self.pool._shutting_down = True
+            for task in list(self.pool._pending_unload_tasks.values()):
+                task.cancel()
+            if self.pool._pending_unload_tasks:
+                await asyncio.gather(
+                    *self.pool._pending_unload_tasks.values(),
+                    return_exceptions=True,
+                )
+            await self.pool._drain_lease_release_tasks()
+
+        try:
+            self.loop.run_until_complete(_cleanup())
+        finally:
+            self._patch_stack.close()
+            self.loop.close()
+
+    @rule(
+        target=models,
+        reserved_bytes=st.integers(min_value=-500, max_value=5000),
+        pin=st.booleans(),
+        abort_raises=st.booleans(),
+    )
+    def begin_loading_new_model(
+        self, reserved_bytes: int, pin: bool, abort_raises: bool
+    ) -> str:
+        self.seq += 1
+        mid = f"res-model-{self.seq}"
+        entry = EngineEntry(
+            model_id=mid,
+            model_path=f"/tmp/fake/{mid}",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=max(100, reserved_bytes),
+            is_pinned=pin,
+            last_access=time.time(),
+        )
+        self.abort_raises_map[mid] = abort_raises
+
+        async def _begin() -> None:
+            async with self.pool._lock:
+                self.pool._entries[mid] = entry
+                self.pool._begin_loading_locked(entry, reserved_bytes)
+
+        self.loop.run_until_complete(_begin())
+        return mid
+
+    @rule(
+        mid=models,
+        reserved_bytes=st.integers(min_value=-200, max_value=5000),
+    )
+    def update_or_restart_loading(self, mid: str, reserved_bytes: int) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                entry = self.pool._entries.get(mid)
+                if entry is None:
+                    return
+                if entry.is_loading:
+                    self.pool._reserve_load_memory_locked(entry, reserved_bytes)
+                elif entry.engine is None and mid not in self.pool._unloading_models:
+                    self.pool._begin_loading_locked(entry, reserved_bytes)
+
+        self.loop.run_until_complete(_step())
+
+    @rule(
+        mid=models,
+        load_completed=st.booleans(),
+        actual_size=st.integers(min_value=100, max_value=5000),
+    )
+    def finish_loading(self, mid: str, load_completed: bool, actual_size: int) -> None:
+        async def _finish() -> None:
+            async with self.pool._lock:
+                entry = self.pool._entries.get(mid)
+                if entry is None or not entry.is_loading:
+                    return
+                if load_completed:
+                    entry.engine = _FakeAbortablePoolEngine(
+                        abort_raises=self.abort_raises_map.get(mid, False)
+                    )
+                    entry.estimated_size = actual_size
+                    entry.last_access = time.time()
+                    self.pool._current_model_memory += actual_size
+                self.pool._finish_loading_locked(
+                    entry,
+                    load_completed=load_completed,
+                    load_event=entry.load_done_event,
+                )
+
+        self.loop.run_until_complete(_finish())
+
+    @rule(mid=models)
+    def acquire_lease(self, mid: str) -> None:
+        entry = self.pool._entries.get(mid)
+        if entry is None or entry.engine is None or entry.is_loading:
+            return
+        if entry.pending_unload_reason:
+            with pytest.raises(ModelBusyError):
+                self.loop.run_until_complete(self.pool.get_engine(mid, _lease=True))
+        else:
+            engine = self.loop.run_until_complete(
+                self.pool.get_engine(mid, _lease=True)
+            )
+            assert engine is entry.engine
+
+    @rule(mid=models)
+    def release_lease(self, mid: str) -> None:
+        self.loop.run_until_complete(self.pool.release_engine(mid))
+        self._drain_pending_tasks()
+
+    @rule(mid=models, allow_pinned=st.booleans())
+    def mark_and_unload_pending_under_lock(self, mid: str, allow_pinned: bool) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                self.pool._mark_pending_unload_locked(
+                    mid,
+                    "property pending unload",
+                    abort_requested=True,
+                    allow_pinned=allow_pinned,
+                )
+                await asyncio.wait_for(
+                    self.pool._unload_pending_if_idle_locked(mid),
+                    timeout=1.0,
+                )
+
+        self.loop.run_until_complete(_step())
+        self._drain_pending_tasks()
+
+    @rule(mid=models)
+    def claim_and_unload_outside_lock(self, mid: str) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                claimed = self.pool._claim_pending_unload_locked(mid)
+            if claimed:
+                await asyncio.wait_for(self.pool._unload_engine(mid), timeout=1.0)
+
+        self.loop.run_until_complete(_step())
+        self._drain_pending_tasks()
+
+    @rule()
+    def enforcer_pressure_tick_with_abort_fault(self) -> None:
+        ceiling = 10 * 1024**3
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=self.pool,
+            memory_guard_tier="standard",
+            poll_interval=60.0,
+            soft_threshold=1.0,
+            hard_threshold=1.0,
+        )
+        enforcer._soft_threshold = 1.0
+        breakdown = {
+            "static": ceiling,
+            "dynamic": ceiling,
+            "metal_cap": ceiling,
+            "hard_limit": ceiling,
+        }
+
+        def _active_mem() -> int:
+            has_victim = any(
+                e.engine is not None
+                and not e.effective_is_pinned
+                and self.pool._entry_is_quiescent(e)
+                for e in self.pool._entries.values()
+            )
+            return 12 * 1024**3 if has_victim else 0
+
+        enforcer_mx = SimpleNamespace(
+            get_active_memory=_active_mem,
+            get_cache_memory=lambda: 0,
+            clear_cache=lambda: None,
+        )
+        with (
+            patch.object(enforcer, "_get_hard_limit_bytes", return_value=ceiling),
+            patch.object(enforcer, "_get_abort_limit_bytes", return_value=ceiling),
+            patch.object(enforcer, "_get_ceiling_breakdown", return_value=breakdown),
+            patch("omlx.process_memory_enforcer.mx", enforcer_mx),
+            patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+        ):
+            self.loop.run_until_complete(
+                asyncio.wait_for(enforcer._check_and_enforce(), timeout=2.0)
+            )
+        self._drain_pending_tasks()
+
+    @invariant()
+    def check_reservation_and_teardown_invariants(self) -> None:
+        expected_reserved = sum(
+            entry.reserved_load_memory for entry in self.pool._entries.values()
+        )
+        assert self.pool._reserved_load_memory == expected_reserved
+        assert self.pool._reserved_load_memory >= 0
+        assert self.pool._current_model_memory >= 0
+        assert (
+            self.pool._tracked_model_memory()
+            == self.pool._current_model_memory + self.pool._reserved_load_memory
+        )
+        for mid, entry in self.pool._entries.items():
+            assert entry.reserved_load_memory >= 0
+            if not entry.is_loading:
+                assert entry.reserved_load_memory == 0
+            if entry.engine is None:
+                assert entry.pending_unload_reason is None
+                assert entry.abort_requested is False
+            elif (
+                entry.pending_unload_reason
+                and not entry.is_loading
+                and mid not in self.pool._unloading_models
+                and (not entry.effective_is_pinned or entry.pending_unload_allow_pinned)
+                and self.pool._entry_is_quiescent(entry)
+            ):
+                # No quiescent eligible entry may be wedged without a pending task.
+                task = self.pool._pending_unload_tasks.get(mid)
+                assert task is not None and not task.done()
+
+
+TestEnginePoolReservationAndTeardownStateMachine = (
+    EnginePoolReservationAndTeardownStateMachine.TestCase
+)
 
 
 @given(

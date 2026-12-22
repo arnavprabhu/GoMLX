@@ -1302,3 +1302,75 @@ def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation
         assert Scheduler._should_defer_for_live_prefix(sched, req) is (
             expected_live > 0
         )
+
+
+@given(
+    ranges_a=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=32),
+            st.sampled_from(["img-a", "img-b", "img-c"]),
+        ),
+        max_size=4,
+    ),
+    ranges_b=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=32),
+            st.sampled_from(["img-a", "img-b", "img-c"]),
+        ),
+        max_size=4,
+    ),
+    limit=st.integers(min_value=0, max_value=40),
+)
+def test_common_key_prefix_len_matches_store_info_and_respects_boundaries(
+    ranges_a: list[tuple[int, str]],
+    ranges_b: list[tuple[int, str]],
+    limit: int,
+) -> None:
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import (
+        Scheduler,
+        _cache_keys,
+        _cache_keys_from_store_info,
+        _InflightStoreInfo,
+    )
+
+    req_a = Request(
+        request_id="req-a",
+        prompt=list(range(max(1, limit))),
+        sampling_params=SamplingParams(max_tokens=2),
+        vlm_cache_key_ranges=ranges_a or None,
+    )
+    req_b = Request(
+        request_id="req-b",
+        prompt=list(range(max(1, limit))),
+        sampling_params=SamplingParams(max_tokens=2),
+        vlm_cache_key_ranges=ranges_b or None,
+    )
+    store_b = _InflightStoreInfo(
+        tokens=list(range(max(1, limit))),
+        extra_key_ranges=req_b.vlm_extra_key_ranges_for_cache,
+    )
+
+    keys_a = _cache_keys(req_a)
+    keys_b = _cache_keys(req_b)
+    assert _cache_keys_from_store_info(store_b) == keys_b
+
+    got = Scheduler._common_key_prefix_len(keys_a, keys_b, limit)
+    assert got == Scheduler._common_key_prefix_len(keys_b, keys_a, limit)
+    assert 0 <= got <= limit
+
+    def _active_key(ranges: tuple[tuple[int, str], ...], pos: int) -> str | None:
+        active: str | None = None
+        for start, key in ranges:
+            if start <= pos:
+                active = key
+            else:
+                break
+        return active
+
+    expected = limit
+    for pos in range(limit):
+        if _active_key(keys_a.ranges, pos) != _active_key(keys_b.ranges, pos):
+            expected = pos
+            break
+    assert got == expected
