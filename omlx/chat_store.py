@@ -13,6 +13,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -200,49 +201,116 @@ def is_valid_attachment_id(attachment_id: object) -> bool:
     return isinstance(attachment_id, str) and bool(_SHA256_RE.match(attachment_id))
 
 
-def _collect_referenced_attachment_ids(messages: list[dict]) -> set[str]:
-    refs: set[str] = set()
+def _walk_message_attachments(
+    messages: list[dict],
+    *,
+    on_image_url: Callable[[dict], dict | None] | None = None,
+    on_file: Callable[[dict], dict | None] | None = None,
+    on_tool_image: Callable[[object], str | None] | None = None,
+    on_message: Callable[[dict], None] | None = None,
+    strip_images_flag: bool = False,
+) -> list[dict]:
+    result: list[dict] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        content = msg.get("content")
-        if isinstance(content, list):
+        out = dict(msg)
+        if on_message is not None:
+            on_message(out)
+
+        content = out.get("content")
+        if isinstance(content, list) and (
+            on_image_url is not None or on_file is not None
+        ):
+            new_parts: list[object] = []
             for part in content:
                 if not isinstance(part, dict):
+                    new_parts.append(part)
                     continue
                 part_type = part.get("type")
-                if part_type == "image_url":
+                replacement: dict | None = None
+                if part_type == "image_url" and on_image_url is not None:
                     img = part.get("image_url")
                     if isinstance(img, dict):
-                        att_id = img.get("attachment_id")
-                        if is_valid_attachment_id(att_id):
-                            refs.add(str(att_id))
-                        url_id = extract_attachment_id_from_url(img.get("url"))
-                        if url_id:
-                            refs.add(url_id)
-                elif part_type == "file":
+                        replacement = on_image_url(img)
+                elif part_type == "file" and on_file is not None:
                     file_obj = part.get("file")
                     if isinstance(file_obj, dict):
-                        att_id = file_obj.get("attachment_id")
-                        if is_valid_attachment_id(att_id):
-                            refs.add(str(att_id))
-                        url_id = extract_attachment_id_from_url(
-                            file_obj.get("attachment_url")
-                        )
-                        if url_id:
-                            refs.add(url_id)
-        tool_images = msg.get("_images")
-        if isinstance(tool_images, list):
+                        replacement = on_file(file_obj)
+                new_parts.append(replacement if replacement is not None else part)
+            out["content"] = new_parts
+
+        tool_images = out.get("_images")
+        if isinstance(tool_images, list) and tool_images and on_tool_image is not None:
+            new_tool_images: list[str] = []
             for entry in tool_images:
-                url_id = extract_attachment_id_from_url(entry)
-                if url_id:
-                    refs.add(url_id)
+                transformed = on_tool_image(entry)
+                if transformed is not None:
+                    new_tool_images.append(transformed)
+            out["_images"] = new_tool_images
+            if strip_images_flag:
+                out.pop("_imagesStripped", None)
+
+        result.append(out)
+    return result
+
+
+def _collect_referenced_attachment_ids(messages: list[dict]) -> set[str]:
+    refs: set[str] = set()
+
+    def _collect_image_url(img: dict) -> None:
+        att_id = img.get("attachment_id")
+        if is_valid_attachment_id(att_id):
+            refs.add(str(att_id))
+        url_id = extract_attachment_id_from_url(img.get("url"))
+        if url_id:
+            refs.add(url_id)
+
+    def _collect_file(file_obj: dict) -> None:
+        att_id = file_obj.get("attachment_id")
+        if is_valid_attachment_id(att_id):
+            refs.add(str(att_id))
+        url_id = extract_attachment_id_from_url(file_obj.get("attachment_url"))
+        if url_id:
+            refs.add(url_id)
+
+    def _collect_tool_image(entry: object) -> None:
+        url_id = extract_attachment_id_from_url(entry)
+        if url_id:
+            refs.add(url_id)
+
+    def _collect_image_attachments(msg: dict) -> None:
         tool_att_ids = msg.get("_imageAttachments")
         if isinstance(tool_att_ids, list):
             for att_id in tool_att_ids:
                 if is_valid_attachment_id(att_id):
                     refs.add(str(att_id))
+
+    _walk_message_attachments(
+        messages,
+        on_image_url=_collect_image_url,
+        on_file=_collect_file,
+        on_tool_image=_collect_tool_image,
+        on_message=_collect_image_attachments,
+    )
     return refs
+
+
+def _delete_unreferenced_attachment_rows(
+    connection: sqlite3.Connection, candidate_ids: Iterable[str]
+) -> list[str]:
+    removed_ids: list[str] = []
+    for att_id in candidate_ids:
+        remaining = connection.execute(
+            "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
+            (att_id,),
+        ).fetchone()
+        if remaining is not None:
+            continue
+        cursor = connection.execute("DELETE FROM attachments WHERE id = ?", (att_id,))
+        if cursor.rowcount > 0:
+            removed_ids.append(att_id)
+    return removed_ids
 
 
 def _safe_json_loads(raw: str | None, default):
@@ -419,18 +487,9 @@ class ChatStore:
             try:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
-                    for att_id in unique_ids:
-                        remaining = connection.execute(
-                            "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
-                            (att_id,),
-                        ).fetchone()
-                        if remaining is not None:
-                            continue
-                        cursor = connection.execute(
-                            "DELETE FROM attachments WHERE id = ?", (att_id,)
-                        )
-                        if cursor.rowcount > 0:
-                            removed_ids.append(att_id)
+                    removed_ids = _delete_unreferenced_attachment_rows(
+                        connection, unique_ids
+                    )
             finally:
                 connection.close()
         return self._unlink_blobs(removed_ids)
@@ -562,138 +621,106 @@ class ChatStore:
         created_ids: list[str] | None = None,
     ) -> list[dict]:
         """Extract inline data URLs from messages into content-addressed blobs."""
-        normalized: list[dict] = []
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            out = dict(msg)
-            content = out.get("content")
-            if isinstance(content, list):
-                new_parts: list[object] = []
-                doc_count = 0
-                for part in content:
-                    if not isinstance(part, dict):
-                        new_parts.append(part)
-                        continue
-                    part_type = part.get("type")
-                    if part_type == "image_url":
-                        img = part.get("image_url")
-                        if isinstance(img, dict):
-                            url = img.get("url")
-                            if isinstance(url, str) and url.startswith("data:"):
-                                parsed = parse_data_url(url)
-                                if parsed is not None:
-                                    mime_type, raw = parsed
-                                    if (
-                                        max_image_bytes is not None
-                                        and len(raw) > max_image_bytes
-                                    ):
-                                        raise ValueError(
-                                            f"Image attachment exceeds limit ({len(raw)} > {max_image_bytes} bytes)"
-                                        )
-                                    saved = self.save_attachment(
-                                        raw, mime_type=mime_type, kind="image"
-                                    )
-                                    if created_ids is not None:
-                                        created_ids.append(str(saved["id"]))
-                                    new_parts.append(
-                                        {
-                                            "type": "image_url",
-                                            "image_url": {
-                                                "url": saved["url"],
-                                                "attachment_id": saved["id"],
-                                                "mime_type": saved["mime_type"],
-                                            },
-                                        }
-                                    )
-                                    continue
-                        new_parts.append(part)
-                    elif part_type == "file":
-                        file_obj = part.get("file")
-                        if isinstance(file_obj, dict):
-                            raw_data = file_obj.get("file_data") or file_obj.get("data")
-                            if isinstance(raw_data, str) and raw_data.startswith(
-                                "data:"
-                            ):
-                                doc_count += 1
-                                if (
-                                    max_documents_per_message is not None
-                                    and doc_count > max_documents_per_message
-                                ):
-                                    raise ValueError(
-                                        f"Too many document attachments in message (max {max_documents_per_message})"
-                                    )
-                                parsed = parse_data_url(raw_data)
-                                if parsed is not None:
-                                    mime_type, raw = parsed
-                                    if (
-                                        max_document_bytes is not None
-                                        and len(raw) > max_document_bytes
-                                    ):
-                                        raise ValueError(
-                                            f"Document attachment exceeds limit ({len(raw)} > {max_document_bytes} bytes)"
-                                        )
-                                    filename = str(file_obj.get("filename") or "")
-                                    saved = self.save_attachment(
-                                        raw,
-                                        mime_type=str(
-                                            file_obj.get("mime_type") or mime_type
-                                        ),
-                                        filename=filename,
-                                        kind="document",
-                                    )
-                                    if created_ids is not None:
-                                        created_ids.append(str(saved["id"]))
-                                    new_parts.append(
-                                        {
-                                            "type": "file",
-                                            "file": {
-                                                "filename": filename,
-                                                "mime_type": saved["mime_type"],
-                                                "attachment_id": saved["id"],
-                                                "attachment_url": saved["url"],
-                                            },
-                                        }
-                                    )
-                                    continue
-                        new_parts.append(part)
-                    else:
-                        new_parts.append(part)
-                out["content"] = new_parts
+        doc_count = 0
 
-            tool_images = out.get("_images")
-            if isinstance(tool_images, list) and tool_images:
-                new_tool_images: list[str] = []
-                for entry in tool_images:
-                    if isinstance(entry, str) and entry.startswith("data:"):
-                        parsed = parse_data_url(entry)
-                        if parsed is not None:
-                            mime_type, raw = parsed
-                            if (
-                                max_image_bytes is not None
-                                and len(raw) > max_image_bytes
-                            ):
-                                raise ValueError(
-                                    f"Tool image attachment exceeds limit ({len(raw)} > {max_image_bytes} bytes)"
-                                )
-                            saved = self.save_attachment(
-                                raw, mime_type=mime_type, kind="tool_image"
-                            )
-                            if created_ids is not None:
-                                created_ids.append(str(saved["id"]))
-                            new_tool_images.append(str(saved["url"]))
-                            continue
-                    if isinstance(entry, str) and entry:
-                        new_tool_images.append(entry)
-                out["_images"] = new_tool_images
-                out.pop("_imagesStripped", None)
+        def _reset_message(_msg: dict) -> None:
+            nonlocal doc_count
+            doc_count = 0
 
-            normalized.append(out)
-        return normalized
+        def _externalize_image_url(img: dict) -> dict | None:
+            url = img.get("url")
+            if not (isinstance(url, str) and url.startswith("data:")):
+                return None
+            parsed = parse_data_url(url)
+            if parsed is None:
+                return None
+            mime_type, raw = parsed
+            if max_image_bytes is not None and len(raw) > max_image_bytes:
+                raise ValueError(
+                    f"Image attachment exceeds limit ({len(raw)} > {max_image_bytes} bytes)"
+                )
+            saved = self.save_attachment(raw, mime_type=mime_type, kind="image")
+            if created_ids is not None:
+                created_ids.append(str(saved["id"]))
+            return {
+                "type": "image_url",
+                "image_url": {
+                    "url": saved["url"],
+                    "attachment_id": saved["id"],
+                    "mime_type": saved["mime_type"],
+                },
+            }
+
+        def _externalize_file(file_obj: dict) -> dict | None:
+            nonlocal doc_count
+            raw_data = file_obj.get("file_data") or file_obj.get("data")
+            if not (isinstance(raw_data, str) and raw_data.startswith("data:")):
+                return None
+            doc_count += 1
+            if (
+                max_documents_per_message is not None
+                and doc_count > max_documents_per_message
+            ):
+                raise ValueError(
+                    f"Too many document attachments in message (max {max_documents_per_message})"
+                )
+            parsed = parse_data_url(raw_data)
+            if parsed is None:
+                return None
+            mime_type, raw = parsed
+            if max_document_bytes is not None and len(raw) > max_document_bytes:
+                raise ValueError(
+                    f"Document attachment exceeds limit ({len(raw)} > {max_document_bytes} bytes)"
+                )
+            filename = str(file_obj.get("filename") or "")
+            saved = self.save_attachment(
+                raw,
+                mime_type=str(file_obj.get("mime_type") or mime_type),
+                filename=filename,
+                kind="document",
+            )
+            if created_ids is not None:
+                created_ids.append(str(saved["id"]))
+            return {
+                "type": "file",
+                "file": {
+                    "filename": filename,
+                    "mime_type": saved["mime_type"],
+                    "attachment_id": saved["id"],
+                    "attachment_url": saved["url"],
+                },
+            }
+
+        def _externalize_tool_image(entry: object) -> str | None:
+            if isinstance(entry, str) and entry.startswith("data:"):
+                parsed = parse_data_url(entry)
+                if parsed is not None:
+                    mime_type, raw = parsed
+                    if max_image_bytes is not None and len(raw) > max_image_bytes:
+                        raise ValueError(
+                            f"Tool image attachment exceeds limit ({len(raw)} > {max_image_bytes} bytes)"
+                        )
+                    saved = self.save_attachment(
+                        raw, mime_type=mime_type, kind="tool_image"
+                    )
+                    if created_ids is not None:
+                        created_ids.append(str(saved["id"]))
+                    return str(saved["url"])
+            if isinstance(entry, str) and entry:
+                return entry
+            return None
+
+        return _walk_message_attachments(
+            messages,
+            on_image_url=_externalize_image_url,
+            on_file=_externalize_file,
+            on_tool_image=_externalize_tool_image,
+            on_message=_reset_message,
+            strip_images_flag=True,
+        )
 
     def _hydrate_messages_for_export(self, messages: list[dict]) -> list[dict]:
         """Inline stored attachment bytes as data URLs for portable JSON export."""
-        hydrated: list[dict] = []
         cache: dict[str, str | None] = {}
 
         def _data_url_for(att_id: str, fallback_mime: str = "") -> str | None:
@@ -716,86 +743,54 @@ class ChatStore:
             cache[att_id] = url
             return url
 
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            out = dict(msg)
-            content = out.get("content")
-            if isinstance(content, list):
-                new_parts: list[object] = []
-                for part in content:
-                    if not isinstance(part, dict):
-                        new_parts.append(part)
-                        continue
-                    part_type = part.get("type")
-                    if part_type == "image_url":
-                        img = part.get("image_url")
-                        if isinstance(img, dict):
-                            att_id = img.get(
-                                "attachment_id"
-                            ) or extract_attachment_id_from_url(img.get("url"))
-                            if is_valid_attachment_id(att_id):
-                                data_url = _data_url_for(
-                                    str(att_id), str(img.get("mime_type") or "")
-                                )
-                                if data_url:
-                                    new_parts.append(
-                                        {
-                                            "type": "image_url",
-                                            "image_url": {"url": data_url},
-                                        }
-                                    )
-                                    continue
-                        new_parts.append(part)
-                    elif part_type == "file":
-                        file_obj = part.get("file")
-                        if isinstance(file_obj, dict):
-                            att_id = file_obj.get(
-                                "attachment_id"
-                            ) or extract_attachment_id_from_url(
-                                file_obj.get("attachment_url")
-                            )
-                            if is_valid_attachment_id(att_id):
-                                data_url = _data_url_for(
-                                    str(att_id), str(file_obj.get("mime_type") or "")
-                                )
-                                if data_url:
-                                    new_parts.append(
-                                        {
-                                            "type": "file",
-                                            "file": {
-                                                "filename": file_obj.get(
-                                                    "filename", ""
-                                                ),
-                                                "mime_type": file_obj.get(
-                                                    "mime_type", ""
-                                                ),
-                                                "file_data": data_url,
-                                            },
-                                        }
-                                    )
-                                    continue
-                        new_parts.append(part)
-                    else:
-                        new_parts.append(part)
-                out["content"] = new_parts
+        def _hydrate_image_url(img: dict) -> dict | None:
+            att_id = img.get("attachment_id") or extract_attachment_id_from_url(
+                img.get("url")
+            )
+            if not is_valid_attachment_id(att_id):
+                return None
+            data_url = _data_url_for(str(att_id), str(img.get("mime_type") or ""))
+            if not data_url:
+                return None
+            return {
+                "type": "image_url",
+                "image_url": {"url": data_url},
+            }
 
-            tool_images = out.get("_images")
-            if isinstance(tool_images, list) and tool_images:
-                new_tool_images: list[str] = []
-                for entry in tool_images:
-                    att_id = extract_attachment_id_from_url(entry)
-                    if att_id:
-                        data_url = _data_url_for(att_id)
-                        if data_url:
-                            new_tool_images.append(data_url)
-                            continue
-                    if isinstance(entry, str):
-                        new_tool_images.append(entry)
-                out["_images"] = new_tool_images
+        def _hydrate_file(file_obj: dict) -> dict | None:
+            att_id = file_obj.get("attachment_id") or extract_attachment_id_from_url(
+                file_obj.get("attachment_url")
+            )
+            if not is_valid_attachment_id(att_id):
+                return None
+            data_url = _data_url_for(str(att_id), str(file_obj.get("mime_type") or ""))
+            if not data_url:
+                return None
+            return {
+                "type": "file",
+                "file": {
+                    "filename": file_obj.get("filename", ""),
+                    "mime_type": file_obj.get("mime_type", ""),
+                    "file_data": data_url,
+                },
+            }
 
-            hydrated.append(out)
-        return hydrated
+        def _hydrate_tool_image(entry: object) -> str | None:
+            att_id = extract_attachment_id_from_url(entry)
+            if att_id:
+                data_url = _data_url_for(att_id)
+                if data_url:
+                    return data_url
+            if isinstance(entry, str):
+                return entry
+            return None
+
+        return _walk_message_attachments(
+            messages,
+            on_image_url=_hydrate_image_url,
+            on_file=_hydrate_file,
+            on_tool_image=_hydrate_tool_image,
+        )
 
     def _row_to_metadata(self, row: sqlite3.Row) -> dict[str, object]:
         return {
@@ -947,16 +942,10 @@ class ChatStore:
                                 )
 
                         removed_from_chat = prev_ids - referenced_ids
-                        for att_id in removed_from_chat:
-                            remaining = connection.execute(
-                                "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
-                                (att_id,),
-                            ).fetchone()
-                            if remaining is None:
-                                connection.execute(
-                                    "DELETE FROM attachments WHERE id = ?", (att_id,)
-                                )
-                                orphan_ids.append(att_id)
+                        if removed_from_chat:
+                            orphan_ids = _delete_unreferenced_attachment_rows(
+                                connection, removed_from_chat
+                            )
                 finally:
                     connection.close()
         except Exception:
@@ -1058,16 +1047,9 @@ class ChatStore:
                     )
                     deleted_chat = cursor.rowcount > 0
                     if deleted_chat and linked_ids:
-                        for att_id in linked_ids:
-                            remaining = connection.execute(
-                                "SELECT 1 FROM chat_attachments WHERE attachment_id = ? LIMIT 1",
-                                (att_id,),
-                            ).fetchone()
-                            if remaining is None:
-                                connection.execute(
-                                    "DELETE FROM attachments WHERE id = ?", (att_id,)
-                                )
-                                orphan_ids.append(att_id)
+                        orphan_ids = _delete_unreferenced_attachment_rows(
+                            connection, linked_ids
+                        )
             finally:
                 connection.close()
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for authenticated cluster admin route handlers."""
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2235,3 +2236,250 @@ def test_staging_for_and_run_staging_job_reject_unconfined_paths(tmp_path, monke
     assert snapshot["status"] == "failed"
     assert snapshot["ready"] is False
     assert "not found within configured model directories" in snapshot["error"]
+
+
+def test_run_staging_job_stages_peers_concurrently_with_bounded_streams(
+    tmp_path, monkeypatch
+):
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+    from omlx.cluster.staging import ShardInfo, StagingResult
+
+    _models_dir, valid_model, _outside_canary, _symlink = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(
+        routes,
+        "model_staging_inventory",
+        lambda _path: {"sidecars": {"config.json": 2}},
+    )
+    monkeypatch.setattr(
+        routes,
+        "index_shards",
+        lambda _path: (
+            ShardInfo("model-00000.safetensors", 100, frozenset(range(18)), True),
+        ),
+    )
+    monkeypatch.setattr(routes, "remote_model_dir", lambda _ssh, path: path)
+    monkeypatch.setattr(routes, "remote_file_sizes", lambda _ssh, _path: {})
+    monkeypatch.setattr(routes, "fabric_transfer_address", lambda _ssh, ips: ips[0])
+
+    remote_count = 8
+    barrier = threading.Barrier(4, timeout=2.0)
+    seen_parallels: list[int] = []
+    lock = threading.Lock()
+
+    def fake_stage(plan, *, parallel, expected_sizes, **_kwargs):
+        with lock:
+            seen_parallels.append(parallel)
+        if plan.node_id in {"peer-1", "peer-2", "peer-3", "peer-4"}:
+            barrier.wait()
+        return StagingResult(
+            node_id=plan.node_id,
+            copied=tuple(expected_sizes),
+            bytes_copied=sum(expected_sizes.values()),
+            seconds=0.1,
+        )
+
+    monkeypatch.setattr(routes, "stage_files_from_source", fake_stage)
+
+    hosts = (
+        ClusterHost(node_id="local", ssh="127.0.0.1", ips=("10.0.0.1",)),
+        *(
+            ClusterHost(
+                node_id=f"peer-{idx}",
+                ssh=f"peer-{idx}.local",
+                ips=(f"10.0.0.{idx + 1}",),
+            )
+            for idx in range(1, remote_count + 1)
+        ),
+    )
+    assignments = (
+        PipelineAssignment(
+            rank=0,
+            node_id="local",
+            start_layer=0,
+            end_layer=2,
+            layer_weight_bytes=10,
+            fixed_weight_bytes=1,
+            reserve_bytes=10,
+            capacity_bytes=100,
+        ),
+        *(
+            PipelineAssignment(
+                rank=idx,
+                node_id=f"peer-{idx}",
+                start_layer=idx * 2,
+                end_layer=(idx + 1) * 2,
+                layer_weight_bytes=10,
+                fixed_weight_bytes=0,
+                reserve_bytes=10,
+                capacity_bytes=100,
+            )
+            for idx in range(1, remote_count + 1)
+        ),
+    )
+    job_id = "b" * 24
+    routes._record_staging_job(
+        {
+            "job_id": job_id,
+            "status": "queued",
+            "ready": False,
+            "model_path": str(valid_model),
+            "created_at": 0.0,
+            "updated_at": 0.0,
+            "error": "",
+            "nodes": {
+                a.node_id: {
+                    "node_id": a.node_id,
+                    "rank": a.rank,
+                    "status": "queued",
+                    "files_total": 0,
+                    "files_completed": 0,
+                    "bytes_total": 0,
+                    "bytes_completed": 0,
+                    "files": {},
+                    "error": "",
+                }
+                for a in assignments
+            },
+        }
+    )
+    deployment = ClusterDeployment(
+        deployment_id="dep-parallel",
+        model=str(valid_model),
+        backend="ring",
+        hosts=hosts,
+        assignments=assignments,
+        plan_hash="0" * 64,
+    )
+
+    routes._run_staging_job(job_id, deployment, source_host="127.0.0.1", parallel=8)
+    snapshot = routes._staging_job_snapshot(job_id)
+
+    assert snapshot is not None
+    assert snapshot["status"] == "completed"
+    assert snapshot["ready"] is True
+    assert all(node["status"] == "ready" for node in snapshot["nodes"].values())
+    assert len(seen_parallels) == remote_count + 1
+    max_allowed = routes._MAX_TOTAL_STAGING_STREAMS // routes._MAX_STAGING_PEER_WORKERS
+    assert all(1 <= value <= max_allowed for value in seen_parallels)
+
+
+def test_run_staging_job_isolates_peer_failures_and_reports_in_rank_order(
+    tmp_path, monkeypatch
+):
+    from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+    from omlx.cluster.planner import PipelineAssignment
+    from omlx.cluster.staging import InsufficientDiskError, ShardInfo, StagingResult
+
+    _models_dir, valid_model, _outside_canary, _symlink = _setup_confinement_dirs(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(
+        routes,
+        "model_staging_inventory",
+        lambda _path: {"sidecars": {"config.json": 2}},
+    )
+    monkeypatch.setattr(
+        routes,
+        "index_shards",
+        lambda _path: (
+            ShardInfo("model-00000.safetensors", 100, frozenset(range(10)), True),
+        ),
+    )
+    monkeypatch.setattr(routes, "remote_model_dir", lambda _ssh, path: path)
+    monkeypatch.setattr(routes, "remote_file_sizes", lambda _ssh, _path: {})
+    monkeypatch.setattr(routes, "fabric_transfer_address", lambda _ssh, ips: ips[0])
+
+    # Force rank 4 to fail before rank 2 raises, verifying rank-ordered reporting.
+    rank4_failed = threading.Event()
+
+    def fake_stage(plan, *, expected_sizes, **_kwargs):
+        if plan.node_id == "peer-4":
+            rank4_failed.set()
+            return StagingResult(
+                node_id=plan.node_id,
+                failed=("model-00000.safetensors",),
+            )
+        if plan.node_id == "peer-2":
+            assert rank4_failed.wait(timeout=2.0)
+            raise InsufficientDiskError("disk full on peer-2")
+        return StagingResult(
+            node_id=plan.node_id,
+            copied=tuple(expected_sizes),
+            bytes_copied=sum(expected_sizes.values()),
+            seconds=0.1,
+        )
+
+    monkeypatch.setattr(routes, "stage_files_from_source", fake_stage)
+
+    hosts = (
+        ClusterHost(node_id="local", ssh="127.0.0.1", ips=("10.0.0.1",)),
+        ClusterHost(node_id="peer-1", ssh="peer-1.local", ips=("10.0.0.2",)),
+        ClusterHost(node_id="peer-2", ssh="peer-2.local", ips=("10.0.0.3",)),
+        ClusterHost(node_id="peer-3", ssh="peer-3.local", ips=("10.0.0.4",)),
+        ClusterHost(node_id="peer-4", ssh="peer-4.local", ips=("10.0.0.5",)),
+    )
+    assignments = tuple(
+        PipelineAssignment(
+            rank=idx,
+            node_id=host.node_id,
+            start_layer=idx * 2,
+            end_layer=(idx + 1) * 2,
+            layer_weight_bytes=10,
+            fixed_weight_bytes=1 if idx == 0 else 0,
+            reserve_bytes=10,
+            capacity_bytes=100,
+        )
+        for idx, host in enumerate(hosts)
+    )
+    job_id = "c" * 24
+    routes._record_staging_job(
+        {
+            "job_id": job_id,
+            "status": "queued",
+            "ready": False,
+            "model_path": str(valid_model),
+            "created_at": 0.0,
+            "updated_at": 0.0,
+            "error": "",
+            "nodes": {
+                a.node_id: {
+                    "node_id": a.node_id,
+                    "rank": a.rank,
+                    "status": "queued",
+                    "files_total": 0,
+                    "files_completed": 0,
+                    "bytes_total": 0,
+                    "bytes_completed": 0,
+                    "files": {},
+                    "error": "",
+                }
+                for a in assignments
+            },
+        }
+    )
+    deployment = ClusterDeployment(
+        deployment_id="dep-fail-order",
+        model=str(valid_model),
+        backend="ring",
+        hosts=hosts,
+        assignments=assignments,
+        plan_hash="0" * 64,
+    )
+
+    routes._run_staging_job(job_id, deployment, source_host="127.0.0.1", parallel=4)
+    snapshot = routes._staging_job_snapshot(job_id)
+
+    assert snapshot is not None
+    assert snapshot["status"] == "failed"
+    assert snapshot["ready"] is False
+    assert snapshot["nodes"]["local"]["status"] == "ready"
+    assert snapshot["nodes"]["peer-1"]["status"] == "ready"
+    assert snapshot["nodes"]["peer-3"]["status"] == "ready"
+    assert snapshot["nodes"]["peer-2"]["status"] == "failed"
+    assert "disk full on peer-2" in snapshot["nodes"]["peer-2"]["error"]
+    assert snapshot["nodes"]["peer-4"]["status"] == "failed"
+    assert "model-00000.safetensors" in snapshot["nodes"]["peer-4"]["error"]
+    assert snapshot["error"] == "Model staging failed on peer-2, peer-4"

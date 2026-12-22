@@ -2,11 +2,14 @@
 """Tests for EnginePool functionality."""
 
 import asyncio
+import builtins
 import concurrent.futures
 import json
 import logging
 import shutil
+import struct
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -6525,3 +6528,299 @@ class TestPoolLockReleaseAndMemoryReservations:
             await asyncio.wait_for(task_a, timeout=2.0)
             assert pool.reserved_load_memory == 0
             assert pool.current_model_memory == 4 * gb
+
+
+class TestEngineEntryResidencyCache:
+    """Verify EngineEntry caches static checkpoint residency metadata."""
+
+    @staticmethod
+    def _write_safetensors_header(path: Path, header: dict) -> None:
+        encoded = json.dumps(header).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(encoded)) + encoded)
+
+    @classmethod
+    def _make_qwen4_moe_checkpoint(cls, model_dir: Path, ple_bytes: int = 1024) -> Path:
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen4_exp", "num_experts_per_tok": 8})
+        )
+        ple_key = "model.language_model.ngram_embedding.shard_0.weight"
+        header = {
+            ple_key: {
+                "dtype": "U8",
+                "shape": [ple_bytes],
+                "data_offsets": [0, ple_bytes],
+            }
+        }
+        off = ple_bytes
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for field, sz in (("weight", 4096), ("scales", 512)):
+                key = f"model.layers.0.mlp.switch_glu.{proj}.{field}"
+                header[key] = {
+                    "dtype": "U8",
+                    "shape": [32, 8, sz // 256],
+                    "data_offsets": [off, off + sz],
+                }
+                off += sz
+        cls._write_safetensors_header(model_dir / "model.safetensors", header)
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: "model.safetensors" for k in header}})
+        )
+        return model_dir
+
+    @classmethod
+    def _make_deepseek_v41_checkpoint(cls, model_dir: Path) -> Path:
+        model_dir.mkdir(parents=True, exist_ok=True)
+        dim, inter, n_experts = 16, 16, 16
+        engram_key = "language_model.layers.0.engram.embed.weight"
+        config = {
+            "model_type": "deepseek_v41",
+            "dim": dim,
+            "moe_inter_dim": inter,
+            "n_layers": 1,
+            "n_routed_experts": n_experts,
+            "n_activated_experts": 4,
+            "omlx_deepseek_v41": {
+                "version": 1,
+                "engram_tables": {
+                    "0": {
+                        "weight_file": "model.safetensors",
+                        "weight_key": engram_key,
+                    }
+                },
+            },
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        header = {}
+        off = 0
+        engram_bytes = 2048
+        header[engram_key] = {
+            "dtype": "BF16",
+            "shape": [engram_bytes // 2],
+            "data_offsets": [off, off + engram_bytes],
+        }
+        off += engram_bytes
+        for proj in ("w1", "w3", "w2"):
+            key = f"language_model.layers.0.ffn.experts.{proj}.weight"
+            nbytes = n_experts * dim * inter * 2
+            header[key] = {
+                "dtype": "BF16",
+                "shape": [n_experts, dim, inter],
+                "data_offsets": [off, off + nbytes],
+            }
+            off += nbytes
+        draft_key = "language_model.mtp.embed.weight"
+        header[draft_key] = {
+            "dtype": "BF16",
+            "shape": [512],
+            "data_offsets": [off, off + 1024],
+        }
+        cls._write_safetensors_header(model_dir / "model.safetensors", header)
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: "model.safetensors" for k in header}})
+        )
+        return model_dir
+
+    @classmethod
+    def _make_dflash_checkpoint(cls, model_dir: Path) -> Path:
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+        cls._write_safetensors_header(
+            model_dir / "model.safetensors",
+            {"w": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]}},
+        )
+        dflash_dir = model_dir / "dflash"
+        dflash_dir.mkdir()
+        (dflash_dir / "config.json").write_text(json.dumps({"model_type": "dflash"}))
+        cls._write_safetensors_header(
+            dflash_dir / "model.safetensors",
+            {"w": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]}},
+        )
+        return model_dir
+
+    def test_acquire_loaded_engine_does_zero_disk_io_after_load(
+        self, tmp_path, monkeypatch
+    ):
+        qwen4_dir = self._make_qwen4_moe_checkpoint(tmp_path / "qwen4")
+        v41_dir = self._make_deepseek_v41_checkpoint(tmp_path / "v41")
+        dflash_dir = self._make_dflash_checkpoint(tmp_path / "dflash")
+
+        pool = _make_pool(ceiling=10**9)
+        pool._get_residency_ceiling = lambda: 10**9
+
+        cases = [
+            (
+                "qwen4",
+                qwen4_dir,
+                "qwen4_exp",
+                ModelSettings(
+                    moe_expert_offload_enabled=True,
+                    moe_expert_offload_resident_fraction=0.25,
+                ),
+            ),
+            (
+                "v41",
+                v41_dir,
+                "deepseek_v41",
+                ModelSettings(
+                    moe_expert_offload_enabled=True,
+                    moe_expert_offload_resident_fraction=0.25,
+                ),
+            ),
+            (
+                "dflash",
+                dflash_dir,
+                "qwen3_moe",
+                ModelSettings(dflash_enabled=True),
+            ),
+        ]
+
+        engines = {}
+        for model_id, model_dir, cfg_type, settings in cases:
+            engine = SimpleNamespace(runtime_failed_reason=None)
+            engines[model_id] = engine
+            entry = EngineEntry(
+                model_id=model_id,
+                model_path=str(model_dir),
+                model_type="vlm",
+                engine_type="vlm",
+                config_model_type=cfg_type,
+                estimated_size=10**6,
+                engine=engine,
+            )
+            pool._entries[model_id] = entry
+            entry.runtime_settings_signature = pool._engine_runtime_signature(
+                model_id, settings
+            )
+
+        orig_glob = Path.glob
+        orig_stat = Path.stat
+        orig_open = builtins.open
+        root_str = str(tmp_path.resolve())
+
+        def forbid_glob(path_self, pattern):
+            if str(path_self).startswith(root_str):
+                raise AssertionError(f"Unexpected Path.glob on {path_self} ({pattern})")
+            return orig_glob(path_self, pattern)
+
+        def forbid_stat(path_self, *args, **kwargs):
+            if str(path_self).startswith(root_str):
+                raise AssertionError(f"Unexpected Path.stat on {path_self}")
+            return orig_stat(path_self, *args, **kwargs)
+
+        def forbid_open(file, *args, **kwargs):
+            if str(file).startswith(root_str):
+                raise AssertionError(f"Unexpected open on {file}")
+            return orig_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "glob", forbid_glob)
+        monkeypatch.setattr(Path, "stat", forbid_stat)
+        monkeypatch.setattr(builtins, "open", forbid_open)
+
+        for model_id, _, _, settings in cases:
+            for _ in range(5):
+                assert (
+                    pool._acquire_loaded_engine(model_id, False, False, settings)
+                    is engines[model_id]
+                )
+
+        # Settings changes still recompute signatures in memory and trigger reload.
+        changed_qwen4 = ModelSettings(
+            moe_expert_offload_enabled=True,
+            moe_expert_offload_resident_fraction=0.5,
+            qwen4_ple_ssd_offload=True,
+        )
+        assert pool._acquire_loaded_engine("qwen4", False, False, changed_qwen4) is None
+        qwen4_sig = dict(pool._engine_runtime_signature("qwen4", changed_qwen4))
+        assert qwen4_sig["moe_expert_offload_resident_fraction"] == "0.5"
+        assert qwen4_sig["qwen4_ple_ssd_offload"] == "True"
+
+        changed_v41 = ModelSettings(
+            moe_expert_offload_enabled=True,
+            moe_expert_offload_resident_fraction=0.5,
+            deepseek_v41_engram_ssd_offload=True,
+        )
+        assert pool._acquire_loaded_engine("v41", False, False, changed_v41) is None
+        v41_sig = dict(pool._engine_runtime_signature("v41", changed_v41))
+        assert v41_sig["moe_expert_offload_resident_fraction"] == "0.5"
+        assert v41_sig["deepseek_v41_engram_ssd_offload"] == "True"
+
+        changed_dflash = ModelSettings(dflash_enabled=False)
+        assert (
+            pool._acquire_loaded_engine("dflash", False, False, changed_dflash) is None
+        )
+        dflash_sig = dict(pool._engine_runtime_signature("dflash", changed_dflash))
+        assert dflash_sig["dflash_enabled"] == "False"
+
+    @pytest.mark.asyncio
+    async def test_unload_and_discovery_refresh_clear_residency_cache(self, tmp_path):
+        model_dir = self._make_qwen4_moe_checkpoint(tmp_path / "qwen4", ple_bytes=100)
+        pool = _make_pool(ceiling=10**9)
+        pool._get_residency_ceiling = lambda: 10**9
+        pool.discover_models(str(tmp_path))
+
+        entry = pool._entries["qwen4"]
+        _, _, est_before = pool._qwen4_ple_offload_status(entry, None)
+        assert est_before.ple_bytes == 100
+
+        # Replace checkpoint with a larger PLE table; cached entry still sees 100.
+        self._make_qwen4_moe_checkpoint(model_dir, ple_bytes=500)
+        _, _, est_cached = pool._qwen4_ple_offload_status(entry, None)
+        assert est_cached.ple_bytes == 100
+
+        # Unload clears the cache on the entry so the updated files are observed.
+        mock_engine = MagicMock()
+        mock_engine.stop = AsyncMock()
+        entry.engine = mock_engine
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_mx.get_active_memory.return_value = 0
+            await pool._unload_engine("qwen4")
+
+        _, _, est_after_unload = pool._qwen4_ple_offload_status(entry, None)
+        assert est_after_unload.ple_bytes == 500
+
+        # Refreshing discovery on a loaded entry also clears its residency cache.
+        entry.engine = MagicMock()
+        self._make_qwen4_moe_checkpoint(model_dir, ple_bytes=900)
+        pool.discover_models(str(tmp_path))
+        _, _, est_after_refresh = pool._qwen4_ple_offload_status(
+            pool._entries["qwen4"], None
+        )
+        assert est_after_refresh.ple_bytes == 900
+
+    def test_moe_offload_fit_scans_checkpoint_headers_once(self, tmp_path, monkeypatch):
+        model_dir = self._make_qwen4_moe_checkpoint(tmp_path / "qwen4")
+        pool = _make_pool(ceiling=10**9)
+        pool._get_residency_ceiling = lambda: 10**9
+        pool._process_memory_enforcer = SimpleNamespace(_prefill_headroom_safety=0.9)
+        entry = EngineEntry(
+            model_id="qwen4",
+            model_path=str(model_dir),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="qwen4_exp",
+            estimated_size=20_000,
+        )
+
+        orig_open = builtins.open
+        shard_opens = 0
+        shard_path = str(model_dir / "model.safetensors")
+
+        def counting_open(file, *args, **kwargs):
+            nonlocal shard_opens
+            if str(file) == shard_path:
+                shard_opens += 1
+            return orig_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", counting_open)
+        with patch("omlx.engine_pool._MOE_OFFLOAD_PROMPT_RESERVE", 0):
+            fit = pool.moe_offload_fit(entry, ModelSettings(), 18_000)
+
+        assert fit["status"] in ("fit", "resident", "no_fit")
+        # One open from qwen4_exp_residency_estimate and one from
+        # summarize_offload_admission; binary search probes do zero extra opens.
+        assert shard_opens <= 2
