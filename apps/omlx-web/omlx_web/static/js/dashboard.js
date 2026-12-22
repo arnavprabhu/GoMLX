@@ -2667,14 +2667,61 @@
                 }
             },
 
+            announceMcpSuccess(message) {
+                const text = String(message ?? '').trim();
+                if (!text) return;
+                if (typeof window.omlxToast === 'function') {
+                    window.omlxToast('success', text);
+                } else {
+                    window.omlxAnnounce?.(text, 'polite');
+                }
+            },
+
+            mcpToolsToggleLabel(srv) {
+                const count = Number(srv?.tools_count || 0);
+                const name = srv?.name || '';
+                const template = window.t?.('settings.mcp.tools_toggle_label');
+                if (template && template !== 'settings.mcp.tools_toggle_label') {
+                    return template.replace('{count}', count).replace('{server}', name);
+                }
+                return `${count} tools for ${name}`;
+            },
+
+            mcpReconnectButtonLabel(serverName) {
+                const name = serverName || '';
+                if (this.mcpReconnecting[name]) {
+                    const template = window.t?.('settings.mcp.reconnecting_server_label');
+                    if (template && template !== 'settings.mcp.reconnecting_server_label') {
+                        return template.replace('{server}', name);
+                    }
+                    return `Reconnecting ${name}…`;
+                }
+                const template = window.t?.('settings.mcp.reconnect_server_label');
+                if (template && template !== 'settings.mcp.reconnect_server_label') {
+                    return template.replace('{server}', name);
+                }
+                return `Reconnect ${name}`;
+            },
+
             async reconnectMcpServer(serverName) {
                 if (!serverName || this.mcpReconnecting[serverName]) return;
                 this.mcpReconnecting = { ...this.mcpReconnecting, [serverName]: true };
                 try {
-                    await this._mcpAction('/admin/api/mcp/reconnect', {
+                    const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
                     });
+                    if (ok) {
+                        const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
+                        if (!this.mcpError && (!updated || (!updated.error && updated.state !== 'error'))) {
+                            const stateLabel = this.mcpStateLabel(updated?.state || 'connected');
+                            const template = window.t?.('settings.mcp.reconnect_success');
+                            const msg = (template && template !== 'settings.mcp.reconnect_success')
+                                ? template.replace('{server}', serverName).replace('{state}', stateLabel)
+                                : `Reconnected ${serverName} (${stateLabel}).`;
+                            this.announceMcpSuccess(msg);
+                        }
+                    }
                 } finally {
                     const next = { ...this.mcpReconnecting };
                     delete next[serverName];
@@ -2686,9 +2733,17 @@
                 if (this.mcpRefreshingTools) return;
                 this.mcpRefreshingTools = true;
                 try {
-                    await this._mcpAction('/admin/api/mcp/refresh-tools', {
+                    const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
                     });
+                    if (ok && !this.mcpError) {
+                        const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
+                        const template = window.t?.('settings.mcp.refresh_tools_success');
+                        const msg = (template && template !== 'settings.mcp.refresh_tools_success')
+                            ? template.replace('{count}', count)
+                            : `MCP tools refreshed (${count} tools).`;
+                        this.announceMcpSuccess(msg);
+                    }
                 } finally {
                     this.mcpRefreshingTools = false;
                 }

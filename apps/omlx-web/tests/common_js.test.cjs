@@ -376,3 +376,26 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     scheduled[0].fn();
     assert.deepEqual(revoked, ['blob:delayed']);
 });
+
+test('domId generates deterministic, valid, collision-resistant HTML IDs', () => {
+    const { common } = loadCommon();
+    const idDot = common.domId('mcp-server-tools', 'my.srv');
+    const idDash = common.domId('mcp-server-tools', 'my-srv');
+    const idUpper = common.domId('mcp-server-tools', 'My.Srv');
+    const idUnicode = common.domId('mcp-server-tools', '서버/이름');
+    const idEmpty = common.domId('mcp-server-tools', '');
+    const idPunct = common.domId('mcp-server-tools', '///');
+
+    // Deterministic across calls
+    assert.equal(idDot, common.domId('mcp-server-tools', 'my.srv'));
+    // Distinct for punctuation, case, and punctuation-only differences
+    assert.notEqual(idDot, idDash);
+    assert.notEqual(idDot, idUpper);
+    assert.notEqual(idEmpty, idPunct);
+
+    // Valid HTML IDs and CSS-selector-safe lowercase ASCII
+    for (const id of [idDot, idDash, idUpper, idUnicode, idEmpty, idPunct]) {
+        assert.match(id, /^[a-z][a-z0-9-]+$/);
+        assert.ok(id.startsWith('mcp-server-tools-'));
+    }
+});
