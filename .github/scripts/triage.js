@@ -42,11 +42,10 @@ const TEMPLATE_URL = 'https://github.com/arnavprabhu/GoMLX/blob/main/.github/pul
 const TLDR_SINCE = Date.parse('2026-11-25T08:08:53Z');
 const TLDR_GRACE_MS = 5 * 60 * 1000;
 const TLDR_LABEL = 'needs-tldr';
-const TLDR_BOX = 'I wrote the TL;DR myself. No AI wrote or edited it.';
 const TLDR_CLOSE_TAIL =
   `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically ` +
   "(GitHub can't reopen it if you force-push the branch while it's closed). " +
-  `The TL;DR and the tick must come from you, not from an AI. See ${TLDR_POLICY_URL}.`;
+  `See ${TLDR_POLICY_URL}.`;
 const CHECKLIST_BOXES = [
   ['CONTRIBUTING.md', '"I read CONTRIBUTING.md"'],
   ['I understand every change', '"I understand every change in this PR and can explain it in review"'],
@@ -115,7 +114,6 @@ function tldrText(body) {
 function tldrMissing(body) {
   const missing = [];
   if (!tldrText(body)) missing.push('a TL;DR at the top');
-  if (!ticked(body, TLDR_BOX)) missing.push(`a tick in the box "${TLDR_BOX}"`);
   return missing;
 }
 

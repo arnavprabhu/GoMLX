@@ -44,6 +44,7 @@ from omlx.api.responses_utils import (
     convert_responses_tools,
     split_namespace_tool_name,
 )
+from omlx.api.stream_lifecycle import format_openai_sse_error_body
 from omlx.api.utils import (
     _LONE_SURROGATE_RE,
     clean_output_text,
@@ -59,7 +60,6 @@ from omlx.server import (
     _error_body_for,
     _is_anthropic_route,
     _is_api_route,
-    _streaming_error_payload,
     prefill_memory_exceeded_handler,
     scheduler_queue_full_handler,
 )
@@ -204,9 +204,9 @@ def test_server_http_error_envelopes_and_route_classification(
         assert mem_body["estimated_bytes"] == est_bytes
         assert mem_body["limit_bytes"] == lim_bytes
 
-    stream_mem = _streaming_error_payload(mem_exc, "chat")
+    stream_mem = format_openai_sse_error_body(mem_exc)
     assert stream_mem["error"]["code"] == "prefill_memory_exceeded"
-    stream_generic = _streaming_error_payload(RuntimeError(message), "chat")
+    stream_generic = format_openai_sse_error_body(RuntimeError(message))
     assert stream_generic == {"error": {"message": message, "type": "server_error"}}
 
 
@@ -1059,31 +1059,34 @@ def test_prop_logit_bias_validation_and_ban_semantics(
 def test_utf8_text_sniffer_rejects_nul_and_invalid_utf8_bytes(payload: bytes) -> None:
     from omlx.api.markitdown import (
         MarkItDownRequestError,
-        is_utf8_text_bytes,
         validate_utf8_text_bytes,
     )
 
-    accepted = is_utf8_text_bytes(payload)
     if b"\x00" in payload:
-        assert accepted is False
+        try:
+            validate_utf8_text_bytes(payload)
+        except MarkItDownRequestError as exc:
+            assert exc.status_code == 400
+        else:
+            raise AssertionError("Expected MarkItDownRequestError for NUL bytes")
         return
 
     try:
         decoded = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
-        assert accepted is False
-        return
-
-    if accepted:
-        assert validate_utf8_text_bytes(payload) == decoded
-    else:
         try:
             validate_utf8_text_bytes(payload)
         except MarkItDownRequestError as exc:
             assert exc.status_code == 400
-            assert "control" in exc.detail.lower()
         else:
-            raise AssertionError("Expected MarkItDownRequestError for rejected payload")
+            raise AssertionError("Expected MarkItDownRequestError for invalid UTF-8")
+        return
+
+    try:
+        assert validate_utf8_text_bytes(payload) == decoded
+    except MarkItDownRequestError as exc:
+        assert exc.status_code == 400
+        assert "control" in exc.detail.lower()
 
 
 @given(
@@ -1106,11 +1109,11 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
     from omlx.api.markitdown import (
         MarkItDownFile,
         decode_plain_text_attachment,
-        is_utf8_text_bytes,
+        validate_utf8_text_bytes,
     )
 
     raw = text.encode("utf-8")
-    assert is_utf8_text_bytes(raw) is True
+    assert validate_utf8_text_bytes(raw) == raw.decode("utf-8-sig")
     rendered = decode_plain_text_attachment(
         MarkItDownFile(filename=filename, mime_type="text/plain", data=raw)
     )
@@ -1119,3 +1122,119 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
     assert lines[-1].startswith("```")
     assert len(lines[-1]) == len(lines[0]) - len(lines[0].lstrip("`"))
     assert text.strip("\r\n") in rendered
+
+
+@given(
+    tool_image_counts=st.lists(
+        st.integers(min_value=0, max_value=2), min_size=1, max_size=4
+    ),
+    follow_up_text=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+            min_size=1,
+            max_size=32,
+        ).filter(lambda s: bool(s.strip())),
+    ),
+)
+def test_extract_multimodal_tool_result_media_flushed_after_tool_run(
+    tool_image_counts: list[int],
+    follow_up_text: str | None,
+) -> None:
+    from omlx.api.openai_models import Message
+    from omlx.api.utils import extract_multimodal_content, extract_text_content
+
+    class NativeToolTokenizer:
+        has_tool_calling = True
+
+    calls = [
+        {"id": f"c{idx}", "function": {"name": "shot", "arguments": "{}"}}
+        for idx in range(len(tool_image_counts))
+    ]
+    expected_images: list[dict[str, object]] = []
+    messages: list[Message] = [Message(role="assistant", content="", tool_calls=calls)]
+    for idx, count in enumerate(tool_image_counts):
+        parts: list[dict[str, object]] = [{"type": "text", "text": f"out-{idx}"}]
+        for img_idx in range(count):
+            img: dict[str, object] = {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,t{idx}i{img_idx}"},
+            }
+            parts.append(img)
+            expected_images.append(img)
+        messages.append(Message(role="tool", tool_call_id=f"c{idx}", content=parts))
+    if follow_up_text is not None:
+        messages.append(Message(role="user", content=follow_up_text))
+
+    mm = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+    n_tools = len(tool_image_counts)
+    assert [m["role"] for m in mm[: 1 + n_tools]] == [
+        "assistant",
+        *(["tool"] * n_tools),
+    ]
+    assert [m["content"] for m in mm[1 : 1 + n_tools]] == [
+        f"out-{idx}" for idx in range(n_tools)
+    ]
+    if expected_images:
+        assert len(mm) == 2 + n_tools
+        assert mm[-1]["role"] == "user"
+        expected_content = list(expected_images)
+        if follow_up_text is not None:
+            expected_content.append({"type": "text", "text": follow_up_text})
+        assert mm[-1]["content"] == expected_content
+    elif follow_up_text is not None:
+        assert len(mm) == 2 + n_tools
+        assert mm[-1] == {"role": "user", "content": follow_up_text}
+    else:
+        assert len(mm) == 1 + n_tools
+
+    text_only = extract_text_content(messages, tokenizer=NativeToolTokenizer())
+    assert len(text_only) == (
+        2 + n_tools if follow_up_text is not None else 1 + n_tools
+    )
+
+
+@given(
+    part_type=st.sampled_from(["video", "video_url", "input_video"]),
+    payload=st.from_regex(r"[A-Za-z0-9+/]{4,24}", fullmatch=True),
+    caption=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+            min_size=1,
+            max_size=24,
+        ).filter(lambda s: bool(s.strip())),
+    ),
+)
+def test_embedding_video_input_normalization_and_validation(
+    part_type: str,
+    payload: str,
+    caption: str | None,
+) -> None:
+    import pytest
+
+    from omlx.api.embedding_models import EmbeddingInputItem
+    from omlx.api.embedding_utils import normalize_input
+    from omlx.exceptions import InvalidRequestError
+
+    uri = f"data:video/mp4;base64,{payload}"
+    item = EmbeddingInputItem(video=uri, text=caption)
+    assert item.video == uri
+
+    part: dict[str, object] = (
+        {"type": part_type, "video_url": {"url": uri}}
+        if part_type == "video_url"
+        else {"type": part_type, part_type: uri}
+    )
+    parts: list[dict[str, object]] = []
+    if caption is not None:
+        parts.append({"type": "text", "text": caption})
+    parts.append(part)
+
+    expected: dict[str, str] = {"video": uri}
+    if caption is not None:
+        expected["text"] = caption
+    assert normalize_input(parts) == [expected]
+
+    with pytest.raises(InvalidRequestError, match="at most one video"):
+        normalize_input([part, part])

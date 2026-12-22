@@ -39,13 +39,3 @@ class AudioSpeechRequest(BaseModel):
     cfg_scale: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     stream: Optional[bool] = False
     streaming_interval: Optional[float] = None
-
-
-class AudioProcessRequest(BaseModel):
-    """Request model for audio processing (speech enhancement / STS).
-
-    Used by POST /v1/audio/process — the audio file is submitted as a
-    multipart upload alongside this model field.
-    """
-
-    model: str

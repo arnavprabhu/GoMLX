@@ -2257,6 +2257,119 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_vlm_chat_routes_extract_request_media_once(
+    monkeypatch, served_vlm_engine, path, stream
+):
+    import base64
+    import io
+
+    from PIL import Image
+
+    from omlx.engine.vlm import PreparedRequestMedia
+
+    served = served_vlm_engine
+    engine = srv.get_engine_for_model.__closure__[0].cell_contents
+    engine._vlm_model = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_vl", vision_config=object())
+    )
+    engine._prepare_vision_inputs = MagicMock(
+        return_value=([11, 12, 13], None, None, None, 0, [])
+    )
+
+    extract_calls = 0
+    orig_extract = engine._extract_request_media
+
+    def _counting_extract(messages):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(messages)
+
+    monkeypatch.setattr(engine, "_extract_request_media", _counting_extract)
+
+    output = GenerationOutput(
+        text="Done.", new_text="Done.", prompt_tokens=3, completion_tokens=1
+    )
+
+    async def _chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        return output
+
+    async def _stream_chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        yield output
+
+    engine.chat = _chat
+    engine.stream_chat = _stream_chat
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(buf, format="PNG")
+    b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+    data_uri = f"data:image/png;base64,{b64_png}"
+
+    body: dict[str, object] = {"model": "test-model", "stream": stream}
+    if path == "/v1/responses":
+        body.update(
+            input=[
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Describe"},
+                        {"type": "input_image", "image_url": data_uri},
+                    ],
+                }
+            ],
+            store=False,
+        )
+    elif path == "/v1/messages":
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64_png,
+                            },
+                        },
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+    else:
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert extract_calls == 1
+    assert isinstance(served.generated[0]["_prepared_media"], PreparedRequestMedia)
+    assert len(served.generated[0]["_prepared_media"].images) == 1
+
+
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     served = served_vlm_engine
 
@@ -3385,12 +3498,16 @@ def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
     monkeypatch, prepared_chat_engine
 ):
     engine = prepared_chat_engine
+    token_ids_by_text = {"first": [1, 2, 3], "second": [4, 5, 6, 7, 8]}
+    engine._tokenizer.encode = MagicMock(
+        side_effect=lambda text: token_ids_by_text[text]
+    )
     calls = []
 
     async def streamed(**kwargs):
         calls.append(kwargs)
         prompt = kwargs["prompt"]
-        if prompt == "first":
+        if prompt == [1, 2, 3]:
             yield GenerationOutput(
                 text="A",
                 new_text="A",
@@ -3434,7 +3551,7 @@ def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
         )
 
     assert response.status_code == 200, response.text
-    assert [c["prompt"] for c in calls] == ["first", "second"]
+    assert [c["prompt"] for c in calls] == [[1, 2, 3], [4, 5, 6, 7, 8]]
     assert all("_request_id" not in c for c in calls)
 
     data_lines = [
@@ -3520,3 +3637,584 @@ async def test_stream_completion_closes_each_prompt_iterator_on_later_failure():
     err_chunk = json.loads(chunks[-2].removeprefix("data: ").strip())
     assert err_chunk["error"]["type"] == "rate_limit_error"
     assert err_chunk["error"]["message"] == "rate limited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamp_field", ["first_token_at", "generated_at"])
+async def test_stream_anthropic_messages_uses_producer_timestamps_for_ttft(
+    monkeypatch, timestamp_field
+):
+    recorded: list[dict] = []
+
+    class _FakeMetrics:
+        def record_request_complete(self, **kwargs):
+            recorded.append(kwargs)
+
+    perf_values = iter([100.0, 102.5])
+    monkeypatch.setattr(srv.time, "perf_counter", lambda: next(perf_values))
+    monkeypatch.setattr(srv, "get_server_metrics", lambda: _FakeMetrics())
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            out = GenerationOutput(
+                text="hello",
+                new_text="hello",
+                prompt_tokens=10,
+                completion_tokens=2,
+                finished=True,
+                finish_reason="stop",
+            )
+            setattr(out, timestamp_field, 100.25)
+            yield out
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert any("message_stop" in ev for ev in events)
+    assert len(recorded) == 1
+    assert recorded[0]["prefill_duration"] == pytest.approx(0.25)
+    assert recorded[0]["generation_duration"] == pytest.approx(2.25)
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_honors_buffered_stream_content_gating(
+    monkeypatch,
+):
+    from omlx.api.openai_models import FunctionCall, ToolCall
+
+    monkeypatch.setattr(
+        srv,
+        "_create_stream_tool_filters",
+        lambda engine, tools, **kwargs: (None, None, False),
+    )
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text="<think>plan</think>Checking ",
+                new_text="<think>plan</think>Checking ",
+                prompt_tokens=6,
+                completion_tokens=4,
+                finished=False,
+            )
+            yield GenerationOutput(
+                text='<think>plan</think>Checking <tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                new_text='<tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                prompt_tokens=6,
+                completion_tokens=10,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr(
+        srv,
+        "_resolve_stream_terminal_phase",
+        lambda *args, **kwargs: (
+            "Checking",
+            [
+                ToolCall(
+                    id="call_1",
+                    function=FunctionCall(name="lookup", arguments='{"q":"x"}'),
+                )
+            ],
+            None,
+            "plan",
+            "Checking",
+            "",
+            "",
+        ),
+    )
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=64,
+        stream=True,
+        messages=[{"role": "user", "content": "Find x"}],
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Find x"}],
+            request,
+            resolved_model="test-model",
+            tools=tools,
+        )
+    ]
+
+    joined = "".join(events)
+    assert "<tool_call>" not in joined
+    assert '"thinking": "plan"' in joined
+    assert '"text": "Checking"' in joined
+    assert '"type": "tool_use"' in joined
+    assert '"name": "lookup"' in joined
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_exception(
+    monkeypatch,
+):
+    logged: list[tuple[Exception, str]] = []
+    monkeypatch.setattr(
+        srv,
+        "_log_stream_exception",
+        lambda exc, context: logged.append((exc, context)),
+    )
+
+    class _FailingEngine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            raise RuntimeError("boom-anthropic")
+            yield
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _FailingEngine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert len(logged) == 1
+    assert isinstance(logged[0][0], RuntimeError)
+    assert str(logged[0][0]) == "boom-anthropic"
+    assert logged[0][1] == "Anthropic streaming"
+    assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        ("/v1/completions", {"model": "test-model", "prompt": "hi"}),
+        ("/v1/embeddings", {"model": "test-emb", "input": "hi"}),
+        ("/v1/responses", {"model": "test-model", "input": "hi"}),
+        (
+            "/v1/messages",
+            {
+                "model": "test-model",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ],
+)
+def test_inference_endpoints_reject_invalid_residency_with_422(
+    monkeypatch, path, payload
+):
+    import omlx.server as srv
+
+    monkeypatch.setattr(srv._server_state, "api_key", None)
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        for bad_fields in (
+            {"keep_alive": "abc"},
+            {"ttl": -5},
+            {"keep_alive": "5m", "ttl": 600},
+        ):
+            resp = client.post(path, json={**payload, **bad_fields})
+            assert resp.status_code in (400, 422), f"{path} {bad_fields}: {resp.text}"
+
+
+def test_inference_endpoints_apply_residency_and_unload_on_zero(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import omlx.server as srv
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    def _make_llm_engine():
+        engine = SimpleNamespace(
+            has_active_requests=lambda: False,
+            stop=AsyncMock(),
+            supports_logprobs=False,
+            is_diffusion_model=False,
+            supports_tool_calling=False,
+            tool_call_start=None,
+            tool_call_end=None,
+            tool_parser_type=None,
+            reasoning_parser_type=None,
+            model_type="llama",
+            model_path="/models/test-llm",
+            tokenizer=SimpleNamespace(
+                encode=lambda _text: [1, 2, 3],
+                apply_chat_template=lambda *_a, **_kw: "prompt",
+            ),
+            count_prompt_tokens=MagicMock(return_value=3),
+            count_chat_tokens=MagicMock(return_value=3),
+            preflight_chat=AsyncMock(return_value=None),
+            preflight_completion=AsyncMock(return_value=None),
+        )
+        output = GenerationOutput(
+            text="hello",
+            new_text="hello",
+            prompt_tokens=3,
+            completion_tokens=1,
+            finished=True,
+            finish_reason="stop",
+        )
+        engine.chat = AsyncMock(return_value=output)
+        engine.generate = AsyncMock(return_value=output)
+
+        async def _stream(**kwargs):
+            yield output
+
+        engine.stream_chat = _stream
+        engine.stream_generate = _stream
+        return engine
+
+    def _make_embedding_engine():
+        return SimpleNamespace(
+            has_active_requests=lambda: False,
+            stop=AsyncMock(),
+            embed=AsyncMock(
+                return_value=SimpleNamespace(
+                    embeddings=[[0.1, 0.2]],
+                    dimensions=2,
+                    total_tokens=2,
+                )
+            ),
+        )
+
+    pool = EnginePool()
+
+    def _reset_entries():
+        llm = _make_llm_engine()
+        emb = _make_embedding_engine()
+        pool._entries["test-llm"] = EngineEntry(
+            model_id="test-llm",
+            model_path="/models/test-llm",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=llm,
+            last_access=time.time(),
+        )
+        pool._entries["test-emb"] = EngineEntry(
+            model_id="test-emb",
+            model_path="/models/test-emb",
+            model_type="embedding",
+            engine_type="embedding",
+            estimated_size=512,
+            engine=emb,
+            last_access=time.time(),
+        )
+
+    async def _fake_get_engine(
+        model,
+        engine_type=None,
+        _lease=False,
+        _leased_out=None,
+        _allow_embedding=False,
+    ):
+        entry = pool._entries[model]
+        if _lease:
+            entry.in_use += 1
+            if _leased_out is not None:
+                _leased_out.append(model)
+        return entry.engine
+
+    monkeypatch.setattr(srv._server_state, "api_key", None)
+    monkeypatch.setattr(srv, "get_engine_pool", lambda: pool)
+    monkeypatch.setattr(srv, "get_engine", _fake_get_engine)
+    monkeypatch.setattr(srv, "resolve_model_id", lambda m: m)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda _m: None)
+    monkeypatch.setattr(srv, "validate_context_window", lambda _n, _m: None)
+    monkeypatch.setattr(srv, "_require_not_quantizing", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.synchronize", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.clear_cache", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.get_active_memory", lambda: 0)
+    monkeypatch.setattr("omlx.engine_pool.get_phys_footprint", lambda: 0)
+
+    endpoints = [
+        (
+            "/v1/chat/completions",
+            "test-llm",
+            {"model": "test-llm", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (
+            "/v1/completions",
+            "test-llm",
+            {"model": "test-llm", "prompt": "hi"},
+        ),
+        (
+            "/v1/embeddings",
+            "test-emb",
+            {"model": "test-emb", "input": "hi"},
+        ),
+        (
+            "/v1/responses",
+            "test-llm",
+            {"model": "test-llm", "input": "hi"},
+        ),
+        (
+            "/v1/messages",
+            "test-llm",
+            {
+                "model": "test-llm",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ]
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        for path, model_id, base_body in endpoints:
+            _reset_entries()
+            r1 = client.post(path, json={**base_body, "keep_alive": "5m"})
+            assert r1.status_code == 200, f"{path}: {r1.text}"
+            assert pool._entries[model_id].runtime_ttl_seconds == 300
+            assert pool._entries[model_id].runtime_ttl_never_expire is False
+
+            r2 = client.post(path, json={**base_body, "keep_alive": -1})
+            assert r2.status_code == 200, f"{path}: {r2.text}"
+            assert pool._entries[model_id].runtime_ttl_never_expire is True
+            assert pool._entries[model_id].runtime_ttl_seconds is None
+
+            r3 = client.post(path, json={**base_body, "ttl": 300})
+            assert r3.status_code == 200, f"{path}: {r3.text}"
+            assert pool._entries[model_id].runtime_ttl_seconds == 300
+            assert pool._entries[model_id].runtime_ttl_never_expire is False
+
+            r4 = client.post(path, json={**base_body, "keep_alive": 0})
+            assert r4.status_code == 200, f"{path}: {r4.text}"
+            assert pool._entries[model_id].engine is None
+            assert pool._entries[model_id].in_use == 0
+
+        # Streaming chat completion with keep_alive=0 unloads after stream finishes.
+        _reset_entries()
+        r_stream = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-llm",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "keep_alive": 0,
+            },
+        )
+        assert r_stream.status_code == 200, r_stream.text
+        assert "data: [DONE]" in r_stream.text
+        assert pool._entries["test-llm"].engine is None
+        assert pool._entries["test-llm"].in_use == 0
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prompt_payload", ["hello world", ["first", "second"]])
+def test_completions_batched_engine_offloads_tokenization_and_threads_token_ids(
+    monkeypatch, stream, prompt_payload
+):
+    import threading
+
+    from omlx.engine.batched import BatchedEngine
+
+    expected_prompts = (
+        prompt_payload if isinstance(prompt_payload, list) else [prompt_payload]
+    )
+    encode_calls: list[str] = []
+    encode_threads: list[int] = []
+    preflight_calls: list[dict] = []
+    submitted_prompts: list[object] = []
+    loop_thread_ids: list[int] = []
+
+    class _TrackingTokenizer:
+        def encode(self, text: str, *args, **kwargs) -> list[int]:
+            encode_calls.append(text)
+            encode_threads.append(threading.get_ident())
+            return [ord(ch) for ch in text]
+
+    engine = object.__new__(BatchedEngine)
+    engine._loaded = True
+    engine._tokenizer = _TrackingTokenizer()
+    engine._model_settings = None
+    engine._prefill_eviction_callback = None
+
+    scheduler = MagicMock()
+    scheduler.preflight_or_raise = MagicMock()
+    engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
+
+    orig_preflight = BatchedEngine.preflight_completion
+
+    async def tracked_preflight(
+        prompt: str,
+        request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
+        **kwargs,
+    ) -> None:
+        preflight_calls.append(
+            {
+                "prompt": prompt,
+                "request_id": request_id,
+                "prompt_token_ids": prompt_token_ids,
+            }
+        )
+        await orig_preflight(
+            engine,
+            prompt,
+            request_id=request_id,
+            prompt_token_ids=prompt_token_ids,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(engine, "preflight_completion", tracked_preflight)
+
+    async def fake_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        return GenerationOutput(
+            text="done",
+            prompt_tokens=len(kwargs["prompt"]),
+            completion_tokens=1,
+            cached_tokens=0,
+            finish_reason="stop",
+        )
+
+    async def fake_stream_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        yield GenerationOutput(
+            text="done",
+            new_text="done",
+            prompt_tokens=len(kwargs["prompt"]),
+            completion_tokens=1,
+            cached_tokens=0,
+            finished=True,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(engine, "generate", fake_generate)
+    monkeypatch.setattr(engine, "stream_generate", fake_stream_generate)
+
+    _setup_completion_route_client(monkeypatch, engine)
+
+    async def _get_engine(model_name, lease=None):
+        loop_thread_ids.append(threading.get_ident())
+        return engine
+
+    monkeypatch.setattr(srv, "get_engine_for_model", _get_engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": prompt_payload,
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert encode_calls == expected_prompts
+    assert len(loop_thread_ids) == 1
+    assert all(tid != loop_thread_ids[0] for tid in encode_threads)
+
+    expected_token_ids = [[ord(ch) for ch in p] for p in expected_prompts]
+    assert [c["prompt_token_ids"] for c in preflight_calls] == expected_token_ids
+    assert submitted_prompts == expected_token_ids
+    assert all(isinstance(p, list) for p in submitted_prompts)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("engine_kind", ["distributed", "stub"])
+def test_completions_proxy_and_stub_engines_receive_str_prompts(
+    monkeypatch, stream, engine_kind
+):
+    import threading
+
+    from omlx.engine.distributed import DistributedBatchedEngine
+
+    encode_threads: list[int] = []
+    submitted_prompts: list[object] = []
+    loop_thread_ids: list[int] = []
+
+    class _TrackingTokenizer:
+        def encode(self, text: str, *args, **kwargs) -> list[int]:
+            encode_threads.append(threading.get_ident())
+            return [1, 2, 3]
+
+    if engine_kind == "distributed":
+        engine = object.__new__(DistributedBatchedEngine)
+        engine._loaded = True
+        engine._tokenizer = _TrackingTokenizer()
+        engine._model_settings = None
+        monkeypatch.setattr(engine, "preflight_completion", AsyncMock())
+    else:
+        engine = SimpleNamespace(
+            tokenizer=_TrackingTokenizer(),
+            preflight_completion=AsyncMock(),
+        )
+
+    async def fake_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        return GenerationOutput(
+            text="ok",
+            prompt_tokens=3,
+            completion_tokens=1,
+            cached_tokens=0,
+            finish_reason="stop",
+        )
+
+    async def fake_stream_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        yield GenerationOutput(
+            text="ok",
+            new_text="ok",
+            prompt_tokens=3,
+            completion_tokens=1,
+            cached_tokens=0,
+            finished=True,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(engine, "generate", fake_generate, raising=False)
+    monkeypatch.setattr(engine, "stream_generate", fake_stream_generate, raising=False)
+
+    _setup_completion_route_client(monkeypatch, engine)
+
+    async def _get_engine(model_name, lease=None):
+        loop_thread_ids.append(threading.get_ident())
+        return engine
+
+    monkeypatch.setattr(srv, "get_engine_for_model", _get_engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "raw string prompt",
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert submitted_prompts == ["raw string prompt"]
+    assert all(isinstance(p, str) for p in submitted_prompts)
+    assert encode_threads == loop_thread_ids
