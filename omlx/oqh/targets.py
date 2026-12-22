@@ -196,11 +196,30 @@ def _partner(path: str, bits: dict) -> str | None:
     return None
 
 
+_ALL_ROUTED_ROLES = frozenset(
+    (*_ROUTED_ROLES, *_V41_ROUTED_ROLES, *_ERNIE5_5_ROUTED_ROLES)
+)
+
+
+def _is_routed_target(path: str) -> bool:
+    m = _split(path)
+    return m is not None and m.group("rest") in _ALL_ROUTED_ROLES
+
+
+def _layer_score(
+    path: str, layer: int, scores: dict, routed_scores: dict | None
+) -> float:
+    if routed_scores and _is_routed_target(path):
+        scores = routed_scores
+    return float(scores.get(str(layer), scores.get(layer, 0.0)))
+
+
 def reinvest(
     named_shapes: dict,
     planned: dict,
     layer_scores: dict,
     group_size: int | None = None,
+    routed_scores: dict | None = None,
 ) -> dict[str, int]:
     """{path: bits} of the oQh targets within the bytes of their affine plan.
 
@@ -230,7 +249,7 @@ def reinvest(
 
     def key(path: str) -> tuple:
         layer = int(_split(path).group("idx"))
-        score = float(layer_scores.get(str(layer), 0.0))
+        score = _layer_score(path, layer, layer_scores, routed_scores)
         return (bits[path], _reinvest_rank(path), -score, layer, path)
 
     heap = [key(p) for p in bits]

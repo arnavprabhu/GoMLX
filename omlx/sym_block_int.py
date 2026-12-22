@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import math
+import re
 import shutil
 import struct
 import threading
@@ -3534,25 +3535,61 @@ def _solve_bit_knapsack(
     return plan
 
 
+_SYM_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _resolve_sym_layer_weight(
+    path: str,
+    is_routed: bool,
+    layer_scores: dict[int | str, float] | None,
+    routed_scores: dict[int | str, float] | None,
+) -> float:
+    scores = (
+        routed_scores if (is_routed and routed_scores is not None) else layer_scores
+    )
+    if scores is None:
+        return 1.0
+    match = _SYM_LAYER_INDEX_RE.search(path)
+    if match is None:
+        return 1.0
+    layer_idx = int(match.group(1))
+    raw = scores.get(layer_idx, scores.get(str(layer_idx), 0.0))
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite sensitivity score for layer {layer_idx}: {raw!r}")
+    return max(0.0, val)
+
+
 def plan_sym_bits_by_sensitivity(
     model: nn.Module,
     hessians: dict[str, mx.array],
     target_bpw: float,
     *,
     hadamard: bool = True,
+    layer_scores: dict[int | str, float] | None = None,
+    routed_scores: dict[int | str, float] | None = None,
 ) -> dict[str, int]:
-    """Greedy Hessian-sensitivity knapsack allocating W4S/W6S/W8S to match ``target_bpw``."""
+    """Greedy Hessian-sensitivity knapsack allocating W4S/W6S/W8S to match ``target_bpw``.
+
+    By default (``layer_scores=None`` and ``routed_scores=None``) uses pure YAQA
+    Hessian rate-distortion planning. When output-change ``layer_scores`` (and
+    optional ``routed_scores`` for MoE switch/expert projections) are supplied,
+    each layer's per-bit quantization error is weighted by its output-change
+    sensitivity score so higher-sensitivity layers win bit upgrades first.
+    """
     sens: dict[str, tuple[dict[int, float], int]] = {}
     for path, mod in model.named_modules():
         if path not in hessians:
             continue
         need_hadamard = hadamard
+        is_routed = False
         if isinstance(mod, nn.Linear):
             w = mod.weight
             dt = w.dtype if w.dtype in (mx.float16, mx.bfloat16) else mx.bfloat16
         elif isinstance(mod, SymSwitchLinear):
             if mod.bits not in (4, 6, 8):
                 continue
+            is_routed = True
             dt = (
                 mod.scales.dtype
                 if mod.scales.dtype in (mx.float16, mx.bfloat16)
@@ -3567,6 +3604,7 @@ def plan_sym_bits_by_sensitivity(
             else:
                 w = mod.weight
         elif _is_switch_linear_module(mod):
+            is_routed = True
             if hasattr(mod, "scales") and hasattr(mod, "group_size"):
                 w = mx.dequantize(
                     mod.weight,
@@ -3592,6 +3630,9 @@ def plan_sym_bits_by_sensitivity(
                 continue
         else:
             continue
+
+        if not is_routed and (".switch_mlp." in path or ".experts." in path):
+            is_routed = True
 
         if w.ndim == 3:
             n_exp, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
@@ -3629,6 +3670,9 @@ def plan_sym_bits_by_sensitivity(
         sig = max(float(mx.sum((wf * wf) * h_diag).item()), 1e-12)
         amax = mx.max(mx.abs(wf), axis=-1)
         rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
+        layer_weight = _resolve_sym_layer_weight(
+            path, is_routed, layer_scores, routed_scores
+        )
         errs: dict[int, float] = {}
         for b in (4, 6, 8):
             qmin = float(-(1 << (b - 1)))
@@ -3641,9 +3685,9 @@ def plan_sym_bits_by_sensitivity(
                 s = mx.where(amax > 0, amax / qmax, 0.0).astype(dt).astype(mx.float32)
             inv = mx.where(s > 0, 1.0 / mx.maximum(s, 1e-30), 0.0)
             q = mx.clip(mx.round(wf * inv[..., None]), qmin, qmax)
-            errs[b] = (
-                float(mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()) / sig
-            )
+            err_item = mx.sum(((wf - q * s[..., None]) ** 2) * h_diag).item()
+            assert isinstance(err_item, (int, float))
+            errs[b] = layer_weight * float(err_item) / sig
         sens[path] = (errs, rows * k_in)
     return _solve_bit_knapsack(sens, target_bpw)
 
