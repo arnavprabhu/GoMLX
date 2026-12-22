@@ -28,7 +28,17 @@ function createDashboardFixture(options = {}) {
             max_audio_upload_size: '100MB',
         },
         tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-        model: { model_dirs: ['/tmp/models'], model_fallback: false, hide_helper_models: false },
+        model: {
+            model_dirs: ['/tmp/models'],
+            model_fallback: false,
+            hide_helper_models: false,
+            ollama_models_enabled: false,
+            ollama_models_path: '/Users/test/.ollama/models',
+            ollama_models_exists: true,
+            lmstudio_models_enabled: false,
+            lmstudio_models_path: '/Users/test/.lmstudio/models',
+            lmstudio_models_exists: true,
+        },
         memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
         scheduler: {
             max_concurrent_requests: 8,

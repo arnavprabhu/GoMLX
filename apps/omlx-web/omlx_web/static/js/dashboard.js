@@ -134,6 +134,8 @@
         ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
         ['settings-model', 'model', 'model_dirs', 'model_dirs'],
         ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-model', 'model', 'ollama_models_enabled', 'ollama_models_enabled'],
+        ['settings-model', 'model', 'lmstudio_models_enabled', 'lmstudio_models_enabled'],
         ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
         ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
         ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
@@ -257,6 +259,8 @@
         { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
         { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
         { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-ollama', labelKeys: ['settings.model.ollama_models'], hintKeys: ['settings.model.ollama_models_desc'], en: 'Ollama model store discovery', aliases: 'ollama gguf blobs manifests external store' },
+        { section: 'settings-model', id: 'settings-model-lmstudio', labelKeys: ['settings.model.lmstudio_models'], hintKeys: ['settings.model.lmstudio_models_desc'], en: 'LM Studio model store discovery', aliases: 'lm studio lmstudio gguf external store' },
         { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
         // Resource Management
         { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
@@ -490,7 +494,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, ollama_models_enabled: false, ollama_models_path: '', ollama_models_exists: false, lmstudio_models_enabled: false, lmstudio_models_path: '', lmstudio_models_exists: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -2475,6 +2479,8 @@
                         'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
+                                'ollama_models_path', 'ollama_models_exists',
+                                'lmstudio_models_path', 'lmstudio_models_exists',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
                                 'api_key', 'api_key_set', 'sub_keys', 'endpoint',
                                 'distributed_inference_active'].includes(key)) continue;
