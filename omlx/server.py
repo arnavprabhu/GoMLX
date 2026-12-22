@@ -131,6 +131,8 @@ from .api.markitdown import (
     request_has_file_parts,
     stream_messages_to_markdown_async,
 )
+from .api.mcp_routes import router as mcp_router
+from .api.mcp_routes import set_mcp_manager_getter, set_mcp_tools_exposed_getter
 
 # Import from new modular API
 from .api.openai_models import (
@@ -434,6 +436,15 @@ def mcp_tools_exposed() -> bool:
     if gs is None:
         return True
     return bool(getattr(gs.mcp, "expose_tools", True))
+
+
+async def require_mcp_tools_exposed() -> bool:
+    """Block /v1/mcp/* endpoints when backend MCP tools are not exposed."""
+    if not mcp_tools_exposed():
+        raise HTTPException(
+            status_code=403, detail="MCP tools are not exposed to clients"
+        )
+    return True
 
 
 def _accepts_requests_without_key() -> bool:
@@ -911,11 +922,15 @@ app = FastAPI(
 )
 
 # Include MCP routes
-from .api.mcp_routes import router as mcp_router
-from .api.mcp_routes import set_mcp_manager_getter
-
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+set_mcp_tools_exposed_getter(mcp_tools_exposed)
+app.include_router(
+    mcp_router,
+    dependencies=[
+        Depends(verify_inference_api_key),
+        Depends(require_mcp_tools_exposed),
+    ],
+)
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -2625,6 +2640,20 @@ def get_rerank_max_length(
     return None
 
 
+def _attach_prepared_prompt_kwargs(
+    chat_kwargs: dict[str, Any],
+    prepared_prompt: tuple[str, list[int]] | None,
+) -> None:
+    if prepared_prompt is None:
+        return
+    prepared_media = getattr(prepared_prompt, "media", None)
+    if prepared_media is not None:
+        chat_kwargs["_prepared_prompt"] = (prepared_prompt[0], prepared_prompt[1])
+        chat_kwargs["_prepared_media"] = prepared_media
+    else:
+        chat_kwargs["_prepared_prompt"] = prepared_prompt
+
+
 def _prepare_chat_prompt_for_request(
     engine: BaseEngine,
     messages: list,
@@ -2647,6 +2676,10 @@ def _prepare_chat_prompt_for_request(
         ),
         None,
     )
+
+
+def _encode_completion_prompt(engine: BaseEngine, prompt: str) -> list[int]:
+    return list(engine.tokenizer.encode(prompt))
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
@@ -4992,7 +5025,9 @@ async def _chat_model_decisions(
         validate_context_window(num_prompt_tokens, request.model)
         if prepared is None:
             return chat_kwargs
-        return {**chat_kwargs, "_prepared_prompt": prepared}
+        readout_kwargs = dict(chat_kwargs)
+        _attach_prepared_prompt_kwargs(readout_kwargs, prepared)
+        return readout_kwargs
 
     async def _decide():
         await _raise_if_llm_lease_abort_requested(lease)
@@ -5893,7 +5928,9 @@ async def create_completion(
         # Validate context window for each prompt
         prompt_token_ids_by_prompt = []
         for prompt in prompts:
-            prompt_token_ids = list(engine.tokenizer.encode(prompt))
+            prompt_token_ids = await _prepare_prompt_off_loop(
+                engine, _encode_completion_prompt, prompt
+            )
             prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
 
@@ -5904,8 +5941,12 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt in prompts:
-            await engine.preflight_completion(prompt, request_id=upstream_request_id)
+        for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt):
+            await engine.preflight_completion(
+                prompt,
+                request_id=upstream_request_id,
+                prompt_token_ids=prompt_token_ids,
+            )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
@@ -5976,9 +6017,20 @@ async def create_completion(
             # after earlier generations, so their first_token_at would count
             # prior generation time as prefill.
             first_token_at = None
-            for i, prompt in enumerate(prompts):
+            use_prompt_token_ids = type(engine) in (
+                _lazy_import("BatchedEngine"),
+                _lazy_import("VLMBatchedEngine"),
+            )
+            for i, (prompt, prompt_token_ids) in enumerate(
+                zip(prompts, prompt_token_ids_by_prompt)
+            ):
+                engine_prompt: str | list[int] = (
+                    prompt_token_ids
+                    if use_prompt_token_ids and prompt_token_ids is not None
+                    else prompt
+                )
                 output = await engine.generate(
-                    prompt=prompt,
+                    prompt=engine_prompt,
                     stop=request.stop,
                     seed=request.seed,
                     **gen_kwargs,
@@ -6336,8 +6388,7 @@ async def create_chat_completion(
             chat_kwargs["logprobs"] = True
             chat_kwargs["top_logprobs"] = request.top_logprobs or 0
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens
@@ -7243,9 +7294,18 @@ async def stream_completion(
 
         outputs = None
         prompt_last_output = None
+        use_prompt_token_ids = type(engine) in (
+            _lazy_import("BatchedEngine"),
+            _lazy_import("VLMBatchedEngine"),
+        )
+        engine_prompt: str | list[int] = (
+            item_prompt_token_ids
+            if use_prompt_token_ids and item_prompt_token_ids is not None
+            else item_prompt
+        )
         try:
             outputs = engine.stream_generate(
-                prompt=item_prompt,
+                prompt=engine_prompt,
                 stop=request.stop,
                 seed=request.seed,
                 **gen_kwargs,
@@ -8825,8 +8885,7 @@ async def create_anthropic_message(
         )
         validate_context_window(num_prompt_tokens, request.model)
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
@@ -9416,8 +9475,7 @@ async def create_response(
             include_seed=True,
         )
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens

@@ -45,6 +45,8 @@ final class AppServices: NSObject {
     let updates: UpdateController
     /// Keep model update results when navigating to Downloads or model settings.
     let models = ModelsScreenVM()
+    /// Keep probed peers, placement previews, and active weight-staging jobs across sidebar tab switches.
+    let cluster = ClusterScreenVM()
     /// Read-only preset bundle (sourced from the shipped JSON + remote
     /// refresh). The per-model settings preset chip strip subscribes via
     /// Observation to react to refreshes.
