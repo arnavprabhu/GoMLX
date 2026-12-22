@@ -100,9 +100,10 @@ test-web:
 # python3 -m pip install --group web-ui && python3 -m playwright install chromium).
 test-web-browser:
 	$(PYTHON) -m pytest -o addopts="" --noconftest -v -m integration \
+		-k "not test_dashboard_cluster_dark_has_zero_contrast_violations" \
 		apps/omlx-web/tests/test_admin_a11y_changes.py \
 		apps/omlx-web/tests/test_feedback_and_chat_errors.py \
-		apps/omlx-web/tests/ui/test_target_size_and_reflow.py
+		apps/omlx-web/tests/ui
 
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:

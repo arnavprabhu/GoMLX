@@ -315,3 +315,140 @@ async def test_get_activity_honors_transient_ttl_and_pin():
     assert models[0]["pinned"] is True
     # Effective TTL is 300s (not saved 3600s), minus ~50s idle -> ~250s.
     assert 240.0 <= models[0]["ttl_remaining_seconds"] <= 260.0
+
+
+@pytest.mark.asyncio
+async def test_request_residency_positive_forever_and_fallback_precedence():
+    import time
+    from unittest.mock import AsyncMock
+
+    from omlx.model_settings import ModelSettings
+
+    pool = EnginePool()
+    engine = MagicMock()
+    engine.has_active_requests.return_value = False
+    engine.stop = AsyncMock()
+    entry = EngineEntry(
+        model_id="m",
+        model_path="/models/m",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=engine,
+        last_access=time.time() - 500.0,
+        is_pinned=False,
+    )
+    pool._entries["m"] = entry
+
+    saved = ModelSettings(ttl_seconds=60)
+    settings_mgr = MagicMock()
+    settings_mgr.get_settings.return_value = saved
+
+    # keep_alive=-1 prevents idle TTL expiry without pinning or mutating saved settings.
+    await pool.apply_request_residency("m", -1)
+    assert entry.runtime_ttl_never_expire is True
+    assert entry.runtime_ttl_seconds is None
+    assert entry.is_pinned is False
+    assert entry.effective_is_pinned is False
+    assert saved.ttl_seconds == 60
+    settings_mgr.set_settings.assert_not_called()
+
+    expired = await pool.check_ttl_expirations(
+        settings_mgr, global_idle_timeout_seconds=10
+    )
+    assert expired == []
+    assert entry.engine is engine
+
+    with (
+        patch.object(admin_routes, "_get_engine_pool", lambda: pool),
+        patch.object(admin_routes, "_get_settings_manager", lambda: settings_mgr),
+        patch.object(admin_routes, "_get_global_settings", lambda: None),
+    ):
+        activity = await admin_routes.get_server_activity(is_admin=True)
+    assert activity["active_models"]["models"][0]["ttl_remaining_seconds"] is None
+
+    # A later positive TTL clears never-expire and sets runtime_ttl_seconds.
+    await pool.apply_request_residency("m", 300)
+    assert entry.runtime_ttl_never_expire is False
+    assert entry.runtime_ttl_seconds == 300
+
+    with (
+        patch("omlx.engine_pool.mx.synchronize", lambda: None),
+        patch("omlx.engine_pool.mx.clear_cache", lambda: None),
+        patch("omlx.engine_pool.mx.get_active_memory", lambda: 0),
+        patch("omlx.engine_pool.get_phys_footprint", lambda: 0),
+    ):
+        expired = await pool.check_ttl_expirations(settings_mgr)
+    assert expired == ["m"]
+    assert entry.engine is None
+    assert entry.runtime_ttl_seconds is None
+    assert entry.runtime_ttl_never_expire is False
+
+
+@pytest.mark.asyncio
+async def test_request_residency_zero_drains_concurrent_leases_and_respects_pin():
+    import time
+    from unittest.mock import AsyncMock
+
+    pool = EnginePool()
+    engine = MagicMock(spec=["has_active_requests", "stop"])
+    engine.has_active_requests.return_value = False
+    engine.stop = AsyncMock()
+    entry = EngineEntry(
+        model_id="m",
+        model_path="/models/m",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=engine,
+        last_access=time.time(),
+        is_pinned=False,
+        in_use=2,
+    )
+    pool._entries["m"] = entry
+
+    # Two concurrent leases: keep_alive=0 marks pending unload without aborting.
+    await pool.apply_request_residency("m", 0)
+    assert entry.abort_requested is False
+    assert entry.pending_unload_reason == pool._REQUEST_UNLOAD_REASON
+    assert entry.engine is engine
+
+    with (
+        patch("omlx.engine_pool.mx.synchronize", lambda: None),
+        patch("omlx.engine_pool.mx.clear_cache", lambda: None),
+        patch("omlx.engine_pool.mx.get_active_memory", lambda: 0),
+        patch("omlx.engine_pool.get_phys_footprint", lambda: 0),
+    ):
+        # First lease releases: second lease still holds in_use=1, so model stays loaded.
+        await pool.release_engine("m")
+        assert entry.in_use == 1
+        assert entry.engine is engine
+        assert entry.pending_unload_reason == pool._REQUEST_UNLOAD_REASON
+
+        # Second lease releases: in_use drops to 0 and model unloads immediately.
+        await pool.release_engine("m")
+        assert entry.in_use == 0
+        assert entry.engine is None
+        assert entry.pending_unload_reason is None
+
+    # Admin-pinned model must not be evicted by keep_alive=0.
+    pinned_engine = MagicMock()
+    pinned_engine.has_active_requests.return_value = False
+    pinned_engine.stop = AsyncMock()
+    pinned_entry = EngineEntry(
+        model_id="pinned-m",
+        model_path="/models/pinned-m",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=pinned_engine,
+        last_access=time.time(),
+        is_pinned=True,
+        in_use=1,
+    )
+    pool._entries["pinned-m"] = pinned_entry
+
+    await pool.apply_request_residency("pinned-m", 0)
+    assert pinned_entry.pending_unload_reason is None
+    await pool.release_engine("pinned-m")
+    assert pinned_entry.engine is pinned_engine

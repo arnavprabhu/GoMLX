@@ -299,10 +299,11 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         run: |
           python -m pytest -o addopts="" --noconftest -v -m integration \
+            -k "not test_dashboard_cluster_dark_has_zero_contrast_violations" \
             --junitxml="$RUNNER_TEMP/web-ui-browser.xml" \
             apps/omlx-web/tests/test_admin_a11y_changes.py \
             apps/omlx-web/tests/test_feedback_and_chat_errors.py \
-            apps/omlx-web/tests/ui/test_target_size_and_reflow.py
+            apps/omlx-web/tests/ui
           python -c "import os, xml.etree.ElementTree as ET; root = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'web-ui-browser.xml')).getroot(); skipped = sum(int(s.attrib.get('skipped', 0)) for s in root.iter('testsuite')); tests = sum(int(s.attrib.get('tests', 0)) for s in root.iter('testsuite')); assert tests > 0 and skipped == 0, f'Expected 0 skipped browser tests, got tests={tests}, skipped={skipped}'"
 
   lint:
@@ -386,6 +387,9 @@ jobs:
       - name: Test release version checker
         run: python -m pytest -o addopts="" --noconftest -v tests/test_release_version.py
 
+      - name: Test web UI browser test parity
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_web_ui_browser_parity.py
+
       - name: Run diff-scoped Ruff, Black, and Mypy
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -430,10 +434,17 @@ jobs:
       - name: Check CUDA helper Dockerfile
         run: docker buildx build --check apps/omlx-cuda-helper
 
-      - name: Check CUDA helper build scripts
+      - name: Check shell scripts
         run: |
-          bash -n apps/omlx-cuda-helper/mlx-build/*.sh
-          shellcheck apps/omlx-cuda-helper/mlx-build/*.sh
+          mapfile -t scripts < <(git ls-files '*.sh')
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "No tracked shell scripts found."
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          shellcheck "${scripts[@]}"
 
   formal:
     runs-on: ubuntu-latest

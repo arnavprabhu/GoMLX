@@ -58,6 +58,9 @@ final class AskAIController {
     /// Model id -> `model_type` from the server's model list, for the image check.
     @ObservationIgnored private var modelTypes: [String: String] = [:]
     @ObservationIgnored private var modelTypesSource: AskAIEndpoint?
+    /// Discovered MCP tools from `/v1/mcp/tools`, cached per endpoint.
+    @ObservationIgnored private(set) var mcpTools: [ChatTool] = []
+    @ObservationIgnored private var mcpToolsSource: AskAIEndpoint?
     @ObservationIgnored private var isSubmitting = false
     @ObservationIgnored private var lastClosedAt = Date.distantPast
     /// The app in front when the panel opened, for the `{app}` placeholder.
@@ -166,7 +169,10 @@ final class AskAIController {
         inputFocus.focus()
         dropModelTypesIfServerChanged()
         Task { [weak self] in await self?.loadHistoryIfNeeded(restoreLatest: true) }
-        Task { await refreshAvailableModels() }
+        Task {
+            await refreshAvailableModels()
+            await refreshMCPTools(force: true)
+        }
     }
 
     /// Archives and resets the conversation when the idle timeout has elapsed,
@@ -436,10 +442,13 @@ final class AskAIController {
         let submittedDraft = draft
         guard let pending = resolveSend(hasAttachments: !images.isEmpty || !files.isEmpty) else { return }
         let model = pending.profile.model
+        let endpoint = currentEndpoint()
         // Screen capture is offered only to models known to read images.
         let needsModelType = pending.profile.tools.enabled && pending.profile.tools.screenCapture
             && modelTypes[model] == nil
-        guard !images.isEmpty || needsModelType else {
+        let needsMCPTools = pending.profile.tools.enabled && pending.profile.tools.mcpTools
+            && endpoint != nil && mcpToolsSource != endpoint
+        guard !images.isEmpty || needsModelType || needsMCPTools else {
             start(pending, images: [], files: files, submittedDraft: submittedDraft)
             return
         }
@@ -452,8 +461,11 @@ final class AskAIController {
                 notice = refusal
                 return
             }
-            if modelTypes[model] == nil {
+            if needsModelType, modelTypes[model] == nil {
                 await refreshAvailableModels()
+            }
+            if needsMCPTools {
+                await refreshMCPTools()
             }
             start(pending, images: images, files: files, submittedDraft: submittedDraft)
         }
@@ -528,10 +540,25 @@ final class AskAIController {
 
     private func dropModelTypesIfServerChanged() {
         let current = currentEndpoint()
-        guard current != modelTypesSource else { return }
-        modelTypes = [:]
-        availableModels = []
-        modelTypesSource = current
+        if current != modelTypesSource {
+            modelTypes = [:]
+            availableModels = []
+            modelTypesSource = current
+        }
+        if current != mcpToolsSource {
+            mcpTools = []
+            mcpToolsSource = nil
+        }
+    }
+
+    private func resolvedTools(for profile: AskAIProfile) -> (tools: [ChatTool], mcpToolNames: Set<String>) {
+        let tools = AskAITool.tools(
+            for: profile.tools,
+            vision: modelTypes[profile.model] == "vlm",
+            mcpTools: mcpTools
+        )
+        let mcpToolNames = Set(tools.map(\.name)).subtracting(AskAITool.builtInToolNames)
+        return (tools, mcpToolNames)
     }
 
     private func start(_ pending: PendingSend, images: [AskAIImage], files: [AskAIFile], submittedDraft: String) {
@@ -549,9 +576,8 @@ final class AskAIController {
         } else {
             conversation.updateProfile(pending.profile, context: PromptContext(app: sourceApp))
         }
-        let tools = AskAITool.tools(for: pending.profile.tools,
-                                    vision: modelTypes[pending.profile.model] == "vlm")
-        let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
+        let (tools, mcpToolNames) = resolvedTools(for: pending.profile)
+        let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint, mcpToolNames: mcpToolNames)
         // A reset during the image check leaves nothing to follow up on.
         // Keep the input so the user can send again.
         guard conversation.send(pending.text, images: images, files: files,
@@ -577,18 +603,32 @@ final class AskAIController {
             return
         }
         notice = nil
+        dropModelTypesIfServerChanged()
         let latestProfile = currentProfile(command: conversation.command, fallback: profile)
-        conversation.updateProfile(latestProfile, context: PromptContext(app: sourceApp))
-        let tools = AskAITool.tools(for: latestProfile.tools,
-                                    vision: modelTypes[latestProfile.model] == "vlm")
-        let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
-        conversation.retry(
-            turnID,
-            gpuPowerLimitW: store.prefs.requestGPUPowerLimit,
-            tools: tools,
-            using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
-            runner: runner
-        )
+        let performRetry: @MainActor () -> Void = {
+            self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
+            let (tools, mcpToolNames) = self.resolvedTools(for: latestProfile)
+            let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint, mcpToolNames: mcpToolNames)
+            self.conversation.retry(
+                turnID,
+                gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
+                tools: tools,
+                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                runner: runner
+            )
+        }
+        let needsMCPTools = latestProfile.tools.enabled && latestProfile.tools.mcpTools
+            && mcpToolsSource != endpoint
+        guard needsMCPTools else {
+            performRetry()
+            return
+        }
+        isSubmitting = true
+        Task {
+            defer { isSubmitting = false }
+            await refreshMCPTools()
+            performRetry()
+        }
     }
 
     func regenerateTurn(_ turnID: UUID) {
@@ -608,11 +648,12 @@ final class AskAIController {
         let model = latestProfile.model
         let needsModelType = latestProfile.tools.enabled && latestProfile.tools.screenCapture
             && modelTypes[model] == nil
+        let needsMCPTools = latestProfile.tools.enabled && latestProfile.tools.mcpTools
+            && mcpToolsSource != endpoint
         let performRegenerate: @MainActor () -> Void = {
             self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
-            let tools = AskAITool.tools(for: latestProfile.tools,
-                                        vision: self.modelTypes[model] == "vlm")
-            let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint)
+            let (tools, mcpToolNames) = self.resolvedTools(for: latestProfile)
+            let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint, mcpToolNames: mcpToolNames)
             self.conversation.regenerate(
                 turnID,
                 gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
@@ -621,7 +662,7 @@ final class AskAIController {
                 runner: runner
             )
         }
-        guard !turn.images.isEmpty || needsModelType else {
+        guard !turn.images.isEmpty || needsModelType || needsMCPTools else {
             performRegenerate()
             return
         }
@@ -632,8 +673,11 @@ final class AskAIController {
                 notice = refusal
                 return
             }
-            if modelTypes[model] == nil {
+            if needsModelType, modelTypes[model] == nil {
                 await refreshAvailableModels()
+            }
+            if needsMCPTools {
+                await refreshMCPTools()
             }
             performRegenerate()
         }
@@ -676,6 +720,16 @@ final class AskAIController {
               let models = try? await listModels(on: endpoint) else { return }
         modelTypesSource = endpoint
         applyFetchedModels(models)
+    }
+
+    func refreshMCPTools(force: Bool = false, session: URLSession = AskAIToolRunner.defaultSession) async {
+        dropModelTypesIfServerChanged()
+        guard let endpoint = currentEndpoint() else { return }
+        if !force, mcpToolsSource == endpoint { return }
+        guard let fetched = await AskAITool.fetchMCPTools(from: endpoint, session: session) else { return }
+        guard currentEndpoint() == endpoint else { return }
+        mcpTools = fetched
+        mcpToolsSource = endpoint
     }
 
     private static func unknownPresetNotice(_ command: String) -> Notice {
