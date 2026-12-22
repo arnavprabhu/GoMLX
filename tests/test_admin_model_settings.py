@@ -1286,7 +1286,9 @@ async def test_deleting_a_model_releases_its_helper():
         patch("omlx.admin.routes._get_settings_manager", return_value=manager),
         patch.object(admin_routes, "release_prefill_helper", released.append),
     ):
-        admin_routes._refresh_pool_after_delete("ling", MagicMock(), MagicMock())
+        await admin_routes._refresh_pool_after_delete_async(
+            "ling", MagicMock(), MagicMock()
+        )
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]

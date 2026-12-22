@@ -310,3 +310,178 @@ def test_delete_and_clear_remove_orphan_blob_files(tmp_path):
     orphan_blob.write_bytes(b"orphaned again")
     assert store.clear_all_chats() == 1
     assert not orphan_blob.exists()
+
+
+def test_export_hydrates_file_parts_and_tool_images_and_preserves_fallbacks(tmp_path):
+    store = ChatStore(tmp_path)
+    doc_bytes = b"%PDF-1.4 exportable document"
+    tool_bytes = b"\x89PNG\r\n\x1a\ntool-image-bytes"
+    missing_tool_bytes = b"\x89PNG\r\n\x1a\nmissing-tool-image"
+
+    doc_data_url = format_data_url("application/pdf", doc_bytes)
+    tool_data_url = format_data_url("image/png", tool_bytes)
+    missing_tool_data_url = format_data_url("image/png", missing_tool_bytes)
+
+    saved = store.upsert_chat(
+        {
+            "id": "chat_media",
+            "title": "Media",
+            "updatedAt": "2026-01-03T00:00:00Z",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "notes.pdf",
+                                "mime_type": "application/pdf",
+                                "file_data": doc_data_url,
+                            },
+                        },
+                        {"type": "text", "text": "Review attached"},
+                    ],
+                },
+                {
+                    "id": "t1",
+                    "role": "tool",
+                    "content": "rendered",
+                    "_images": [tool_data_url, "", missing_tool_data_url],
+                    "_imagesStripped": True,
+                },
+            ],
+        }
+    )
+
+    tool_id = hashlib.sha256(tool_bytes).hexdigest()
+    missing_tool_id = hashlib.sha256(missing_tool_bytes).hexdigest()
+    missing_tool_url = f"{ATTACHMENT_URL_PREFIX}{missing_tool_id}"
+
+    # Externalization strips empty strings in _images and removes _imagesStripped
+    assert saved["messages"][1]["_images"] == [
+        f"{ATTACHMENT_URL_PREFIX}{tool_id}",
+        missing_tool_url,
+    ]
+    assert "_imagesStripped" not in saved["messages"][1]
+
+    # Remove one blob from disk to verify silent fallback during export hydration
+    (store.attachments_dir / missing_tool_id).unlink()
+
+    exported = store.export_chats(include_attachments=True)
+    assert len(exported) == 1
+    exported_msgs = exported[0]["messages"]
+
+    exported_file = exported_msgs[0]["content"][0]["file"]
+    assert exported_file["filename"] == "notes.pdf"
+    assert exported_file["mime_type"] == "application/pdf"
+    assert parse_data_url(exported_file["file_data"]) == ("application/pdf", doc_bytes)
+    assert exported_msgs[0]["content"][1] == {"type": "text", "text": "Review attached"}
+
+    assert parse_data_url(exported_msgs[1]["_images"][0]) == ("image/png", tool_bytes)
+    assert exported_msgs[1]["_images"][1] == missing_tool_url
+
+    # Direct hydration preserves empty strings in _images and leaves _imagesStripped intact
+    hydrated = store._hydrate_messages_for_export(
+        [
+            {
+                "id": "t2",
+                "role": "tool",
+                "content": "rendered",
+                "_images": [f"{ATTACHMENT_URL_PREFIX}{tool_id}", "", missing_tool_url],
+                "_imagesStripped": True,
+            }
+        ]
+    )
+    assert parse_data_url(hydrated[0]["_images"][0]) == ("image/png", tool_bytes)
+    assert hydrated[0]["_images"][1] == ""
+    assert hydrated[0]["_images"][2] == missing_tool_url
+    assert hydrated[0]["_imagesStripped"] is True
+
+
+def test_upsert_chat_cleans_up_removed_orphan_attachments_respecting_refcount(tmp_path):
+    store = ChatStore(tmp_path)
+    shared_img = _sample_png_bytes()
+    exclusive_doc = b"%PDF-1.4 exclusive document"
+    exclusive_tool = b"\x89PNG\r\n\x1a\nexclusive-tool-image"
+
+    shared_id = hashlib.sha256(shared_img).hexdigest()
+    doc_id = hashlib.sha256(exclusive_doc).hexdigest()
+    tool_id = hashlib.sha256(exclusive_tool).hexdigest()
+
+    chat1 = store.upsert_chat(
+        {
+            "id": "chat_1",
+            "title": "Primary",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format_data_url("image/png", shared_img)
+                            },
+                        },
+                        {
+                            "type": "file",
+                            "file": {
+                                "filename": "exclusive.pdf",
+                                "mime_type": "application/pdf",
+                                "file_data": format_data_url(
+                                    "application/pdf", exclusive_doc
+                                ),
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "t1",
+                    "role": "tool",
+                    "content": "ok",
+                    "_images": [format_data_url("image/png", exclusive_tool)],
+                },
+            ],
+        }
+    )
+
+    # Second chat references only the shared image
+    store.upsert_chat(
+        {
+            "id": "chat_2",
+            "title": "Secondary",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "messages": [
+                {
+                    "id": "u2",
+                    "role": "user",
+                    "content": [chat1["messages"][0]["content"][0]],
+                }
+            ],
+        }
+    )
+
+    # Updating chat_1 to drop all attachments deletes only unreferenced ones
+    store.upsert_chat(
+        {
+            "id": "chat_1",
+            "title": "Primary updated",
+            "updatedAt": "2026-01-03T00:00:00Z",
+            "messages": [{"id": "u1", "role": "user", "content": "plain text now"}],
+        }
+    )
+
+    assert (store.attachments_dir / shared_id).is_file()
+    assert not (store.attachments_dir / doc_id).exists()
+    assert not (store.attachments_dir / tool_id).exists()
+
+    conn = sqlite3.connect(store.db_path)
+    try:
+        remaining_ids = {
+            row[0] for row in conn.execute("SELECT id FROM attachments").fetchall()
+        }
+    finally:
+        conn.close()
+    assert remaining_ids == {shared_id}

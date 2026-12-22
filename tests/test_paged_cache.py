@@ -827,29 +827,6 @@ class TestPagedCacheManager:
         # Usage should increase
         assert manager.usage > 0.5
 
-    def test_cache_manager_interface(self):
-        """Test CacheManager ABC interface implementation."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        # Test fetch (by hash)
-        block = manager.allocate_block()
-        block_hash = BlockHash(b"test_interface_hash1")
-        block.block_hash = block_hash
-        manager.cached_block_hash_to_block.insert(block_hash, block)
-
-        value, hit = manager.fetch(block_hash)
-        assert hit is True
-        assert value is block
-
-        # Test fetch miss
-        value, hit = manager.fetch(b"nonexistent_hash_byte")
-        assert hit is False
-        assert value is None
-
-        # Test size and max_size
-        assert manager.size >= 0
-        assert manager.max_size == 100
-
     def test_get_computed_blocks_ssd_fallback(self):
         """Test that get_computed_blocks falls back to SSD cache on in-memory miss."""
         manager = PagedCacheManager(

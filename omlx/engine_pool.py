@@ -23,7 +23,7 @@ import logging
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
     from .cluster.registry import ClusterRegistry
     from .model_settings import ModelSettingsManager
+    from .patches.deepseek_v41.moe_offload import ExpertSavingsSummary
+    from .patches.deepseek_v41.residency import EngramResidencyEstimate
+    from .patches.mlx_vlm_qwen4_exp_compat.residency import Qwen4ExpResidencyEstimate
+    from .patches.moe_expert_offload import OffloadAdmissionSummary
 
 import mlx.core as mx
 
@@ -370,6 +374,18 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
 
 
 @dataclass
+class _EntryResidencyCache:
+    qwen4_estimate: Qwen4ExpResidencyEstimate | None = None
+    deepseek_v41_estimate: EngramResidencyEstimate | None = None
+    moe_offload_summaries: dict[bool, OffloadAdmissionSummary] = field(
+        default_factory=dict
+    )
+    deepseek_v41_savings_summary: ExpertSavingsSummary | None = None
+    bundled_dflash_loaded: bool = False
+    bundled_dflash: str | None = None
+
+
+@dataclass
 class EngineEntry:
     """Per-model state in the engine pool."""
 
@@ -453,6 +469,11 @@ class EngineEntry:
     runtime_max_context_window: int | None = None
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
+    _residency_cache: _EntryResidencyCache | None = None
+
+    def clear_residency_cache(self) -> None:
+        """Drop cached static checkpoint residency metadata for this entry."""
+        self._residency_cache = None
 
     @property
     def effective_is_pinned(self) -> bool:
@@ -746,36 +767,27 @@ class EnginePool:
                 width=runtime_settings.qwen35_ane_prefill_sequence_length,
             )
         if getattr(runtime_settings, "moe_expert_offload_enabled", False):
-            from .patches.moe_expert_offload import estimate_offload_admission_bytes
-
             fraction = runtime_settings.moe_expert_offload_resident_fraction
+            mtp_resident = bool(getattr(runtime_settings, "mtp_enabled", False))
             if entry.config_model_type == "deepseek_v41":
                 if v41_estimate is None:
-                    from .patches.deepseek_v41.moe_offload import (
-                        estimate_expert_savings,
-                    )
-
                     base = max(
                         0,
                         base
-                        - estimate_expert_savings(
-                            entry.model_path,
+                        - self._cached_deepseek_v41_expert_savings(
+                            entry,
                             fraction,
-                            mtp_resident=bool(
-                                getattr(runtime_settings, "mtp_enabled", False)
-                            ),
+                            mtp_resident=mtp_resident,
                         ),
                     )
             elif qwen4_estimate is None:
-                base = estimate_offload_admission_bytes(
-                    entry.model_path,
+                base = self._cached_moe_offload_admission_bytes(
+                    entry,
                     base,
                     fraction,
-                    mtp_resident=bool(
-                        getattr(runtime_settings, "mtp_enabled", False)
-                    ),
+                    mtp_resident=mtp_resident,
                 )
-        drafter_id = _lazy_import('dflash_draft_for')(runtime_settings, entry.model_path)
+        drafter_id = self._entry_dflash_draft_for(entry, runtime_settings)
         if drafter_id and _lazy_import('dflash_batched_supported')(
             entry.config_model_type, entry.engine_type
         ):
@@ -1020,6 +1032,126 @@ class EnginePool:
         requested = bool(settings is not None and getattr(settings, setting_name, False))
         return requested or forced, forced, estimate if estimate.supported else None
 
+    @staticmethod
+    def _entry_residency_cache(entry: EngineEntry) -> _EntryResidencyCache:
+        cache = getattr(entry, "_residency_cache", None)
+        if cache is None:
+            cache = _EntryResidencyCache()
+            entry._residency_cache = cache
+        return cache
+
+    @classmethod
+    def _cached_qwen4_residency_estimate(
+        cls, entry: EngineEntry
+    ) -> Qwen4ExpResidencyEstimate:
+        cache = cls._entry_residency_cache(entry)
+        if cache.qwen4_estimate is None:
+            from .patches.mlx_vlm_qwen4_exp_compat.residency import (
+                qwen4_exp_residency_estimate,
+            )
+
+            cache.qwen4_estimate = qwen4_exp_residency_estimate(entry.model_path)
+        return cache.qwen4_estimate
+
+    @classmethod
+    def _cached_deepseek_v41_residency_estimate(
+        cls, entry: EngineEntry
+    ) -> EngramResidencyEstimate:
+        cache = cls._entry_residency_cache(entry)
+        if cache.deepseek_v41_estimate is None:
+            from .patches.deepseek_v41.residency import (
+                deepseek_v41_residency_estimate,
+            )
+
+            cache.deepseek_v41_estimate = deepseek_v41_residency_estimate(
+                entry.model_path
+            )
+        return cache.deepseek_v41_estimate
+
+    @classmethod
+    def _cached_moe_offload_admission_bytes(
+        cls,
+        entry: EngineEntry,
+        full_size: int,
+        fraction: float,
+        *,
+        mtp_resident: bool = False,
+    ) -> int:
+        from .patches import moe_expert_offload as moe_offload_mod
+
+        if (
+            moe_offload_mod.estimate_offload_admission_bytes
+            is not moe_offload_mod._estimate_offload_admission_bytes_default
+        ):
+            return moe_offload_mod.estimate_offload_admission_bytes(
+                entry.model_path,
+                full_size,
+                fraction,
+                mtp_resident=mtp_resident,
+            )
+        cache = cls._entry_residency_cache(entry)
+        key = bool(mtp_resident)
+        summary = cache.moe_offload_summaries.get(key)
+        if summary is None:
+            summary = moe_offload_mod.summarize_offload_admission(
+                entry.model_path,
+                mtp_resident=key,
+            )
+            cache.moe_offload_summaries[key] = summary
+        return summary.admission_bytes(full_size, fraction)
+
+    @classmethod
+    def _cached_deepseek_v41_expert_savings(
+        cls,
+        entry: EngineEntry,
+        fraction: float,
+        *,
+        mtp_resident: bool = False,
+    ) -> int:
+        from .patches.deepseek_v41 import moe_offload as v41_moe_mod
+
+        if (
+            v41_moe_mod.estimate_expert_savings
+            is not v41_moe_mod._estimate_expert_savings_default
+        ):
+            return int(
+                v41_moe_mod.estimate_expert_savings(
+                    entry.model_path,
+                    fraction,
+                    mtp_resident=mtp_resident,
+                )
+            )
+        cache = cls._entry_residency_cache(entry)
+        if cache.deepseek_v41_savings_summary is None:
+            cache.deepseek_v41_savings_summary = v41_moe_mod.summarize_expert_savings(
+                entry.model_path
+            )
+        return cache.deepseek_v41_savings_summary.savings(
+            fraction, mtp_resident=mtp_resident
+        )
+
+    @classmethod
+    def _cached_bundled_dflash_draft(cls, entry: EngineEntry) -> str | None:
+        cache = cls._entry_residency_cache(entry)
+        if not cache.bundled_dflash_loaded:
+            draft = _lazy_import("bundled_dflash_draft")(entry.model_path)
+            cache.bundled_dflash = str(draft) if draft is not None else None
+            cache.bundled_dflash_loaded = True
+        return cache.bundled_dflash
+
+    @classmethod
+    def _entry_dflash_draft_for(
+        cls, entry: EngineEntry, runtime_settings: object | None
+    ) -> str | None:
+        if runtime_settings is None or not getattr(
+            runtime_settings, "dflash_enabled", False
+        ):
+            return None
+        configured = getattr(runtime_settings, "dflash_draft_model", None)
+        if configured and configured.startswith("~"):
+            configured = str(Path(configured).expanduser())
+        return configured or cls._cached_bundled_dflash_draft(entry)
+
     def _qwen4_ple_offload_status(
         self,
         entry: EngineEntry,
@@ -1033,23 +1165,20 @@ class EnginePool:
         if not is_qwen4_exp_model_type(entry.config_model_type):
             return False, False, None
         try:
-            from .patches.mlx_vlm_qwen4_exp_compat.residency import (
-                qwen4_exp_residency_estimate,
-            )
-
-            estimate = qwen4_exp_residency_estimate(entry.model_path)
+            estimate = self._cached_qwen4_residency_estimate(entry)
             if getattr(settings, "moe_expert_offload_enabled", False):
-                from .patches.moe_expert_offload import estimate_offload_admission_bytes
-
                 fraction = settings.moe_expert_offload_resident_fraction
                 # Price expert residency before deciding whether PLE must use SSD.
                 # The entry projection consumes these adjusted estimates once.
-                saved = estimate.checkpoint_bytes - estimate_offload_admission_bytes(
-                    entry.model_path,
-                    estimate.checkpoint_bytes,
-                    fraction,
-                    # A resident native MTP head is not discounted as offloaded.
-                    mtp_resident=bool(getattr(settings, "mtp_enabled", False)),
+                saved = (
+                    estimate.checkpoint_bytes
+                    - self._cached_moe_offload_admission_bytes(
+                        entry,
+                        estimate.checkpoint_bytes,
+                        fraction,
+                        # A resident native MTP head is not discounted as offloaded.
+                        mtp_resident=bool(getattr(settings, "mtp_enabled", False)),
+                    )
                 )
                 # PLE estimates include a 5% allowance on checkpoint bytes;
                 # offloaded expert bytes must release the same allowance.
@@ -1118,18 +1247,12 @@ class EnginePool:
         if model_type != "deepseek_v41":
             return False, False, None
         try:
-            from .patches.deepseek_v41.residency import (
-                deepseek_v41_residency_estimate,
-            )
-
-            estimate = deepseek_v41_residency_estimate(entry.model_path)
+            estimate = self._cached_deepseek_v41_residency_estimate(entry)
             if not estimate.supported:
                 return False, False, None
             if getattr(settings, "moe_expert_offload_enabled", False):
-                from .patches.deepseek_v41.moe_offload import estimate_expert_savings
-
-                saved = estimate_expert_savings(
-                    entry.model_path,
+                saved = self._cached_deepseek_v41_expert_savings(
+                    entry,
                     settings.moe_expert_offload_resident_fraction,
                     mtp_resident=bool(getattr(settings, "mtp_enabled", False)),
                 )
@@ -1599,7 +1722,7 @@ class EnginePool:
         dflash_enabled = bool(data.get("dflash_enabled", False)) and not is_diffusion
         dflash_draft = data.get("dflash_draft_model")
         if dflash_enabled and not dflash_draft and entry is not None:
-            dflash_draft = _lazy_import('bundled_dflash_draft')(entry.model_path)
+            dflash_draft = self._cached_bundled_dflash_draft(entry)
         dflash_active = dflash_enabled and bool(dflash_draft)
         add("dflash_enabled", dflash_active)
         if dflash_active:
@@ -1765,6 +1888,7 @@ class EnginePool:
                 # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
                 existing.sym_block = getattr(info, "sym_block", existing.sym_block)
+                existing.clear_residency_cache()
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -4297,6 +4421,7 @@ class EnginePool:
             entry.runtime_max_context_window = None
             entry.runtime_estimated_size = None
             entry.runtime_settle_size = None
+            entry.clear_residency_cache()
 
         if external:
             # Cluster weights live in supervised rank processes and Splash's

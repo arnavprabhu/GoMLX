@@ -448,6 +448,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     an ``omlx`` ``ThinkingBudgetProcessor`` appended, enforcing the budget in
     the rank's decode loop exactly like single-machine inference does.
     """
+    from omlx.api.grammar import GrammarConstraintProcessor
     from omlx.api.thinking import ThinkingBudgetProcessor, prompt_opens_thinking
 
     think_end_ids, think_start_id = _think_token_ids(tokenizer)
@@ -490,6 +491,9 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
             and kwargs.get("enable_thinking") is not False
             and getattr(args, "_omlx_thinking_active", False)
         ):
+            has_grammar = getattr(args, "compiled_grammar", None) is not None or any(
+                isinstance(p, GrammarConstraintProcessor) for p in processors
+            )
             processors = list(processors)
             processors.append(
                 ThinkingBudgetProcessor(
@@ -497,7 +501,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                     budget=budget,
                     think_start_token_id=think_start_id,
                     leading_token_ids=leading_ids,
-                    trailing_token_ids=trailing_ids,
+                    trailing_token_ids=None if has_grammar else trailing_ids,
                     token_to_piece=token_to_piece,
                 )
             )

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +47,15 @@ from omlx.prefill_helper import agent, launcher, lending, wire
 from omlx.prefill_helper import manager as manager_module
 from omlx.prefill_helper import routes as helper_routes
 from omlx.prefill_helper import worker as worker_module
-from omlx.prefill_helper.adapter import Capture
+from omlx.prefill_helper.adapter import (
+    Capture,
+    StageAdapter,
+    capture_mtp_prompt_priming,
+    collect_prefix_state,
+    load_vlm_first,
+    raise_for_missing_parameters,
+    resident_language_tensor,
+)
 from omlx.prefill_helper.adapters import adapter_for, adapter_for_model
 from omlx.prefill_helper.client import HelperClient, HelperError
 from omlx.prefill_helper.launcher import HelperTarget
@@ -2555,3 +2564,312 @@ def test_prefill_wire_accepts_valid_empty_zero_scalar_and_positive_shapes():
     finally:
         client.close()
         server.close()
+
+
+def test_stage_adapter_default_layer_count_and_keep_first():
+    adapter = StageAdapter()
+    lm = SimpleNamespace(model=SimpleNamespace(layers=["l0", "l1", "l2", "l3"]))
+    assert adapter.layer_count(lm) == 4
+    adapter.keep_first(lm, 2)
+    assert lm.model.layers == ["l0", "l1"]
+    assert adapter.layer_count(lm) == 2
+
+    # Standard adapters inherit StageAdapter.layer_count; DeepSeek retains its override.
+    for standard in (GLM, MINIMAX, INKLING2, QWEN35, QWEN4):
+        assert type(standard).layer_count is StageAdapter.layer_count
+    assert type(MINIMAX).keep_first is StageAdapter.keep_first
+    assert type(DSV41).layer_count is not StageAdapter.layer_count
+    assert type(DSV41).keep_first is not StageAdapter.keep_first
+
+    dsv_lm = SimpleNamespace(
+        _config=SimpleNamespace(n_layers=6, engram_head_dim=8),
+        layers=[{}, {}, {}, {}, {}, {}],
+        start_idx=0,
+        end_idx=6,
+    )
+    assert DSV41.layer_count(dsv_lm) == 6
+    DSV41.keep_first(dsv_lm, 3)
+    assert len(dsv_lm.layers) == 3 and (dsv_lm.start_idx, dsv_lm.end_idx) == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("tensor", "expected"),
+    [
+        ("language_model.model.layers.0.weight", True),
+        ("model.language_model.layers.0.weight", True),
+        ("language_model.model.mtp.0.weight", False),
+        ("model.language_model.mtp.weight", False),
+        ("vision_tower.blocks.0.weight", False),
+        ("model.vision_model.layers.0.weight", False),
+    ],
+)
+def test_resident_language_tensor(tensor, expected):
+    assert resident_language_tensor(tensor) is expected
+
+
+def test_load_vlm_first_preserves_patch_context_and_eval_order(monkeypatch):
+    events: list[str] = []
+
+    class _FakeLM:
+        def __init__(self):
+            self.model = SimpleNamespace(layers=["l0", "l1", "l2"])
+
+        def parameters(self):
+            events.append("parameters")
+            return {"w": mx.array([1.0])}
+
+    fake_lm = _FakeLM()
+    fake_model = SimpleNamespace(language_model=fake_lm)
+
+    class _FakeVlmUtils:
+        @staticmethod
+        def load_model(model_path, *, lazy=False, strict=True):
+            assert model_path == Path("/tmp/fake-vlm")
+            assert lazy is True and strict is False
+            events.append("load_model")
+            return fake_model
+
+    @contextmanager
+    def fake_expanded():
+        events.append("enter_expanded")
+        try:
+            yield _FakeVlmUtils
+        finally:
+            events.append("exit_expanded")
+
+    @contextmanager
+    def extra_ctx(name: str):
+        events.append(f"enter_{name}")
+        try:
+            yield
+        finally:
+            events.append(f"exit_{name}")
+
+    class _Adapter(StageAdapter):
+        def keep_first(self, lm, k):
+            events.append(f"keep_first:{k}")
+            super().keep_first(lm, k)
+
+    monkeypatch.setattr(
+        "omlx.utils.model_loading.maybe_apply_pre_load_patches",
+        lambda path, model_type, *, for_vlm=False: events.append(
+            f"pre_load:{path}:{model_type}:{for_vlm}"
+        ),
+    )
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapter.expanded_vlm_load_config", fake_expanded
+    )
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapter.mx.eval",
+        lambda *args: events.append("mx.eval"),
+    )
+
+    loaded = load_vlm_first(
+        _Adapter(),
+        "/tmp/fake-vlm",
+        2,
+        extra_contexts=(extra_ctx("direct"), lambda: extra_ctx("factory")),
+        before_eval=lambda model, lm: events.append(
+            f"before_eval:{model is fake_model}:{lm is fake_lm}"
+        ),
+        after_eval=lambda model, lm: events.append(
+            f"after_eval:{model is fake_model}:{lm is fake_lm}"
+        ),
+    )
+
+    assert loaded is fake_lm
+    assert fake_lm.model.layers == ["l0", "l1"]
+    assert events == [
+        "pre_load:/tmp/fake-vlm:None:True",
+        "enter_expanded",
+        "enter_direct",
+        "enter_factory",
+        "load_model",
+        "exit_factory",
+        "exit_direct",
+        "exit_expanded",
+        "keep_first:2",
+        "before_eval:True:True",
+        "parameters",
+        "mx.eval",
+        "after_eval:True:True",
+    ]
+
+
+def test_collect_prefix_state_slices_filters_and_evaluates(monkeypatch):
+    evaluated: list[list[mx.array]] = []
+    orig_eval = mx.eval
+
+    def spy_eval(*args):
+        evaluated.append(list(args[0]))
+        return orig_eval(*args)
+
+    monkeypatch.setattr("omlx.prefill_helper.adapter.mx.eval", spy_eval)
+
+    items = [mx.array([1]), mx.array([2]), mx.array([3])]
+    kept = collect_prefix_state(
+        items,
+        2,
+        lambda i, item: {f"{i}.x": item, f"{i}.none": None},
+        drop_none=True,
+    )
+    assert list(kept) == ["0.x", "1.x"]
+    assert len(evaluated) == 1 and len(evaluated[0]) == 2
+
+    all_keys = collect_prefix_state(items, 2, lambda i, item: {f"{i}.x": item})
+    assert list(all_keys) == ["0.x", "1.x"]
+    assert len(evaluated) == 2 and len(evaluated[1]) == 2
+
+
+def test_raise_for_missing_parameters():
+    raise_for_missing_parameters([])
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"2 parameters of the helper's layers are not in the checkpoint, "
+            r"such as layer\.0\.weight"
+        ),
+    ):
+        raise_for_missing_parameters(["layer.0.weight", "layer.1.weight"])
+
+
+def test_capture_mtp_prompt_priming_error_modes(monkeypatch, caplog):
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        prompt_priming, "maybe_capture", lambda *args: calls.append(args)
+    )
+    tokens = mx.array([[1, 2]])
+    hidden = mx.array([[[0.5]]])
+
+    capture_mtp_prompt_priming("lm", tokens, None, [], ignore_errors=False)
+    assert calls == []
+
+    capture_mtp_prompt_priming("lm", tokens, hidden, ["c"], ignore_errors=False)
+    assert calls == [("lm", tokens, hidden, ["c"])]
+
+    monkeypatch.setattr(
+        prompt_priming,
+        "maybe_capture",
+        MagicMock(side_effect=RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        capture_mtp_prompt_priming("lm", tokens, hidden, ["c"], ignore_errors=False)
+    with pytest.raises(RuntimeError, match="boom"):
+        GLM.finish_chunk("lm", tokens, hidden, ["c"])
+    with pytest.raises(RuntimeError, match="boom"):
+        QWEN4.finish_chunk("lm", tokens, ("host", hidden), ["c"])
+
+    with caplog.at_level("DEBUG", logger="omlx.prefill_helper.adapter"):
+        capture_mtp_prompt_priming("lm", tokens, hidden, ["c"], ignore_errors=True)
+        QWEN35.finish_chunk("lm", tokens, hidden, ["c"])
+    assert "MTP prompt-priming capture failed" in caplog.text
+
+
+def test_minimax_load_first_tags_a8_after_eval(monkeypatch):
+    events: list[str] = []
+    fake_lm = SimpleNamespace(
+        model=SimpleNamespace(layers=["l0", "l1", "l2"]),
+        parameters=lambda: {"w": mx.array([1.0])},
+    )
+    fake_model = SimpleNamespace(language_model=fake_lm)
+
+    class _FakeVlmUtils:
+        @staticmethod
+        def load_model(model_path, *, lazy=False, strict=True):
+            events.append("load_model")
+            return fake_model
+
+    @contextmanager
+    def fake_expanded():
+        events.append("enter_expanded")
+        try:
+            yield _FakeVlmUtils
+        finally:
+            events.append("exit_expanded")
+
+    @contextmanager
+    def fake_sanitize(model_path):
+        assert model_path == Path("/tmp/minimax")
+        events.append("enter_sanitize")
+        try:
+            yield
+        finally:
+            events.append("exit_sanitize")
+
+    monkeypatch.setattr(
+        "omlx.utils.model_loading.maybe_apply_pre_load_patches",
+        lambda path, model_type, *, for_vlm=False: events.append("pre_load"),
+    )
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapter.expanded_vlm_load_config", fake_expanded
+    )
+    orig_import_module = sys.modules["importlib"].import_module
+
+    def fake_import_module(name, package=None):
+        if name == "omlx.engine.vlm":
+            return SimpleNamespace(_force_minimax_m3_moe_sanitize_on_load=fake_sanitize)
+        return orig_import_module(name, package)
+
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapters.minimax_m3.importlib.import_module",
+        fake_import_module,
+    )
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapter.mx.eval",
+        lambda *args: events.append("mx.eval"),
+    )
+    monkeypatch.setattr(
+        "omlx.prefill_helper.adapters.minimax_m3.minimax_a8.tag",
+        lambda lm, min_tokens: events.append(f"a8.tag:{min_tokens}"),
+    )
+
+    loaded = MINIMAX.load_first("/tmp/minimax", 2, a8_min_tokens=128)
+    assert loaded is fake_lm
+    assert fake_lm.model.layers == ["l0", "l1"]
+    assert events == [
+        "pre_load",
+        "enter_expanded",
+        "enter_sanitize",
+        "load_model",
+        "exit_sanitize",
+        "exit_expanded",
+        "mx.eval",
+        "a8.tag:128",
+    ]
+
+
+def test_adapters_resident_and_minimax_prefix_state():
+    lm_layer = "language_model.model.layers.0.weight"
+    lm_embed = "language_model.model.embed_tokens.weight"
+    lm_mtp = "language_model.model.mtp.0.weight"
+    vision = "vision_tower.blocks.0.weight"
+    engram = "language_model.model.layers.0.engram.embed.weight"
+    ple = "language_model.model.layers.0.ple.ngram_embedding.shard_0.weight"
+
+    for adapter in (GLM, MINIMAX, DSV41, QWEN35, QWEN4):
+        assert adapter.resident(lm_layer) is True
+        assert adapter.resident(lm_mtp) is False
+        assert adapter.resident(vision) is False
+    assert DSV41.resident(engram) is False
+    assert QWEN4.resident(ple) is False
+    assert QWEN35.resident(lm_embed) is True
+    assert QWEN35.resident("language_model.lm_head.weight") is False
+
+    # Verify MiniMaxM3Adapter.prefix_state delegates cleanly to collect_prefix_state.
+    kv0 = SimpleNamespace(
+        keys=mx.ones((1, 2, 3, 4)),
+        values=mx.zeros((1, 2, 3, 4)),
+        offset=2,
+        index_keys=mx.ones((1, 1, 3, 2)),
+        index_offset=2,
+    )
+    kv1 = SimpleNamespace(
+        keys=mx.ones((1, 2, 3, 4)),
+        values=mx.zeros((1, 2, 3, 4)),
+        offset=1,
+    )
+    state = MINIMAX.prefix_state([kv0, kv1], 2)
+    assert set(state) == {"0.k", "0.v", "0.ik", "1.k", "1.v"}
+    assert state["0.k"].shape == (1, 2, 2, 4)
+    assert state["0.ik"].shape == (1, 1, 2, 2)
+    assert state["1.k"].shape == (1, 2, 1, 4)

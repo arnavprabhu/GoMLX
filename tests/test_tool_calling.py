@@ -44,11 +44,9 @@ from omlx.api.tool_calling import (
     enrich_tool_params_for_gemma4,
     extract_json_from_text,
     extract_tool_calls_with_thinking,
-    format_tool_call_for_message,
     parse_json_output,
     parse_qwen_tool_calls,
     parse_tool_calls,
-    parse_tool_calls_with_thinking_fallback,
     repair_parameter_open_tags,
     restore_gemma4_param_names,
     sanitize_tool_call_markup,
@@ -835,42 +833,6 @@ class TestConvertToolsForTemplate:
             result[0]["function"]["parameters"]["properties"]["query"]["description"]
             == ""
         )
-
-
-class TestFormatToolCallForMessage:
-    """Tests for format_tool_call_for_message function."""
-
-    def test_format_tool_call(self):
-        """Test formatting a tool call for message."""
-        tool_call = ToolCall(
-            id="call_abc123",
-            type="function",
-            function=FunctionCall(
-                name="get_weather",
-                arguments='{"location": "Tokyo"}',
-            ),
-        )
-
-        result = format_tool_call_for_message(tool_call)
-
-        assert result["id"] == "call_abc123"
-        assert result["type"] == "function"
-        assert result["function"]["name"] == "get_weather"
-        assert result["function"]["arguments"] == '{"location": "Tokyo"}'
-
-    def test_format_tool_call_empty_arguments(self):
-        """Test formatting tool call with empty arguments."""
-        tool_call = ToolCall(
-            id="call_123",
-            function=FunctionCall(
-                name="no_args",
-                arguments="{}",
-            ),
-        )
-
-        result = format_tool_call_for_message(tool_call)
-
-        assert result["function"]["arguments"] == "{}"
 
 
 def _make_tokenizer(tool_call_start=""):
@@ -2469,7 +2431,7 @@ class TestParseBracketToolCalls:
 
 
 class TestParseToolCallsWithThinkingFallback:
-    """Tests for parse_tool_calls_with_thinking_fallback.
+    """Tests for extract_tool_calls_with_thinking fallback behavior.
 
     Verifies that tool calls inside <think> blocks are recovered
     when small models emit them as reasoning instead of content.
@@ -2481,15 +2443,15 @@ class TestParseToolCallsWithThinkingFallback:
         regular = ""
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is not None
-        assert len(tool_calls) == 1
-        assert tool_calls[0].function.name == "read_file"
-        assert cleaned == ""
+        assert result.tool_calls is not None
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "read_file"
+        assert result.cleaned_text == ""
 
     def test_regular_content_takes_priority(self):
         """When regular content has tool calls, thinking fallback is skipped."""
@@ -2497,14 +2459,14 @@ class TestParseToolCallsWithThinkingFallback:
         regular = '<tool_call>{"name": "correct_tool", "arguments": {}}</tool_call>'
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is not None
-        assert len(tool_calls) == 1
-        assert tool_calls[0].function.name == "correct_tool"
+        assert result.tool_calls is not None
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "correct_tool"
 
     def test_no_tool_calls_anywhere(self):
         """No tool calls in either thinking or regular returns None."""
@@ -2512,13 +2474,13 @@ class TestParseToolCallsWithThinkingFallback:
         regular = "Here is my answer."
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is None
-        assert cleaned == "Here is my answer."
+        assert result.tool_calls is None
+        assert result.cleaned_text == "Here is my answer."
 
     def test_empty_thinking_no_fallback(self):
         """Empty thinking content skips fallback gracefully."""
@@ -2526,13 +2488,13 @@ class TestParseToolCallsWithThinkingFallback:
         regular = "Just a regular response."
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is None
-        assert cleaned == "Just a regular response."
+        assert result.tool_calls is None
+        assert result.cleaned_text == "Just a regular response."
 
     def test_thinking_fallback_qwen_format(self):
         """Qwen/Llama XML format inside thinking is recovered."""
@@ -2544,14 +2506,14 @@ class TestParseToolCallsWithThinkingFallback:
         regular = ""
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is not None
-        assert len(tool_calls) == 1
-        assert tool_calls[0].function.name == "read"
+        assert result.tool_calls is not None
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "read"
 
     def test_cleaned_text_from_regular_not_thinking(self):
         """When regular content has text, thinking tool calls are discarded."""
@@ -2561,13 +2523,13 @@ class TestParseToolCallsWithThinkingFallback:
         regular = "visible response text"
         tok = _make_tokenizer()
 
-        cleaned, tool_calls = parse_tool_calls_with_thinking_fallback(
+        result = extract_tool_calls_with_thinking(
             thinking,
             regular,
             tokenizer=tok,
         )
-        assert tool_calls is None
-        assert cleaned == "visible response text"
+        assert result.tool_calls is None
+        assert result.cleaned_text == "visible response text"
 
     def test_extract_tool_calls_with_thinking_sanitizes_reasoning_markup(self):
         """Sanitized reasoning should keep prose but drop tool-call control text."""

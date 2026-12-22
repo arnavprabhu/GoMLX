@@ -564,8 +564,7 @@ private struct LibraryRow: View {
     }
 
     private func copy(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        Clipboard.copy(value)
     }
 
     private static var copyAliasLabel: String {

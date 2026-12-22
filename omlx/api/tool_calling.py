@@ -3509,38 +3509,6 @@ def extract_tool_calls_with_thinking(
     )
 
 
-def parse_tool_calls_with_thinking_fallback(
-    thinking_content: str,
-    regular_content: str,
-    tokenizer: Any,
-    tools: Optional[List] = None,
-) -> Tuple[str, Optional[List[ToolCall]]]:
-    """Parse tool calls from content, falling back to thinking if none found.
-
-    Small reasoning models sometimes generate tool call XML inside <think>
-    blocks instead of after </think>. This function first tries the normal
-    content, then falls back to parsing from thinking content.
-
-    Args:
-        thinking_content: Text extracted from <think>...</think> blocks.
-        regular_content: Text outside thinking blocks.
-        tokenizer: mlx-lm's TokenizerWrapper.
-        tools: Tool definitions for type conversion (optional).
-
-    Returns:
-        Tuple of (cleaned_text, tool_calls or None).
-        cleaned_text comes from regular_content only (thinking text is
-        never promoted to content).
-    """
-    result = extract_tool_calls_with_thinking(
-        thinking_content,
-        regular_content,
-        tokenizer,
-        tools,
-    )
-    return result.cleaned_text, result.tool_calls
-
-
 @dataclass(frozen=True)
 class ToolCallStreamSegment:
     """One FIFO-safe visible-content or complete-envelope stream event."""
@@ -5424,26 +5392,6 @@ def restore_gemma4_param_names(arguments: dict) -> dict:
                 continue
         restored[k] = v
     return restored
-
-
-def format_tool_call_for_message(tool_call: ToolCall) -> dict:
-    """
-    Format a ToolCall object for inclusion in a message.
-
-    Args:
-        tool_call: ToolCall object
-
-    Returns:
-        Dict representation suitable for message content
-    """
-    return {
-        "id": tool_call.id,
-        "type": tool_call.type,
-        "function": {
-            "name": tool_call.function.name,
-            "arguments": tool_call.function.arguments,
-        },
-    }
 
 
 # =============================================================================
