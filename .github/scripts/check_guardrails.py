@@ -52,6 +52,11 @@ _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _MYPY_ERROR_RE = re.compile(
     r"^(?P<path>.+?):(?P<line>\d+):(?:\d+:)?\s*error:\s*(?P<msg>.+)$"
 )
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_WORKFLOW_USES_RE = re.compile(r"^(?:-\s+)?uses:\s*(.+)$")
+_BLOCK_SCALAR_RE = re.compile(r"(?:^|[:\-]\s*)[|>][+-]?\d*$")
+_PRE_COMMIT_CONFIG_REL = ".pre-commit-config.yaml"
+_WORKFLOWS_PREFIX = ".github/workflows/"
 
 
 @dataclass
@@ -81,6 +86,7 @@ class CheckResult:
     suppression_violations: list[str] = field(default_factory=list)
     flag_violations: list[str] = field(default_factory=list)
     duplicate_violations: list[str] = field(default_factory=list)
+    sha_pinning_violations: list[str] = field(default_factory=list)
     ruff_violations: list[str] = field(default_factory=list)
     mypy_violations: list[str] = field(default_factory=list)
     protected_impacts: list[tuple[str, str, str]] = field(default_factory=list)
@@ -93,6 +99,7 @@ class CheckResult:
             or self.suppression_violations
             or self.flag_violations
             or self.duplicate_violations
+            or self.sha_pinning_violations
             or self.ruff_violations
             or self.mypy_violations
         )
@@ -898,6 +905,210 @@ def _check_duplicate_code(
     return sorted(violations)
 
 
+def _strip_yaml_scalar(raw: str) -> str:
+    """Extract a single-line YAML scalar value, stripping quotes and inline comments."""
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return ""
+    if s[0] in ("'", '"'):
+        quote = s[0]
+        i = 1
+        while i < len(s):
+            if quote == '"' and s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if quote == "'" and s[i] == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                i += 2
+                continue
+            if s[i] == quote:
+                return s[1:i]
+            i += 1
+        return s[1:]
+    return re.split(r"\s+#", s, maxsplit=1)[0].strip()
+
+
+def _check_pre_commit_sha_pinning(rel: str, text: str) -> list[str]:
+    """Validate that remote pre-commit repos pin 40-character lowercase hex SHAs."""
+    violations: list[str] = []
+    in_repos = False
+    item_indent: int | None = None
+    mapping_indent: int | None = None
+    repo_val: str | None = None
+    repo_line = 0
+    rev_val: str | None = None
+    rev_line = 0
+
+    def _flush_item() -> None:
+        nonlocal repo_val, repo_line, rev_val, rev_line
+        if repo_val is not None and repo_val not in ("local", "meta"):
+            if rev_val is None:
+                violations.append(
+                    f"{rel}:{repo_line}: remote pre-commit repo '{repo_val}' is missing a pinned 40-character commit SHA"
+                )
+            elif not _SHA40_RE.fullmatch(rev_val):
+                violations.append(
+                    f"{rel}:{rev_line}: unpinned pre-commit repo '{repo_val}' uses '{rev_val}' instead of a 40-character commit SHA"
+                )
+        repo_val = None
+        repo_line = 0
+        rev_val = None
+        rev_line = 0
+
+    def _record_kv(kv: str, lineno: int) -> None:
+        nonlocal repo_val, repo_line, rev_val, rev_line
+        if kv.startswith("repo:"):
+            repo_val = _strip_yaml_scalar(kv[5:])
+            repo_line = lineno
+        elif kv.startswith("rev:"):
+            rev_val = _strip_yaml_scalar(kv[4:])
+            rev_line = lineno
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(stripped)
+
+        if not in_repos:
+            if indent == 0 and stripped.startswith("repos:"):
+                in_repos = True
+            continue
+
+        if indent == 0 and not stripped.startswith("-"):
+            _flush_item()
+            in_repos = False
+            continue
+
+        is_dash_item = stripped == "-" or stripped.startswith("- ")
+        if item_indent is None:
+            if not is_dash_item:
+                continue
+            item_indent = indent
+
+        if indent == item_indent and is_dash_item:
+            _flush_item()
+            mapping_indent = None
+            after_dash = stripped[1:].lstrip(" ")
+            if after_dash and not after_dash.startswith("#"):
+                mapping_indent = indent + (len(stripped) - len(after_dash))
+                _record_kv(after_dash, lineno)
+            continue
+
+        if indent > item_indent:
+            if mapping_indent is None:
+                mapping_indent = indent
+            if indent == mapping_indent:
+                _record_kv(stripped, lineno)
+
+    _flush_item()
+    return violations
+
+
+def _check_workflow_sha_pinning(rel: str, text: str) -> list[str]:
+    """Validate that remote GitHub Actions uses: entries pin 40-character hex SHAs."""
+    violations: list[str] = []
+    block_scalar_indent: int | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(stripped)
+
+        if block_scalar_indent is not None:
+            if indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        if stripped.startswith("#"):
+            continue
+
+        if stripped.startswith("- "):
+            key_indent = indent + len(stripped) - len(stripped[1:].lstrip(" "))
+        else:
+            key_indent = indent
+
+        code_part = re.split(r"\s+#", stripped, maxsplit=1)[0].rstrip()
+        if _BLOCK_SCALAR_RE.search(code_part):
+            block_scalar_indent = key_indent
+            continue
+
+        match = _WORKFLOW_USES_RE.match(stripped)
+        if not match:
+            continue
+
+        ref_target = _strip_yaml_scalar(match.group(1))
+        if not ref_target or ref_target.startswith(("./", "docker://")):
+            continue
+
+        _, sep, ref = ref_target.rpartition("@")
+        if not sep or not _SHA40_RE.fullmatch(ref):
+            violations.append(
+                f"{rel}:{lineno}: unpinned workflow action '{ref_target}' must pin a 40-character commit SHA"
+            )
+
+    return violations
+
+
+def _read_repo_text(repo_root: Path, rel: str, *, staged: bool = False) -> str | None:
+    if staged:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "show", f":{rel}"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.decode("utf-8", errors="replace")
+    try:
+        return (repo_root / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _iter_sha_pinning_targets(repo_root: Path, *, staged: bool = False) -> list[str]:
+    targets: list[str] = []
+    if staged:
+        proc = _run_git(
+            repo_root, "-c", "core.quotepath=false", "ls-files", "--cached", check=False
+        )
+        if proc.returncode != 0:
+            return []
+        for raw_line in proc.stdout.splitlines():
+            rel = PurePosixPath(raw_line.strip()).as_posix()
+            if rel == _PRE_COMMIT_CONFIG_REL or (
+                rel.startswith(_WORKFLOWS_PREFIX)
+                and "/" not in rel[len(_WORKFLOWS_PREFIX) :]
+                and rel.endswith((".yml", ".yaml"))
+            ):
+                targets.append(rel)
+        return sorted(set(targets))
+
+    if (repo_root / _PRE_COMMIT_CONFIG_REL).is_file():
+        targets.append(_PRE_COMMIT_CONFIG_REL)
+    workflows_dir = repo_root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for entry in sorted(workflows_dir.iterdir()):
+            if entry.is_file() and entry.suffix in (".yml", ".yaml"):
+                targets.append(entry.relative_to(repo_root).as_posix())
+    return sorted(set(targets))
+
+
+def _check_sha_pinning(repo_root: Path, *, staged: bool = False) -> list[str]:
+    """Verify 40-character commit SHA pinning in pre-commit and workflow configs."""
+    violations: list[str] = []
+    for rel in _iter_sha_pinning_targets(repo_root, staged=staged):
+        text = _read_repo_text(repo_root, rel, staged=staged)
+        if text is None:
+            continue
+        if rel == _PRE_COMMIT_CONFIG_REL:
+            violations.extend(_check_pre_commit_sha_pinning(rel, text))
+        else:
+            violations.extend(_check_workflow_sha_pinning(rel, text))
+    return sorted(violations)
+
+
 def run_checks(
     repo_root: Path,
     policy: Policy,
@@ -919,6 +1130,7 @@ def run_checks(
     result.duplicate_violations = _check_duplicate_code(
         repo_root, policy, diff_data, staged=staged
     )
+    result.sha_pinning_violations = _check_sha_pinning(repo_root, staged=staged)
     if not skip_tools:
         result.ruff_violations = _check_ruff(repo_root, diff_data, staged=staged)
         result.mypy_violations = _check_mypy(repo_root, diff_data, staged=staged)
@@ -940,6 +1152,11 @@ def format_markdown_summary(result: CheckResult) -> str:
         (
             "Diff-scoped duplicate-code ratchet",
             len(result.duplicate_violations),
+            False,
+        ),
+        (
+            "SHA pinning (workflows & pre-commit)",
+            len(result.sha_pinning_violations),
             False,
         ),
         ("Diff-scoped `ruff`", len(result.ruff_violations), result.tools_skipped),
@@ -976,6 +1193,7 @@ def format_markdown_summary(result: CheckResult) -> str:
         + result.suppression_violations
         + result.flag_violations
         + result.duplicate_violations
+        + result.sha_pinning_violations
         + result.ruff_violations
         + result.mypy_violations
     )
@@ -999,6 +1217,7 @@ def _print_console_report(result: CheckResult) -> None:
         ("Inline suppression ratchet violations", result.suppression_violations),
         (f"New {_ENV_FLAG_PREFIX}* flag violations", result.flag_violations),
         ("Diff-scoped duplicate-code violations", result.duplicate_violations),
+        ("SHA-pinning violations", result.sha_pinning_violations),
         ("Diff-scoped ruff violations", result.ruff_violations),
         ("Diff-scoped mypy violations", result.mypy_violations),
     ]
@@ -1009,6 +1228,8 @@ def _print_console_report(result: CheckResult) -> None:
         for item in items:
             print(f"  {item}", file=sys.stderr)
 
+    if not result.sha_pinning_violations:
+        print("SHA pinning (workflows & pre-commit): PASS")
     if not result.failed:
         print("All GoMLX governance guardrails passed.")
 
