@@ -135,7 +135,7 @@ python -m pytest                       # Default suite (excludes slow/integratio
 ```
 
 - **Native kernels (`omlx/custom_kernels/`):** run `make kernels && make test-kernels`.
-- **Web UI (`apps/omlx-web/`):** run `make web` and `make test-web`, and attach before/after screenshots.
+- **Web UI (`apps/omlx-web/`):** run `make web`, `make test-web`, and `make test-web-py`, and attach before/after screenshots.
 - **macOS app (`apps/omlx-mac/`):** run `make app` and attach before/after screenshots.
 - **Performance PRs:** include before/after numbers from `main` and your branch on the same Mac, model, and settings, plus the exact reproduction command.
 

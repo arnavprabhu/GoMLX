@@ -6,10 +6,10 @@ import Foundation
 
 /// One tool use, shown under the question in the panel.
 struct AskAIToolActivity: Codable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case search, read, screen }
+    enum Kind: String, Codable, Sendable { case search, read, screen, mcp }
 
     let kind: Kind
-    /// Search query or page host; empty for a screenshot.
+    /// Search query, page host, or MCP tool name; empty for a screenshot.
     let detail: String
     var isRunning = true
     var failed = false
@@ -46,6 +46,15 @@ extension AskAIToolActivity {
         case (.screen, false, true):
             return String(localized: "askai.tool.screen.failed", defaultValue: "Couldn't capture the screen",
                           comment: "Ask AI tool line after a screenshot failed")
+        case (.mcp, true, _):
+            return String(localized: "askai.tool.mcp.running", defaultValue: "Running \(detail)",
+                          comment: "Ask AI tool line while an MCP tool runs; the argument is the tool name")
+        case (.mcp, false, false):
+            return String(localized: "askai.tool.mcp.done", defaultValue: "Ran \(detail)",
+                          comment: "Ask AI tool line after an MCP tool finished; the argument is the tool name")
+        case (.mcp, false, true):
+            return String(localized: "askai.tool.mcp.failed", defaultValue: "Tool failed: \(detail)",
+                          comment: "Ask AI tool line after an MCP tool failed; the argument is the tool name")
         }
     }
 }
@@ -103,37 +112,44 @@ enum AskAITool {
             """
     )
 
-    /// Screenshots need a model that reads images.
-    static func tools(for prefs: AskAIToolPrefs, vision: Bool) -> [ChatTool] {
+    static let builtInToolNames: Set<String> = [
+        webSearch.name,
+        fetchURL.name,
+        captureScreen.name,
+    ]
+
+    /// Screenshots need a model that reads images. When MCP tools are enabled,
+    /// discovered MCP tools are merged after built-in tools, with built-in names
+    /// always winning collisions.
+    static func tools(for prefs: AskAIToolPrefs, vision: Bool, mcpTools: [ChatTool] = []) -> [ChatTool] {
         guard prefs.enabled else { return [] }
         var out: [ChatTool] = []
         if prefs.webSearch { out.append(webSearch) }
         if prefs.readLinks { out.append(fetchURL) }
         if prefs.screenCapture && vision { out.append(captureScreen) }
+        if prefs.mcpTools {
+            var seen = builtInToolNames
+            for tool in mcpTools where !tool.name.isEmpty && seen.insert(tool.name).inserted {
+                out.append(tool)
+            }
+        }
         return out
     }
 
     /// The same tools in the flat shape of an OpenAI Realtime `session.update`.
     static func realtimeTools(_ tools: [ChatTool]) -> [[String: Any]] {
         tools.map { tool in
-            let properties = Dictionary(uniqueKeysWithValues: tool.arguments.map {
-                ($0.name, ["type": "string", "description": $0.description])
-            })
-            return [
+            [
                 "type": "function",
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": [
-                    "type": "object",
-                    "properties": properties,
-                    "required": tool.arguments.map(\.name),
-                ] as [String: Any],
+                "parameters": tool.parameters.mapValues(\.foundationObject),
             ]
         }
     }
 
     /// Nil for a name the app does not offer.
-    static func activity(for call: ChatToolCall) -> AskAIToolActivity? {
+    static func activity(for call: ChatToolCall, offeredToolNames: Set<String>? = nil) -> AskAIToolActivity? {
         let args = arguments(call.arguments)
         switch call.name {
         case webSearch.name:
@@ -144,8 +160,100 @@ enum AskAITool {
         case captureScreen.name:
             return AskAIToolActivity(kind: .screen, detail: "")
         default:
+            guard !call.name.isEmpty else { return nil }
+            if let offeredToolNames, !offeredToolNames.contains(call.name) {
+                return nil
+            }
+            return AskAIToolActivity(kind: .mcp, detail: call.name)
+        }
+    }
+
+    /// Fetches configured MCP tool definitions from `GET /v1/mcp/tools` on `endpoint`.
+    /// Returns nil on transport, HTTP, or decoding errors so callers can avoid caching transient failures.
+    static func fetchMCPTools(
+        from endpoint: AskAIEndpoint,
+        session: URLSession = AskAIToolRunner.defaultSession
+    ) async -> [ChatTool]? {
+        guard let url = endpoint.httpURL(path: "/v1/mcp/tools") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        if let apiKey = endpoint.apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+                return nil
+            }
+            let payload = try JSONDecoder().decode(MCPToolsResponsePayload.self, from: data)
+            return payload.tools.compactMap { info in
+                guard !info.name.isEmpty else { return nil }
+                return ChatTool(
+                    name: info.name,
+                    description: info.description ?? "",
+                    parameters: info.parameters ?? [:]
+                )
+            }
+        } catch {
             return nil
         }
+    }
+
+    /// Parses a tool call's JSON arguments string into a JSON object dictionary.
+    /// Empty or whitespace-only strings decode as an empty object; malformed or non-object JSON returns nil.
+    static func parseObjectArguments(_ json: String) -> [String: Any]? {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [:] }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    /// Converts MCP execute response `content` (string, array, object, or null) to text for a tool message.
+    static func formatMCPContent(_ content: JSONValue?) -> String {
+        guard let content else { return "" }
+        switch content {
+        case .null:
+            return ""
+        case .string(let text):
+            return text
+        case .array(let items):
+            return items.compactMap { item -> String? in
+                switch item {
+                case .null:
+                    return nil
+                case .string(let text):
+                    return text
+                case .object(let dict):
+                    if case .string("text") = dict["type"], case .string(let text) = dict["text"] {
+                        return text
+                    }
+                    return encodeJSONValue(item)
+                default:
+                    return encodeJSONValue(item)
+                }
+            }.joined(separator: "\n")
+        case .object, .bool, .int, .double:
+            return encodeJSONValue(content)
+        }
+    }
+
+    private static func encodeJSONValue(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private struct MCPToolsResponsePayload: Decodable {
+        struct ToolInfo: Decodable {
+            let name: String
+            let description: String?
+            let server: String?
+            let parameters: [String: JSONValue]?
+        }
+        let tools: [ToolInfo]
     }
 
     /// String arguments of a call. Models send `""` for a call without arguments.
@@ -169,9 +277,11 @@ enum AskAITool {
 struct AskAIToolRunner: AskAIToolRunning {
     let endpoint: AskAIEndpoint
     var screenshotPixels = AskAIImage.maxPixelSize
+    var mcpToolNames: Set<String> = []
+    var session: URLSession = AskAIToolRunner.defaultSession
 
     // A search with full page content fetches several pages in turn.
-    private static let session: URLSession = {
+    static let defaultSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
         cfg.urlCache = nil
@@ -179,16 +289,88 @@ struct AskAIToolRunner: AskAIToolRunning {
     }()
 
     func run(_ call: ChatToolCall) async -> AskAIToolResult {
-        let args = AskAITool.arguments(call.arguments)
         switch call.name {
         case AskAITool.webSearch.name:
+            let args = AskAITool.arguments(call.arguments)
             return await web("/v1/web/search", body: ["query": args["query"] ?? ""])
         case AskAITool.fetchURL.name:
+            let args = AskAITool.arguments(call.arguments)
             return await web("/v1/web/fetch", body: ["url": args["url"] ?? ""])
         case AskAITool.captureScreen.name:
             return await screen()
         default:
+            if mcpToolNames.contains(call.name) {
+                return await mcp(call)
+            }
             return AskAITool.failure("unknown_tool", "No tool named \(call.name) is available.")
+        }
+    }
+
+    private struct MCPExecuteResponsePayload: Decodable {
+        let toolName: String?
+        let content: JSONValue?
+        let isError: Bool?
+        let errorMessage: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case toolName = "tool_name"
+            case content
+            case isError = "is_error"
+            case errorMessage = "error_message"
+        }
+    }
+
+    private func mcp(_ call: ChatToolCall) async -> AskAIToolResult {
+        guard let parsedArgs = AskAITool.parseObjectArguments(call.arguments) else {
+            return AskAITool.failure(
+                "invalid_arguments",
+                "Arguments for \(call.name) must be a valid JSON object."
+            )
+        }
+        guard let url = endpoint.httpURL(path: "/v1/mcp/execute") else {
+            return AskAITool.failure("request_failed", "The \(DistributionConfig.productName()) server address is invalid.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey = endpoint.apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let body: [String: Any] = [
+            "tool_name": call.name,
+            "arguments": parsedArgs,
+        ]
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
+            return AskAITool.failure("invalid_arguments", "Could not encode arguments for \(call.name).")
+        }
+        request.httpBody = httpBody
+        do {
+            let (data, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                let detail = ChatStreamLine.errorMessage(fromBody: data)
+                return AskAITool.failure(
+                    "request_failed",
+                    detail ?? "The \(DistributionConfig.productName()) server answered HTTP \(status)."
+                )
+            }
+            guard let payload = try? JSONDecoder().decode(MCPExecuteResponsePayload.self, from: data) else {
+                return AskAITool.failure(
+                    "invalid_response",
+                    "The \(DistributionConfig.productName()) server sent an unreadable MCP tool response."
+                )
+            }
+            let text = AskAITool.formatMCPContent(payload.content)
+            if payload.isError == true {
+                let message = [payload.errorMessage, text]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                    ?? "MCP tool \(call.name) failed."
+                return AskAITool.failure("mcp_error", message)
+            }
+            return AskAIToolResult(text: text, failed: false)
+        } catch {
+            return AskAITool.failure("request_failed", error.localizedDescription)
         }
     }
 
@@ -204,7 +386,7 @@ struct AskAIToolRunner: AskAIToolRunning {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, response) = try await Self.session.data(for: request)
+            let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
                 return AskAITool.failure("request_failed", "The \(DistributionConfig.productName()) server answered HTTP \(status).")
