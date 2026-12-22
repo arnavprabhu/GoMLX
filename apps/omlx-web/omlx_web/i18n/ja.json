@@ -1448,5 +1448,10 @@
   "bench.progress.cancelling": "キャンセル中...",
   "bench.progress.starting_badge": "開始中",
   "ctx_bench.progress.cancelling": "キャンセル中...",
-  "acc_bench.progress.cancelling": "キャンセル中..."
+  "acc_bench.progress.cancelling": "キャンセル中...",
+  "settings.search.status_one": "{count} 件の設定が一致しました。",
+  "settings.search.status_many": "{count} 件の設定が一致しました。",
+  "settings.search.status_empty": "「{query}」に一致する設定はありません。",
+  "settings.search.status_switched_tab": "{tab}に切り替えました。",
+  "settings.search.status_cleared": "検索をクリアしました。"
 }

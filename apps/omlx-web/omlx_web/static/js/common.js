@@ -277,6 +277,81 @@
         }
     }
 
+    function createDebouncedAnnouncer({ delayMs = 350, politeness = 'polite', container = null } = {}) {
+        let timer = null;
+
+        function cancel() {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        }
+
+        function emit(message, options = {}) {
+            const text = message == null ? '' : String(message).trim();
+            if (!text || typeof window === 'undefined' || typeof window.omlxAnnounce !== 'function') {
+                return;
+            }
+            const resolvedPoliteness = (typeof options === 'string' ? options : options?.politeness) || politeness;
+            const resolvedContainer = (options && typeof options === 'object' && options.container !== undefined)
+                ? options.container
+                : container;
+            if (resolvedContainer) {
+                window.omlxAnnounce(text, { politeness: resolvedPoliteness, container: resolvedContainer });
+            } else {
+                window.omlxAnnounce(text, resolvedPoliteness);
+            }
+        }
+
+        function schedule(message, options = {}) {
+            cancel();
+            const text = message == null ? '' : String(message).trim();
+            if (!text) return;
+            timer = setTimeout(() => {
+                timer = null;
+                emit(text, options);
+            }, delayMs);
+        }
+
+        function announceNow(message, options = {}) {
+            cancel();
+            emit(message, options);
+        }
+
+        return { schedule, announceNow, cancel };
+    }
+
+    function restoreFocus(target, { nextTick = null, select = false } = {}) {
+        const resolveTarget = () => {
+            if (typeof target === 'string') {
+                return typeof document !== 'undefined' && typeof document.getElementById === 'function'
+                    ? document.getElementById(target)
+                    : null;
+            }
+            if (typeof target === 'function') {
+                return target();
+            }
+            return target || null;
+        };
+        const focusEl = () => {
+            const el = resolveTarget();
+            if (!el || typeof el.focus !== 'function') return false;
+            el.focus();
+            if (select && typeof el.select === 'function') {
+                el.select();
+            }
+            return true;
+        };
+        if (typeof nextTick === 'function') {
+            nextTick(focusEl);
+            return;
+        }
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(focusEl);
+            return;
+        }
+        setTimeout(focusEl, 0);
+    }
     function resolveFocusTarget(target) {
         if (!target) return null;
         if (typeof target === 'string') {
@@ -381,6 +456,8 @@
         setTheme,
         applyTheme,
         makeScrollableRegion,
+        createDebouncedAnnouncer,
+        restoreFocus,
         focusFirstAvailable,
     };
 })();

@@ -1644,5 +1644,10 @@
   "bench.progress.cancelling": "Отмена...",
   "bench.progress.starting_badge": "Запуск",
   "ctx_bench.progress.cancelling": "Отмена...",
-  "acc_bench.progress.cancelling": "Отмена..."
+  "acc_bench.progress.cancelling": "Отмена...",
+  "settings.search.status_one": "Найдена {count} настройка.",
+  "settings.search.status_many": "Найдено настроек: {count}.",
+  "settings.search.status_empty": "Нет настроек, соответствующих «{query}».",
+  "settings.search.status_switched_tab": "Переключено на «{tab}».",
+  "settings.search.status_cleared": "Поиск очищен."
 }

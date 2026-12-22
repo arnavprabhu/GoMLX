@@ -1461,5 +1461,10 @@
   "bench.progress.cancelling": "Annulation...",
   "bench.progress.starting_badge": "Démarrage",
   "ctx_bench.progress.cancelling": "Annulation...",
-  "acc_bench.progress.cancelling": "Annulation..."
+  "acc_bench.progress.cancelling": "Annulation...",
+  "settings.search.status_one": "{count} paramètre correspondant.",
+  "settings.search.status_many": "{count} paramètres correspondants.",
+  "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
+  "settings.search.status_switched_tab": "Basculé vers {tab}.",
+  "settings.search.status_cleared": "Recherche effacée."
 }

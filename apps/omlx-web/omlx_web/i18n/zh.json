@@ -2684,5 +2684,10 @@
   "live_updates.refresh": "刷新",
   "live_updates.announced.paused": "实时更新已暂停。",
   "live_updates.announced.resumed": "实时更新已恢复。",
-  "live_updates.announced.refreshed": "遥测数据已刷新。"
+  "live_updates.announced.refreshed": "遥测数据已刷新。",
+  "settings.search.status_one": "找到 {count} 项匹配设置。",
+  "settings.search.status_many": "找到 {count} 项匹配设置。",
+  "settings.search.status_empty": "没有匹配“{query}”的设置。",
+  "settings.search.status_switched_tab": "已切换到{tab}。",
+  "settings.search.status_cleared": "已清除搜索。"
 }

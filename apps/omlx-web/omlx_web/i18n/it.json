@@ -2658,5 +2658,10 @@
   "live_updates.refresh": "Aggiorna",
   "live_updates.announced.paused": "Aggiornamenti in tempo reale in pausa.",
   "live_updates.announced.resumed": "Aggiornamenti in tempo reale ripresi.",
-  "live_updates.announced.refreshed": "Telemetria aggiornata."
+  "live_updates.announced.refreshed": "Telemetria aggiornata.",
+  "settings.search.status_one": "{count} impostazione corrispondente.",
+  "settings.search.status_many": "{count} impostazioni corrispondenti.",
+  "settings.search.status_empty": "Nessuna impostazione corrispondente per \"{query}\".",
+  "settings.search.status_switched_tab": "Passato a {tab}.",
+  "settings.search.status_cleared": "Ricerca azzerata."
 }

@@ -1648,5 +1648,10 @@
   "bench.progress.cancelling": "正在取消...",
   "bench.progress.starting_badge": "啟動中",
   "ctx_bench.progress.cancelling": "正在取消...",
-  "acc_bench.progress.cancelling": "正在取消..."
+  "acc_bench.progress.cancelling": "正在取消...",
+  "settings.search.status_one": "找到 {count} 項符合的設定。",
+  "settings.search.status_many": "找到 {count} 項符合的設定。",
+  "settings.search.status_empty": "找不到符合「{query}」的設定。",
+  "settings.search.status_switched_tab": "已切換至{tab}。",
+  "settings.search.status_cleared": "已清除搜尋。"
 }

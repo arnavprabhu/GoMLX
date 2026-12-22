@@ -1546,5 +1546,10 @@
   "bench.progress.cancelling": "Cancelando...",
   "bench.progress.starting_badge": "Iniciando",
   "ctx_bench.progress.cancelling": "Cancelando...",
-  "acc_bench.progress.cancelling": "Cancelando..."
+  "acc_bench.progress.cancelling": "Cancelando...",
+  "settings.search.status_one": "{count} configuração correspondente.",
+  "settings.search.status_many": "{count} configurações correspondentes.",
+  "settings.search.status_empty": "Nenhuma configuração corresponde a \"{query}\".",
+  "settings.search.status_switched_tab": "Alternado para {tab}.",
+  "settings.search.status_cleared": "Pesquisa limpa."
 }

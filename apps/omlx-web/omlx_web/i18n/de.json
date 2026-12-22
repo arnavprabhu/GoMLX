@@ -2534,5 +2534,10 @@
   "live_updates.refresh": "Aktualisieren",
   "live_updates.announced.paused": "Live-Updates pausiert.",
   "live_updates.announced.resumed": "Live-Updates fortgesetzt.",
-  "live_updates.announced.refreshed": "Telemetrie aktualisiert."
+  "live_updates.announced.refreshed": "Telemetrie aktualisiert.",
+  "settings.search.status_one": "{count} passende Einstellung.",
+  "settings.search.status_many": "{count} passende Einstellungen.",
+  "settings.search.status_empty": "Keine passenden Einstellungen für „{query}“.",
+  "settings.search.status_switched_tab": "Gewechselt zu {tab}.",
+  "settings.search.status_cleared": "Suche geleert."
 }

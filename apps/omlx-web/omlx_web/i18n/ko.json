@@ -1692,5 +1692,10 @@
   "bench.progress.cancelling": "취소 중...",
   "bench.progress.starting_badge": "시작 중",
   "ctx_bench.progress.cancelling": "취소 중...",
-  "acc_bench.progress.cancelling": "취소 중..."
+  "acc_bench.progress.cancelling": "취소 중...",
+  "settings.search.status_one": "일치하는 설정 {count}개.",
+  "settings.search.status_many": "일치하는 설정 {count}개.",
+  "settings.search.status_empty": "\"{query}\"와 일치하는 설정이 없습니다.",
+  "settings.search.status_switched_tab": "{tab} 탭으로 전환되었습니다.",
+  "settings.search.status_cleared": "검색어가 지워졌습니다."
 }
