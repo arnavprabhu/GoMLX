@@ -131,6 +131,8 @@ from .api.markitdown import (
     request_has_file_parts,
     stream_messages_to_markdown_async,
 )
+from .api.mcp_routes import router as mcp_router
+from .api.mcp_routes import set_mcp_manager_getter, set_mcp_tools_exposed_getter
 
 # Import from new modular API
 from .api.openai_models import (
@@ -434,6 +436,15 @@ def mcp_tools_exposed() -> bool:
     if gs is None:
         return True
     return bool(getattr(gs.mcp, "expose_tools", True))
+
+
+async def require_mcp_tools_exposed() -> bool:
+    """Block /v1/mcp/* endpoints when backend MCP tools are not exposed."""
+    if not mcp_tools_exposed():
+        raise HTTPException(
+            status_code=403, detail="MCP tools are not exposed to clients"
+        )
+    return True
 
 
 def _accepts_requests_without_key() -> bool:
@@ -911,11 +922,15 @@ app = FastAPI(
 )
 
 # Include MCP routes
-from .api.mcp_routes import router as mcp_router
-from .api.mcp_routes import set_mcp_manager_getter
-
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+set_mcp_tools_exposed_getter(mcp_tools_exposed)
+app.include_router(
+    mcp_router,
+    dependencies=[
+        Depends(verify_inference_api_key),
+        Depends(require_mcp_tools_exposed),
+    ],
+)
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
