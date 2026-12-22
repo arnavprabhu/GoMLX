@@ -94,6 +94,22 @@ struct HFTaskDTO: Codable, Equatable, Sendable, Identifiable {
     var isActive: Bool {
         statusEnum == .pending || statusEnum == .downloading || statusEnum == .paused
     }
+
+    var isHuggingFaceAuthError: Bool {
+        let lower = error.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let markers = [
+            "is gated",
+            "gated model",
+            "gated repo",
+            "hf token",
+            "huggingface token",
+            "hugging face token",
+            "huggingface authentication",
+            "hugging face authentication",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
 }
 
 /// The Hugging Face downloader's repo filter for search and suggestions.

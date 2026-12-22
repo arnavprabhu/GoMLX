@@ -4980,9 +4980,9 @@ class TestCLIModelCommandsEndToEnd:
         )
         with patch.object(sys.stdin, "isatty", return_value=True):
             assert run_command(hf_args, poll_interval=0.0) == 0
-        out = capsys.readouterr().out
-        assert "Successfully pulled mlx-community/Fresh-HF-Model" in out
-        assert "Hello world!" in out
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert "Successfully pulled mlx-community/Fresh-HF-Model" in captured.err
         assert (
             "POST",
             "/admin/api/hf/download",
@@ -5225,6 +5225,258 @@ class TestCLIModelCommandsEndToEnd:
 
         # Turn 4: after /set system (clear) and /clear, no system message remains
         assert chat_posts[3]["messages"] == [{"role": "user", "content": "fourth turn"}]
+
+    def test_match_local_model_priority_and_run_resolution(self, mock_server, capsys):
+        from omlx.cli_models import _match_local_model, run_command
+
+        models = [
+            {
+                "id": "custom-qwen-dir",
+                "source_repo_id": "mlx-community/Qwen3-Custom",
+                "settings": {"model_alias": "fast"},
+                "loaded": True,
+                "is_loading": False,
+            },
+            {
+                "id": "Qwen3-Custom",
+                "source_repo_id": "other-org/Qwen3-Custom",
+                "settings": {"model_alias": "custom-qwen-dir"},
+                "loaded": False,
+                "is_loading": False,
+            },
+            {
+                "id": "leaf-only-model",
+                "source_repo_id": None,
+                "loaded": False,
+                "is_loading": False,
+            },
+        ]
+
+        # Priority 1: exact id beats settings.model_alias
+        assert _match_local_model("custom-qwen-dir", models) is models[0]
+        # Priority 2: settings.model_alias
+        assert _match_local_model("fast", models) is models[0]
+        # Priority 3: source_repo_id beats repository leaf match
+        assert _match_local_model("mlx-community/Qwen3-Custom", models) is models[0]
+        # Priority 4: repository leaf fallback
+        assert _match_local_model("some-org/leaf-only-model", models) is models[2]
+        assert _match_local_model("missing/model", models) is None
+        assert _match_local_model("", models) is None
+
+        port, state = mock_server
+        state["models"].append(
+            {
+                "id": "custom-local-dir",
+                "model_format": "mlx",
+                "source_type": "huggingface",
+                "source_repo_id": "mlx-community/Custom-Repo-Name",
+                "settings": {"model_alias": "my-alias"},
+                "loaded": True,
+                "is_loading": False,
+                "pinned": False,
+            }
+        )
+
+        # Resolves by settings.model_alias without pulling
+        alias_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="my-alias",
+            prompt="Hi",
+            system=None,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(alias_args) == 0
+        assert capsys.readouterr().out == "Hello world!\n"
+        assert not [r for r in state["requests"] if "/download" in r[1]]
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "custom-local-dir"
+
+        # Resolves by source_repo_id when local id differs from repo leaf
+        repo_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="mlx-community/Custom-Repo-Name",
+            prompt="Hi",
+            system=None,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(repo_args) == 0
+        assert capsys.readouterr().out == "Hello world!\n"
+        assert not [r for r in state["requests"] if "/download" in r[1]]
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "custom-local-dir"
+
+    def test_run_cold_load_indicator_stderr_and_repl_single_emit(
+        self, mock_server, capsys, monkeypatch, tmp_path
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+        # Llama-3-8B is unloaded in mock_server (loaded=False, is_loading=False)
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Llama-3-8B",
+            prompt="Hi",
+            system=None,
+            thinking="auto",
+        )
+        expected_status = "Loading Llama-3-8B..."
+        expected_clear = "\r" + (" " * len(expected_status)) + "\r"
+
+        # TTY without NO_COLOR: dimmed loading indicator cleared before output
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert captured.err == f"\x1b[2m{expected_status}\x1b[0m{expected_clear}"
+
+        # TTY with NO_COLOR: plain loading indicator cleared without ANSI escapes
+        monkeypatch.setenv("NO_COLOR", "1")
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert captured.err == f"{expected_status}{expected_clear}"
+        assert "\x1b[" not in captured.err
+        monkeypatch.delenv("NO_COLOR", raising=False)
+
+        # Non-TTY stderr: newline-terminated status without CR or ANSI escapes
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            assert run_command(args) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "Hello world!\n"
+        assert captured.err == f"{expected_status}\n"
+        assert "\r" not in captured.err
+        assert "\x1b[" not in captured.err
+
+        # Currently loading model (is_loading=True) also emits indicator before reasoning
+        state["models"][1]["is_loading"] = True
+        state["chat_events"] = [
+            {"choices": [{"delta": {"reasoning_content": "plan"}}]},
+            {"choices": [{"delta": {"content": "done"}}]},
+        ]
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            assert run_command(args) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "done\n"
+        assert captured.err == (
+            f"\x1b[2m{expected_status}\x1b[0m{expected_clear}\x1b[2mplan\x1b[0m\n"
+        )
+        state["chat_events"] = None
+        state["models"][1]["is_loading"] = False
+
+        # REPL emits cold-load indicator only on the first turn
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Llama-3-8B",
+            prompt=None,
+            system=None,
+            thinking="auto",
+        )
+        inputs = iter(["turn one", "turn two", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+        captured = capsys.readouterr()
+        assert captured.err.count(expected_status) == 1
+
+    def test_run_repl_slash_guard_escape_and_set_max_tokens(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+            temperature=None,
+            max_tokens=None,
+            verbose=False,
+        )
+        inputs = iter(
+            [
+                "/help",
+                "/show",
+                "/unknown",
+                "/helpp arg",
+                "/set max_tokens",
+                "/set max_tokens 0",
+                "/set max_tokens -5",
+                "/set max_tokens nope",
+                "/set max_tokens 512",
+                "/show",
+                "//literal slash prompt",
+                "//help",
+                "/set max_tokens default",
+                "/show",
+                "normal turn",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        out = capsys.readouterr().out
+        assert "/set max_tokens" in out
+        assert "//<text>" in out
+        assert "Unknown command: /unknown." in out
+        assert "Unknown command: /helpp." in out
+        assert "Usage: /set max_tokens <int|default>" in out
+        assert "Invalid max_tokens: 0." in out
+        assert "Invalid max_tokens: -5." in out
+        assert "Invalid max_tokens: nope." in out
+        assert "Max tokens set to 512." in out
+        assert "max_tokens:  512" in out
+        assert "Max tokens reset to default." in out
+        assert "max_tokens:  (default)" in out
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 3
+        assert chat_posts[0]["max_tokens"] == 512
+        assert chat_posts[0]["messages"] == [
+            {"role": "user", "content": "/literal slash prompt"}
+        ]
+        assert chat_posts[1]["max_tokens"] == 512
+        assert chat_posts[1]["messages"][-1] == {"role": "user", "content": "/help"}
+        assert "max_tokens" not in chat_posts[2]
+        assert chat_posts[2]["messages"][-1] == {
+            "role": "user",
+            "content": "normal turn",
+        }
 
 
 class TestCLIQuantizeAndHelpOverhaul:

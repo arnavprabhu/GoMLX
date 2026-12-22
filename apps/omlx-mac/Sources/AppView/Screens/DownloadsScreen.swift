@@ -9,6 +9,7 @@
 // suggested-models sections rebind to whichever source is active (their
 // underlying DTOs are identical — see MSTaskDTO.swift).
 
+import AppKit
 import SwiftUI
 
 /// Active downloader source. Mirrors the HTML admin's `downloaderSource`
@@ -130,9 +131,14 @@ struct DownloadsScreen: View {
 
             CompletedTasksSection(
                 tasks: vm.terminalTasks,
+                isHuggingFaceSource: vm.source != .ms,
                 onRetry: { id in vm.retry(taskId: id, client: services.client) },
                 onRemove: { id in vm.remove(taskId: id, client: services.client) },
-                onShowCard: { repo in vm.showModelCard(repoId: repo) }
+                onShowCard: { repo in vm.showModelCard(repoId: repo) },
+                onConfigureToken: {
+                    services.requestedServerAnchor = .hfToken
+                    services.requestedSection = .server
+                }
             )
 
             if vm.source == .recommended {
@@ -633,7 +639,7 @@ private struct ActiveDownloadsSection: View {
                                     .buttonStyle(.omlx(.plain, size: .small))
                                     .help(String(localized: "downloads.cancel.help",
                                                  defaultValue: "Cancel",
-                                                 comment: "Tooltip on the X button that cancels or removes a download task"))
+                                                 comment: "Tooltip on the X button that cancels a download task"))
                                 }
                                 if task.statusEnum == .paused || (task.statusEnum != .pending && task.statusEnum != .downloading) {
                                     Button {
@@ -713,13 +719,13 @@ private struct StatusChip: View {
 
 private struct CompletedTasksSection: View {
     let tasks: [HFTaskDTO]
+    let isHuggingFaceSource: Bool
     let onRetry: (String) -> Void
     let onRemove: (String) -> Void
     /// Open the model-card sheet for a row. Source is resolved by the VM
     /// from the active downloader tab.
     let onShowCard: (String) -> Void
-
-    @Environment(\.omlxTheme) private var theme
+    let onConfigureToken: () -> Void
 
     var body: some View {
         if tasks.isEmpty { EmptyView() } else {
@@ -732,41 +738,184 @@ private struct CompletedTasksSection: View {
             ListGroup {
                 ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
                     FreeRow(isLast: idx == tasks.count - 1) {
-                        HStack(spacing: 8) {
-                            StatusChip(task: task)
-                            Text(task.ggufFilesText.map { "\(task.repoId) · \($0)" } ?? task.repoId)
-                                .font(.omlxMono(DesignTokens.FontSize.callout))
-                                .foregroundStyle(theme.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            if task.statusEnum == .failed || task.statusEnum == .cancelled {
-                                Button(String(localized: "downloads.button.retry",
-                                              defaultValue: "Retry",
-                                              comment: "Button label that re-runs a failed or cancelled download")) { onRetry(task.taskId) }
-                                    .buttonStyle(.omlx(.normal, size: .small))
-                            }
-                            Button {
-                                onShowCard(task.repoId)
-                            } label: {
-                                Image(systemName: "info.circle")
-                                    .font(.system(size: 11))
-                            }
-                            .buttonStyle(.omlx(.plain, size: .small))
-                            .help(String(localized: "downloads.button.show_card",
-                                         defaultValue: "View model card",
-                                         comment: "Tooltip on the info button that opens a model's README sheet"))
-                            Button {
-                                onRemove(task.taskId)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                            }
-                            .buttonStyle(.omlx(.plain, size: .small))
-                        }
+                        RecentTaskRow(
+                            task: task,
+                            isHuggingFaceSource: isHuggingFaceSource,
+                            onRetry: { onRetry(task.taskId) },
+                            onRemove: { onRemove(task.taskId) },
+                            onShowCard: { onShowCard(task.repoId) },
+                            onConfigureToken: onConfigureToken
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+private struct RecentTaskRow: View {
+    let task: HFTaskDTO
+    let isHuggingFaceSource: Bool
+    let onRetry: () -> Void
+    let onRemove: () -> Void
+    let onShowCard: () -> Void
+    let onConfigureToken: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var trimmedError: String {
+        task.error.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        if trimmedError.isEmpty {
+            headerRow
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                headerRow
+                RecentTaskErrorStrip(
+                    rawError: task.error,
+                    displayError: trimmedError,
+                    showConfigureToken: isHuggingFaceSource && task.isHuggingFaceAuthError,
+                    onConfigureToken: onConfigureToken
+                )
+            }
+        }
+    }
+
+    private var headerRow: some View {
+        let removeTaskHelp = String(localized: "downloads.button.remove_task",
+                                    defaultValue: "Remove task",
+                                    comment: "Tooltip on the trash button that removes a task from Recent Tasks")
+        return HStack(spacing: 8) {
+            StatusChip(task: task)
+            Text(task.ggufFilesText.map { "\(task.repoId) · \($0)" } ?? task.repoId)
+                .font(.omlxMono(DesignTokens.FontSize.callout))
+                .foregroundStyle(theme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if task.statusEnum == .failed || task.statusEnum == .cancelled {
+                Button(String(localized: "downloads.button.retry",
+                              defaultValue: "Retry",
+                              comment: "Button label that re-runs a failed or cancelled download"),
+                       action: onRetry)
+                    .buttonStyle(.omlx(.normal, size: .small))
+            }
+            Button(action: onShowCard) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.omlx(.plain, size: .small))
+            .help(String(localized: "downloads.button.show_card",
+                         defaultValue: "View model card",
+                         comment: "Tooltip on the info button that opens a model's README sheet"))
+            Button(action: onRemove) {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.omlx(.plain, size: .small))
+            .help(removeTaskHelp)
+            .accessibilityLabel(removeTaskHelp)
+        }
+    }
+}
+
+private struct RecentTaskErrorStrip: View {
+    let rawError: String
+    let displayError: String
+    let showConfigureToken: Bool
+    let onConfigureToken: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var isExpanded = false
+    @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var isLongError: Bool {
+        displayError.count > 140 || displayError.contains("\n")
+    }
+
+    var body: some View {
+        HStack(alignment: isExpanded ? .top : .center, spacing: 10) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.redDot)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(displayError)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(isExpanded ? nil : 3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(displayError)
+                    if isLongError {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                isExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(isExpanded
+                                     ? String(localized: "downloads.error.show_less",
+                                              defaultValue: "Show less",
+                                              comment: "Button that collapses an expanded download error message")
+                                     : String(localized: "downloads.error.show_more",
+                                              defaultValue: "Show more",
+                                              comment: "Button that expands a truncated download error message"))
+                            }
+                            .foregroundStyle(theme.textSecondary)
+                        }
+                        .buttonStyle(.omlx(.plain, size: .small))
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                if showConfigureToken {
+                    Button(String(localized: "downloads.error.configure_token",
+                                  defaultValue: "Configure Token",
+                                  comment: "Button on a gated Hugging Face download failure that opens the Server screen token setting"),
+                           action: onConfigureToken)
+                        .buttonStyle(.omlx(.normal, size: .small))
+                }
+                Button(action: copyError) {
+                    Text(copied
+                         ? String(localized: "downloads.error.copied",
+                                  defaultValue: "Copied",
+                                  comment: "Short confirmation label shown briefly after copying a download error message")
+                         : String(localized: "downloads.error.copy",
+                                  defaultValue: "Copy Error",
+                                  comment: "Button on a failed download row that copies the full error message to the clipboard"))
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(theme.redDot.opacity(theme.isDark ? 0.14 : 0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.redDot.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onDisappear { copyResetTask?.cancel() }
+    }
+
+    private func copyError() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(rawError, forType: .string)
+        copied = true
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            copied = false
         }
     }
 }
