@@ -538,7 +538,9 @@ def _build_batch_class(tq_base):
         @property
         def _idx(self):
             # mlx-vlm uses this cursor for rollback and padded attention masks.
-            return self._offset if isinstance(self._offset, int) else self._phys_end
+            if isinstance(self._offset, int) and not self._has_left_padding():
+                return self._offset
+            return self._phys_end
 
         @property
         def cache_step(self):
@@ -550,7 +552,7 @@ def _build_batch_class(tq_base):
                 map(
                     str,
                     (
-                        self._idx if isinstance(self._offset, mx.array) else self._offset,
+                        self._idx,
                         self.bits,
                         self.seed,
                         self.key_bits,
@@ -569,11 +571,25 @@ def _build_batch_class(tq_base):
             if len(value) > 5:
                 self._head_dim = int(value[5])
 
+        def _left_padding_list(self) -> list[int]:
+            if self._left_padding_host is None:
+                mx.eval(self._left_padding)
+                self._left_padding_host = [int(p) for p in self._left_padding.tolist()]
+            return self._left_padding_host
+
         def trim(self, n):
             if self._row_ends is not None:
                 return self.trim_rows([n] * len(self._row_ends))
             position = self._idx
-            n = min(position, n)
+            if isinstance(self._offset, int):
+                min_logical = self._offset
+            elif self._offset_host is not None:
+                min_logical = min(self._offset_host) if self._offset_host else 0
+            else:
+                min_logical = (
+                    int(self._offset.min().item()) if self._offset.size > 0 else 0
+                )
+            n = max(0, min(int(n), position, min_logical))
             if isinstance(self._offset, int):
                 self._set_offset(self._offset - n, [self._offset - n])
             else:
@@ -611,13 +627,20 @@ def _build_batch_class(tq_base):
 
         def trim_rows(self, counts) -> int:
             """Drop the newest ``counts[b]`` written tokens of each row ``b``."""
-            counts = [max(0, int(n)) for n in counts]
+            ends = self._ends()
+            if not ends:
+                return 0
+            lp_list = self._left_padding_list()
+            counts = [
+                min(max(0, int(n)), max(0, end - lp))
+                for n, end, lp in zip(counts, ends, lp_list)
+            ]
+            if not counts:
+                return 0
             if isinstance(self._offset, int) or (
                 self._row_ends is None and len(set(counts)) == 1
             ):
                 return self.trim(counts[0])
-            ends = self._ends()
-            counts = [min(n, end) for n, end in zip(counts, ends)]
             new_host = (
                 [o - n for o, n in zip(self._offset_host, counts)]
                 if self._offset_host is not None
@@ -710,16 +733,16 @@ def _build_batch_class(tq_base):
             )
             saved_offset = self._offset + T_new
             self._offset = int_offset
+            self._phys_end = int_offset + T_new
             result = super().update_and_fetch(keys, values)
             self._set_offset(saved_offset, new_host)
-            self._phys_end = int_offset + T_new
             return result
 
         # ---- state override for B>1 (offset is mx.array) -------------------
 
         @property
         def state(self):
-            if isinstance(self._offset, int):
+            if isinstance(self._offset, int) and not self._has_left_padding():
                 return super().state
             if self.keys is None:
                 return None, None
@@ -922,6 +945,13 @@ def _build_batch_class(tq_base):
                         self.values, min_left_pad, capacity
                     )
                     self._phys_end = max(0, self._phys_end - min_left_pad)
+                else:
+                    adj_off_host = (
+                        [o + min_left_pad for o in self._offset_host]
+                        if self._offset_host is not None
+                        else None
+                    )
+                    self._set_offset(self._offset + min_left_pad, adj_off_host)
                 new_lp_arr = new_lp_arr - min_left_pad
                 if new_lp_host is not None:
                     new_lp_host = [p - min_left_pad for p in new_lp_host]
