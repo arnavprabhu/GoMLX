@@ -8777,6 +8777,120 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
+def test_live_inv_cac_13_boundary_snapshot_live_peer_pid_isolation(tmp_path):
+    """INV-CAC-13 live: _owned_by_live_peer and reset_boundary_snapshot_root preserve live peers and reclaim self/dead/unprefixed entries."""
+    import os
+    from unittest.mock import patch
+
+    from omlx.cache.boundary_snapshot_store import (
+        _owned_by_live_peer,
+        reset_boundary_snapshot_root,
+    )
+
+    self_pid = os.getpid()
+    live_peer = self_pid + 101
+    dead_peer = self_pid + 202
+    root = tmp_path / "_boundary_snapshots"
+    promote = root / "_promote"
+    promote.mkdir(parents=True)
+
+    for name in (
+        f"{live_peer}-sess",
+        f"{dead_peer}-sess",
+        f"{self_pid}-sess",
+        "unprefixed",
+    ):
+        d = root / name
+        d.mkdir()
+        (d / "1024.safetensors").write_text("s", encoding="utf-8")
+        (promote / f"{name}-p.safetensors").write_text("s", encoding="utf-8")
+
+    with patch(
+        "omlx.cache.boundary_snapshot_store._pid_alive",
+        side_effect=lambda pid: pid in (self_pid, live_peer),
+    ):
+        assert _owned_by_live_peer(f"{live_peer}-sess") is True
+        assert _owned_by_live_peer(f"{self_pid}-sess") is False
+        assert _owned_by_live_peer(f"{dead_peer}-sess") is False
+        assert _owned_by_live_peer("unprefixed") is False
+
+        reset_boundary_snapshot_root(tmp_path)
+
+    assert sorted(p.name for p in root.iterdir()) == sorted(
+        ["_promote", f"{live_peer}-sess"]
+    )
+    assert [p.name for p in promote.iterdir()] == [f"{live_peer}-sess-p.safetensors"]
+
+
+def test_live_inv_ds41_04_v41_dedup_backfill_compaction_span_bounds():
+    """INV-DS41-04 live: BlockAwarePrefixCache._maybe_backfill_dedup_block_payload compacts DeepseekV41Cache placeholders into DeepseekV41Delta."""
+    import mlx.core as mx
+
+    from omlx.cache.deepseek_v41_delta import DELTA_CLASS
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.patches.deepseek_v41 import apply_patch
+
+    apply_patch()
+    block_size = 4
+    boundary_tc = 8
+    block_hash = b"\xab" * 32
+
+    placeholder_layer = [
+        mx.zeros((1,), mx.int32),
+        mx.zeros((1, 0, 8), mx.uint8),
+        mx.zeros((1, 0, 8), mx.uint8),
+        mx.zeros((1, 0, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    ]
+    snap_state = (
+        mx.array([boundary_tc], mx.int32),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    meta = {
+        "layer_cache_types": ["DeepseekV41Cache"],
+        "layer_meta_states": [("deepseek_v41", "3", "1")],
+        "token_count": block_size,
+        "model_name": "deepseek-v41-live",
+    }
+    rewritten: list[tuple] = []
+
+    cache_mgr = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    assert isinstance(cache_mgr, BlockAwarePrefixCache)
+    cache_mgr.block_size = block_size
+    cache_mgr.paged_ssd_cache = SimpleNamespace(
+        load_block_with_metadata=lambda h, promote_to_hot_cache=False: (
+            [placeholder_layer],
+            meta,
+        )
+    )
+    cache_mgr._is_placeholder_state = lambda layer: True
+    cache_mgr._clone_tensor = lambda t: t
+    cache_mgr._rewrite_ssd_block = lambda bh, nd, m, **kw: (
+        rewritten.append((bh, nd, kw)) or True
+    )
+
+    ok = BlockAwarePrefixCache._maybe_backfill_dedup_block_payload(
+        cache_mgr,
+        block_hash,
+        boundary_tc,
+        [{"state": snap_state, "meta_state": ("deepseek_v41", "3", "1")}],
+        hot_cache_write_back=False,
+    )
+    assert ok is True
+    assert len(rewritten) == 1
+    _, new_data, _ = rewritten[0]
+    marker, cls_name, tensors = new_data[0]
+    assert marker == "__nstate__"
+    assert cls_name == DELTA_CLASS
+    assert int(tensors[7][1].item()) == boundary_tc - block_size
+    assert int(tensors[7][2].item()) == boundary_tc
 def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
     """INV-A28 live: tensor_bytes and _Reader enforce header, alignment, offset, and EOF bounds."""
     import io

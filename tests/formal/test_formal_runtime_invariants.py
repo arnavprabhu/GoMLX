@@ -4144,3 +4144,81 @@ def test_inv_cac_17_safetensors_header_bounds_and_tensor_schema():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+def test_inv_cac_13_boundary_snapshot_live_peer_pid_isolation():
+    """INV-CAC-13: reset_boundary_snapshot_root preserves live-peer snapshots and reclaims self/dead/unprefixed entries."""
+    self_pid = z3.Int("self_pid")
+    owner_pid = z3.Int("owner_pid")
+    has_valid_prefix = z3.Bool("has_valid_prefix")
+    owner_alive = z3.Bool("owner_alive")
+
+    base_premises = [self_pid > 0, owner_pid >= 0]
+    is_live_peer = z3.And(has_valid_prefix, owner_pid != self_pid, owner_alive)
+
+    # Fixed predicate: _owned_by_live_peer(name)
+    keep_fixed = z3.And(has_valid_prefix, owner_pid != self_pid, owner_alive)
+    violation_fixed = z3.Or(
+        z3.And(is_live_peer, z3.Not(keep_fixed)),
+        z3.And(z3.Not(is_live_peer), keep_fixed),
+    )
+
+    # Mutated predicate (pre-fix shutil.rmtree): deletes everything including live peers.
+    keep_mutated = z3.BoolVal(False)
+    violation_mutated = z3.Or(
+        z3.And(is_live_peer, z3.Not(keep_mutated)),
+        z3.And(z3.Not(is_live_peer), keep_mutated),
+    )
+
+    assert_proven_invariant(
+        name="INV-CAC-13",
+        premises=base_premises,
+        violation=violation_fixed,
+        mutated_premises=base_premises,
+        mutated_violation=violation_mutated,
+    )
+
+
+def test_inv_ds41_04_v41_dedup_backfill_compaction_span_bounds():
+    """INV-DS41-04: DeepseekV41Cache dedup backfill compacts [boundary_tc - token_count, boundary_tc] into a valid delta."""
+    block_size = z3.Int("block_size")
+    token_count = z3.Int("token_count")
+    boundary_tc = z3.Int("boundary_tc")
+    ratio = z3.Int("ratio")
+
+    base_premises = [
+        block_size >= 1,
+        token_count >= 1,
+        token_count <= block_size,
+        boundary_tc >= token_count,
+        ratio >= 0,
+        ratio <= 16,
+    ]
+
+    # Fixed backfill: start = boundary_tc - token_count, compressed layers produce delta.
+    start_fixed = boundary_tc - token_count
+    is_delta_fixed = z3.And(ratio > 0, boundary_tc > start_fixed)
+    violation_fixed = z3.Or(
+        start_fixed < 0,
+        start_fixed >= boundary_tc,
+        boundary_tc - start_fixed != token_count,
+        z3.And(ratio > 0, z3.Not(is_delta_fixed)),
+    )
+
+    # Mutated backfill (pre-fix): skips DeepseekV41Cache compaction (no delta emitted).
+    start_mutated = boundary_tc
+    is_delta_mutated = z3.BoolVal(False)
+    violation_mutated = z3.Or(
+        start_mutated < 0,
+        start_mutated >= boundary_tc,
+        boundary_tc - start_mutated != token_count,
+        z3.And(ratio > 0, z3.Not(is_delta_mutated)),
+    )
+
+    assert_proven_invariant(
+        name="INV-DS41-04",
+        premises=base_premises,
+        violation=violation_fixed,
+        mutated_premises=base_premises,
+        mutated_violation=violation_mutated,
+    )
+
