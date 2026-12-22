@@ -243,6 +243,7 @@ def _storage_layer_cache_types(
 
 
 _AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0}
+_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -292,6 +293,7 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
@@ -539,14 +541,18 @@ def _block_turboquant_bits(
     if not layer_cache_types or not layer_meta_states:
         return None
     for i, cache_type in enumerate(layer_cache_types):
-        if cache_type not in _PACKED_CACHE_TYPES:
+        if cache_type in _PACKED_CACHE_TYPES:
+            bits_index = 1
+        elif cache_type in _QSA_QUANTIZED_CACHE_TYPES:
+            bits_index = 2
+        else:
             continue
         if i >= len(layer_meta_states):
             continue
         meta_state = layer_meta_states[i]
         if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
             try:
-                return float(meta_state[1])
+                return float(meta_state[bits_index])
             except (TypeError, ValueError):
                 return None
     return None
@@ -3325,8 +3331,14 @@ class PagedSSDCacheManager:
             expected_types is not None
             and expected_types != actual_types
             and (
-                any(name in _AFFINE_CACHE_TYPES for name in expected_types)
-                or any(name in _AFFINE_CACHE_TYPES for name in (actual_types or []))
+                any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in expected_types
+                )
+                or any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in (actual_types or [])
+                )
             )
         ):
             return f"layer cache types: expected {expected_types}, got {actual_types}"
@@ -4938,12 +4950,42 @@ class PagedSSDCacheManager:
         return files
 
     @staticmethod
+    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+        length = int.from_bytes(f.read(8), "little")
+        if not 0 < length <= min(size - 8, 8 * 1024**2):
+            return []
+        try:
+            header = json.loads(f.read(length))
+            types = json.loads(header["__metadata__"]["layer_cache_types"])
+            prefixes = tuple(
+                f"layer_{i}_state_"
+                for i, kind in enumerate(types)
+                if kind in _ROTATING_CACHE_TYPES
+            )
+            if not prefixes:
+                return []
+            base = 8 + length
+            skips = []
+            for name, tensor in header.items():
+                if name.startswith(prefixes):
+                    start, end = tensor["data_offsets"]
+                    if type(start) is not int or type(end) is not int:
+                        return []
+                    if not 0 <= start <= end <= size - base:
+                        return []
+                    skips.append((base + start, base + end))
+            return sorted(skips)
+        except (KeyError, ValueError, TypeError, RecursionError):
+            return []
+
+    @staticmethod
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
+        skip_superseded_rotating: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
-        """Read ``files`` once so that the OS page cache holds them.
+        """Warm the pages consumed by a prefix restore.
 
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
@@ -4951,13 +4993,28 @@ class PagedSSDCacheManager:
         view = memoryview(bytearray(chunk_bytes))
         n_files = 0
         n_bytes = 0
-        for path, _size in files:
+        for i, (path, _size) in enumerate(files):
             try:
                 with open(path, "rb", buffering=0) as f:
-                    while got := f.readinto(view):
-                        n_bytes += got
+                    size = os.fstat(f.fileno()).st_size
+                    skips = []
+                    if skip_superseded_rotating and i + 1 < len(files):
+                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                        n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
+                    for start, end in [*skips, (size, size)]:
+                        left = start - f.tell()
+                        while left > 0:
+                            got = f.readinto(view[:left])
+                            if not got:
+                                break
+                            n_bytes += got
+                            left -= got
+                            if stop.is_set():
+                                return n_files, n_bytes
+                        if end > f.tell():
+                            f.seek(end)
             except OSError as exc:
                 logger.debug("SSD prefetch skipped %s: %s", path, exc)
                 continue
