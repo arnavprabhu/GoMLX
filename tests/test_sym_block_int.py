@@ -32,6 +32,8 @@ from omlx.sym_block_int import (
     sym_block_stacked_call,
 )
 
+pytestmark = pytest.mark.native_kernel
+
 requires_sym_kernels = pytest.mark.skipif(
     not fast.sym_int_available(),
     reason="GoMLX symmetric block-integer native kernels unavailable",

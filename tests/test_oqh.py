@@ -25,6 +25,7 @@ from omlx.patches.mlx_vlm_glm5_next_compat import decode_kernels  # noqa: E402
 _requires_native = pytest.mark.skipif(
     not fast.has_native(), reason="oQh kernels not built"
 )
+pytestmark = pytest.mark.native_kernel
 _requires_fused_decode = pytest.mark.skipif(
     not decode_kernels.fused_decode_supported(),
     reason="fused decode kernels require a gen-15+ GPU",

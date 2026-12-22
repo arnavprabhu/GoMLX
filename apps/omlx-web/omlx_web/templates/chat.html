@@ -1593,6 +1593,19 @@
 
         <!-- Chat History -->
         <div x-ref="chatList" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3">
+            {% call ui.status_banner('chatHistoryError', kind='alert', cls='mb-2 px-3 py-2.5 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                <div class="flex items-start gap-2">
+                    <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true"></i>
+                    <div class="min-w-0 flex-1 space-y-1.5">
+                        <div class="font-semibold">{{ t('chat.recovery.history_load_failed_title') }}</div>
+                        <p class="opacity-90 break-words" x-text="chatHistoryError"></p>
+                        <button type="button" @click="loadChatHistory()" :disabled="chatHistoryLoading"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                    </div>
+                </div>
+            {% endcall %}
             {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
@@ -2524,7 +2537,47 @@
                         <button type="button" @click="modelSwitchError = ''"
                             class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
                             title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.load_chat_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="chatLoadError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" x-show="chatLoadFailedId" @click="retryLoadChat()"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                        <button type="button" @click="chatLoadError = ''; chatLoadFailedId = null"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                {% endcall %}
+                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
+                        <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                            <span class="font-semibold flex-shrink-0">{{ t('chat.recovery.migration_failed_title') }}</span>
+                            <span class="opacity-90 truncate" x-text="legacyMigrationError"></span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLegacyMigration()" :disabled="legacyMigrationRetrying"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                        <button type="button" @click="legacyMigrationError = ''"
+                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -3605,6 +3658,12 @@
             currentChatId: null,
             chatHistory: [],
             chatHistoryPending: true,
+            chatHistoryLoading: false,
+            chatHistoryError: '',
+            chatLoadError: '',
+            chatLoadFailedId: null,
+            legacyMigrationError: '',
+            legacyMigrationRetrying: false,
             _attachmentDataUrlCache: {},
             _chatSaveChains: {},
             _thinkingDomSeq: 0,
@@ -4185,8 +4244,9 @@
                     this.saveCurrentChat(chatId);
                     return;
                 }
+                const prevEntry = this.cloneData(this.chatHistory[existingIndex]);
                 const snap = this.captureSessionModelSettings();
-                this.chatHistory[existingIndex] = {
+                const updatedEntry = {
                     ...this.chatHistory[existingIndex],
                     model: session.model ?? this.chatHistory[existingIndex].model,
                     systemPrompt: session.systemPrompt ?? this.chatHistory[existingIndex].systemPrompt,
@@ -4196,15 +4256,51 @@
                     speculativeDraftModel: snap.speculativeDraftModel,
                     modelSettingsByModel: this.cloneData(session.modelSettingsByModel || {}),
                 };
-                if (!this.isTemporaryChat(chatId)) {
-                    this.patchChatMetadataOnServer(chatId, {
-                        model: this.chatHistory[existingIndex].model,
-                        systemPrompt: this.chatHistory[existingIndex].systemPrompt,
-                        activeProfile: this.chatHistory[existingIndex].activeProfile,
+                this.chatHistory[existingIndex] = updatedEntry;
+                const shouldSync = !this.isTemporaryChat(chatId)
+                    && !this.chatHistoryPending
+                    && typeof fetch === 'function';
+                if (shouldSync) {
+                    return this.patchChatMetadataOnServer(chatId, {
+                        model: updatedEntry.model,
+                        systemPrompt: updatedEntry.systemPrompt,
+                        activeProfile: updatedEntry.activeProfile,
                         modelSettings: snap.modelSettings,
                         speculativeEngine: snap.speculativeEngine,
                         speculativeDraftModel: snap.speculativeDraftModel,
-                        modelSettingsByModel: this.chatHistory[existingIndex].modelSettingsByModel,
+                        modelSettingsByModel: updatedEntry.modelSettingsByModel,
+                    }).then(saved => {
+                        if (saved) return saved;
+                        const idx = this.chatHistory.findIndex(c => c.id === chatId);
+                        if (idx >= 0) {
+                            this.chatHistory[idx] = prevEntry;
+                        }
+                        const liveSession = this.getChatSession(chatId, false);
+                        if (liveSession) {
+                            liveSession.model = prevEntry.model ?? liveSession.model;
+                            liveSession.systemPrompt = prevEntry.systemPrompt ?? '';
+                            liveSession.activeProfile = prevEntry.activeProfile ?? null;
+                            liveSession.modelSettings = prevEntry.modelSettings
+                                ? this.cloneData(prevEntry.modelSettings) : null;
+                            liveSession.speculativeEngine = prevEntry.speculativeEngine ?? null;
+                            liveSession.speculativeDraftModel = prevEntry.speculativeDraftModel ?? null;
+                            liveSession.modelSettingsByModel = prevEntry.modelSettingsByModel
+                                ? this.cloneData(prevEntry.modelSettingsByModel) : {};
+                            if (chatId === this.currentChatId) {
+                                if (prevEntry.model) this.currentModel = prevEntry.model;
+                                this.systemPrompt = liveSession.systemPrompt;
+                                this.activePromptProfile = liveSession.activeProfile;
+                                if (liveSession.modelSettings) {
+                                    this.applySessionModelSettings(liveSession);
+                                }
+                            }
+                        }
+                        if (typeof window !== 'undefined') {
+                            window.omlxToast?.('error', window.t('chat.toast.settings_save_failed'), {
+                                dedupeKey: 'chat-metadata-save-error',
+                            });
+                        }
+                        return null;
                     });
                 }
             },
@@ -5361,6 +5457,7 @@
                 if (!chatId) return null;
                 if (!this.chatSessions[chatId] && create) {
                     const historyChat = this.chatHistory.find(c => c.id === chatId);
+                    const hydrated = !historyChat || Array.isArray(historyChat.messages);
                     const loadedMessages = this.cloneData(historyChat?.messages || (this.currentChatId === chatId ? this.messages : [])) || [];
                     this.ensureMessageIds(loadedMessages);
                     this.chatSessions[chatId] = {
@@ -5377,6 +5474,7 @@
                         modelSettingsByModel: historyChat?.modelSettingsByModel
                             ? this.cloneData(historyChat.modelSettingsByModel) : {},
                         contextTokens: historyChat?.contextTokens ?? 0,
+                        hydrated,
                     };
                 }
                 return this.chatSessions[chatId] || null;
@@ -7389,7 +7487,22 @@
             }),
         });
         if (!resp.ok) {
-            throw new Error(`Attachment upload failed (${resp.status})`);
+            let detail = '';
+            if ([400, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                try {
+                    const payload = await resp.json();
+                    if (typeof payload?.detail === 'string') {
+                        const cleaned = payload.detail.trim();
+                        if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                            detail = cleaned;
+                        }
+                    }
+                } catch {}
+            }
+            const err = new Error(detail || `Attachment upload failed (${resp.status})`);
+            err.status = resp.status;
+            if (detail) err.userMessage = detail;
+            throw err;
         }
         const saved = await resp.json();
         if (saved?.id) {
@@ -7461,6 +7574,9 @@
         if (!chatData?.id || this.chatHistoryPending || this.isTemporaryChat(chatData.id)) {
             return Promise.resolve(null);
         }
+        if (this.chatSessions?.[chatData.id]?.hydrated === false) {
+            return Promise.resolve(null);
+        }
         if (typeof fetch !== 'function') return Promise.resolve(null);
         if (!this._chatSaveChains) this._chatSaveChains = {};
         const chatId = chatData.id;
@@ -7470,6 +7586,7 @@
             .catch(() => {})
             .then(async () => {
                 if (this.isTemporaryChat(chatId)) return null;
+                if (this.chatSessions?.[chatId]?.hydrated === false) return null;
                 if (Array.isArray(liveMessages)) {
                     await this.uploadMessageAttachments(liveMessages);
                     snapshot.messages = liveMessages.map(m => this.messageForStorage(m));
@@ -7481,14 +7598,30 @@
                     body: JSON.stringify(snapshot),
                 });
                 if (!resp.ok) {
-                    throw new Error(`Chat save failed (${resp.status})`);
+                    let detail = '';
+                    if ([400, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                        try {
+                            const payload = await resp.json();
+                            if (typeof payload?.detail === 'string') {
+                                const cleaned = payload.detail.trim();
+                                if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                                    detail = cleaned;
+                                }
+                            }
+                        } catch {}
+                    }
+                    const err = new Error(detail || `Chat save failed (${resp.status})`);
+                    err.status = resp.status;
+                    if (detail) err.userMessage = detail;
+                    throw err;
                 }
                 return await resp.json();
             })
             .catch(e => {
                 console.error('Failed to save chat history:', e);
                 if (typeof window !== 'undefined') {
-                    window.omlxToast?.('error', window.t('chat.toast.history_save_failed'), {
+                    const message = e?.userMessage || window.t('chat.toast.history_save_failed');
+                    window.omlxToast?.('error', message, {
                         dedupeKey: 'chat-history-save-error',
                     });
                 }
@@ -7554,87 +7687,139 @@
         // init() awaits the model list first, so a chat can start before this runs.
         const early = this.chatHistoryPending ? this.chatHistory.splice(0) : [];
         this.chatHistoryPending = false;
+        this.chatHistoryLoading = true;
+        this.chatHistoryError = '';
+        this.legacyMigrationError = '';
 
-        // One-time migration of legacy localStorage chats to server SQLite.
-        const legacyRaw = typeof localStorage !== 'undefined'
-            ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
-            : null;
-        if (legacyRaw && typeof fetch === 'function') {
+        const readSafeDetail = async (resp) => {
+            if (!resp || ![400, 413, 503].includes(resp.status) || typeof resp.json !== 'function') {
+                return '';
+            }
             try {
-                const legacyParsed = JSON.parse(legacyRaw);
-                const legacyValid = Array.isArray(legacyParsed)
-                    ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
-                    : [];
-                if (legacyValid.length) {
-                    const migrateResp = await fetch('/admin/api/chats/import', {
-                        method: 'POST',
-                        credentials: 'same-origin',
-                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ chats: legacyValid, only_missing: true }),
-                    });
-                    if (migrateResp.ok) {
+                const payload = await resp.json();
+                if (typeof payload?.detail === 'string') {
+                    const cleaned = payload.detail.trim();
+                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                        return cleaned;
+                    }
+                }
+            } catch {}
+            return '';
+        };
+
+        try {
+            // One-time migration of legacy localStorage chats to server SQLite.
+            const legacyRaw = typeof localStorage !== 'undefined'
+                ? localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
+                : null;
+            if (legacyRaw && typeof fetch === 'function') {
+                try {
+                    const legacyParsed = JSON.parse(legacyRaw);
+                    const legacyValid = Array.isArray(legacyParsed)
+                        ? legacyParsed.filter(c => c && typeof c.id === 'string' && c.id && Array.isArray(c.messages))
+                        : [];
+                    if (legacyValid.length) {
+                        const migrateResp = await fetch('/admin/api/chats/import', {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({ chats: legacyValid, only_missing: true }),
+                        });
+                        if (migrateResp.ok) {
+                            localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
+                            this.legacyMigrationError = '';
+                        } else {
+                            const detail = await readSafeDetail(migrateResp);
+                            this.legacyMigrationError = detail
+                                || (typeof window !== 'undefined'
+                                    ? window.t('chat.recovery.migration_failed_description')
+                                    : 'Failed to import saved chats.');
+                        }
+                    } else {
                         localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
                     }
-                } else {
-                    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY);
+                } catch (e) {
+                    console.error('Failed to migrate localStorage chat history:', e);
+                    this.legacyMigrationError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.migration_failed_description')
+                        : 'Failed to import saved chats.';
                 }
-            } catch (e) {
-                console.error('Failed to migrate localStorage chat history:', e);
             }
-        }
 
-        if (typeof fetch === 'function') {
-            try {
-                const resp = await fetch('/admin/api/chats', {
-                    credentials: 'same-origin',
-                    headers: this.authHeaders(),
-                });
-                if (resp.ok) {
-                    const payload = await resp.json();
-                    this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
-                } else {
-                    this.chatHistory = [];
+            if (typeof fetch === 'function') {
+                try {
+                    const resp = await fetch('/admin/api/chats', {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (resp.ok) {
+                        const payload = await resp.json();
+                        this.chatHistory = Array.isArray(payload?.chats) ? payload.chats : [];
+                        this.chatHistoryError = '';
+                    } else {
+                        const detail = await readSafeDetail(resp);
+                        this.chatHistoryError = detail
+                            || (typeof window !== 'undefined'
+                                ? window.t('chat.recovery.history_load_failed_description')
+                                : 'Unable to load chat history.');
+                        if (!Array.isArray(this.chatHistory)) this.chatHistory = [];
+                    }
+                } catch (e) {
+                    console.error('Failed to load chat history from server:', e);
+                    this.chatHistoryError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.history_load_failed_description')
+                        : 'Unable to load chat history.';
+                    if (!Array.isArray(this.chatHistory)) this.chatHistory = [];
                 }
-            } catch (e) {
-                console.error('Failed to load chat history from server:', e);
-                this.chatHistory = [];
             }
-        }
 
-        this.sortChatHistory();
-        for (const chat of this.chatHistory) {
-            const patch = {};
-            if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
-                chat.title = this.untitledChatTitle();
-                patch.title = chat.title;
-            }
-            const gatewayId = this.resolveGatewayModelId(chat.model);
-            if (gatewayId && gatewayId !== chat.model) {
-                if (
-                    chat.modelSettingsByModel?.[chat.model]
-                    && !chat.modelSettingsByModel[gatewayId]
-                ) {
-                    chat.modelSettingsByModel[gatewayId] =
-                        chat.modelSettingsByModel[chat.model];
-                    patch.modelSettingsByModel = chat.modelSettingsByModel;
-                }
-                chat.model = gatewayId;
-                patch.model = gatewayId;
-            }
-            if (Object.keys(patch).length) {
-                this.patchChatMetadataOnServer(chat.id, patch);
-            }
-        }
-
-        const ids = new Set(this.chatHistory.map(c => c.id));
-        const unsaved = early.filter(c => !ids.has(c.id));
-        if (unsaved.length) {
-            this.chatHistory.unshift(...unsaved);
             this.sortChatHistory();
-            for (const entry of unsaved) {
-                const session = this.getChatSession(entry.id, false);
-                await this.persistChatToServer(entry, session?.messages || null);
+            for (const chat of this.chatHistory) {
+                const patch = {};
+                if (chat.title && /^chat\.untitled/.test(String(chat.title))) {
+                    chat.title = this.untitledChatTitle();
+                    patch.title = chat.title;
+                }
+                const gatewayId = this.resolveGatewayModelId(chat.model);
+                if (gatewayId && gatewayId !== chat.model) {
+                    if (
+                        chat.modelSettingsByModel?.[chat.model]
+                        && !chat.modelSettingsByModel[gatewayId]
+                    ) {
+                        chat.modelSettingsByModel[gatewayId] =
+                            chat.modelSettingsByModel[chat.model];
+                        patch.modelSettingsByModel = chat.modelSettingsByModel;
+                    }
+                    chat.model = gatewayId;
+                    patch.model = gatewayId;
+                }
+                if (Object.keys(patch).length) {
+                    this.patchChatMetadataOnServer(chat.id, patch);
+                }
             }
+
+            const ids = new Set(this.chatHistory.map(c => c.id));
+            const unsaved = early.filter(c => !ids.has(c.id));
+            if (unsaved.length) {
+                this.chatHistory.unshift(...unsaved);
+                this.sortChatHistory();
+                for (const entry of unsaved) {
+                    const session = this.getChatSession(entry.id, false);
+                    await this.persistChatToServer(entry, session?.messages || null);
+                }
+            }
+        } finally {
+            this.chatHistoryLoading = false;
+        }
+    },
+
+    async retryLegacyMigration() {
+        if (this.legacyMigrationRetrying) return;
+        this.legacyMigrationRetrying = true;
+        try {
+            await this.loadChatHistory();
+        } finally {
+            this.legacyMigrationRetrying = false;
         }
     },
 
@@ -7729,6 +7914,7 @@
             speculativeDraftModel: null,
             modelSettingsByModel: {},
             temporary: options.temporary === true,
+            hydrated: true,
         };
         this.chatSessions[chatId] = session;
         this.messages = session.messages;
@@ -7768,6 +7954,65 @@
     },
 
     async loadChat(chatId) {
+        if ((!this.chatSessions[chatId] || this.chatSessions[chatId].hydrated === false) && typeof fetch === 'function') {
+            const existingMeta = this.chatHistory.find(c => c.id === chatId);
+            if (!Array.isArray(existingMeta?.messages)) {
+                try {
+                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
+                        credentials: 'same-origin',
+                        headers: this.authHeaders(),
+                    });
+                    if (!resp.ok) {
+                        let detail = '';
+                        if ([400, 404, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+                            try {
+                                const payload = await resp.json();
+                                if (typeof payload?.detail === 'string') {
+                                    const cleaned = payload.detail.trim();
+                                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                                        detail = cleaned;
+                                    }
+                                }
+                            } catch {}
+                        }
+                        this.chatLoadError = detail
+                            || (typeof window !== 'undefined'
+                                ? window.t('chat.recovery.load_chat_failed_description')
+                                : 'Unable to load this conversation from server storage.');
+                        this.chatLoadFailedId = chatId;
+                        return false;
+                    }
+                    const fullChat = await resp.json();
+                    const loadedMessages = this.cloneData(fullChat.messages || []) || [];
+                    this.ensureMessageIds(loadedMessages);
+                    this.chatSessions[chatId] = {
+                        messages: loadedMessages,
+                        model: fullChat.model || null,
+                        systemPrompt: fullChat.systemPrompt ?? '',
+                        activeProfile: fullChat.activeProfile ?? null,
+                        modelSettings: fullChat.modelSettings
+                            ? this.cloneData(fullChat.modelSettings) : null,
+                        speculativeEngine: fullChat.speculativeEngine ?? null,
+                        speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
+                        modelSettingsByModel: fullChat.modelSettingsByModel
+                            ? this.cloneData(fullChat.modelSettingsByModel) : {},
+                        contextTokens: fullChat.contextTokens ?? 0,
+                        hydrated: true,
+                    };
+                } catch (e) {
+                    console.error('Failed to load chat from server:', e);
+                    this.chatLoadError = typeof window !== 'undefined'
+                        ? window.t('chat.recovery.load_chat_failed_description')
+                        : 'Unable to load this conversation from server storage.';
+                    this.chatLoadFailedId = chatId;
+                    return false;
+                }
+            }
+        }
+
+        this.chatLoadError = '';
+        this.chatLoadFailedId = null;
+
         this.cancelPersistModelSettingsTimer();
         if (this.currentChatId && this.currentChatId !== chatId && !this.discardTemporaryChat(this.currentChatId)) {
             const prevSession = this.getChatSession(this.currentChatId, false);
@@ -7780,38 +8025,6 @@
                     null,
                     { touchUpdatedAt: false }
                 );
-            }
-        }
-
-        if (!this.chatSessions[chatId] && typeof fetch === 'function') {
-            const existingMeta = this.chatHistory.find(c => c.id === chatId);
-            if (!Array.isArray(existingMeta?.messages)) {
-                try {
-                    const resp = await fetch(`/admin/api/chats/${encodeURIComponent(chatId)}`, {
-                        credentials: 'same-origin',
-                        headers: this.authHeaders(),
-                    });
-                    if (resp.ok) {
-                        const fullChat = await resp.json();
-                        const loadedMessages = this.cloneData(fullChat.messages || []) || [];
-                        this.ensureMessageIds(loadedMessages);
-                        this.chatSessions[chatId] = {
-                            messages: loadedMessages,
-                            model: fullChat.model || null,
-                            systemPrompt: fullChat.systemPrompt ?? '',
-                            activeProfile: fullChat.activeProfile ?? null,
-                            modelSettings: fullChat.modelSettings
-                                ? this.cloneData(fullChat.modelSettings) : null,
-                            speculativeEngine: fullChat.speculativeEngine ?? null,
-                            speculativeDraftModel: fullChat.speculativeDraftModel ?? null,
-                            modelSettingsByModel: fullChat.modelSettingsByModel
-                                ? this.cloneData(fullChat.modelSettingsByModel) : {},
-                            contextTokens: fullChat.contextTokens ?? 0,
-                        };
-                    }
-                } catch (e) {
-                    console.error('Failed to load chat from server:', e);
-                }
             }
         }
 
@@ -7856,6 +8069,13 @@
         }
         this.isMobile = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
         this.sidebarOpen = window.innerWidth >= 768;
+        return true;
+    },
+
+    async retryLoadChat() {
+        const targetId = this.chatLoadFailedId;
+        if (!targetId) return false;
+        return await this.loadChat(targetId);
     },
 
     // Preserve server attachment references instead of stripping media payloads.
@@ -7917,6 +8137,10 @@
 
         const existingIndex = this.chatHistory.findIndex(c => c.id === chatId);
         const existingChat = existingIndex >= 0 ? this.chatHistory[existingIndex] : null;
+        if (session && session.hydrated === false) return;
+        if (!session && existingChat && !Array.isArray(existingChat.messages) && !Array.isArray(messages)) {
+            return;
+        }
 
         const messagesForStorage = messagesToSave.map(msg => this.messageForStorage(msg));
 
@@ -8038,15 +8262,42 @@
         const chat = this.chatHistory.find(c => c.id === chatId);
         if (!chat) return;
 
-        chat.title = this.renameDraft.trim() || this.untitledChatTitle();
+        const prevTitle = chat.title;
+        const prevManualTitle = chat.manualTitle;
+        const prevUpdatedAt = chat.updatedAt;
+        const nextTitle = this.renameDraft.trim() || this.untitledChatTitle();
+        const nextUpdatedAt = new Date().toISOString();
+
+        chat.title = nextTitle;
         chat.manualTitle = true;
-        chat.updatedAt = new Date().toISOString();
-        this.patchChatMetadataOnServer(chatId, {
-            title: chat.title,
-            manualTitle: true,
-            updatedAt: chat.updatedAt,
-        });
+        chat.updatedAt = nextUpdatedAt;
         this.cancelRenamingChat();
+
+        const shouldSync = !this.isTemporaryChat(chatId)
+            && !this.chatHistoryPending
+            && typeof fetch === 'function';
+        if (shouldSync) {
+            return this.patchChatMetadataOnServer(chatId, {
+                title: nextTitle,
+                manualTitle: true,
+                updatedAt: nextUpdatedAt,
+            }).then(saved => {
+                if (saved) return saved;
+                const target = this.chatHistory.find(c => c.id === chatId);
+                if (target) {
+                    target.title = prevTitle;
+                    target.manualTitle = prevManualTitle;
+                    target.updatedAt = prevUpdatedAt;
+                    this.sortChatHistory();
+                }
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.rename_chat_failed'), {
+                        dedupeKey: 'chat-metadata-save-error',
+                    });
+                }
+                return null;
+            });
+        }
     },
 
     async sendMessage() {
@@ -9475,6 +9726,7 @@
             speculativeDraftModel: session.speculativeDraftModel ?? null,
             modelSettingsByModel: session.modelSettingsByModel
                 ? this.cloneData(session.modelSettingsByModel) : {},
+            hydrated: true,
         };
         this.chatSessions[branchId] = branchSession;
 
@@ -9694,7 +9946,19 @@
                 confirmLabel: window.t('feedback.confirm.delete'),
                 variant: 'danger',
             });
-            if (!confirmed) return;
+            if (!confirmed) return false;
+        }
+
+        if (!this.isTemporaryChat(chatId) && typeof fetch === 'function') {
+            const deleted = await this.deleteChatFromServer(chatId);
+            if (!deleted) {
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.delete_chat_failed'), {
+                        dedupeKey: 'chat-delete-error',
+                    });
+                }
+                return false;
+            }
         }
 
         this.cancelStreamTransport(this.getStreamSession(chatId, false));
@@ -9703,9 +9967,8 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
-        await this.deleteChatFromServer(chatId);
 
-        if (!wasCurrent) return;
+        if (!wasCurrent) return true;
 
         this.cancelPersistModelSettingsTimer();
         this.currentChatId = null;
@@ -9721,7 +9984,7 @@
 
         if (this.chatHistory.length > 0) {
             await this.loadChat(this.chatHistory[0].id);
-            return;
+            return true;
         }
 
         const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
@@ -9735,6 +9998,7 @@
             this.computeTimelineActive();
             this.$refs.messageInput?.focus();
         });
+        return true;
     },
 
     // Clear all history
@@ -9745,25 +10009,41 @@
             confirmLabel: window.t('feedback.confirm.clear'),
             variant: 'danger',
         });
-        if (!confirmed) return;
+        if (!confirmed) return false;
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch('/admin/api/chats', {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    console.error(`Failed to clear chat history on server (${resp.status})`);
+                    if (typeof window !== 'undefined') {
+                        window.omlxToast?.('error', window.t('chat.toast.clear_history_failed'), {
+                            dedupeKey: 'chat-clear-error',
+                        });
+                    }
+                    return false;
+                }
+            } catch (e) {
+                console.error('Failed to clear chat history on server:', e);
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.clear_history_failed'), {
+                        dedupeKey: 'chat-clear-error',
+                    });
+                }
+                return false;
+            }
+        }
 
         this.stopAllStreams();
         this.chatHistory = [];
         this.chatSessions = {};
         this.streamSessions = {};
-        if (typeof fetch === 'function') {
-            try {
-                await fetch('/admin/api/chats', {
-                    method: 'DELETE',
-                    credentials: 'same-origin',
-                    headers: this.authHeaders(),
-                });
-            } catch (e) {
-                console.error('Failed to clear chat history on server:', e);
-            }
-        }
         await this.startNewChat();
-
+        return true;
     },
 
     // Thinking/Reasoning tag processing
@@ -10377,9 +10657,30 @@
     togglePinChat(chatId) {
         const chat = this.chatHistory.find(c => c.id === chatId);
         if (!chat) return;
-        chat.pinned = !chat.pinned;
+        const prevPinned = chat.pinned;
+        const nextPinned = !prevPinned;
+        chat.pinned = nextPinned;
         this.sortChatHistory();
-        this.patchChatMetadataOnServer(chatId, { pinned: chat.pinned });
+
+        const shouldSync = !this.isTemporaryChat(chatId)
+            && !this.chatHistoryPending
+            && typeof fetch === 'function';
+        if (shouldSync) {
+            return this.patchChatMetadataOnServer(chatId, { pinned: nextPinned }).then(saved => {
+                if (saved) return saved;
+                const target = this.chatHistory.find(c => c.id === chatId);
+                if (target) {
+                    target.pinned = prevPinned;
+                    this.sortChatHistory();
+                }
+                if (typeof window !== 'undefined') {
+                    window.omlxToast?.('error', window.t('chat.toast.pin_chat_failed'), {
+                        dedupeKey: 'chat-metadata-save-error',
+                    });
+                }
+                return null;
+            });
+        }
     },
 
     imageLimitReached() {
