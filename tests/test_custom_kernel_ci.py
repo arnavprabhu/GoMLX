@@ -849,7 +849,8 @@ class TestCustomKernelsWorkflow:
         assert NATIVE_KERNEL_MARKER_EXPR in run_cmd
         assert XDIST_GPU_SERIAL_FLAGS in run_cmd
         assert "--junitxml=custom-kernels-test-results.xml" in run_cmd
-        assert run_cmd.strip().endswith("tests/")
+        assert "native_kernel" in run_cmd
+        assert "tests/" in run_cmd
 
         upload_step = next(
             step

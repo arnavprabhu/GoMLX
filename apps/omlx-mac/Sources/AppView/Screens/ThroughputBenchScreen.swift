@@ -605,13 +605,13 @@ private struct SingleResultsTable: View {
                 FreeRow(isLast: idx == results.count - 1) {
                     HStack(spacing: 10) {
                         cell(testLabel(r), mono: true)
-                        cell(format1(r.ttftMs))
-                        cell(format1(r.tpotMs))
-                        cell(format1(r.processingTps))
-                        cell(format1(r.genTps))
-                        cell(format1(r.e2eLatencyS))
-                        cell(format1(r.totalThroughput))
-                        cell(formatPeakMem(r.peakMemoryBytes))
+                        cell(ByteFormat.benchmarkDecimal(r.ttftMs))
+                        cell(ByteFormat.benchmarkDecimal(r.tpotMs))
+                        cell(ByteFormat.benchmarkDecimal(r.processingTps))
+                        cell(ByteFormat.benchmarkDecimal(r.genTps))
+                        cell(ByteFormat.benchmarkDecimal(r.e2eLatencyS))
+                        cell(ByteFormat.benchmarkDecimal(r.totalThroughput))
+                        cell(ByteFormat.benchmarkPeakMemory(r.peakMemoryBytes))
                     }
                 }
             }
@@ -694,10 +694,10 @@ private struct BatchResultsTable: View {
                                     defaultValue: "1× baseline",
                                     comment: "Row label for the synthetic 1x baseline in the batch results table"),
                              mono: true)
-                        cell(format1(baseline.genTps))
-                        cell(format1(baseline.processingTps))
-                        cell(format1(baseline.ttftMs))
-                        cell(format1(baseline.e2eLatencyS))
+                        cell(ByteFormat.benchmarkDecimal(baseline.genTps))
+                        cell(ByteFormat.benchmarkDecimal(baseline.processingTps))
+                        cell(ByteFormat.benchmarkDecimal(baseline.ttftMs))
+                        cell(ByteFormat.benchmarkDecimal(baseline.e2eLatencyS))
                         cell("1.0×")
                     }
                 }
@@ -706,10 +706,10 @@ private struct BatchResultsTable: View {
                 FreeRow(isLast: idx == results.count - 1) {
                     HStack(spacing: 10) {
                         cell("\(r.batchSize ?? 0)×", mono: true)
-                        cell(format1(r.tgTps))
-                        cell(format1(r.ppTps))
-                        cell(format1(r.avgTtftMs))
-                        cell(format1(r.e2eLatencyS))
+                        cell(ByteFormat.benchmarkDecimal(r.tgTps))
+                        cell(ByteFormat.benchmarkDecimal(r.ppTps))
+                        cell(ByteFormat.benchmarkDecimal(r.avgTtftMs))
+                        cell(ByteFormat.benchmarkDecimal(r.e2eLatencyS))
                         cell(speedupLabel(for: r))
                     }
                 }
@@ -1151,16 +1151,4 @@ private struct FlowRow: Layout {
             rowHeight = max(rowHeight, size.height)
         }
     }
-}
-
-// MARK: - Local helpers
-
-private func format1(_ value: Double?) -> String {
-    guard let v = value else { return "—" }
-    return String(format: "%.1f", v)
-}
-
-private func formatPeakMem(_ bytes: Int64?) -> String {
-    guard let b = bytes, b > 0 else { return "—" }
-    return formatBytes(b)
 }

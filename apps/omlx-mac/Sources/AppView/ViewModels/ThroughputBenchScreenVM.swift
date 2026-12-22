@@ -156,13 +156,13 @@ final class ThroughputBenchScreenVM {
             for r in singleResults {
                 lines.append([
                     "PP \(r.pp ?? 0) / TG \(r.tg ?? 0)",
-                    format1(r.ttftMs),
-                    format1(r.tpotMs),
-                    format1(r.processingTps),
-                    format1(r.genTps),
-                    format1(r.e2eLatencyS),
-                    format1(r.totalThroughput),
-                    formatPeakMem(r.peakMemoryBytes),
+                    ByteFormat.benchmarkDecimal(r.ttftMs),
+                    ByteFormat.benchmarkDecimal(r.tpotMs),
+                    ByteFormat.benchmarkDecimal(r.processingTps),
+                    ByteFormat.benchmarkDecimal(r.genTps),
+                    ByteFormat.benchmarkDecimal(r.e2eLatencyS),
+                    ByteFormat.benchmarkDecimal(r.totalThroughput),
+                    ByteFormat.benchmarkPeakMemory(r.peakMemoryBytes),
                 ].joined(separator: "\t"))
             }
             lines.append("")
@@ -177,10 +177,10 @@ final class ThroughputBenchScreenVM {
             if let baseline = batchBaseline {
                 lines.append([
                     "1x baseline",
-                    format1(baseline.genTps),
-                    format1(baseline.processingTps),
-                    format1(baseline.ttftMs),
-                    format1(baseline.e2eLatencyS),
+                    ByteFormat.benchmarkDecimal(baseline.genTps),
+                    ByteFormat.benchmarkDecimal(baseline.processingTps),
+                    ByteFormat.benchmarkDecimal(baseline.ttftMs),
+                    ByteFormat.benchmarkDecimal(baseline.e2eLatencyS),
                     "1.00x",
                 ].joined(separator: "\t"))
             }
@@ -191,10 +191,10 @@ final class ThroughputBenchScreenVM {
                 }()
                 lines.append([
                     "\(r.batchSize ?? 0)x",
-                    format1(r.tgTps),
-                    format1(r.ppTps),
-                    format1(r.avgTtftMs),
-                    format1(r.e2eLatencyS),
+                    ByteFormat.benchmarkDecimal(r.tgTps),
+                    ByteFormat.benchmarkDecimal(r.ppTps),
+                    ByteFormat.benchmarkDecimal(r.avgTtftMs),
+                    ByteFormat.benchmarkDecimal(r.e2eLatencyS),
                     speedup,
                 ].joined(separator: "\t"))
             }
@@ -438,15 +438,4 @@ final class ThroughputBenchScreenVM {
         self.singleResults = singles.sorted { ($0.pp ?? 0, $0.tg ?? 0) < ($1.pp ?? 0, $1.tg ?? 0) }
         self.batchResults = batches.sorted { ($0.batchSize ?? 0) < ($1.batchSize ?? 0) }
     }
-
-    private func format1(_ value: Double?) -> String {
-        guard let v = value else { return "—" }
-        return String(format: "%.1f", v)
-    }
-
-    private func formatPeakMem(_ bytes: Int64?) -> String {
-        guard let b = bytes, b > 0 else { return "—" }
-        return formatBytes(b)
-    }
-
 }

@@ -32,57 +32,9 @@ _PLE_SHARD_RE = re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
 
 def _build_model_shell(src_path: Path, is_vlm: bool | None = None) -> tuple[nn.Module, Any, bool]:
     """Instantiate an uninitialized model shell + tokenizer with minimal RAM."""
-    from omlx.utils.model_loading import maybe_apply_pre_load_patches
-
-    config = json.loads((src_path / "config.json").read_text())
-    resolved_vlm = (
-        bool(is_vlm)
-        if is_vlm is not None
-        else any(
-            isinstance(config.get(k), dict)
-            for k in ("vision_config", "vit_config", "mm_vision_tower")
-        )
+    return sbi._instantiate_model_shell(
+        src_path, is_vlm=is_vlm, strip_quantization=True
     )
-    try:
-        maybe_apply_pre_load_patches(str(src_path), for_vlm=resolved_vlm)
-    except Exception:
-        pass
-
-    raw_config = dict(config)
-    raw_config.pop("quantization_config", None)
-    raw_config.pop("quantization", None)
-
-    if resolved_vlm:
-        from mlx_vlm.utils import (
-            apply_generation_config_defaults,
-            get_model_and_args,
-            load_processor,
-            update_module_configs,
-        )
-
-        raw_config.setdefault("text_config", raw_config.pop("llm_config", {}))
-        raw_config.setdefault("vision_config", {})
-        raw_config.setdefault("audio_config", {})
-        model_class, _ = get_model_and_args(raw_config, model_path=src_path)
-        model_cfg = model_class.ModelConfig.from_dict(raw_config)
-        model_cfg = update_module_configs(
-            model_cfg,
-            model_class,
-            raw_config,
-            ["text", "vision", "perceiver", "projector", "audio"],
-        )
-        model_cfg = apply_generation_config_defaults(model_cfg, raw_config)
-        if hasattr(model_cfg, "model_path"):
-            model_cfg.model_path = str(src_path)
-        model = model_class.Model(model_cfg)
-        processor = load_processor(src_path, trust_remote_code=True)
-    else:
-        from mlx_lm.utils import _get_classes, load_tokenizer
-
-        model_class, model_args_class = _get_classes(raw_config)
-        model = model_class(model_args_class.from_dict(raw_config))
-        processor = load_tokenizer(src_path)
-    return model, processor, resolved_vlm
 
 
 class _StreamingShardReader:
@@ -453,9 +405,7 @@ def _pack_batched_experts_v4(
         cb_rms = float(mx.sqrt(mx.mean(cb * cb)).item())
         n_vecs_per_blk = sbi.SYM_GROUP_SIZE // vdim
         vq_kernel = _sym_vq._vq_cd_kernel()
-        gs_cd = 64
-        nvec_cd = gs_cd // vdim
-        n_cd_groups = K // gs_cd
+        nvec_cd = 64 // vdim
         n_rounds = 1 if bits in (22, 23) else 2
         n_sweeps = 1
         passes_k = 1 if bits in (22, 23) else 2
@@ -480,24 +430,24 @@ def _pack_batched_experts_v4(
             base_s = rms / cb_rms
             best_s = sbi._cast_sym_scale(base_s, scale_dtype)
             if mse_clip:
-                best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
-                for f in (0.78, 0.90, 1.00, 1.12, 1.26):
-                    s_c = sbi._cast_sym_scale(base_s * f, scale_dtype)
-                    inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                    _, _, qv = _sym_vq._assign_vq_nearest(
-                        (wf_b * inv_c[..., None]).reshape(B_e, N, G, n_vecs_per_blk, vdim),
+
+                def _vq_quant(scaled: mx.array, b_e: int = B_e) -> mx.array:
+                    return _sym_vq._assign_vq_nearest(
+                        scaled.reshape(b_e, N, G, n_vecs_per_blk, vdim),
                         cb,
                         cb_norm2,
                         vdim,
-                    )
-                    err = mx.sum(
-                        ((wf_b - qv.reshape(B_e, N, G, sbi.SYM_GROUP_SIZE) * s_c[..., None]) ** 2)
-                        * h_diag,
-                        axis=-1,
-                    )
-                    take = err < best_err
-                    best_err = mx.where(take, err, best_err)
-                    best_s = mx.where(take, s_c, best_s)
+                    )[2].reshape(b_e, N, G, sbi.SYM_GROUP_SIZE)
+
+                best_s = sbi._search_wls_scales(
+                    wf_b,
+                    best_s,
+                    [base_s * f for f in (0.78, 0.90, 1.00, 1.12, 1.26)],
+                    scale_dtype,
+                    _vq_quant,
+                    chan_weights=h_diag,
+                    refit_iters=0,
+                )
             inv = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
             idx_v, sgn_v, q_v = _sym_vq._assign_vq_nearest(
                 (wf_b * inv[..., None]).reshape(B_e, N, G * n_vecs_per_blk, vdim),
@@ -511,92 +461,71 @@ def _pack_batched_experts_v4(
             idx_f = idx_v.astype(mx.float32).reshape(B_e, N, K // vdim)
             sgn_f = sgn_v.astype(mx.float32).reshape(B_e, N, K // vdim)
             total_rows = B_e * N
-            for _ in range(n_rounds):
-                s64 = mx.repeat(cur_s, 2, axis=-1)
-                s_full = mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
-                err = s_full * q3 - w3
-                r = mx.matmul(err, h_b)
-                if rhs_b is not None:
-                    r = r - rhs_b
-                before = last = float(
-                    mx.sum(err * (r - rhs_b if rhs_b is not None else r))
+            vq_tpl = [
+                ("T", total_rows),
+                ("GS", 64),
+                ("ROWS", N),
+                ("VDIM", vdim),
+                ("NCODE", n_code),
+                ("PASSES", passes_k),
+            ]
+            vq_shapes = [
+                (total_rows, 64),
+                (total_rows, 64),
+                (total_rows, nvec_cd),
+                (total_rows, nvec_cd),
+            ]
+
+            def _vq_step(
+                c_g: mx.array,
+                s_g: mx.array,
+                r_g: mx.array,
+                h_gg: mx.array,
+                vi_g: mx.array | None,
+                vs_g: mx.array | None,
+                t_r: int = total_rows,
+                tpl: list[tuple[str, int]] = vq_tpl,
+                sh: list[tuple[int, int]] = vq_shapes,
+            ) -> tuple[mx.array, ...]:
+                nq, delta, ni, ns = vq_kernel(
+                    inputs=[c_g, vi_g, vs_g, s_g, r_g, h_gg, cb, cb_norm2],
+                    template=tpl,
+                    grid=(t_r, 1, 1),
+                    threadgroup=(min(256, t_r), 1, 1),
+                    output_shapes=sh,
+                    output_dtypes=[mx.float32] * 4,
                 )
-                base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
-                for _ in range(n_sweeps):
-                    q_blks, i_blks, s_blks = [], [], []
-                    for g in range(n_cd_groups):
-                        c0, c1 = g * gs_cd, (g + 1) * gs_cd
-                        v0, v1 = g * nvec_cd, (g + 1) * nvec_cd
-                        nq, delta, ni, ns = vq_kernel(
-                            inputs=[
-                                q3[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                idx_f[:, :, v0:v1].reshape(total_rows, nvec_cd),
-                                sgn_f[:, :, v0:v1].reshape(total_rows, nvec_cd),
-                                s64[:, :, g].reshape(total_rows),
-                                r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                h_b[:, c0:c1, c0:c1],
-                                cb,
-                                cb_norm2,
-                            ],
-                            template=[
-                                ("T", total_rows),
-                                ("GS", gs_cd),
-                                ("ROWS", N),
-                                ("VDIM", vdim),
-                                ("NCODE", n_code),
-                                ("PASSES", passes_k),
-                            ],
-                            grid=(total_rows, 1, 1),
-                            threadgroup=(min(256, total_rows), 1, 1),
-                            output_shapes=[
-                                (total_rows, gs_cd),
-                                (total_rows, gs_cd),
-                                (total_rows, nvec_cd),
-                                (total_rows, nvec_cd),
-                            ],
-                            output_dtypes=[
-                                mx.float32,
-                                mx.float32,
-                                mx.float32,
-                                mx.float32,
-                            ],
-                        )
-                        r = r + mx.matmul(
-                            delta.reshape(B_e, N, gs_cd), h_b[:, c0:c1, :]
-                        )
-                        q_blks.append(nq.reshape(B_e, N, gs_cd))
-                        i_blks.append(ni.reshape(B_e, N, nvec_cd))
-                        s_blks.append(ns.reshape(B_e, N, nvec_cd))
-                        if g % 8 == 7:
-                            mx.eval(r, q_blks, i_blks, s_blks)
-                    q3_cand = mx.concatenate(q_blks, axis=-1)
-                    idx_f_cand = mx.concatenate(i_blks, axis=-1)
-                    sgn_f_cand = mx.concatenate(s_blks, axis=-1)
-                    accepted, should_stop, last = sbi._validate_cd_sweep_step(
-                        q3_cand,
-                        s_full,
-                        w3,
-                        r,
-                        last,
-                        base_scale,
-                        rhs=rhs_b,
-                        vq_idx_cand=idx_f_cand,
-                        vq_sgn_cand=sgn_f_cand,
-                        max_vq_idx=n_code - 1,
-                        max_vq_sgn=(1 << vdim) - 1,
-                    )
-                    if not accepted:
-                        break
-                    q3 = q3_cand
-                    idx_f = idx_f_cand
-                    sgn_f = sgn_f_cand
-                    if should_stop:
-                        break
-                mx.eval(q3, idx_f, sgn_f)
-                if mse_clip:
-                    cur_s = sbi._refit_block_scales_full_h(
-                        w3, q3, cur_s, h_b, scale_dtype, rhs=rhs_b
-                    )
+                return (nq, delta, ni, ns)
+
+            def _vq_refit(
+                q_cur: mx.array,
+                s_cur: mx.array,
+                w_r: mx.array = w3,
+                h_r: mx.array = h_b,
+                rhs_r: mx.array | None = rhs_b,
+            ) -> mx.array:
+                return sbi._refit_block_scales_full_h(
+                    w_r, q_cur, s_cur, h_r, scale_dtype, rhs=rhs_r
+                )
+
+            q3, cur_s, idx_out, sgn_out = sbi._run_gpu_cd_refinement(
+                w3,
+                q3,
+                cur_s,
+                h_b,
+                rounds=n_rounds,
+                sweeps_for_round=n_sweeps,
+                eval_every=8,
+                group_step=_vq_step,
+                rhs=rhs_b,
+                vq_idx=idx_f,
+                vq_sgn=sgn_f,
+                max_vq_idx=n_code - 1,
+                max_vq_sgn=(1 << vdim) - 1,
+                refit_scales_fn=_vq_refit if mse_clip else None,
+            )
+            assert idx_out is not None and sgn_out is not None
+            idx_f, sgn_f = idx_out, sgn_out
             pw = _sym_vq.pack_vq_words(
                 mx.round(idx_f).astype(mx.int32).reshape(B_e * N, K // vdim),
                 mx.round(sgn_f).astype(mx.uint32).reshape(B_e * N, K // vdim),
@@ -629,10 +558,12 @@ def _pack_batched_experts_v4(
         qmin = qmax = 0.0
         qmax_u = 0
 
-    gs_cd = 64
-    n_cd_groups = K // gs_cd
     n_rounds = 1 if bits >= 6 else 2
     n_sweeps = 1 if bits >= 6 else 2
+    use_nu_kernel = is_nu and kernel is not None and lut is not None
+    cd_kernel = kernel if use_nu_kernel else kernel_u
+    assert cd_kernel is not None
+    extra_in = [lut] if (use_nu_kernel and lut is not None) else []
 
     for e0 in range(0, E, batch_experts):
         e1 = min(E, e0 + batch_experts)
@@ -669,31 +600,15 @@ def _pack_batched_experts_v4(
             cands = [base_s * f for f in mults] + [
                 amax * (a / lut_max) for a in (0.75, 0.85, 0.95, 1.00)
             ]
-            best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
-            best_s = sbi._cast_sym_scale(base_s, scale_dtype)
-            for s_raw in cands:
-                s_c = sbi._cast_sym_scale(s_raw, scale_dtype)
-                inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                c_val = lut[sbi._nearest_lut_idx(wf_b * inv_c[..., None], lut)]
-                err = mx.sum(((wf_b - c_val * s_c[..., None]) ** 2) * h_diag, axis=-1)
-                take = err < best_err
-                best_err = mx.where(take, err, best_err)
-                best_s = mx.where(take, s_c, best_s)
-            for _ in range(3):
-                inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
-                c_val = lut[sbi._nearest_lut_idx(wf_b * inv_c[..., None], lut)]
-                num = mx.sum((wf_b * c_val) * h_diag, axis=-1)
-                den = mx.sum((c_val * c_val) * h_diag, axis=-1)
-                s_c = sbi._cast_sym_scale(
-                    mx.where(den > 0, num / mx.maximum(den, 1e-30), best_s),
-                    scale_dtype,
-                )
-                inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                c_n = lut[sbi._nearest_lut_idx(wf_b * inv_n[..., None], lut)]
-                err_n = mx.sum(((wf_b - c_n * s_c[..., None]) ** 2) * h_diag, axis=-1)
-                take = err_n < best_err
-                best_err = mx.where(take, err_n, best_err)
-                best_s = mx.where(take, s_c, best_s)
+            best_s = sbi._search_wls_scales(
+                wf_b,
+                base_s,
+                cands,
+                scale_dtype,
+                lambda scaled: lut[sbi._nearest_lut_idx(scaled, lut)],
+                chan_weights=h_diag,
+                refit_iters=3,
+            )
             inv = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
             u_b = sbi._nearest_lut_idx(wf_b * inv[..., None], lut).astype(mx.float32).reshape(B_e, N, K)
         else:
@@ -707,25 +622,26 @@ def _pack_batched_experts_v4(
                     else (0.072, 0.085, 0.098, 0.112, 0.128)
                 )
                 cands = [rms * f for f in rms_mults] + [amax * (a / qmax) for a in (0.85, 0.95, 1.00)]
-                best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
-                for s_raw in cands:
-                    s_c = sbi._cast_sym_scale(s_raw, scale_dtype)
-                    inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                    q_c = mx.clip(mx.round(wf_b * inv_c[..., None]), qmin, qmax)
-                    err = mx.sum(((wf_b - q_c * s_c[..., None]) ** 2) * h_diag, axis=-1)
-                    take = err < best_err
-                    best_err = mx.where(take, err, best_err)
-                    best_s = mx.where(take, s_c, best_s)
+                best_s = sbi._search_wls_scales(
+                    wf_b,
+                    best_s,
+                    cands,
+                    scale_dtype,
+                    lambda scaled: mx.clip(mx.round(scaled), qmin, qmax),
+                    chan_weights=h_diag,
+                    refit_iters=0,
+                )
             elif mse_clip and bits == 8:
-                best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
-                for a in (0.96, 0.98, 1.00, 1.005):
-                    s_c = sbi._cast_sym_scale(amax * (a / qmax), scale_dtype)
-                    inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-                    q_c = mx.clip(mx.round(wf_b * inv_c[..., None]), qmin, qmax)
-                    err = mx.sum(((wf_b - q_c * s_c[..., None]) ** 2) * h_diag, axis=-1)
-                    take = err < best_err
-                    best_err = mx.where(take, err, best_err)
-                    best_s = mx.where(take, s_c, best_s)
+                cands = [amax * (a / qmax) for a in (0.96, 0.98, 1.00, 1.005)]
+                best_s = sbi._search_wls_scales(
+                    wf_b,
+                    best_s,
+                    cands,
+                    scale_dtype,
+                    lambda scaled: mx.clip(mx.round(scaled), qmin, qmax),
+                    chan_weights=h_diag,
+                    refit_iters=0,
+                )
             inv = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
             q_init = mx.clip(mx.round(wf_b * inv[..., None]), qmin, qmax)
             u_b = (q_init - qmin).reshape(B_e, N, K)
@@ -733,95 +649,64 @@ def _pack_batched_experts_v4(
         cur_s = best_s  # [B_e, N, G]
         w3 = wf_b.reshape(B_e, N, K)
         total_rows = B_e * N
+        cd_tpl = (
+            [("T", total_rows), ("GS", 64), ("ROWS", N), ("NLEV", n_lev), ("PASSES", 2)]
+            if use_nu_kernel
+            else [
+                ("T", total_rows),
+                ("GS", 64),
+                ("ROWS", N),
+                ("QMAX", qmax_u),
+                ("PASSES", 2),
+            ]
+        )
 
-        for _ in range(n_rounds):
-            s64 = mx.repeat(cur_s, 2, axis=-1)  # [B_e, N, K//64]
-            s_full = mx.repeat(cur_s, sbi.SYM_GROUP_SIZE, axis=-1)
-            q_val = lut[u_b.astype(mx.int32)] if (is_nu and lut is not None) else (u_b + qmin)
-            err = s_full * q_val - w3
-            r = mx.matmul(err, h_b)
-            if rhs_b is not None:
-                r = r - rhs_b
-            before = last = float(mx.sum(err * (r - rhs_b if rhs_b is not None else r)))
-            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
-            for _ in range(n_sweeps):
-                blocks: list[mx.array] = []
-                for g in range(n_cd_groups):
-                    c0, c1 = g * gs_cd, (g + 1) * gs_cd
-                    if is_nu and kernel is not None and lut is not None:
-                        new_c, delta = kernel(
-                            inputs=[
-                                u_b[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                s64[:, :, g].reshape(total_rows),
-                                r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                h_b[:, c0:c1, c0:c1],
-                                lut,
-                            ],
-                            template=[
-                                ("T", total_rows),
-                                ("GS", gs_cd),
-                                ("ROWS", N),
-                                ("NLEV", n_lev),
-                                ("PASSES", 2),
-                            ],
-                            grid=(total_rows, 1, 1),
-                            threadgroup=(min(256, total_rows), 1, 1),
-                            output_shapes=[(total_rows, gs_cd)] * 2,
-                            output_dtypes=[mx.float32, mx.float32],
-                        )
-                    else:
-                        new_c, delta = kernel_u(
-                            inputs=[
-                                u_b[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                s64[:, :, g].reshape(total_rows),
-                                r[:, :, c0:c1].reshape(total_rows, gs_cd),
-                                h_b[:, c0:c1, c0:c1],
-                            ],
-                            template=[
-                                ("T", total_rows),
-                                ("GS", gs_cd),
-                                ("ROWS", N),
-                                ("QMAX", qmax_u),
-                                ("PASSES", 2),
-                            ],
-                            grid=(total_rows, 1, 1),
-                            threadgroup=(min(256, total_rows), 1, 1),
-                            output_shapes=[(total_rows, gs_cd)] * 2,
-                            output_dtypes=[mx.float32, mx.float32],
-                        )
-                    r = r + mx.matmul(delta.reshape(B_e, N, gs_cd), h_b[:, c0:c1, :])
-                    blocks.append(new_c.reshape(B_e, N, gs_cd))
-                    if g % 8 == 7:
-                        mx.eval(r, blocks)
-                u_b_cand = mx.concatenate(blocks, axis=-1)
-                accepted, should_stop, last = sbi._validate_cd_sweep_step(
-                    u_b_cand,
-                    s_full,
-                    w3,
-                    r,
-                    last,
-                    base_scale,
-                    rhs=rhs_b,
-                    lut=lut if is_nu else None,
-                    qmin=0.0 if is_nu else qmin,
-                    max_code=None if is_nu else qmax_u,
-                )
-                if not accepted:
-                    break
-                u_b = u_b_cand
-                if should_stop:
-                    break
-            mx.eval(u_b)
+        def _cd_step(
+            c_g: mx.array,
+            s_g: mx.array,
+            r_g: mx.array,
+            h_gg: mx.array,
+            _vi: mx.array | None,
+            _vs: mx.array | None,
+            t_r: int = total_rows,
+            tpl: list[tuple[str, int]] = cd_tpl,
+        ) -> tuple[mx.array, ...]:
+            new_c, delta = cd_kernel(
+                inputs=[c_g, s_g, r_g, h_gg, *extra_in],
+                template=tpl,
+                grid=(t_r, 1, 1),
+                threadgroup=(min(256, t_r), 1, 1),
+                output_shapes=[(t_r, 64)] * 2,
+                output_dtypes=[mx.float32, mx.float32],
+            )
+            return (new_c, delta)
 
-            if mse_clip:
-                q_cur = (
-                    lut[u_b.astype(mx.int32)]
-                    if (is_nu and lut is not None)
-                    else (u_b + qmin)
-                )
-                cur_s = sbi._refit_block_scales_full_h(
-                    w3, q_cur, cur_s, h_b, scale_dtype, rhs=rhs_b
-                )
+        def _cd_refit(
+            q_cur: mx.array,
+            s_cur: mx.array,
+            w_r: mx.array = w3,
+            h_r: mx.array = h_b,
+            rhs_r: mx.array | None = rhs_b,
+        ) -> mx.array:
+            return sbi._refit_block_scales_full_h(
+                w_r, q_cur, s_cur, h_r, scale_dtype, rhs=rhs_r
+            )
+
+        u_b, cur_s, _, _ = sbi._run_gpu_cd_refinement(
+            w3,
+            u_b,
+            cur_s,
+            h_b,
+            rounds=n_rounds,
+            sweeps_for_round=n_sweeps,
+            eval_every=8,
+            group_step=_cd_step,
+            rhs=rhs_b,
+            lut=lut if is_nu else None,
+            qmin=0.0 if is_nu else qmin,
+            max_code=None if is_nu else qmax_u,
+            refit_scales_fn=_cd_refit if mse_clip else None,
+        )
 
         # Bit-pack chunk [B_e, N, K]
         if bits == 8:

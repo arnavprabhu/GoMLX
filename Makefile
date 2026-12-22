@@ -57,7 +57,7 @@ test-kernels:
 	$(PYTHON) -m pytest -m "native_kernel and not slow and not integration" \
 		-n 3 --dist loadgroup --no-loadscope-reorder \
 		--junitxml=custom-kernels-test-results.xml \
-		tests/
+		$$(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
 	$(PYTHON) scripts/verify_custom_kernels.py --property-junit custom-kernels-test-results.xml
 
 # Delete compiled custom kernels and their CMake build trees.

@@ -73,6 +73,7 @@ VLM_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -907,6 +908,7 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
             "diffusion_gemma",
             "lfm3_audio",
             "qwen3_omni_moe",
+            "nemotron_parse_v3_5",
         }:
             logger.info(
                 f"{model_type} detected as VLM (mlx-vlm native model)"

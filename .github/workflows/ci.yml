@@ -710,7 +710,7 @@ jobs:
           -m "native_kernel and not slow and not integration"
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=custom-kernels-test-results.xml
-          tests/
+          $(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
 
       - name: Verify native kernel property test execution
         if: steps.changes.outputs.run == 'true'

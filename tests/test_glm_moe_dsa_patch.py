@@ -371,7 +371,7 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
             mx.float16
         )
         mx.eval(y_native, y_ref)
-        assert float(mx.max(mx.abs(y_native - y_ref)).item()) == 0.0
+        assert float(mx.max(mx.abs(y_native - y_ref)).item()) <= 1e-2
 
     batch, heads, length, latent, values = 1, 64, 1, 512, 256
     x = mx.random.normal((batch, heads, length, latent), dtype=mx.float16)

@@ -75,6 +75,7 @@ def _has_cli_overrides(args) -> bool:
         "paged_ssd_cache_max_size",
         "hot_cache_max_size",
         "hot_cache_write_through",
+        "cache_enabled",
         "initial_cache_blocks",
         "mcp_config",
         "hf_endpoint",
@@ -91,8 +92,9 @@ def _has_cli_overrides(args) -> bool:
     if any(getattr(args, field, None) is not None for field in persisted_fields):
         return True
 
-    # --no-cache is the only persistable boolean flag with a False default.
-    return bool(getattr(args, "no_cache", False))
+    return bool(getattr(args, "no_cache", False)) or bool(
+        getattr(args, "no_tls", False)
+    )
 
 
 def _migrate_saved_network_auth(settings, args) -> None:
@@ -379,15 +381,6 @@ def serve_command(args):
             print(f"Configuration error: {error}")
         sys.exit(1)
 
-    # Save CLI args to settings.json if non-default values provided
-    saved_overrides: list[str] = []
-    if _has_cli_overrides(args):
-        try:
-            saved_overrides = settings.save_cli_overrides(args)
-            print("Saved CLI arguments to settings.json")
-        except Exception as e:
-            print(f"Warning: Failed to save settings: {e}")
-
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
     if settings.logging.save_to_disk:
@@ -405,11 +398,6 @@ def serve_command(args):
     else:
         print("Logs: not saved to disk")
         _crash_file = sys.stderr
-    for change in saved_overrides:
-        logging.getLogger("omlx.cli").info(
-            "CLI flag changed a saved setting, it also applies to future runs: %s",
-            change,
-        )
 
     # Enable native crash diagnostics (SIGABRT, SIGSEGV, SIGFPE, SIGBUS).
     # On Metal/MLX crashes (#511, #520), this dumps all Python thread
@@ -471,6 +459,19 @@ def serve_command(args):
             lifespan="off",
         )
 
+    if getattr(args, "save", False) and _has_cli_overrides(args):
+        try:
+            saved_overrides = settings.save_cli_overrides(args)
+            print("Saved CLI arguments to settings.json")
+            for change in saved_overrides:
+                print(f"  {change}")
+                logging.getLogger("omlx.cli").info(
+                    "CLI flag changed a saved setting, it also applies to future runs: %s",
+                    change,
+                )
+        except Exception as e:
+            print(f"Warning: Failed to save settings: {e}")
+
     if not settings.logging.save_to_disk:
         discard_unwatched_output()
 
@@ -502,8 +503,11 @@ def serve_command(args):
 
         # Build scheduler config for BatchedEngine. Settings already include
         # the CLI args and leave the SSD cache dir unset when it is off.
+        no_cache = getattr(args, "cache_enabled", None) is False or bool(
+            getattr(args, "no_cache", False)
+        )
         scheduler_config = settings.to_scheduler_config()
-        if args.no_cache:
+        if no_cache:
             scheduler_config.paged_ssd_cache_dir = None
         paged_ssd_cache_dir = scheduler_config.paged_ssd_cache_dir
         if paged_ssd_cache_dir:
@@ -529,7 +533,7 @@ def serve_command(args):
                 args.hot_cache_write_through
             )
 
-        if args.no_cache:
+        if no_cache:
             print(
                 f"Mode: Multi-model serving (no {PRODUCT_NAME} cache, mlx-lm BatchGenerator only)"
             )
@@ -1469,9 +1473,21 @@ def _format_quantize_preset_epilog() -> str:
     return "\n".join(lines)
 
 
+def _safetensors_total_bytes(model_dir: Path) -> int:
+    total = 0
+    for shard in model_dir.glob("*.safetensors"):
+        try:
+            if shard.is_file():
+                total += shard.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 def quantize_command(args: argparse.Namespace) -> int:
     """Validate inputs, run GoMLX quantization with live progress, and print a summary."""
-    model_dir = Path(args.model_path)
+    model_dir = Path(args.model_path).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
     if not model_dir.exists() or not model_dir.is_dir():
         print(
             f"Error: Source model directory not found: {model_dir}\n"
@@ -1483,6 +1499,28 @@ def quantize_command(args: argparse.Namespace) -> int:
         print(
             f"Error: Missing config.json in {model_dir}\n"
             "Provide a valid local model directory containing config.json and safetensors weights.",
+            file=sys.stderr,
+        )
+        return 1
+    if output_dir == model_dir:
+        print(
+            f"Error: Source and output directories must differ: {output_dir}\n"
+            "In-place quantization is not supported. Choose a separate output directory.",
+            file=sys.stderr,
+        )
+        return 1
+    if output_dir.exists() and not output_dir.is_dir():
+        print(
+            f"Error: Output path exists and is not a directory: {output_dir}\n"
+            "Choose a directory path for the quantized checkpoint.",
+            file=sys.stderr,
+        )
+        return 1
+    force = bool(getattr(args, "force", False))
+    if output_dir.exists() and not force and any(output_dir.iterdir()):
+        print(
+            f"Error: Output directory already exists and is not empty: {output_dir}\n"
+            "Choose a different output directory or pass --force to overwrite it.",
             file=sys.stderr,
         )
         return 1
@@ -1529,7 +1567,7 @@ def quantize_command(args: argparse.Namespace) -> int:
         est = None
         try:
             est = estimate_sym_block_int(
-                args.model_path,
+                str(model_dir),
                 args.preset,
                 quantize_experts=args.quantize_experts,
                 include_quantized=args.include_quantized,
@@ -1538,8 +1576,12 @@ def quantize_command(args: argparse.Namespace) -> int:
                 streaming=args.streaming,
                 target_bpw=target_bpw,
             )
-        except (ValueError, KeyError, OSError, struct.error):
-            est = None
+        except (ValueError, KeyError, OSError, struct.error) as exc:
+            print(
+                f"Warning: Preflight estimation failed ({exc}); "
+                "falling back to source safetensors size for disk and memory checks.",
+                file=sys.stderr,
+            )
 
         if est is not None:
             est_output_bytes = int(est.get("estimated_size_bytes") or 0)
@@ -1551,19 +1593,38 @@ def quantize_command(args: argparse.Namespace) -> int:
                 f"(~{est['effective_bpw']} bpw), {mode_label} RAM ~{format_size(est_ram_bytes)}",
                 flush=True,
             )
-            validate_quant_preflight(
-                args.output_dir,
-                est_output_bytes,
-                est_ram_bytes,
-                allow_low_memory=allow_low_memory,
-                memory_mode=mem_mode,
-                surface="cli",
-                can_stream=can_stream,
+        else:
+            source_bytes = _safetensors_total_bytes(model_dir)
+            uses_full_model = (
+                args.hessian_refine
+                or target_bpw is not None
+                or preset_uses_auto_budget(args.preset)
+                or not args.streaming
             )
+            mem_mode = "full_model" if uses_full_model else "streaming"
+            est_output_bytes = source_bytes
+            if source_bytes == 0:
+                est_ram_bytes = 0
+            elif args.hessian_refine:
+                est_ram_bytes = int(source_bytes * 1.35) + 512 * 1024 * 1024
+            elif uses_full_model:
+                est_ram_bytes = max(256 * 1024 * 1024, source_bytes)
+            else:
+                est_ram_bytes = max(256 * 1024 * 1024, int(source_bytes * 0.15))
+
+        validate_quant_preflight(
+            str(output_dir),
+            est_output_bytes,
+            est_ram_bytes,
+            allow_low_memory=allow_low_memory,
+            memory_mode=mem_mode,
+            surface="cli",
+            can_stream=can_stream,
+        )
 
         qcfg = quantize_checkpoint(
-            args.model_path,
-            args.output_dir,
+            str(model_dir),
+            str(output_dir),
             preset=args.preset,
             hadamard=not args.no_hadamard,
             mse_clip=not args.no_mse_clip,
@@ -1582,7 +1643,7 @@ def quantize_command(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         _finish_tty_line()
         print(
-            f"Quantization cancelled. Partial output may remain in {args.output_dir}.",
+            f"Quantization cancelled. Partial output may remain in {output_dir}.",
             file=sys.stderr,
         )
         return 130
@@ -1605,7 +1666,7 @@ def quantize_command(args: argparse.Namespace) -> int:
     print(
         f"Quantized {len(qcfg['layers'])} linear + {sw_count} switch layers "
         f"({args.preset}, hadamard={qcfg['hadamard']}, mse_clip={qcfg['mse_clip']}) "
-        f"-> {args.output_dir}"
+        f"-> {output_dir}"
     )
     return 0
 
@@ -1662,6 +1723,9 @@ Examples:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="""
 Start a multi-model inference server with LRU-based memory management.
+
+CLI flags apply to the current run only unless --save is passed to persist
+explicitly provided non-secret flags to settings.json.
 
 Models are discovered from subdirectories of --model-dir. Each subdirectory
 should contain a valid model with config.json and *.safetensors files.
@@ -1722,16 +1786,15 @@ Example directory structure:
         type=str,
         default=None,
         help="Maximum audio upload size for /v1/audio/transcriptions and "
-        "/v1/audio/process (e.g. '100MB', '500MB'). Overrides the value "
-        "in settings.json (built-in default: 100MB). Uploads are buffered "
-        "in memory, so this is also a per-request RAM cap",
+        "/v1/audio/process (e.g. '100MB', '500MB'; default: 100MB). "
+        "Uploads are buffered in memory, so this is also a per-request RAM cap",
     )
     serve_parser.add_argument(
         "--max-image-upload-size",
         type=str,
         default=None,
-        help="Maximum image payload size for VLM inputs (e.g. '50MB', '100MB'). "
-        "Overrides the value in settings.json (built-in default: 50MB).",
+        help="Maximum image payload size for VLM inputs (e.g. '50MB', '100MB'; "
+        "default: 50MB).",
     )
     serve_parser.add_argument(
         "--max-image-side-length",
@@ -1792,15 +1855,18 @@ Example directory structure:
     )
     serve_parser.add_argument(
         "--hot-cache-write-through",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="Persist every hot-cache block to SSD immediately (write-through). "
         "Keeps RAM-speed resume while retaining SSD durability for all sessions.",
     )
     serve_parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help=f"Disable {PRODUCT_NAME} paged SSD cache. mlx-lm BatchGenerator still manages KV states internally.",
+        "--cache",
+        dest="cache_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=f"Enable or disable {PRODUCT_NAME} paged SSD cache (default: enabled). "
+        "When disabled, mlx-lm BatchGenerator still manages KV states internally.",
     )
     serve_parser.add_argument(
         "--initial-cache-blocks",
@@ -1885,6 +1951,11 @@ Example directory structure:
         default=None,
         help="Path to the PEM private key for HTTPS. Must match --tls-cert",
     )
+    serve_parser.add_argument(
+        "--no-tls",
+        action="store_true",
+        help="Disable HTTPS/TLS listener",
+    )
 
     # Base path and auth
     serve_parser.add_argument(
@@ -1904,6 +1975,11 @@ Example directory structure:
         action="store_true",
         help="Serve the inference and admin APIs without the web UI. "
         "Not saved to settings; same as OMLX_HEADLESS=1",
+    )
+    serve_parser.add_argument(
+        "--save",
+        action="store_true",
+        help="Save explicitly passed non-secret CLI flags to settings.json for future runs",
     )
 
     # Launch command
@@ -2208,7 +2284,7 @@ Example directory structure:
     )
     quantize_parser.add_argument(
         "--target-bpw",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Adaptive YAQA Fisher bit-budget target in bits-per-weight (e.g. 4.5, 4.71, 5.2)",
     )
@@ -2226,6 +2302,11 @@ Example directory structure:
         "--allow-low-memory",
         action="store_true",
         help="Proceed even when estimated peak RAM exceeds currently available host memory",
+    )
+    quantize_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing non-empty output directory (cannot target the source directory)",
     )
 
     ls_parser = subparsers.add_parser(
@@ -2265,7 +2346,7 @@ Example directory structure:
     pull_parser.add_argument(
         "repo_id",
         type=str,
-        help="Repository ID (owner/model) or search query to download",
+        help="Repository ID (owner/model[:QUANT]) or search query to download",
     )
     pull_parser.add_argument(
         "--source",
@@ -2278,6 +2359,32 @@ Example directory structure:
         type=str,
         default="",
         help="Optional HuggingFace or ModelScope access token",
+    )
+    pull_parser.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="GGUF quantization to download (e.g. Q4_K_M); alternative to repo:QUANT",
+    )
+    pull_parser.add_argument(
+        "--file",
+        action="append",
+        dest="files",
+        default=None,
+        metavar="PATH",
+        help="Exact repository file path to download (repeatable; skips automatic mmproj pairing)",
+    )
+    pull_parser.add_argument(
+        "--all-files",
+        action="store_true",
+        default=False,
+        help="Download all files in a multi-GGUF repository without prompting",
+    )
+    pull_parser.add_argument(
+        "--no-mmproj",
+        action="store_true",
+        default=False,
+        help="Do not automatically download the paired mmproj vision projector",
     )
     _add_connection_args(pull_parser)
 
@@ -2373,7 +2480,7 @@ Example directory structure:
     run_parser.add_argument(
         "model_id",
         type=str,
-        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or mlx-community/Qwen3-8B-4bit)",
+        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or owner/model[:QUANT])",
     )
     run_parser.add_argument(
         "prompt",
@@ -2406,6 +2513,14 @@ Example directory structure:
         help="Maximum number of tokens to generate",
     )
     run_parser.add_argument(
+        "--keep-alive",
+        "--keepalive",
+        dest="keep_alive",
+        type=str,
+        default=None,
+        help="Model residency duration after request (e.g. 5m, 1h30m, 300, 0 to unload, -1 to keep loaded)",
+    )
+    run_parser.add_argument(
         "--verbose",
         action="store_true",
         default=False,
@@ -2428,6 +2543,26 @@ Example directory structure:
         action="store_true",
         default=False,
         help="Do not automatically pull missing repository models",
+    )
+    run_parser.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="GGUF quantization to download when auto-pulling (e.g. Q4_K_M)",
+    )
+    run_parser.add_argument(
+        "--file",
+        action="append",
+        dest="files",
+        default=None,
+        metavar="PATH",
+        help="Exact repository file path to download when auto-pulling (repeatable)",
+    )
+    run_parser.add_argument(
+        "--no-mmproj",
+        action="store_true",
+        default=False,
+        help="Do not automatically download the paired mmproj projector when auto-pulling",
     )
     _add_connection_args(run_parser)
 
@@ -2528,6 +2663,80 @@ Example directory structure:
     )
     _add_connection_args(show_parser)
 
+    status_parser = subparsers.add_parser(
+        "status",
+        help=f"Check {PRODUCT_NAME} server health, loaded models, and memory usage",
+        description=(
+            f"Report {PRODUCT_NAME} server health, loaded models, memory usage, "
+            "and request counts without starting the server."
+        ),
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    status_parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress output and exit 0 if reachable or 1 if stopped",
+    )
+    _add_connection_args(status_parser)
+
+    logs_parser = subparsers.add_parser(
+        "logs",
+        help=f"Read, filter, or follow {PRODUCT_NAME} server logs",
+        description=(
+            f"Inspect recent {PRODUCT_NAME} server logs, list rotated files, "
+            "or follow new log lines."
+        ),
+    )
+    logs_parser.add_argument(
+        "-n",
+        "--lines",
+        type=_positive_int,
+        default=100,
+        help="Number of log lines to display (1-10000, default: 100)",
+    )
+    logs_parser.add_argument(
+        "--file",
+        type=str,
+        default=None,
+        help="Specific log file name to read (e.g. server.log.2026-12-17)",
+    )
+    logs_parser.add_argument(
+        "--list-files",
+        action="store_true",
+        help="List available log files on the server and exit",
+    )
+    logs_parser.add_argument(
+        "-q",
+        "--filter",
+        dest="filter",
+        type=str,
+        default=None,
+        help="Case-insensitive substring filter applied to log lines",
+    )
+    logs_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON response from /admin/api/logs",
+    )
+    logs_parser.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Follow log output as new lines are appended",
+    )
+    logs_parser.add_argument(
+        "--interval",
+        type=_positive_float,
+        default=1.0,
+        help="Polling interval in seconds when using --follow (default: 1.0)",
+    )
+    _add_connection_args(logs_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2576,9 +2785,19 @@ Example directory structure:
             "search",
             "recommended",
             "show",
+            "status",
+            "logs",
         }:
+            if args.command == "logs":
+                if args.follow and args.list_files:
+                    parser.error("--follow cannot be combined with --list-files")
+                if args.follow and args.file and args.file != "server.log":
+                    parser.error(
+                        "--follow cannot be combined with --file on a rotated log file"
+                    )
             from .cli_models import (
                 load_command,
+                logs_command,
                 ls_command,
                 ps_command,
                 pull_command,
@@ -2587,6 +2806,7 @@ Example directory structure:
                 run_command,
                 search_command,
                 show_command,
+                status_command,
                 unload_command,
             )
 
@@ -2601,6 +2821,8 @@ Example directory structure:
                 "search": search_command,
                 "recommended": recommended_command,
                 "show": show_command,
+                "status": status_command,
+                "logs": logs_command,
             }
             sys.exit(handlers[args.command](args))
         elif args.command == "quantize":
