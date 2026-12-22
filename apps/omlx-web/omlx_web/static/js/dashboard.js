@@ -983,11 +983,15 @@
             oqModels: [],
             oqAllModels: [],
             oqModelsLoaded: false,
+            oqModelsLoading: false,
+            oqModelsError: '',
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
             oqAllowLowMemory: false,
             oqTasks: [],
+            oqTasksError: '',
+            oqBusyTasks: {},
             oqError: '',
             oqSuccess: '',
             _oqRefreshTimer: null,
@@ -1013,7 +1017,11 @@
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
+            uploadModelsLoading: false,
+            uploadModelsError: '',
             uploadTasks: [],
+            uploadTasksError: '',
+            uploadBusyTasks: {},
             uploadError: '',
             uploadSuccess: '',
             _uploadRefreshTimer: null,
@@ -1275,12 +1283,23 @@
                     if (document.hidden) {
                         this.stopStatsRefresh();
                         this.stopLogRefresh();
+                        this.stopOQRefresh();
+                        this.stopUploadRefresh();
                     } else if (this.mainTab === 'status') {
                         this.loadStats();
                         this.startStatsRefresh();
                     } else if (this.mainTab === 'logs') {
                         this.loadLogs();
                         this.startLogRefresh();
+                    } else if (this.mainTab === 'models') {
+                        if (this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status))) {
+                            this.loadOQTasks();
+                            this.startOQRefresh();
+                        }
+                        if (this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.loadUploadTasks();
+                            this.startUploadRefresh();
+                        }
                     }
                 });
             },
@@ -1318,6 +1337,9 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
+                    if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                        loads.push(this.loadUploadTasks());
+                    }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
                     }
@@ -1331,10 +1353,14 @@
                     const hasOqActive = this.oqTasks.some(t =>
                         ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                     if (hasOqActive) this.startOQRefresh();
+                    const hasUploadActive = this.uploadTasks.some(t =>
+                        ['pending', 'uploading'].includes(t.status));
+                    if (hasUploadActive) this.startUploadRefresh();
                 } else {
                     this.stopHFRefresh();
                     this.stopMSRefresh();
                     this.stopOQRefresh();
+                    this.stopUploadRefresh();
                     this.stopManagerStatusRefresh();
                 }
                 if (value === 'bench') {
@@ -2263,7 +2289,11 @@
                 if (tab === 'uploader') {
                     if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
-                    this.loadUploadTasks();
+                    this.loadUploadTasks().then(() => {
+                        if (this.mainTab === 'models' && this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.startUploadRefresh();
+                        }
+                    });
                 }
                 if (tab === 'downloader' && this.downloaderSource === 'recommended') {
                     this.loadRecommendations();
@@ -10123,20 +10153,32 @@
             // =================================================================
 
             async loadOQModels() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
-                if (ok) {
-                    this.oqModels = data.models || [];
-                    this.oqAllModels = data.all_models || [];
-                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
-                        this.symPresets = data.sym_presets;
+                if (this.oqModelsLoading) return;
+                this.oqModelsLoading = true;
+                this.oqModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/oq/models', {
+                        redirectOn401: false,
+                        errorField: 'oqModelsError',
+                        fallbackErrorKey: 'js.error.load_oq_models_failed',
+                    });
+                    if (ok) {
+                        this.oqModelsError = '';
+                        this.oqModels = data.models || [];
+                        this.oqAllModels = data.all_models || [];
+                        if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                            this.symPresets = data.sym_presets;
+                        }
+                        this.oqModelsLoaded = true;
                     }
-                    this.oqModelsLoaded = true;
-                }
-                if (this.symPresets.length === 0) {
-                    await this.loadSymPresets();
-                }
-                if (this.symPresets.length === 0) {
-                    this.symPresets = this.symPresetList();
+                    if (this.symPresets.length === 0) {
+                        await this.loadSymPresets();
+                    }
+                    if (this.symPresets.length === 0) {
+                        this.symPresets = this.symPresetList();
+                    }
+                } finally {
+                    this.oqModelsLoading = false;
                 }
             },
 
@@ -10332,8 +10374,13 @@
             },
 
             async loadOQTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', {
+                    redirectOn401: false,
+                    errorField: 'oqTasksError',
+                    fallbackErrorKey: 'js.error.load_oq_tasks_failed',
+                });
                 if (!ok) return;
+                this.oqTasksError = '';
                 this.oqTasks = data.tasks || [];
                 const hasActive = this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                 if (!hasActive) {
@@ -10346,18 +10393,52 @@
             },
 
             async cancelOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.cancel_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             async removeOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.remove_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             startOQRefresh() {
                 this.stopOQRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._oqRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadOQTasks();
                 }, 2000);
             },
@@ -10561,11 +10642,23 @@
             },
 
             async loadUploadOqModels() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', { redirectOn401: false });
-                if (ok) {
-                    this.uploadOqModels = data.oq_models || [];
-                    this.uploadAllModels = data.all_models || [];
-                    this.uploadOqModelsLoaded = true;
+                if (this.uploadModelsLoading) return;
+                this.uploadModelsLoading = true;
+                this.uploadModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', {
+                        redirectOn401: false,
+                        errorField: 'uploadModelsError',
+                        fallbackErrorKey: 'js.error.load_upload_models_failed',
+                    });
+                    if (ok) {
+                        this.uploadModelsError = '';
+                        this.uploadOqModels = data.oq_models || [];
+                        this.uploadAllModels = data.all_models || [];
+                        this.uploadOqModelsLoaded = true;
+                    }
+                } finally {
+                    this.uploadModelsLoading = false;
                 }
             },
 
@@ -10613,8 +10706,13 @@
             },
 
             async loadUploadTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', {
+                    redirectOn401: false,
+                    errorField: 'uploadTasksError',
+                    fallbackErrorKey: 'js.error.load_upload_tasks_failed',
+                });
                 if (!ok) return;
+                this.uploadTasksError = '';
                 this.uploadTasks = data.tasks || [];
                 if (!this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                     this.stopUploadRefresh();
@@ -10622,18 +10720,52 @@
             },
 
             async cancelUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.cancel_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             async removeUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.remove_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             startUploadRefresh() {
                 this.stopUploadRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._uploadRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadUploadTasks();
                 }, 2000);
             },
