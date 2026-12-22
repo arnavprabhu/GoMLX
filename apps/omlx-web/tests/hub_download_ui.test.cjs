@@ -132,6 +132,322 @@ test('_submitHubDownload handles HTTP error detail and AbortError timeout', asyn
     assert.equal(timeoutApp.msDownloading, false);
 });
 
+function createParityHarness(fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({}) })) {
+    const storage = new Map();
+    let nextTimerId = 1;
+    const timeouts = new Map();
+    const intervals = new Map();
+    const context = {
+        localStorage: {
+            getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+            setItem: (k, v) => { storage.set(k, String(v)); },
+        },
+        window: {
+            t: (key) => key,
+            location: { href: '/admin/dashboard' },
+        },
+        console: { ...console, error: () => {} },
+        URL,
+        URLSearchParams,
+        AbortController,
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timeouts.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => { timeouts.delete(id); },
+        setInterval: (fn, ms) => {
+            const id = nextTimerId++;
+            intervals.set(id, { fn, ms });
+            return id;
+        },
+        clearInterval: (id) => { intervals.delete(id); },
+        fetch: fetchImpl,
+        alert: (message) => { throw new Error(message); },
+    };
+    const app = vm.runInNewContext(source + '\n dashboard;', context)();
+    return { app, storage, timeouts, intervals };
+}
+
+test('HF and MS refresh timers share 500ms start/restart/stop lifecycle', () => {
+    const { app, intervals } = createParityHarness();
+    let hfLoads = 0;
+    let msLoads = 0;
+    app.loadHFTasks = () => { hfLoads += 1; };
+    app.loadMSTasks = () => { msLoads += 1; };
+
+    app.startHFRefresh();
+    const firstHfId = app._hfRefreshTimer;
+    assert.equal(intervals.get(firstHfId).ms, 500);
+    intervals.get(firstHfId).fn();
+    assert.equal(hfLoads, 1);
+
+    app.startHFRefresh();
+    assert.equal(intervals.has(firstHfId), false);
+    assert.notEqual(app._hfRefreshTimer, firstHfId);
+    app.stopHFRefresh();
+    assert.equal(app._hfRefreshTimer, null);
+    assert.equal(intervals.size, 0);
+
+    app.startMSRefresh();
+    const firstMsId = app._msRefreshTimer;
+    assert.equal(intervals.get(firstMsId).ms, 500);
+    intervals.get(firstMsId).fn();
+    assert.equal(msLoads, 1);
+
+    app.stopMSRefresh();
+    assert.equal(app._msRefreshTimer, null);
+    assert.equal(intervals.size, 0);
+});
+
+test('_resetHubBrowseFilter resets state, reloads recommended, and re-searches only when query is non-blank', () => {
+    for (const [kind, loadFn, searchFn] of [
+        ['hf', 'loadRecommendedModels', 'searchHFModels'],
+        ['ms', 'loadMsRecommendedModels', 'searchMSModels'],
+    ]) {
+        const { app } = createParityHarness();
+        let loads = 0;
+        let searches = 0;
+        app[loadFn] = () => { loads += 1; };
+        app[searchFn] = () => { searches += 1; };
+
+        app[`${kind}Recommended`] = { trending: [{ repo_id: 'a/b' }], popular: [{ repo_id: 'c/d' }] };
+        app[`${kind}RecommendedLoaded`] = true;
+        app[`${kind}SearchResults`] = [{ repo_id: 'e/f' }];
+        app[`${kind}SearchLoaded`] = true;
+        app[`${kind}SearchQuery`] = '   ';
+
+        app._resetHubBrowseFilter(kind);
+        assert.deepEqual(JSON.parse(JSON.stringify(app[`${kind}Recommended`])), { trending: [], popular: [] });
+        assert.equal(app[`${kind}RecommendedLoaded`], false);
+        assert.deepEqual(JSON.parse(JSON.stringify(app[`${kind}SearchResults`])), []);
+        assert.equal(app[`${kind}SearchLoaded`], false);
+        assert.equal(loads, 1);
+        assert.equal(searches, 0);
+
+        app[`${kind}SearchQuery`] = 'qwen';
+        app._resetHubBrowseFilter(kind);
+        assert.equal(loads, 2);
+        assert.equal(searches, 1);
+    }
+});
+
+test('loadRecommendedModels and loadMsRecommendedModels share loader lifecycle with hub-specific hooks', async () => {
+    const urls = [];
+    const { app } = createParityHarness(async (url) => {
+        urls.push(url);
+        if (url.startsWith('/admin/api/hf/recommended')) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    hf_token_invalid: true,
+                    trending: [{ repo_id: 'a/t1' }, { repo_id: 'a/t2' }],
+                    popular: [{ repo_id: 'a/p1' }],
+                }),
+            };
+        }
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+                trending: [{ repo_id: 'ms/t1' }],
+                popular: [{ repo_id: 'ms/p1' }],
+            }),
+        };
+    });
+
+    app.hfModelFormat = 'gguf';
+    app.hfPage.trending = 3;
+    app.hfPage.popular = 2;
+    app.hfTableSort = 'likes';
+    app.hfTableSortDir = 'desc';
+    await app.loadRecommendedModels();
+
+    assert.equal(urls[0], '/admin/api/hf/recommended?model_format=gguf');
+    assert.equal(app.hfRecommendedLoading, false);
+    assert.equal(app.hfRecommendedLoaded, true);
+    assert.equal(app.hfTokenInvalid, true);
+    assert.equal(app.hfRecommended.trending[0].rank, 1);
+    assert.equal(app.hfRecommended.trending[1].rank, 2);
+    assert.equal(app.hfRecommended.popular[0].rank, 1);
+    assert.equal(app.hfPage.trending, 1);
+    assert.equal(app.hfPage.popular, 1);
+    assert.equal(app.hfTableSort, 'rank');
+    assert.equal(app.hfTableSortDir, 'asc');
+
+    app.msMlxOnly = false;
+    app.msPage.trending = 4;
+    app.msPage.popular = 3;
+    await app.loadMsRecommendedModels();
+
+    assert.equal(urls[1], '/admin/api/ms/recommended?mlx_only=false');
+    assert.equal(app.msRecommendedLoading, false);
+    assert.equal(app.msRecommendedLoaded, true);
+    assert.equal(app.msRecommended.trending[0].repo_id, 'ms/t1');
+    assert.equal(app.msPage.trending, 1);
+    assert.equal(app.msPage.popular, 1);
+});
+
+test('HF and MS pagination helpers share slicing and max-page caps while HF preserves sorting', () => {
+    const { app } = createParityHarness();
+    const makeItems = (n) => Array.from({ length: n }, (_, i) => ({
+        repo_id: `org/m-${String(i).padStart(3, '0')}`,
+        downloads: i,
+        rank: n - i,
+    }));
+
+    app.hfPageSize = 10;
+    app.hfTableSort = 'downloads';
+    app.hfTableSortDir = 'desc';
+    app.hfRecommended = { trending: makeItems(60), popular: makeItems(25) };
+    app.hfSearchResults = makeItems(120);
+
+    assert.equal(app.getTotalPages('trending'), 5);
+    assert.equal(app.getTotalPages('popular'), 3);
+    assert.equal(app.getTotalPages('search'), 10);
+    app.setPage('trending', 2);
+    assert.equal(app.hfPage.trending, 2);
+    const hfPage2 = app.getPagedModels('trending');
+    assert.equal(hfPage2.length, 10);
+    assert.equal(hfPage2[0].downloads, 49);
+
+    app.msPageSize = 10;
+    app.msRecommended = { trending: makeItems(60), popular: makeItems(25) };
+    app.msSearchResults = makeItems(120);
+
+    assert.equal(app.getMsTotalPages('trending'), 5);
+    assert.equal(app.getMsTotalPages('popular'), 3);
+    assert.equal(app.getMsTotalPages('search'), 10);
+    app.setMsPage('trending', 2);
+    assert.equal(app.msPage.trending, 2);
+    const msPage2 = app.getMsPagedModels('trending');
+    assert.equal(msPage2.length, 10);
+    assert.equal(msPage2[0].downloads, 10);
+});
+
+test('HF and MS search, debounce, and history share identical parity behavior', async () => {
+    for (const cfg of [
+        {
+            kind: 'hf',
+            debounceFn: 'debounceSearch',
+            immediateFn: 'immediateSearch',
+            searchFn: 'searchHFModels',
+            selectFn: 'selectSearchHistory',
+            closeFn: 'closeSearchHistory',
+        },
+        {
+            kind: 'ms',
+            debounceFn: 'msDebounceSearch',
+            immediateFn: 'mImmediateSearch',
+            searchFn: 'searchMSModels',
+            selectFn: 'selectMsSearchHistory',
+            closeFn: 'closeMsSearchHistory',
+        },
+    ]) {
+        let shouldFail = false;
+        const requestedUrls = [];
+        const { app, storage, timeouts } = createParityHarness(async (url) => {
+            requestedUrls.push(url);
+            if (shouldFail) {
+                return { ok: false, status: 500, json: async () => ({ detail: 'boom' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ models: [{ repo_id: 'org/model' }] }) };
+        });
+
+        // 1. Blank input skips scheduling debounce timer
+        app[`${cfg.kind}SearchQuery`] = '   ';
+        app[cfg.debounceFn]();
+        assert.equal(timeouts.size, 0);
+
+        // 2. Non-blank debounce schedules 500ms timer; immediate search clears it and closes history
+        app[`${cfg.kind}SearchQuery`] = 'qwen';
+        app[`${cfg.kind}SearchHistoryOpen`] = true;
+        app[cfg.debounceFn]();
+        const pendingId = app[`${cfg.kind}SearchDebounceTimer`];
+        assert.equal(timeouts.get(pendingId).ms, 500);
+
+        shouldFail = true;
+        app[cfg.immediateFn]();
+        assert.equal(timeouts.has(pendingId), false);
+        assert.equal(app[`${cfg.kind}SearchHistoryOpen`], false);
+        // Wait for failed search microtasks: history must NOT be recorded on failed search
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(JSON.parse(JSON.stringify(app[`${cfg.kind}SearchHistory`])), []);
+
+        // 3. Debounced search records history after successful response
+        shouldFail = false;
+        app[cfg.debounceFn]();
+        const debouncedId = app[`${cfg.kind}SearchDebounceTimer`];
+        await timeouts.get(debouncedId).fn();
+        assert.deepEqual(JSON.parse(JSON.stringify(app[`${cfg.kind}SearchHistory`])), ['qwen']);
+
+        // 4. Shared 5-item history cap persisted to localStorage
+        for (const q of ['llama', 'gemma', 'deepseek', 'mistral', 'phi']) {
+            app[`${cfg.kind}SearchQuery`] = q;
+            await app[cfg.searchFn]();
+        }
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(app[`${cfg.kind}SearchHistory`])),
+            ['phi', 'mistral', 'deepseek', 'gemma', 'llama'],
+        );
+        assert.deepEqual(
+            JSON.parse(storage.get(`${cfg.kind}SearchHistory`)),
+            ['phi', 'mistral', 'deepseek', 'gemma', 'llama'],
+        );
+
+        // 5. Shared 150ms blur close delay
+        app[`${cfg.kind}SearchHistoryOpen`] = true;
+        const beforeCloseCount = timeouts.size;
+        app[cfg.closeFn]();
+        assert.equal(timeouts.size, beforeCloseCount + 1);
+        const closeEntry = [...timeouts.values()].pop();
+        assert.equal(closeEntry.ms, 150);
+        closeEntry.fn();
+        assert.equal(app[`${cfg.kind}SearchHistoryOpen`], false);
+
+        // 6. Selecting from history updates query, clears pending debounce, and triggers search
+        app[`${cfg.kind}SearchQuery`] = 'draft';
+        app[cfg.debounceFn]();
+        const staleId = app[`${cfg.kind}SearchDebounceTimer`];
+        const prevCount = requestedUrls.length;
+        app[cfg.selectFn]('llama');
+        assert.equal(timeouts.has(staleId), false);
+        assert.equal(app[`${cfg.kind}SearchQuery`], 'llama');
+        await new Promise((r) => setImmediate(r));
+        assert.equal(requestedUrls.length, prevCount + 1);
+    }
+});
+
+test('openModelDetail and openMsModelDetail share loader flow with hub-specific params and hooks', async () => {
+    const calls = [];
+    const { app } = createParityHarness(async (url, opts) => {
+        calls.push({ url, opts });
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({ repo_id: 'org/demo', files: [{ name: 'config.json', required: true }] }),
+        };
+    });
+
+    let resetCalled = 0;
+    app.resetHfSelection = () => { resetCalled += 1; };
+    app.hfToken = ' hf_abc ';
+    await app.openModelDetail('org/demo', 'files');
+    assert.equal(calls[0].url, '/admin/api/hf/model-info?repo_id=org%2Fdemo');
+    assert.equal(calls[0].opts.headers['x-hf-token'], 'hf_abc');
+    assert.equal(app.hfDetailTab, 'files');
+    assert.equal(app.hfModelDetail.repo_id, 'org/demo');
+    assert.equal(app.hfModelDetailLoading, false);
+    assert.equal(resetCalled, 1);
+
+    await app.openMsModelDetail('org/ms-demo');
+    assert.equal(calls[1].url, '/admin/api/ms/model-info?model_id=org%2Fms-demo');
+    assert.equal(calls[1].opts.headers, undefined);
+    assert.equal(app.msModelDetail.repo_id, 'org/demo');
+    assert.equal(app.msModelDetailLoading, false);
+});
+
 test('pause and resume helpers call HF and MS pause/resume endpoints', async () => {
     const calls = [];
     const { app } = createHarness(async (url, opts) => {
