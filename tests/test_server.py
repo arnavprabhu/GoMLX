@@ -2257,6 +2257,119 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_vlm_chat_routes_extract_request_media_once(
+    monkeypatch, served_vlm_engine, path, stream
+):
+    import base64
+    import io
+
+    from PIL import Image
+
+    from omlx.engine.vlm import PreparedRequestMedia
+
+    served = served_vlm_engine
+    engine = srv.get_engine_for_model.__closure__[0].cell_contents
+    engine._vlm_model = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_vl", vision_config=object())
+    )
+    engine._prepare_vision_inputs = MagicMock(
+        return_value=([11, 12, 13], None, None, None, 0, [])
+    )
+
+    extract_calls = 0
+    orig_extract = engine._extract_request_media
+
+    def _counting_extract(messages):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(messages)
+
+    monkeypatch.setattr(engine, "_extract_request_media", _counting_extract)
+
+    output = GenerationOutput(
+        text="Done.", new_text="Done.", prompt_tokens=3, completion_tokens=1
+    )
+
+    async def _chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        return output
+
+    async def _stream_chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        yield output
+
+    engine.chat = _chat
+    engine.stream_chat = _stream_chat
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(buf, format="PNG")
+    b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+    data_uri = f"data:image/png;base64,{b64_png}"
+
+    body: dict[str, object] = {"model": "test-model", "stream": stream}
+    if path == "/v1/responses":
+        body.update(
+            input=[
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Describe"},
+                        {"type": "input_image", "image_url": data_uri},
+                    ],
+                }
+            ],
+            store=False,
+        )
+    elif path == "/v1/messages":
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64_png,
+                            },
+                        },
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+    else:
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert extract_calls == 1
+    assert isinstance(served.generated[0]["_prepared_media"], PreparedRequestMedia)
+    assert len(served.generated[0]["_prepared_media"].images) == 1
+
+
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     served = served_vlm_engine
 
@@ -3385,12 +3498,16 @@ def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
     monkeypatch, prepared_chat_engine
 ):
     engine = prepared_chat_engine
+    token_ids_by_text = {"first": [1, 2, 3], "second": [4, 5, 6, 7, 8]}
+    engine._tokenizer.encode = MagicMock(
+        side_effect=lambda text: token_ids_by_text[text]
+    )
     calls = []
 
     async def streamed(**kwargs):
         calls.append(kwargs)
         prompt = kwargs["prompt"]
-        if prompt == "first":
+        if prompt == [1, 2, 3]:
             yield GenerationOutput(
                 text="A",
                 new_text="A",
@@ -3434,7 +3551,7 @@ def test_completions_streaming_supports_multiple_prompts_with_aggregated_usage(
         )
 
     assert response.status_code == 200, response.text
-    assert [c["prompt"] for c in calls] == ["first", "second"]
+    assert [c["prompt"] for c in calls] == [[1, 2, 3], [4, 5, 6, 7, 8]]
     assert all("_request_id" not in c for c in calls)
 
     data_lines = [
@@ -3739,3 +3856,194 @@ def test_inference_endpoints_apply_residency_and_unload_on_zero(monkeypatch):
         assert "data: [DONE]" in r_stream.text
         assert pool._entries["test-llm"].engine is None
         assert pool._entries["test-llm"].in_use == 0
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prompt_payload", ["hello world", ["first", "second"]])
+def test_completions_batched_engine_offloads_tokenization_and_threads_token_ids(
+    monkeypatch, stream, prompt_payload
+):
+    import threading
+
+    from omlx.engine.batched import BatchedEngine
+
+    expected_prompts = (
+        prompt_payload if isinstance(prompt_payload, list) else [prompt_payload]
+    )
+    encode_calls: list[str] = []
+    encode_threads: list[int] = []
+    preflight_calls: list[dict] = []
+    submitted_prompts: list[object] = []
+    loop_thread_ids: list[int] = []
+
+    class _TrackingTokenizer:
+        def encode(self, text: str, *args, **kwargs) -> list[int]:
+            encode_calls.append(text)
+            encode_threads.append(threading.get_ident())
+            return [ord(ch) for ch in text]
+
+    engine = object.__new__(BatchedEngine)
+    engine._loaded = True
+    engine._tokenizer = _TrackingTokenizer()
+    engine._model_settings = None
+    engine._prefill_eviction_callback = None
+
+    scheduler = MagicMock()
+    scheduler.preflight_or_raise = MagicMock()
+    engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
+
+    orig_preflight = BatchedEngine.preflight_completion
+
+    async def tracked_preflight(
+        prompt: str,
+        request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
+        **kwargs,
+    ) -> None:
+        preflight_calls.append(
+            {
+                "prompt": prompt,
+                "request_id": request_id,
+                "prompt_token_ids": prompt_token_ids,
+            }
+        )
+        await orig_preflight(
+            engine,
+            prompt,
+            request_id=request_id,
+            prompt_token_ids=prompt_token_ids,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(engine, "preflight_completion", tracked_preflight)
+
+    async def fake_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        return GenerationOutput(
+            text="done",
+            prompt_tokens=len(kwargs["prompt"]),
+            completion_tokens=1,
+            cached_tokens=0,
+            finish_reason="stop",
+        )
+
+    async def fake_stream_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        yield GenerationOutput(
+            text="done",
+            new_text="done",
+            prompt_tokens=len(kwargs["prompt"]),
+            completion_tokens=1,
+            cached_tokens=0,
+            finished=True,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(engine, "generate", fake_generate)
+    monkeypatch.setattr(engine, "stream_generate", fake_stream_generate)
+
+    _setup_completion_route_client(monkeypatch, engine)
+
+    async def _get_engine(model_name, lease=None):
+        loop_thread_ids.append(threading.get_ident())
+        return engine
+
+    monkeypatch.setattr(srv, "get_engine_for_model", _get_engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": prompt_payload,
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert encode_calls == expected_prompts
+    assert len(loop_thread_ids) == 1
+    assert all(tid != loop_thread_ids[0] for tid in encode_threads)
+
+    expected_token_ids = [[ord(ch) for ch in p] for p in expected_prompts]
+    assert [c["prompt_token_ids"] for c in preflight_calls] == expected_token_ids
+    assert submitted_prompts == expected_token_ids
+    assert all(isinstance(p, list) for p in submitted_prompts)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("engine_kind", ["distributed", "stub"])
+def test_completions_proxy_and_stub_engines_receive_str_prompts(
+    monkeypatch, stream, engine_kind
+):
+    import threading
+
+    from omlx.engine.distributed import DistributedBatchedEngine
+
+    encode_threads: list[int] = []
+    submitted_prompts: list[object] = []
+    loop_thread_ids: list[int] = []
+
+    class _TrackingTokenizer:
+        def encode(self, text: str, *args, **kwargs) -> list[int]:
+            encode_threads.append(threading.get_ident())
+            return [1, 2, 3]
+
+    if engine_kind == "distributed":
+        engine = object.__new__(DistributedBatchedEngine)
+        engine._loaded = True
+        engine._tokenizer = _TrackingTokenizer()
+        engine._model_settings = None
+        monkeypatch.setattr(engine, "preflight_completion", AsyncMock())
+    else:
+        engine = SimpleNamespace(
+            tokenizer=_TrackingTokenizer(),
+            preflight_completion=AsyncMock(),
+        )
+
+    async def fake_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        return GenerationOutput(
+            text="ok",
+            prompt_tokens=3,
+            completion_tokens=1,
+            cached_tokens=0,
+            finish_reason="stop",
+        )
+
+    async def fake_stream_generate(**kwargs):
+        submitted_prompts.append(kwargs["prompt"])
+        yield GenerationOutput(
+            text="ok",
+            new_text="ok",
+            prompt_tokens=3,
+            completion_tokens=1,
+            cached_tokens=0,
+            finished=True,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(engine, "generate", fake_generate, raising=False)
+    monkeypatch.setattr(engine, "stream_generate", fake_stream_generate, raising=False)
+
+    _setup_completion_route_client(monkeypatch, engine)
+
+    async def _get_engine(model_name, lease=None):
+        loop_thread_ids.append(threading.get_ident())
+        return engine
+
+    monkeypatch.setattr(srv, "get_engine_for_model", _get_engine)
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "raw string prompt",
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert submitted_prompts == ["raw string prompt"]
+    assert all(isinstance(p, str) for p in submitted_prompts)
+    assert encode_threads == loop_thread_ids

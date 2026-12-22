@@ -79,24 +79,66 @@ def test_hybrid_merge_waits_for_gpu_suffix_completion():
         Path(__file__).resolve().parents[1]
         / "omlx/custom_kernels/quant_matmul/csrc/ane/ane_hybrid.mm"
     ).read_text(encoding="utf-8")
+    drain = source.split("void drain_gpu_suffix_buffer(", 1)[1]
+    drain = drain.split("void drain_and_check_merge_buffer(", 1)[0]
+    assert "[buffer waitUntilCompleted];" in drain
+    assert "MTLCommandBufferStatusError" in drain
+    assert "[buffer release];" in drain
+    assert "kAneLast" in drain
+    assert "kGpuLast" in drain
+
     single = source.split("class AneHybridQ4Primitive", 1)[1]
     single = single.split("class DualAneHybridPrimitive", 1)[0]
     dual = source.split("class DualAneHybridPrimitive", 1)[1]
     dual = dual.split("class AneHybridQ4SwiGLUDownPrimitive", 1)[0]
+    fused = source.split("class AneHybridQ4SwiGLUDownPrimitive", 1)[1]
+    fused = fused.split("int append_up_suffix(", 1)[0]
 
-    for block, ane_wait in (
-        (single, "model_->wait(ticket)"),
-        (dual, "model1_->wait(ticket1)"),
+    for block, buf_name, ane_wait, merge_marker in (
+        (single, "qmm_buffer", "model_->wait(ticket)", "auto merge ="),
+        (dual, "qmm_buffer", "model1_->wait(ticket1)", "auto merge ="),
+        (fused, "suffix_buffer", "model1_->wait(ticket1)", "auto sum ="),
     ):
-        assert "[qmm_buffer retain];" in block
-        assert block.count("[qmm_buffer waitUntilCompleted];") == 2
-        assert block.index(ane_wait) < block.rindex(
-            "[qmm_buffer waitUntilCompleted];"
-        )
-        assert block.rindex("[qmm_buffer waitUntilCompleted];") < block.rindex(
-            "auto merge ="
-        )
-        assert block.rindex("[qmm_buffer release];") < block.rindex("auto merge =")
+        assert f"[{buf_name} retain];" in block
+        assert f"[{buf_name} waitUntilCompleted];" in block
+        assert block.index(ane_wait) < block.index("drain_gpu_suffix_buffer(")
+        assert block.index("drain_gpu_suffix_buffer(") < block.rindex(merge_marker)
+
+
+def test_ane_hybrid_drift_defects_stay_fixed():
+    """Regression checks for the four drift bugs fixed by static helper extraction."""
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "omlx/custom_kernels/quant_matmul/csrc/ane/ane_hybrid.mm"
+    ).read_text(encoding="utf-8")
+
+    # 1. AneDualOnlyPrimitive sync path guards begin_ane_ticket_pair and checks merge_cb.
+    dual_only = source.split("class AneDualOnlyPrimitive", 1)[1]
+    dual_only = dual_only.split("class AneDualLaunchPrimitive", 1)[0]
+    ticket_idx = dual_only.index("begin_ane_ticket_pair(")
+    assert "try {" in dual_only[:ticket_idx]
+    assert "producer->release();" in dual_only[ticket_idx : ticket_idx + 200]
+    assert "drain_and_check_merge_buffer(encoder);" in dual_only
+
+    merge_drain = source.split("void drain_and_check_merge_buffer(", 1)[1]
+    merge_drain = merge_drain.split("void dispatch_dual_ane_pack_async(", 1)[0]
+    assert "MTL::CommandBufferStatusError" in merge_drain
+
+    # 2. Both standalone AneLinearModel::Impl constructors share init_standalone_model
+    #    and pass execution_options_ (never @{}) to load_or_compile_ane_model.
+    init_helper = source.split("void init_standalone_model(", 1)[1]
+    init_helper = init_helper.split("AneLinearModel::AneLinearModel(", 1)[0]
+    assert "execution_options_" in init_helper
+    assert "@{}" not in init_helper
+
+    # 3. ane_dual_cpu_fp16_q4_swiglu_t forwards to ane_dual_cpu_fp16_swiglu_t
+    #    with bits = 4 so K % group_size != 0 is enforced uniformly.
+    q4_wrapper = source.split("array ane_dual_cpu_fp16_q4_swiglu_t(", 1)[1]
+    q4_wrapper = q4_wrapper.split("array ane_q4_swiglu_down_t(", 1)[0]
+    assert "return ane_dual_cpu_fp16_swiglu_t(" in q4_wrapper
+    swiglu_entry = source.split("array ane_dual_cpu_fp16_swiglu_t(", 1)[1]
+    swiglu_entry = swiglu_entry.split("array ane_dual_affine_swiglu_t(", 1)[0]
+    assert "K % group_size != 0" in swiglu_entry
 
 
 @pytest.fixture(autouse=True)
@@ -3192,8 +3234,9 @@ def test_compile_cache_native_gate_is_exact_opt_in(ane_mm):
 
 def test_compile_cache_covers_all_five_native_compile_sites(ane_mm):
     """Qwen and K2 compile sites share the content-hash cache."""
-    assert ane_mm.count("load_or_compile_ane_model(") == 6
-    assert ane_mm.count("model, identifier, ane_instance") == 4
+    assert ane_mm.count("load_or_compile_ane_model(") == 5
+    assert ane_mm.count("model, identifier, ane_instance") == 3
+    assert ane_mm.count("init_standalone_model(") == 3
     assert ane_mm.count("@selector(compileWithQoS:options:error:)") == 1
 
 

@@ -211,6 +211,27 @@ def quantize_affine(
     )
 
 
+def _validate_dequantize_args(packed: mx.array, bits: int, block: int) -> int:
+    """Validate bit width, packed width divisibility, and rotation block; return n_in."""
+    if bits not in fmt.SUPPORTED_BITS:
+        raise ValueError(f"oQh bits must be one of {fmt.SUPPORTED_BITS}, got {bits}")
+    if block <= 0 or (block & (block - 1)) != 0:
+        raise ValueError(f"oQh rotation block {block} must be a positive power of two")
+    if packed.ndim < 1:
+        raise ValueError(f"oQh packed weight must be at least 1D, got {packed.ndim}D")
+    packed_bits = int(packed.shape[-1]) * 32
+    if packed_bits <= 0 or packed_bits % bits != 0:
+        raise ValueError(
+            f"oQh packed width {int(packed.shape[-1])} * 32 is not divisible by bits {bits}"
+        )
+    n_in = packed_bits // bits
+    if n_in % block != 0:
+        raise ValueError(
+            f"oQh input width {n_in} is not divisible by rotation block {block}"
+        )
+    return n_in
+
+
 def dequantize_affine(
     packed: mx.array,
     scales: mx.array,
@@ -220,8 +241,15 @@ def dequantize_affine(
     block: int,
 ):
     """The float32 weight a group-scale oQh tensor stands for, in the plain basis."""
-    n_in = int(packed.shape[-1]) * 32 // bits
-    group_size = n_in // int(scales.shape[-1])
+    n_in = _validate_dequantize_args(packed, bits, block)
+    if scales.ndim < 1:
+        raise ValueError(f"oQh scales must be at least 1D, got {scales.ndim}D")
+    n_groups = int(scales.shape[-1])
+    if n_groups <= 0 or n_in % n_groups != 0:
+        raise ValueError(
+            f"oQh input width {n_in} is not divisible by scale groups {n_groups}"
+        )
+    group_size = n_in // n_groups
     wr = mx.dequantize(packed, scales, biases, group_size=group_size, bits=bits)
     wr = wr.astype(mx.float32)
     shape = wr.shape
@@ -233,7 +261,7 @@ def dequantize(
     packed: mx.array, rscale: mx.array, bits: int, signs: mx.array, block: int
 ):
     """The float32 weight an oQh tensor stands for, in the plain basis."""
-    n_in = int(packed.shape[-1]) * 32 // bits
+    n_in = _validate_dequantize_args(packed, bits, block)
     gs = _GROUP if n_in % _GROUP == 0 else 32
     center = ((1 << bits) - 1) / 2.0
     codes = oq._unpack_affine_codes(packed, bits, gs, n_in)
