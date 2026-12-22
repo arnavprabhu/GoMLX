@@ -1513,5 +1513,9 @@
   "usage.heatmap_tier_2": "Médio",
   "usage.heatmap_tier_3": "Alto",
   "usage.heatmap_tier_4": "Pico",
-  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes."
+  "usage.heatmap_hint": "Use as setas para inspecionar horas e dias; pressione Escape para ocultar os detalhes.",
+  "bench.progress.cancelling": "Cancelando...",
+  "bench.progress.starting_badge": "Iniciando",
+  "ctx_bench.progress.cancelling": "Cancelando...",
+  "acc_bench.progress.cancelling": "Cancelando..."
 }

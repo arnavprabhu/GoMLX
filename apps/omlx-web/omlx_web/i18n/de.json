@@ -441,7 +441,10 @@
   "models.browse.format.all": "Alle Formate",
   "models.queue.section_label": "Download-Warteschlange",
   "models.queue.downloading": "Wird heruntergeladen...",
+  "models.queue.paused": "Pausiert",
   "models.queue.eta": "noch {time}",
+  "models.queue.pause_tooltip": "Download pausieren",
+  "models.queue.resume_tooltip": "Download fortsetzen",
   "models.queue.cancel_tooltip": "Download abbrechen",
   "models.queue.remove_tooltip": "Aus Liste entfernen",
   "models.queue.copy_model_name_tooltip": "Modellnamen kopieren",
@@ -2491,5 +2494,9 @@
   "chat.structured_output.send_blocked_hint": "Beheben Sie den JSON-Schema-Fehler oder wechseln Sie vor dem Senden in den Textmodus.",
   "chat.structured_output.valid_json": "Gültiges JSON",
   "chat.structured_output.copy_json": "JSON kopieren",
-  "chat.structured_output.copied_json": "Kopiert"
+  "chat.structured_output.copied_json": "Kopiert",
+  "bench.progress.cancelling": "Wird abgebrochen...",
+  "bench.progress.starting_badge": "Wird gestartet",
+  "ctx_bench.progress.cancelling": "Wird abgebrochen...",
+  "acc_bench.progress.cancelling": "Wird abgebrochen..."
 }

@@ -446,7 +446,10 @@
   "models.browse.format.all": "所有格式",
   "models.queue.section_label": "下载队列",
   "models.queue.downloading": "下载中…",
+  "models.queue.paused": "已暂停",
   "models.queue.eta": "剩余 {time}",
+  "models.queue.pause_tooltip": "暂停下载",
+  "models.queue.resume_tooltip": "继续下载",
   "models.queue.cancel_tooltip": "取消下载",
   "models.queue.remove_tooltip": "从列表中移除",
   "models.queue.copy_model_name_tooltip": "复制模型名称",
@@ -2641,5 +2644,9 @@
   "chat.recovery.load_chat_failed_title": "无法打开对话",
   "chat.recovery.load_chat_failed_description": "无法从服务器存储加载此对话。",
   "chat.recovery.migration_failed_title": "无法导入已保存的聊天",
-  "chat.recovery.migration_failed_description": "浏览器中保存的聊天记录已保留在本地，您可以重试导入。"
+  "chat.recovery.migration_failed_description": "浏览器中保存的聊天记录已保留在本地，您可以重试导入。",
+  "bench.progress.cancelling": "正在取消...",
+  "bench.progress.starting_badge": "启动中",
+  "ctx_bench.progress.cancelling": "正在取消...",
+  "acc_bench.progress.cancelling": "正在取消..."
 }

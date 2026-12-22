@@ -51,6 +51,7 @@ try:
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
+    from omlx.patches.mistral_large5 import oq as mistral_large5_oq
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
     from omlx.utils.model_loading import _nextn_weight_prefixes_from_config
 
@@ -454,6 +455,8 @@ def _calibration_model_settings(
 
 def _uses_quantized_source_sensitivity(config: dict) -> bool:
     """Return whether source sensitivity must perturb quantized modules."""
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        return True
     quantization_config = config.get("quantization_config") or {}
     if not isinstance(quantization_config, dict):
         return False
@@ -698,6 +701,8 @@ def universal_quant_predicate(
     if path in config.get("_oq_non_quantizable", ()):
         return False
     if (fixed := _ernie5_5_fixed_spec(path, config)) is not None:
+        return fixed
+    if (fixed := mistral_large5_oq.quant_override(path, config)) is not None:
         return fixed
     if (indexer := _indexer_q8_override(path, config)) is not None:
         return indexer
@@ -3160,14 +3165,14 @@ def estimate_bpw_and_size(
         Dict with effective_bpw, output_size_bytes, output_size_formatted.
     """
     source = Path(model_path)
-    config_path = source / "config.json"
-    with open(config_path) as f:
-        config = json.load(f)
+    config = source_config(source)
 
     if dtype not in OQ_DTYPES:
         raise ValueError(f"Invalid dtype {dtype!r}. Must be one of {OQ_DTYPES}")
     _validate_oq_dtype_for_model(config, dtype)
     ernie5_5_oq.check_level(config, oq_level)
+    mistral_large5_oq.check_level(config, oq_level)
+    oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
     if text_only and decision_kind(source, config) == "d3":
         raise ValueError("Decision 3.0 requires its vision encoder")
 
@@ -3342,6 +3347,10 @@ def estimate_bpw_and_size(
         config["_oq_boost_map"] = plan.boost_map
     else:
         config["_oq_boost_map"] = {}
+    if keep_routed_up:
+        config["_oq_boost_map"].update(
+            mistral_large5_oq.routed_up_formats(named_shapes)
+        )
 
     total_params = total_weighted_bits = total_output_bytes = 0
     for name, (shape, _dtype) in logical.items():
@@ -3454,6 +3463,18 @@ def _metal_available_memory_bytes() -> int:
     except Exception:
         active = 0
     return max(0, max_working_set - active)
+
+
+def source_config(model_path: str | Path) -> dict:
+    """Return the source's config.json, or the one a Mistral Large 5 release implies."""
+    source = Path(model_path)
+    if not (source / "config.json").exists():
+        release = mistral_large5_oq.release_config(source)
+        if release is not None:
+            return dict(release)
+    with open(source / "config.json") as f:
+        loaded = json.load(f)
+        return dict(loaded)
 
 
 def _is_inkling2_dir(path: str | Path) -> bool:
@@ -3710,7 +3731,7 @@ def _is_mtp_tensor(name: str) -> bool:
     ``language_model.dfly.*`` after sanitize.
     """
     return (
-        name.startswith("mtp.")
+        name.startswith(("mtp.", "mtp_layers."))
         or ".mtp." in name
         or ".dfly." in name
         or ".dfly_layers." in name
@@ -3753,6 +3774,7 @@ def _normalize_mtp_in_config(config: dict) -> None:
         for key in ("mtp_num_hidden_layers", "num_nextn_predict_layers"):
             if key in text_cfg and text_cfg[key]:
                 text_cfg[key] = 0
+        text_cfg.pop("mtp_config", None)
     # Inkling nests the declaration under a top-level mtp_config block.
     if isinstance(config.get("mtp_config"), dict):
         config.pop("mtp_config", None)
@@ -3881,6 +3903,8 @@ def _build_model_sanitizer(
         return Model(ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.sanitizer(config)
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        return mistral_large5_oq.sanitizer(config, text_only=text_only)
     architectures = config.get("architectures", [])
     model_type = str(config.get("model_type", "")).lower().replace("-", "_")
     mlx_lm_text_only = model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -4243,7 +4267,13 @@ def _is_mtp_protected_tensor(name: str) -> bool:
     # DeepSeek-V4 / GLM-5.2 MTP block fusion projections. Embedded DSpark
     # combines target-layer taps through main_proj instead of e_proj/h_proj.
     if name.endswith(
-        (".e_proj.weight", ".h_proj.weight", ".eh_proj.weight", ".main_proj.weight")
+        (
+            ".e_proj.weight",
+            ".h_proj.weight",
+            ".eh_proj.weight",
+            ".main_proj.weight",
+            ".eagle_linear.weight",
+        )
     ):
         return True
     # DeepSeek-V4 HyperHead final projection (sanitized form has the dot;
@@ -4406,10 +4436,16 @@ class _LazyTensorIndex:
         config: dict | None = None,
     ):
         self._allow_mxfp8_scale_inv_passthrough = allow_mxfp8_scale_inv_passthrough
-        self._mimo_mxfp4 = bool(
+        self._u8_mxfp4 = bool(
             config
-            and config.get("model_type") in {"mimo_v2", "mimo_v2_flash"}
-            and (config.get("quantization_config") or {}).get("store_dtype") == "mxfp4"
+            and (
+                config.get("model_type") == mistral_large5_oq.MODEL_TYPE
+                or (
+                    config.get("model_type") in {"mimo_v2", "mimo_v2_flash"}
+                    and (config.get("quantization_config") or {}).get("store_dtype")
+                    == "mxfp4"
+                )
+            )
         )
         self._modelopt_nvfp4_experts = bool(
             config and _is_muse_spark_modelopt_nvfp4(config)
@@ -4494,7 +4530,7 @@ class _LazyTensorIndex:
                 allowed = _FP8_WEIGHT_DTYPES
             elif k.endswith(".weight_scale"):
                 wk = k[: -len("_scale")]
-                allowed = _FP8_WEIGHT_DTYPES | ({"U8"} if self._mimo_mxfp4 else set())
+                allowed = _FP8_WEIGHT_DTYPES | ({"U8"} if self._u8_mxfp4 else set())
             elif self._modelopt_nvfp4_experts and k.endswith("_weight_scale"):
                 wk = k[: -len("_weight_scale")]
                 allowed = {"U8"}
@@ -4524,9 +4560,9 @@ class _LazyTensorIndex:
         if len(w_shape) != 2 or len(s_shape) != 2:
             return None
         rows, cols = w_shape
-        if self._mimo_mxfp4 and sk.endswith(".weight_scale") and w_dtype == "U8":
+        if self._u8_mxfp4 and sk.endswith(".weight_scale") and w_dtype == "U8":
             if s_dtype != "U8" or cols % 16 or tuple(s_shape) != (rows, cols // 16):
-                raise ValueError(f"Invalid MiMo MXFP4 weight/scale pair: {wk}")
+                raise ValueError(f"Invalid U8 MXFP4 weight/scale pair: {wk}")
             return {"kind": "mxfp4", "bits": 4, "group_size": 32, "mode": "mxfp4"}
         if (
             self._allow_mxfp8_scale_inv_passthrough
@@ -4827,6 +4863,8 @@ def _calibration_footprint_bytes(index, storage_bytes: int, config: dict) -> int
     quantized modules; pricing those as BF16 would force an unnecessary proxy.
     Inkling 2 calibrates on its packed source model, which is what it stores.
     """
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        return mistral_large5_oq.calibration_bytes(index, config)
     storage_bytes = max(0, int(storage_bytes))
     if _uses_quantized_source_sensitivity(config) or inkling2_layout.is_inkling2(
         config
@@ -6155,6 +6193,8 @@ def _finalize_quant_config(
     _copy_model_sidecars(
         source, output, text_only=text_only, model_type=config.get("model_type", "")
     )
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        mistral_large5_oq.write_sidecars(source, output, output_config)
 
 
 def _resolve_quant_sensitivity_map(
@@ -6278,7 +6318,7 @@ def _resolve_quant_sensitivity_map(
 def quantize_oq_streaming(
     model_path: str,
     output_path: str,
-    oq_level: int,
+    oq_level: int | float,
     group_size: int = 64,
     progress_callback: Callable[[str, float], None] | None = None,
     text_only: bool = False,
@@ -6414,7 +6454,7 @@ def quantize_oq_streaming(
             logger.info("oQ%s progress %.1f%%: %s", f"{oq_level:g}", pct, detail or phase)
             _progress_last_log.update({"time": now, "pct": pct, "detail": detail})
 
-    config = json.loads((source / "config.json").read_text())
+    config = source_config(source)
     normalized_model_type = str(config.get("model_type", "")).lower().replace("-", "_")
     if inkling2_layout.is_inkling2(config):
         apply_inkling2_patch()
@@ -6462,6 +6502,8 @@ def quantize_oq_streaming(
         text_only = True
     _validate_oq_dtype_for_model(config, dtype)
     ernie5_5_oq.check_level(config, oq_level)
+    mistral_large5_oq.check_level(config, oq_level)
+    oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
     if decision_kind(source, config) == "d3":
         if text_only:
             raise ValueError(
@@ -6552,9 +6594,12 @@ def quantize_oq_streaming(
 
     def _build_proxy() -> Path:
         nonlocal _ram_safe_proxy_dir
-        if _ram_safe_proxy_dir is None and inkling2_layout.is_inkling2(config):
+        if _ram_safe_proxy_dir is None and (
+            inkling2_layout.is_inkling2(config)
+            or normalized_model_type == mistral_large5_oq.MODEL_TYPE
+        ):
             raise RuntimeError(
-                f"Inkling 2 calibrates on its packed source model, which needs {format_bytes(_calibration_bytes, decimals=1)} "
+                f"{config.get('model_type')} calibrates on its source model, which needs {format_bytes(_calibration_bytes, decimals=1)} "
                 f"of live memory but only {format_bytes(int(_calibration_budget['capacity_bytes']), decimals=1)} is available, "
                 "and no smaller proxy exists. Stop other model servers, or pass sensitivity_map_override and an existing imatrix cache."
             )
@@ -6759,6 +6804,13 @@ def quantize_oq_streaming(
         )
     else:
         config["_oq_boost_map"] = {}
+    if keep_routed_up:
+        routed_up = mistral_large5_oq.routed_up_formats(named_shapes)
+        config["_oq_boost_map"].update(routed_up)
+        logger.info(
+            f"oQ3.5: {len(routed_up)} routed up projections keep the release "
+            "MXFP4 over the oQ3 plan"
+        )
 
     oqh_plan: dict[str, int] = {}
     oqh_group = None
@@ -9489,8 +9541,8 @@ _OQE_REFINE_UNSUPPORTED_TYPES = frozenset({"deepseek_v41", "muse_spark"})
 class _OQGramCollector(OQImatrixCollector):
     """Collect input Gram matrices X^T X for oQe code refinement."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, skip: frozenset = frozenset()):
+        super().__init__(skip)
         self.grams: dict[str, mx.array] = {}
         self.switch_rows: dict[str, list[tuple[mx.array, np.ndarray, np.ndarray]]] = {}
         self.aliases: dict[str, str] = {}
@@ -10060,6 +10112,15 @@ def _refine_oqe_output(
         return ernie5_5_oq.refine_experts(
             source, output, weight_map, quantization, progress=progress
         )
+    if model_type == mistral_large5_oq.MODEL_TYPE:
+        return mistral_large5_oq.refine_experts(
+            source,
+            config,
+            output,
+            weight_map,
+            quantization,
+            progress=progress,
+        )
     writer = _OQRefineWriter(output, weight_map, quantization)
     stats = _new_refine_stats()
     started = _time.monotonic()
@@ -10279,6 +10340,17 @@ def _collect_imatrix(
             progress_start=progress_start,
             progress_end=progress_end,
         )
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        return mistral_large5_oq.collect_checkpoint_imatrix(
+            model_path,
+            config,
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            progress_callback=progress_callback,
+            progress_start=progress_start,
+            progress_end=progress_end,
+        )
 
     model, tokenizer = _load_calibration_model(
         model_path, config, trust_remote_code=trust_remote_code
@@ -10316,7 +10388,8 @@ def _oqe_cache_missing_mtp_entries(
         return False
     collection = cache.metadata.get("collection")
     if (
-        config.get("model_type") in ("deepseek_v41", "ernie5_5_moe")
+        config.get("model_type")
+        in ("deepseek_v41", "ernie5_5_moe", mistral_large5_oq.MODEL_TYPE)
         and isinstance(collection, dict)
         and collection.get("uncalibrated_policy") == "preserve_source_precision"
     ):
@@ -10872,6 +10945,15 @@ def _measure_sensitivity_from_quantized_model(
         return ernie5_5_oq.measure_sensitivity(
             model_path,
             bits=_base_bits_for_level(oq_level),
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+        )
+    if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
+        return mistral_large5_oq.measure_sensitivity(
+            model_path,
+            config,
+            oq_level,
             calib_dataset=calib_dataset,
             num_samples=num_samples,
             seq_length=seq_length,
