@@ -2513,6 +2513,14 @@ Example directory structure:
         help="Maximum number of tokens to generate",
     )
     run_parser.add_argument(
+        "--keep-alive",
+        "--keepalive",
+        dest="keep_alive",
+        type=str,
+        default=None,
+        help="Model residency duration after request (e.g. 5m, 1h30m, 300, 0 to unload, -1 to keep loaded)",
+    )
+    run_parser.add_argument(
         "--verbose",
         action="store_true",
         default=False,
