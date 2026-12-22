@@ -8,6 +8,8 @@ This module provides FastAPI routes for MCP tool management:
 - POST /v1/mcp/execute - Execute an MCP tool
 """
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, HTTPException
 
 from .openai_models import (
@@ -24,6 +26,7 @@ router = APIRouter(prefix="/v1/mcp", tags=["mcp"])
 
 # Callback function to get MCP manager (set by server.py)
 _get_mcp_manager = None
+_get_mcp_tools_exposed: Callable[[], bool] | None = None
 
 
 def set_mcp_manager_getter(getter):
@@ -37,6 +40,12 @@ def set_mcp_manager_getter(getter):
     _get_mcp_manager = getter
 
 
+def set_mcp_tools_exposed_getter(getter: Callable[[], bool] | None) -> None:
+    """Set the callback function that reports whether MCP tools are exposed."""
+    global _get_mcp_tools_exposed
+    _get_mcp_tools_exposed = getter
+
+
 def _get_manager():
     """Get the MCP manager instance."""
     if _get_mcp_manager is None:
@@ -44,9 +53,17 @@ def _get_manager():
     return _get_mcp_manager()
 
 
+def _require_mcp_tools_exposed() -> None:
+    if _get_mcp_tools_exposed is not None and not _get_mcp_tools_exposed():
+        raise HTTPException(
+            status_code=403, detail="MCP tools are not exposed to clients"
+        )
+
+
 @router.get("/tools")
 async def list_mcp_tools() -> MCPToolsResponse:
     """List all available MCP tools."""
+    _require_mcp_tools_exposed()
     manager = _get_manager()
     if manager is None:
         return MCPToolsResponse(tools=[], count=0)
@@ -66,6 +83,7 @@ async def list_mcp_tools() -> MCPToolsResponse:
 @router.get("/servers")
 async def list_mcp_servers() -> MCPServersResponse:
     """Get status of all MCP servers."""
+    _require_mcp_tools_exposed()
     manager = _get_manager()
     if manager is None:
         return MCPServersResponse(servers=[])
@@ -86,6 +104,7 @@ async def list_mcp_servers() -> MCPServersResponse:
 @router.post("/execute")
 async def execute_mcp_tool(request: MCPExecuteRequest) -> MCPExecuteResponse:
     """Execute an MCP tool."""
+    _require_mcp_tools_exposed()
     manager = _get_manager()
     if manager is None:
         raise HTTPException(
