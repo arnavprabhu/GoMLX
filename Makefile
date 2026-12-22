@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck web test-web test-web-browser app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck web test-web test-web-py test-web-browser app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -95,6 +95,10 @@ web:
 # Run web UI JavaScript tests with Node.
 test-web:
 	cd apps/omlx-web/tests && node --test
+
+# Run web UI Python tests (matching the Linux web-ui CI job).
+test-web-py:
+	$(PYTHON) -m pytest -m "not slow and not integration" apps/omlx-web/tests
 
 # Run web UI Playwright browser tests (install once via:
 # python3 -m pip install --group web-ui && python3 -m playwright install chromium).
