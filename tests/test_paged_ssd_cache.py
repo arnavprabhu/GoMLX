@@ -689,6 +689,46 @@ class TestPagedSSDCacheManager:
             1024,
         )
 
+    def test_warm_files_reads_only_the_terminal_rotating_snapshot(self, tmp_path):
+        files = []
+        for i in range(3):
+            path = tmp_path / f"{i}.safetensors"
+            size = _write_safetensors_no_mx(
+                str(path),
+                {
+                    "layer_0_state_0": (bytes(8192), "U8", [8192]),
+                    "layer_1_tq_k_indices": (bytes(4100), "U8", [4100]),
+                    "layer_2_state_0": (bytes(2048), "U8", [2048]),
+                    "layer_3_state_0": (bytes(512), "U8", [512]),
+                },
+                {
+                    "layer_cache_types": json.dumps(
+                        [
+                            "RotatingKVCache",
+                            "Affine8KVCache",
+                            "RotatingKVCache",
+                            "KVCache",
+                        ]
+                    )
+                },
+            )
+            files.append((path, size))
+        assert PagedSSDCacheManager.warm_files(
+            files, threading.Event(), True, chunk_bytes=1024
+        ) == (3, 3 * size - 2 * (8192 + 2048))
+
+    def test_warm_files_malformed_header_falls_back_to_full_read(self, tmp_path):
+        bad = tmp_path / "bad.safetensors"
+        bad.write_bytes(b"\xff" * 2048)
+        tail = tmp_path / "tail.safetensors"
+        tail.write_bytes(b"\x00" * 1024)
+        assert PagedSSDCacheManager.warm_files(
+            [(bad, 2048), (tail, 1024)],
+            threading.Event(),
+            True,
+            chunk_bytes=512,
+        ) == (2, 3072)
+
 
 class TestNStateReferenceCycles:
     """Regression tests for n-state helper closure retention."""

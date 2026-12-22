@@ -90,7 +90,7 @@ const PR_QUERY = `
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      id number state isDraft body createdAt authorAssociation
+      id number state isDraft body createdAt authorAssociation headRefOid
       author { __typename login }
       labels(first: 20) { nodes { name } }
     }
@@ -191,11 +191,40 @@ module.exports = async ({ github, context, core }) => {
     labelNames(pr).some((l) => PR_EXEMPT_LABELS.includes(l));
 
   async function onPullRequest() {
-    const { number } = context.payload.pull_request;
+    let number = context.payload.pull_request?.number;
+    let workflowRun = null;
+    if (context.eventName === 'workflow_run') {
+      workflowRun = context.payload.workflow_run;
+      if (!workflowRun || !/^[0-9a-f]{40}$/i.test(workflowRun.head_sha || '')) {
+        throw new Error('Missing or invalid workflow_run.head_sha');
+      }
+      const raw = (process.env.TRIAGE_PR_NUMBER || '').trim();
+      if (!/^[1-9][0-9]*$/.test(raw)) {
+        throw new Error(`Invalid TRIAGE_PR_NUMBER: ${JSON.stringify(raw)}`);
+      }
+      number = Number(raw);
+      const associated = workflowRun.pull_requests || [];
+      if (associated.length && !associated.some((p) => p.number === number)) {
+        throw new Error(
+          `Artifact PR #${number} does not match workflow_run.pull_requests (${associated.map((p) => p.number).join(', ')})`,
+        );
+      }
+    } else if (number === undefined) {
+      const raw = (process.env.TRIAGE_PR_NUMBER || '').trim();
+      if (!/^[1-9][0-9]*$/.test(raw)) {
+        throw new Error(`Invalid TRIAGE_PR_NUMBER: ${JSON.stringify(raw)}`);
+      }
+      number = Number(raw);
+    }
     const fetchPr = async () => (await github.graphql(PR_QUERY, { owner, repo, number })).repository.pullRequest;
     const skipped = (pr) => pr.state === 'MERGED' || prExempt(pr) || Date.parse(pr.createdAt) < TLDR_SINCE;
 
     let pr = await fetchPr();
+    if (workflowRun && (!pr || pr.headRefOid !== workflowRun.head_sha)) {
+      throw new Error(
+        `Artifact PR #${number} headRefOid (${pr?.headRefOid || 'missing'}) does not match workflow_run.head_sha (${workflowRun.head_sha})`,
+      );
+    }
     const wait = Date.parse(pr.createdAt) + TLDR_GRACE_MS - Date.now();
     if (wait > 0 && !skipped(pr)) {
       core.info(`PR #${number} was just opened, checking it in ${Math.ceil(wait / 1000)} s`);
@@ -373,6 +402,6 @@ module.exports = async ({ github, context, core }) => {
   }
 
   if (context.eventName === 'issue_comment') return onIssueComment();
-  if (context.eventName === 'pull_request_target') return onPullRequest();
+  if (context.eventName === 'workflow_run' || context.eventName === 'pull_request_target') return onPullRequest();
   return daily();
 };
