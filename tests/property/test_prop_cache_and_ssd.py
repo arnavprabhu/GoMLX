@@ -2158,6 +2158,147 @@ def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
         restore_chain([block[mid]], [metas[mid]], block_size, replay=None)
 
 
+# ---------------------------------------------------------------------------
+# Family 2.13: Singleton Packed Merge, Rows Lane Ownership & Rotating SSD Skip
+# ---------------------------------------------------------------------------
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    initial_tokens=st.integers(min_value=4, max_value=32),
+    trim_tokens=st.integers(min_value=1, max_value=4),
+    append_tokens=st.integers(min_value=1, max_value=6),
+    seed=st.integers(min_value=0, max_value=1024),
+)
+def test_singleton_affine_merge_reuses_storage_without_aliasing_donor(
+    initial_tokens: int,
+    trim_tokens: int,
+    append_tokens: int,
+    seed: int,
+) -> None:
+    """Singleton merge shares donor buffers initially and keeps donor isolated across trim + update."""
+    import numpy as np
+
+    from omlx.affine4 import Affine8KVCache
+
+    drop = min(trim_tokens, initial_tokens)
+    source = Affine8KVCache(seed=seed)
+    k0 = mx.random.normal((1, 2, initial_tokens, 64), key=mx.random.key(seed)).astype(
+        mx.float16
+    )
+    v0 = mx.random.normal(
+        (1, 2, initial_tokens, 64), key=mx.random.key(seed + 1)
+    ).astype(mx.float16)
+    source.update_and_fetch(k0, v0)
+    mx.eval(source.keys, source.values)
+    donor_before = np.asarray(source.keys.indices).copy()
+
+    batch = source.merge([source])
+    mx.eval(batch.keys, batch.values)
+    assert np.shares_memory(
+        np.asarray(source.keys.indices), np.asarray(batch.keys.indices)
+    )
+    assert batch._phys_end == initial_tokens
+
+    batch.trim(drop)
+    k1 = mx.zeros((1, 2, append_tokens, 64), dtype=mx.float16)
+    batch.update_and_fetch(k1, k1)
+    mx.eval(batch.keys, batch.values)
+
+    expected_len = initial_tokens - drop + append_tokens
+    assert batch.offset.tolist() == [expected_len]
+    assert batch._phys_end == expected_len
+    np.testing.assert_array_equal(np.asarray(source.keys.indices), donor_before)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    n_files=st.integers(min_value=1, max_value=4),
+    rot_size=st.integers(min_value=64, max_value=4096),
+    kv_size=st.integers(min_value=64, max_value=2048),
+    chunk_bytes=st.sampled_from([128, 512, 4096]),
+)
+def test_warm_files_skip_superseded_rotating_conservation(
+    n_files: int,
+    rot_size: int,
+    kv_size: int,
+    chunk_bytes: int,
+) -> None:
+    """warm_files skips rotating tensor bytes on non-terminal files and reads terminal file in full."""
+    import json
+    import threading
+
+    from omlx.cache.paged_ssd_cache import _write_safetensors_no_mx
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_rot_warm_"))
+    try:
+        files: list[tuple[Path, int]] = []
+        total_size = 0
+        for i in range(n_files):
+            path = tmp_dir / f"{i}.safetensors"
+            size = _write_safetensors_no_mx(
+                str(path),
+                {
+                    "layer_0_state_0": (bytes(rot_size), "U8", [rot_size]),
+                    "layer_1_state_0": (bytes(kv_size), "U8", [kv_size]),
+                },
+                {
+                    "layer_cache_types": json.dumps(["RotatingKVCache", "KVCache"]),
+                },
+            )
+            files.append((path, size))
+            total_size += size
+        got_files, got_bytes = PagedSSDCacheManager.warm_files(
+            files,
+            threading.Event(),
+            skip_superseded_rotating=True,
+            chunk_bytes=chunk_bytes,
+        )
+        assert got_files == n_files
+        assert got_bytes == total_size - (n_files - 1) * rot_size
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    dim=st.sampled_from([32, 64, 96, 128, 160, 256]),
+    total_rows=st.integers(min_value=1, max_value=64),
+    query_length=st.integers(min_value=1, max_value=64),
+    tokens=st.integers(min_value=1, max_value=1024),
+)
+def test_rows_kernel_gate_and_lane_ownership_bijection(
+    dim: int,
+    total_rows: int,
+    query_length: int,
+    tokens: int,
+) -> None:
+    """_use_rows_kernel matches deterministic bounds and _rows_lane_ownership partitions tiles."""
+    from omlx import affine4
+
+    if dim <= 128:
+        seen_s: set[int] = set()
+        seen_o: set[int] = set()
+        columns = 64 if dim % 64 == 0 else 32
+        for lane in range(32):
+            fm, fn, owned = affine4._rows_lane_ownership(lane, dim)
+            assert 0 <= fm < 8
+            assert fn in (0, 4, 8, 12)
+            assert len(owned) == 32 + columns // 2
+            seen_s.update(owned[:32])
+            seen_o.update(owned[32:])
+        assert len(seen_s) == 16 * 64
+        assert len(seen_o) == 16 * columns
+
+    expected = (
+        affine4.nax_available()
+        and dim <= affine4._ROWS_MAX_DIM
+        and dim % 32 == 0
+        and tokens >= affine4._MIN_NATIVE_TOKENS
+        and 1 <= query_length <= affine4._MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
+        and total_rows >= affine4._ROWS_MIN_TOTAL_ROWS
+    )
+    assert affine4._use_rows_kernel(dim, total_rows, query_length, tokens) is expected
 @profile_settings(ci_max_examples=20, deadline=None)
 @given(
     bits=st.sampled_from([4, 8]),

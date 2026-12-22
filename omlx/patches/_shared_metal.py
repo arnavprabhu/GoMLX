@@ -578,19 +578,31 @@ def get_or_compile_kernel(
     header: str = "",
     *,
     ensure_row_contiguous: bool = True,
+    compile_options: dict[str, object] | None = None,
 ):
     """Return a cached Metal kernel compiled with ``mx.fast.metal_kernel``."""
     kernel = cache.get(name)
     if kernel is None:
         src = source() if callable(source) else source
-        kernel = mx.fast.metal_kernel(
-            name=name,
-            input_names=input_names,
-            output_names=output_names,
-            header=header,
-            source=src,
-            ensure_row_contiguous=ensure_row_contiguous,
-        )
+        if compile_options is not None:
+            kernel = mx.fast.metal_kernel(
+                name=name,
+                input_names=input_names,
+                output_names=output_names,
+                header=header,
+                source=src,
+                ensure_row_contiguous=ensure_row_contiguous,
+                compile_options=compile_options,
+            )
+        else:
+            kernel = mx.fast.metal_kernel(
+                name=name,
+                input_names=input_names,
+                output_names=output_names,
+                header=header,
+                source=src,
+                ensure_row_contiguous=ensure_row_contiguous,
+            )
         cache[name] = kernel
     return kernel
 
