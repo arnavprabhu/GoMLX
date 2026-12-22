@@ -166,7 +166,7 @@ brew services restart omlx  # Riavvia
 brew services info omlx     # Controlla lo stato
 ```
 
-Il servizio esegue `omlx serve` con valori predefiniti che non richiedono alcuna configurazione (`~/.omlx/models`, porta 8000). `omlx start`, `omlx stop` e `omlx restart` sono i comandi portabili per il ciclo di vita del server; nelle installazioni Homebrew vengono delegati a `brew services`. Per personalizzare la configurazione, esegui una volta `omlx serve --model-dir /your/path` per salvare le impostazioni in `~/.omlx/settings.json`.
+Il servizio esegue `omlx serve` con valori predefiniti che non richiedono alcuna configurazione (`~/.omlx/models`, porta 8000). `omlx start`, `omlx stop` e `omlx restart` sono i comandi portabili per il ciclo di vita del server; nelle installazioni Homebrew vengono delegati a `brew services`. Per personalizzare la configurazione, esegui una volta `omlx serve --model-dir /your/path --save` per salvare le impostazioni in `~/.omlx/settings.json`.
 
 I log vengono scritti in due posizioni:
 - **Log del servizio**: `$(brew --prefix)/var/log/omlx.log` (stdout/stderr)

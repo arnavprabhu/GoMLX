@@ -58,4 +58,31 @@ final class APIKeyGeneratorTests: XCTestCase {
         XCTAssertEqual(Set(samples).count, samples.count,
                        "two random keys collided: \(samples)")
     }
+
+    func testValidatorMatchesServerRules() {
+        XCTAssertEqual(APIKeyValidator.validate(""), .empty)
+        XCTAssertNil(APIKeyValidator.validate("").errorMessage)
+
+        XCTAssertEqual(APIKeyValidator.validate("abc"), .tooShort)
+        XCTAssertNotNil(APIKeyValidator.validate("abc").errorMessage)
+
+        XCTAssertEqual(APIKeyValidator.validate("ab cd"), .containsWhitespace)
+        XCTAssertEqual(APIKeyValidator.validate("abcd "), .containsWhitespace)
+        XCTAssertEqual(APIKeyValidator.validate("abcd\t"), .containsWhitespace)
+        XCTAssertEqual(APIKeyValidator.validate("   "), .containsWhitespace)
+        XCTAssertNotNil(APIKeyValidator.validate("ab cd").errorMessage)
+
+        XCTAssertEqual(APIKeyValidator.validate("café"), .nonPrintableASCII)
+        XCTAssertEqual(APIKeyValidator.validate("abcd\u{0007}"), .nonPrintableASCII)
+        XCTAssertEqual(APIKeyValidator.validate("abcd\u{007F}"), .nonPrintableASCII)
+        XCTAssertNotNil(APIKeyValidator.validate("café").errorMessage)
+
+        let valid = APIKeyValidator.validate("sk-omlx-1234")
+        XCTAssertEqual(valid, .valid("sk-omlx-1234"))
+        XCTAssertTrue(valid.isValid)
+        XCTAssertNil(valid.errorMessage)
+
+        let generated = APIKeyGenerator.random()
+        XCTAssertEqual(APIKeyValidator.validate(generated), .valid(generated))
+    }
 }

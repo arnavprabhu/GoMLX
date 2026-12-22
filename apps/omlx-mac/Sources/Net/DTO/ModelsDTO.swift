@@ -73,6 +73,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
+    var skipVisionEncoderSupported: Bool? = nil
+    var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
     /// True on M1/M2 for checkpoints that still carry bfloat16 leaves.
     var activationFp16Supported: Bool? = nil
@@ -88,6 +90,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var prefillHelper: PrefillHelperStatusDTO? = nil
     /// "hf_cache" for models found in the shared Hugging Face Hub cache.
     var sourceType: String? = nil
+    var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
     /// GoMLX symmetric block-integer quantization metadata when the model uses SymBlock.
@@ -248,6 +251,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
     var prefillHelperLayers: Int? = nil
     let thinkingBudgetEnabled: Bool?
@@ -349,6 +353,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).
     var prefillHelperLayers: Int?? = nil // .some(nil) sends JSON null (auto).
     var thinkingBudgetEnabled: Bool? = nil

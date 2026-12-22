@@ -116,7 +116,8 @@ class VisionFeatureSSDCache:
         # Background writer
         self._write_queue: queue.Queue = queue.Queue(maxsize=32)
         self._writer_shutdown = threading.Event()
-        self._pending_write_keys: set = set()
+        self._pending_write_keys: set[str] = set()
+        self._pending_write_entries: dict[str, VisionFeatureSSDEntry] = {}
         self._pending_lock = threading.Lock()
         # Striped per-key locks serialize unlocked eviction unlinks against
         # _writer_loop() commits. Lock order: _file_op_locks[i] -> _ssd_lock -> _pending_lock.
@@ -340,6 +341,7 @@ class VisionFeatureSSDCache:
                     self._pending_write_keys.discard(key)
                 return
 
+        entry: VisionFeatureSSDEntry | None = None
         try:
             # Extract raw bytes in one batched mx.eval pass
             if isinstance(features, list):
@@ -381,6 +383,8 @@ class VisionFeatureSSDCache:
             with self._ssd_lock:
                 self._ssd_index[key] = entry
                 self._ssd_total_size += estimated_size
+                with self._pending_lock:
+                    self._pending_write_entries[key] = entry
                 # Evict old entries if over limit
                 evicted = self._evict_ssd_if_needed()
 
@@ -390,21 +394,36 @@ class VisionFeatureSSDCache:
             # Enqueue write
             try:
                 self._write_queue.put_nowait(
-                    (key, tensors_raw, metadata, file_path)
+                    (key, entry, tensors_raw, metadata, file_path)
                 )
             except queue.Full:
-                logger.debug("Vision cache write queue full, dropping write for %s", key[:32])
+                logger.debug(
+                    "Vision cache write queue full, dropping write for %s", key[:32]
+                )
                 with self._ssd_lock:
-                    if key in self._ssd_index:
-                        self._ssd_total_size -= self._ssd_index[key].file_size
+                    if self._ssd_index.get(key) is entry:
+                        self._ssd_total_size -= entry.file_size
                         del self._ssd_index[key]
-                with self._pending_lock:
-                    self._pending_write_keys.discard(key)
+                    with self._pending_lock:
+                        if self._pending_write_entries.get(key) is entry:
+                            del self._pending_write_entries[key]
+                            self._pending_write_keys.discard(key)
 
         except Exception as e:
             logger.debug("Failed to prepare vision feature for SSD write: %s", e)
-            with self._pending_lock:
-                self._pending_write_keys.discard(key)
+            with self._ssd_lock:
+                if entry is not None and self._ssd_index.get(key) is entry:
+                    self._ssd_total_size -= entry.file_size
+                    del self._ssd_index[key]
+                with self._pending_lock:
+                    if (
+                        entry is not None
+                        and self._pending_write_entries.get(key) is entry
+                    ):
+                        del self._pending_write_entries[key]
+                        self._pending_write_keys.discard(key)
+                    elif entry is None and key not in self._pending_write_entries:
+                        self._pending_write_keys.discard(key)
 
     def _file_op_lock_for_key(self, key: str) -> threading.Lock:
         """Return the striped file-operation lock for ``key``."""
@@ -612,7 +631,7 @@ class VisionFeatureSSDCache:
             if item is None:  # Sentinel for shutdown
                 break
 
-            key, tensors_raw, metadata, file_path = item
+            key, entry, tensors_raw, metadata, file_path = item
             temp_path = None
 
             try:
@@ -624,16 +643,54 @@ class VisionFeatureSSDCache:
 
                 # Atomic rename + index size update serialized per key against
                 # unlocked eviction unlinks.
+                evicted_while_pending = False
+                superseded = False
                 with self._file_op_lock_for_key(key):
-                    os.rename(str(temp_path), str(file_path))
-
-                    # Update index with actual file size
                     with self._ssd_lock:
-                        if key in self._ssd_index:
-                            old_size = self._ssd_index[key].file_size
-                            self._ssd_index[key].file_size = actual_size
-                            self._ssd_total_size += actual_size - old_size
-                _fsync_parent_dir(file_path)
+                        current = self._ssd_index.get(key)
+                        superseded = current is not None and current is not entry
+                    if superseded:
+                        try:
+                            if temp_path.exists():
+                                temp_path.unlink()
+                        except Exception as unlink_err:
+                            logger.warning(
+                                "Failed to clean up vision cache file %s: %s",
+                                temp_path,
+                                unlink_err,
+                            )
+                        with self._pending_lock:
+                            if self._pending_write_entries.get(key) is entry:
+                                del self._pending_write_entries[key]
+                                self._pending_write_keys.discard(key)
+                    else:
+                        os.rename(str(temp_path), str(file_path))
+
+                        with self._ssd_lock:
+                            current = self._ssd_index.get(key)
+                            if current is entry:
+                                old_size = current.file_size
+                                current.file_size = actual_size
+                                self._ssd_total_size += actual_size - old_size
+                            elif current is None:
+                                evicted_while_pending = True
+                            with self._pending_lock:
+                                if self._pending_write_entries.get(key) is entry:
+                                    del self._pending_write_entries[key]
+                                    self._pending_write_keys.discard(key)
+
+                        if evicted_while_pending:
+                            try:
+                                if file_path.exists():
+                                    file_path.unlink()
+                            except Exception as unlink_err:
+                                logger.warning(
+                                    "Failed to remove evicted vision cache file %s: %s",
+                                    file_path,
+                                    unlink_err,
+                                )
+                if not superseded and not evicted_while_pending:
+                    _fsync_parent_dir(file_path)
 
             except Exception as e:
                 if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -641,20 +698,44 @@ class VisionFeatureSSDCache:
                 else:
                     logger.warning("Vision cache background write failed: %s", e)
                 self._stats["errors"] += 1
-                # Remove from index since file wasn't written
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        self._ssd_total_size -= self._ssd_index[key].file_size
-                        del self._ssd_index[key]
-                # Clean up temp/final files
-                for p in (temp_path, file_path):
+                if temp_path is not None:
                     try:
-                        if p is not None and p.exists():
-                            p.unlink()
-                    except Exception as e:
+                        if temp_path.exists():
+                            temp_path.unlink()
+                    except Exception as unlink_err:
                         logger.warning(
-                            "Failed to clean up vision cache file %s: %s", p, e
+                            "Failed to clean up vision cache file %s: %s",
+                            temp_path,
+                            unlink_err,
                         )
+                # Lock order: _file_op_locks[i] -> _ssd_lock -> _pending_lock.
+                with self._file_op_lock_for_key(key):
+                    owns_key = False
+                    with self._ssd_lock:
+                        current = self._ssd_index.get(key)
+                        with self._pending_lock:
+                            pending_owner = self._pending_write_entries.get(key)
+                            if current is entry:
+                                owns_key = True
+                                self._ssd_total_size -= current.file_size
+                                del self._ssd_index[key]
+                            elif current is None and pending_owner is entry:
+                                owns_key = True
+                            if pending_owner is entry:
+                                del self._pending_write_entries[key]
+                                self._pending_write_keys.discard(key)
+                    if owns_key:
+                        try:
+                            if file_path.exists():
+                                file_path.unlink()
+                        except Exception as unlink_err:
+                            logger.warning(
+                                "Failed to clean up vision cache file %s: %s",
+                                file_path,
+                                unlink_err,
+                            )
             finally:
                 with self._pending_lock:
-                    self._pending_write_keys.discard(key)
+                    if self._pending_write_entries.get(key) is entry:
+                        del self._pending_write_entries[key]
+                        self._pending_write_keys.discard(key)

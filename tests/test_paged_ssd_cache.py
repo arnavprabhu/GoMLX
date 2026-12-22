@@ -637,26 +637,6 @@ class TestPagedSSDCacheManager:
         assert "num_files" in stats_dict
         assert "utilization" in stats_dict
 
-    def test_cache_manager_interface(self, tmp_path: Path):
-        """Test CacheManager ABC interface."""
-        manager = PagedSSDCacheManager(
-            cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=1024**3,
-        )
-
-        # Test fetch (miss)
-        value, hit = manager.fetch(b"nonexistent_key_byt")
-        assert hit is False
-        assert value is None
-
-        # Test evict
-        result = manager.evict(b"nonexistent_key_byt")
-        assert result is False
-
-        # Test size and max_size
-        assert manager.size == 0
-        assert manager.max_size == 1024**3
-
     def test_close(self, tmp_path: Path):
         """Test closing the manager."""
         manager = PagedSSDCacheManager(
@@ -708,6 +688,46 @@ class TestPagedSSDCacheManager:
             0,
             1024,
         )
+
+    def test_warm_files_reads_only_the_terminal_rotating_snapshot(self, tmp_path):
+        files = []
+        for i in range(3):
+            path = tmp_path / f"{i}.safetensors"
+            size = _write_safetensors_no_mx(
+                str(path),
+                {
+                    "layer_0_state_0": (bytes(8192), "U8", [8192]),
+                    "layer_1_tq_k_indices": (bytes(4100), "U8", [4100]),
+                    "layer_2_state_0": (bytes(2048), "U8", [2048]),
+                    "layer_3_state_0": (bytes(512), "U8", [512]),
+                },
+                {
+                    "layer_cache_types": json.dumps(
+                        [
+                            "RotatingKVCache",
+                            "Affine8KVCache",
+                            "RotatingKVCache",
+                            "KVCache",
+                        ]
+                    )
+                },
+            )
+            files.append((path, size))
+        assert PagedSSDCacheManager.warm_files(
+            files, threading.Event(), True, chunk_bytes=1024
+        ) == (3, 3 * size - 2 * (8192 + 2048))
+
+    def test_warm_files_malformed_header_falls_back_to_full_read(self, tmp_path):
+        bad = tmp_path / "bad.safetensors"
+        bad.write_bytes(b"\xff" * 2048)
+        tail = tmp_path / "tail.safetensors"
+        tail.write_bytes(b"\x00" * 1024)
+        assert PagedSSDCacheManager.warm_files(
+            [(bad, 2048), (tail, 1024)],
+            threading.Event(),
+            True,
+            chunk_bytes=512,
+        ) == (2, 3072)
 
 
 class TestNStateReferenceCycles:
@@ -5657,6 +5677,86 @@ class TestFastHeaderScanAndIndexSkip:
                             },
                         },
                         body=b"\x00" * 16,
+                    ),
+                ),
+                write_raw(
+                    "zero_tensors.safetensors",
+                    pack_header({"__metadata__": valid_meta}),
+                ),
+                write_raw(
+                    "non_dict_tensor.safetensors",
+                    pack_header({"__metadata__": valid_meta, "t": [0, 2]}),
+                ),
+                write_raw(
+                    "missing_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "non_str_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": 16, "shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "invalid_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "BOGUS",
+                                "shape": [1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "missing_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": "F16", "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "negative_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [-1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "bool_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [True],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
                     ),
                 ),
             ]

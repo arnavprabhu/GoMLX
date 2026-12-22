@@ -1139,3 +1139,88 @@ class TestImageSizeAndDownscaling:
         monkeypatch.setattr(settings_module, "_global_settings", None)
         assert get_max_image_bytes() == 50 * 1024 * 1024
         assert get_max_image_side_length() == 2048
+
+
+class TestSourceDigestImageHashing:
+    """Regression tests for source-byte digest reuse in image hashing."""
+
+    def test_data_uri_hashes_reuse_source_digest_without_tobytes(self, monkeypatch):
+        import hashlib
+
+        from omlx.utils import image as module
+        from omlx.utils.image import clear_image_decode_cache, get_image_source_digest
+
+        clear_image_decode_cache()
+        img1 = _make_test_image(32, 24, "red")
+        img2 = _make_test_image(24, 32, "blue")
+        uri1 = "data:image/png;base64," + _image_to_base64(img1)
+        uri2 = "data:image/png;base64," + _image_to_base64(img2)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": uri1}},
+                    {"type": "image_url", "image_url": {"url": uri2}},
+                ],
+            }
+        ]
+
+        sha_calls = 0
+        orig_sha256 = hashlib.sha256
+
+        def _counting_sha256(data=b"", *args, **kwargs):
+            nonlocal sha_calls
+            if data:
+                sha_calls += 1
+            return orig_sha256(data, *args, **kwargs)
+
+        monkeypatch.setattr(module.hashlib, "sha256", _counting_sha256)
+        _, images, _ = extract_images_from_messages(messages)
+        # Each data-URI image hashes compressed bytes once on cache miss.
+        assert sha_calls == 2
+        assert all(get_image_source_digest(img) is not None for img in images)
+
+        def _forbid_tobytes(*_args, **_kwargs):
+            raise AssertionError("tobytes() must not be called for data-URI images")
+
+        monkeypatch.setattr(Image.Image, "tobytes", _forbid_tobytes)
+        per_hashes = compute_per_image_hashes(images)
+        prefixes = image_hash_prefixes(images)
+        assert per_hashes == compute_per_image_hashes(images)
+        assert prefixes == image_hash_prefixes(images)
+        assert per_hashes == [compute_image_hash([img]) for img in images]
+        assert prefixes == [
+            compute_image_hash(images[:i]) for i in range(1, len(images) + 1)
+        ]
+
+    def test_source_digest_hash_changes_when_decoded_size_changes(self, monkeypatch):
+        from omlx.utils import image as module
+        from omlx.utils.image import clear_image_decode_cache
+
+        uri = "data:image/png;base64," + _image_to_base64(
+            _make_test_image(200, 100, "green")
+        )
+        clear_image_decode_cache()
+        monkeypatch.setattr(module, "get_max_image_side_length", lambda: 100)
+        small = load_image(uri)
+        assert small.size == (100, 50)
+
+        clear_image_decode_cache()
+        monkeypatch.setattr(module, "get_max_image_side_length", lambda: 200)
+        large = load_image(uri)
+        assert large.size == (200, 100)
+
+        assert compute_per_image_hashes([small]) != compute_per_image_hashes([large])
+        assert image_hash_prefixes([small]) != image_hash_prefixes([large])
+
+    def test_in_memory_pil_image_falls_back_to_rgb_hashing(self):
+        from omlx.utils.image import get_image_source_digest
+
+        red = _make_test_image(8, 8, "red")
+        blue = _make_test_image(8, 8, "blue")
+        assert get_image_source_digest(red) is None
+        assert compute_per_image_hashes([red]) != compute_per_image_hashes([blue])
+        assert image_hash_prefixes([red, blue]) == [
+            compute_image_hash([red]),
+            compute_image_hash([red, blue]),
+        ]

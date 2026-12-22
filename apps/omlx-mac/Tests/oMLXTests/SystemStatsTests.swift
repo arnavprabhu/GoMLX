@@ -147,17 +147,17 @@ final class SystemStatsTests: XCTestCase {
     }
 
     func testFormatBytesUsesDecimalUnitsWithMBFallback() {
-        XCTAssertEqual(SystemStatsSampler.formatBytes(730_000_000), "730 MB")
-        XCTAssertEqual(SystemStatsSampler.formatBytes(8_550_000_000), "8.55 GB")
-        XCTAssertEqual(SystemStatsSampler.formatBytes(237_290_000_000), "237.29 GB")
+        XCTAssertEqual(ByteFormat.decimal(UInt64(730_000_000), units: .mb ... .gb, precision: .twoGBZeroMB), "730 MB")
+        XCTAssertEqual(ByteFormat.decimal(UInt64(8_550_000_000), units: .mb ... .gb, precision: .twoGBZeroMB), "8.55 GB")
+        XCTAssertEqual(ByteFormat.decimal(UInt64(237_290_000_000), units: .mb ... .gb, precision: .twoGBZeroMB), "237.29 GB")
     }
 
     func testStatsFormatHelpers() {
         XCTAssertEqual(StatsFormat.percent(nil), "–")
         XCTAssertEqual(StatsFormat.percent(0.153), "15%")
         XCTAssertEqual(StatsFormat.percent(1.7), "100%", "fractions clamp to 100%")
-        XCTAssertEqual(StatsFormat.wholeGiB(51_539_607_552), "48")
-        XCTAssertEqual(StatsFormat.wholeGiB(2_684_354_560), "3")
+        XCTAssertEqual(ByteFormat.binary(UInt64(51_539_607_552), units: .gb ... .gb, precision: .roundedWhole, includeUnit: false), "48")
+        XCTAssertEqual(ByteFormat.binary(UInt64(2_684_354_560), units: .gb ... .gb, precision: .roundedWhole, includeUnit: false), "3")
         XCTAssertEqual(StatsFormat.window(sampleCount: 60, interval: 1.0), "60s")
         XCTAssertEqual(StatsFormat.window(sampleCount: 60, interval: 0.5), "30s")
         XCTAssertEqual(StatsFormat.window(sampleCount: 0, interval: 1.0), "")
