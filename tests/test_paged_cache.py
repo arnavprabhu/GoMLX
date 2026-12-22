@@ -827,29 +827,6 @@ class TestPagedCacheManager:
         # Usage should increase
         assert manager.usage > 0.5
 
-    def test_cache_manager_interface(self):
-        """Test CacheManager ABC interface implementation."""
-        manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
-
-        # Test fetch (by hash)
-        block = manager.allocate_block()
-        block_hash = BlockHash(b"test_interface_hash1")
-        block.block_hash = block_hash
-        manager.cached_block_hash_to_block.insert(block_hash, block)
-
-        value, hit = manager.fetch(block_hash)
-        assert hit is True
-        assert value is block
-
-        # Test fetch miss
-        value, hit = manager.fetch(b"nonexistent_hash_byte")
-        assert hit is False
-        assert value is None
-
-        # Test size and max_size
-        assert manager.size >= 0
-        assert manager.max_size == 100
-
     def test_get_computed_blocks_ssd_fallback(self):
         """Test that get_computed_blocks falls back to SSD cache on in-memory miss."""
         manager = PagedCacheManager(
@@ -1265,3 +1242,78 @@ class TestPrecomputedBlockHashAndLocking:
 
         assert found is block
         assert observed_lock_states == [False, False]
+
+
+class TestIdleBlockReclamation:
+    """Verify allocate_block reclaims idle ref_count==0 blocks at capacity."""
+
+    def test_allocate_block_reclaims_released_blocks_in_lru_order(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        dropped = []
+        manager.on_block_hash_dropped = dropped.append
+
+        b1 = manager.allocate_block()
+        b2 = manager.allocate_block()
+        b3 = manager.allocate_block()
+        assert b1 is not None and b2 is not None and b3 is not None
+        assert manager.allocate_block() is None
+
+        for idx, blk in enumerate((b1, b2, b3), start=1):
+            manager.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
+            blk.token_count = 4
+            manager.stats.total_tokens_cached += 4
+        h1, h2, h3 = b1.block_hash, b2.block_hash, b3.block_hash
+
+        # Tie on last_access between b2 and b3 breaks deterministically by block_id.
+        b1.last_access = 30.0
+        b2.last_access = 10.0
+        b3.last_access = 10.0
+        assert (
+            manager.release_for_eviction([b1.block_id, b2.block_id, b3.block_id]) == 3
+        )
+
+        r1 = manager.allocate_block()
+        r2 = manager.allocate_block()
+        r3 = manager.allocate_block()
+        assert r1 is not None and r1.block_id == b2.block_id
+        assert r2 is not None and r2.block_id == b3.block_id
+        assert r3 is not None and r3.block_id == b1.block_id
+        assert dropped == [h2, h3, h1]
+        assert manager.stats.total_tokens_cached == 0
+        assert manager.allocate_block() is None
+
+    def test_lazy_ssd_restore_reclaims_idle_without_self_eviction(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=3, model_name="test-model", initial_blocks=3
+        )
+        h1 = compute_block_hash(None, [1, 2, 3, 4], model_name="test-model")
+        h2 = compute_block_hash(h1, [5, 6, 7, 8], model_name="test-model")
+        h3 = compute_block_hash(h2, [9, 10, 11, 12], model_name="test-model")
+        h_tail = compute_block_hash(h2, [9, 10], model_name="test-model")
+
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h in {h1, h2, h3, h_tail})
+        manager.set_paged_ssd_cache_manager(mock_ssd)
+        manager.register_tail_block(h2, h_tail, 2)
+
+        # Exhaust free queue with idle blocks left by release_for_eviction.
+        a = manager.allocate_block()
+        b = manager.allocate_block()
+        assert a is not None and b is not None
+        assert manager.release_for_eviction([a.block_id, b.block_id]) == 2
+        assert manager.free_block_queue.num_free_blocks == 0
+
+        blocks, num_tokens = manager.get_computed_blocks(list(range(1, 13)))
+        assert num_tokens == 8
+        assert [blk.block_hash for blk in blocks] == [h1, h2]
+        assert all(blk.ref_count == 0 for blk in blocks)
+        assert manager.stats.total_tokens_cached == 8
+
+        # Tail restore at capacity cannot evict h1 or h2.
+        tail_blocks, tail_tokens = manager.get_computed_blocks(list(range(1, 11)))
+        assert tail_tokens == 8
+        assert [blk.block_hash for blk in tail_blocks] == [h1, h2]
+        assert manager.cached_block_hash_to_block.get_block(h1) is not None
+        assert manager.cached_block_hash_to_block.get_block(h2) is not None

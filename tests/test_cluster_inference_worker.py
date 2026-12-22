@@ -1857,3 +1857,71 @@ def test_install_thinking_budget_support_is_noop_without_think_tokens():
     with inference_worker._install_thinking_budget_support(server, Tokenizer()):
         assert server._make_logits_processors(None) == ["base-processor"]
     assert server._make_logits_processors is FakeServer._make_logits_processors
+
+
+def test_install_thinking_budget_support_omits_trailing_tokens_under_grammar():
+    from unittest.mock import MagicMock
+
+    from omlx.api.grammar import GrammarConstraintProcessor
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    class Tokenizer:
+        think_end_id = 55
+        think_start_id = 54
+        unk_token_id = 0
+        chat_template = r"{{ '\n</think>\n\n' }}"
+
+        def encode(self, text, add_special_tokens=False):
+            return {"\n": [10], "\n\n": [11, 12]}[text]
+
+    class FakeResponseGenerator:
+        def _tokenize(self, tokenizer, request, args):
+            return [54], [[54]], ["assistant"], "reasoning"
+
+    base_processors: list[Any] = ["base-processor"]
+
+    class FakeServer:
+        ResponseGenerator = FakeResponseGenerator
+
+        @staticmethod
+        def _make_logits_processors(args):
+            return list(base_processors)
+
+    server = FakeServer()
+    tokenizer = Tokenizer()
+    with inference_worker._install_thinking_budget_support(server, tokenizer):
+        generator = server.ResponseGenerator()
+
+        unconstrained = SimpleNamespace(chat_template_kwargs={"thinking_budget": 128})
+        generator._tokenize(
+            tokenizer,
+            SimpleNamespace(request_type="chat", initial_state="reasoning"),
+            unconstrained,
+        )
+        procs = server._make_logits_processors(unconstrained)
+        budget = next(p for p in procs if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [10, 55, 11, 12]
+
+        with_compiled = SimpleNamespace(
+            chat_template_kwargs={"thinking_budget": 128},
+            compiled_grammar=object(),
+        )
+        generator._tokenize(
+            tokenizer,
+            SimpleNamespace(request_type="chat", initial_state="reasoning"),
+            with_compiled,
+        )
+        procs = server._make_logits_processors(with_compiled)
+        budget = next(p for p in procs if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [10, 55]
+
+        base_processors = [MagicMock(spec=GrammarConstraintProcessor)]
+        with_processor = SimpleNamespace(chat_template_kwargs={"thinking_budget": 128})
+        generator._tokenize(
+            tokenizer,
+            SimpleNamespace(request_type="chat", initial_state="reasoning"),
+            with_processor,
+        )
+        procs = server._make_logits_processors(with_processor)
+        budget = next(p for p in procs if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [10, 55]

@@ -26,15 +26,49 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python 3.11
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
+
+      - name: Resolve governance pip dependencies
+        id: pip-deps
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              groups = tomllib.load(f)["dependency-groups"]
+          reqs = sorted(
+              r
+              for g in ("dev", "test")
+              for r in groups[g]
+              if isinstance(r, str)
+              and r.split(">")[0].split("<")[0].split("=")[0].strip()
+              in {"pytest", "ruff", "mypy"}
+          )
+          assert len(reqs) == 3, reqs
+          payload = "\n".join(reqs) + "\n"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
+              payload, encoding="utf-8"
+          )
+          digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hash={digest}\n")
+          PY
+
+      - name: Cache pip packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.pip-deps.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install governance test tools
         run: |
           python -m pip install --upgrade pip
-          python -c "import subprocess, sys, tomllib; groups = tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']; reqs = [r for g in ('dev', 'test') for r in groups[g] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'pytest', 'ruff', 'mypy'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+          python -m pip install -r "$RUNNER_TEMP/pip-reqs.txt"
 
       - name: Test governance guardrails
         run: python -m pytest -o addopts="" --noconftest -v tests/test_governance_guardrails.py
@@ -73,15 +107,49 @@ jobs:
           node-version: "22"
 
       - name: Set up Python 3.11
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
+
+      - name: Resolve web UI pip dependencies
+        id: pip-deps
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+          specs = [*data["project"]["dependencies"], *data["dependency-groups"]["test"]]
+          reqs = sorted(
+              r
+              for r in specs
+              if isinstance(r, str)
+              and r.split(">")[0].split("<")[0].split("=")[0].strip()
+              in {"pytest", "fastapi", "jinja2"}
+          )
+          assert len(reqs) == 3, reqs
+          payload = "\n".join(reqs) + "\n"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
+              payload, encoding="utf-8"
+          )
+          digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hash={digest}\n")
+          PY
+
+      - name: Cache pip packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.pip-deps.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install web UI test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -c "import subprocess, sys, tomllib; data = tomllib.load(open('pyproject.toml', 'rb')); specs = [*data['project']['dependencies'], *data['dependency-groups']['test']]; reqs = [r for r in specs if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'pytest', 'fastapi', 'jinja2'}]; assert len(reqs) == 3, reqs; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+          python -m pip install -r "$RUNNER_TEMP/pip-reqs.txt"
 
       - name: Cache Tailwind CSS CLI
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -165,10 +233,39 @@ jobs:
 
       - name: Set up Python 3.11
         if: steps.changes.outputs.run == 'true'
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
+
+      - name: Resolve web UI browser pip dependencies
+        if: steps.changes.outputs.run == 'true'
+        id: pip-deps
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              groups = tomllib.load(f)["dependency-groups"]
+          reqs = sorted(r for r in groups["web-ui"] if isinstance(r, str))
+          assert reqs, "web-ui dependency group is empty"
+          payload = "\n".join(reqs) + "\n"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
+              payload, encoding="utf-8"
+          )
+          digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hash={digest}\n")
+          PY
+
+      - name: Cache pip packages
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.pip-deps.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install web UI browser test dependencies
         if: steps.changes.outputs.run == 'true'
@@ -221,13 +318,50 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
+
+      - name: Resolve lint pip dependencies
+        id: pip-deps
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              groups = tomllib.load(f)["dependency-groups"]
+          reqs = sorted(
+              [
+                  "uv==0.13.5",
+                  *(
+                      r
+                      for g in ("dev", "test")
+                      for r in groups[g]
+                      if isinstance(r, str)
+                      and r.split(">")[0].split("<")[0].split("=")[0].strip()
+                      in {"black", "ruff", "mypy", "pytest", "pre-commit"}
+                  ),
+              ]
+          )
+          assert len(reqs) == 6, reqs
+          payload = "\n".join(reqs) + "\n"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
+              payload, encoding="utf-8"
+          )
+          digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hash={digest}\n")
+          PY
+
+      - name: Cache pip packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.pip-deps.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install static analysis tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.13.5
-          python -c "import subprocess, sys, tomllib; groups = tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']; reqs = [r for g in ('dev', 'test') for r in groups[g] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'black', 'ruff', 'mypy', 'pytest', 'pre-commit'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+          python -m pip install -r "$RUNNER_TEMP/pip-reqs.txt"
 
       - name: Cache pre-commit environments
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -311,15 +445,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-          cache: pip
+
+      - name: Resolve formal pip dependencies
+        id: pip-deps
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              groups = tomllib.load(f)["dependency-groups"]
+          reqs = sorted(
+              r
+              for r in groups["test"]
+              if isinstance(r, str)
+              and r.split(">")[0].split("<")[0].split("=")[0].strip()
+              in {"pytest", "z3-solver"}
+          )
+          assert len(reqs) == 2, reqs
+          payload = "\n".join(reqs) + "\n"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
+              payload, encoding="utf-8"
+          )
+          digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"hash={digest}\n")
+          PY
+
+      - name: Cache pip packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.pip-deps.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ github.job }}-py${{ steps.setup-python.outputs.python-version }}-
 
       - name: Install formal verification dependencies
         run: |
           python -m pip install --upgrade pip
-          python -c "import subprocess, sys, tomllib; groups = tomllib.load(open('pyproject.toml', 'rb'))['dependency-groups']; reqs = [r for r in groups['test'] if isinstance(r, str) and r.split('>')[0].split('<')[0].split('=')[0].strip() in {'pytest', 'z3-solver'}]; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
+          python -m pip install -r "$RUNNER_TEMP/pip-reqs.txt"
 
       - name: Run formal registry gate and Z3 proofs
         run: >-

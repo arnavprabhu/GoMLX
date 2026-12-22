@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 
 import mlx.core as mx
 
 logger = logging.getLogger(__name__)
+_MISSING = object()
 
 
 def detach_import_error(exc: Exception) -> Exception:
@@ -78,3 +80,50 @@ def native_stream_kwargs(stream) -> dict[str, object]:
     if isinstance(stream, mx.DeviceType):
         stream = None
     return {"stream": stream}
+
+
+def ext_has_symbol(ext: object, name: str) -> bool:
+    """Return True when ``ext`` is loaded and exposes ``name``."""
+    return ext is not None and hasattr(ext, name)
+
+
+def require_symbol(
+    ext: object,
+    name: str,
+    message: str | None = None,
+    *,
+    error_factory: Callable[[str], BaseException | str] | None = None,
+):
+    """Return ``getattr(ext, name)`` or raise ``RuntimeError`` when absent."""
+    fn = None if ext is None else getattr(ext, name, None)
+    if fn is not None:
+        return fn
+    if error_factory is not None:
+        err = error_factory(name)
+        if isinstance(err, BaseException):
+            raise err
+        raise RuntimeError(err)
+    raise RuntimeError(message or f"{name} native kernel is unavailable")
+
+
+def call_bool_probe(ext: object, name: str) -> bool:
+    """Invoke a zero-argument boolean capability probe on ``ext`` if present."""
+    fn = None if ext is None else getattr(ext, name, None)
+    return bool(fn()) if fn is not None else False
+
+
+def ext_getattr(ext: object, module_name: str, name: str):
+    """Forward module-level ``__getattr__`` lookups to ``ext``."""
+    if ext is not None:
+        value = getattr(ext, name, _MISSING)
+        if value is not _MISSING:
+            return value
+    raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
+
+
+def ext_dir(module_globals: Mapping[str, object], ext: object) -> list[str]:
+    """Return sorted module names combined with ``dir(ext)`` when loaded."""
+    names = set(module_globals)
+    if ext is not None:
+        names.update(dir(ext))
+    return sorted(names)

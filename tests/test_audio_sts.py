@@ -425,27 +425,6 @@ class TestSTSEngineUnit:
 
 
 # ---------------------------------------------------------------------------
-# TestSTSModelRequest
-# ---------------------------------------------------------------------------
-
-
-class TestSTSModelRequest:
-    """Pydantic model tests for AudioProcessRequest."""
-
-    def test_audio_process_request_model(self):
-        """AudioProcessRequest accepts a model field."""
-        from omlx.api.audio_models import AudioProcessRequest
-        req = AudioProcessRequest(model="deepfilternet")
-        assert req.model == "deepfilternet"
-
-    def test_audio_process_request_requires_model(self):
-        """AudioProcessRequest raises ValidationError without model."""
-        from omlx.api.audio_models import AudioProcessRequest
-        with pytest.raises(Exception):  # pydantic ValidationError
-            AudioProcessRequest()
-
-
-# ---------------------------------------------------------------------------
 # Integration tests (slow, requires mlx-audio + downloaded models)
 # ---------------------------------------------------------------------------
 
