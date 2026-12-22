@@ -2779,12 +2779,26 @@ def opened_think_end(
     return tuple(end)
 
 
-def _vlm_extra_cache_keys(request: Request) -> tuple[object, ...]:
-    return (
-        request.vlm_extra_keys_for_cache,
-        request.vlm_extra_key_token_start_for_cache,
-        request.vlm_extra_key_ranges_for_cache,
-    )
+def _cache_keys_from_store_info(info: _InflightStoreInfo) -> _CacheKeys:
+    if info.extra_key_ranges:
+        normalized: list[tuple[int, str]] = []
+        for start, keys in sorted(info.extra_key_ranges, key=lambda item: item[0]):
+            pos = max(0, int(start))
+            key = keys[0] if len(keys) == 1 else "\0".join(str(k) for k in keys)
+            if normalized and normalized[-1][0] == pos:
+                normalized[-1] = (pos, key)
+            else:
+                normalized.append((pos, key))
+        return _CacheKeys(tuple(normalized))
+    if info.extra_keys:
+        start = max(0, int(info.extra_key_token_start or 0))
+        key = (
+            info.extra_keys[0]
+            if len(info.extra_keys) == 1
+            else "\0".join(str(k) for k in info.extra_keys)
+        )
+        return _CacheKeys(((start, key),))
+    return _EMPTY_CACHE_KEYS
 
 
 class _BoundarySnapshotProvider:
@@ -11874,18 +11888,6 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
-    @staticmethod
-    def _store_extra_keys_match(
-        info: _InflightStoreInfo,
-        request: Request,
-    ) -> bool:
-        return (
-            info.extra_keys == request.vlm_extra_keys_for_cache
-            and info.extra_key_token_start
-            == request.vlm_extra_key_token_start_for_cache
-            and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
-        )
-
     def _restorable_prefix_len(
         self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
     ) -> int:
@@ -11918,6 +11920,7 @@ class Scheduler:
             return None
 
         prompt = request.prompt_token_ids or []
+        keys = _cache_keys(request)
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -11926,10 +11929,14 @@ class Scheduler:
             if future.done():
                 continue
             info = self._inflight_store_info.get(rid)
-            if info is None or not self._store_extra_keys_match(info, request):
+            if info is None:
                 continue
 
-            common = self._common_prefix_len(prompt, info.tokens)
+            common = Scheduler._common_key_prefix_len(
+                keys,
+                _cache_keys_from_store_info(info),
+                Scheduler._common_prefix_len(prompt, info.tokens),
+            )
             # Filter before ranking so an ineligible larger store cannot
             # hide a smaller one whose prefix can actually be reused.
             restorable = Scheduler._restorable_prefix_len(
@@ -12045,7 +12052,6 @@ class Scheduler:
             Scheduler._prefix_cache_for(self, waiter) is None
             or waiter.request_id in self._prefix_cache_prepared
             or not Scheduler._abort_keeps_cache(self, producer)
-            or _vlm_extra_cache_keys(producer) != _vlm_extra_cache_keys(waiter)
         ):
             return 0
         block = max(1, self.config.paged_cache_block_size)
@@ -12056,7 +12062,12 @@ class Scheduler:
         limit = min(len(prompt), len(source) - 1)
         if limit < checked:
             return 0
-        target = min(Scheduler._common_prefix_len(prompt, source), limit)
+        common = Scheduler._common_key_prefix_len(
+            _cache_keys(waiter),
+            _cache_keys(producer),
+            Scheduler._common_prefix_len(prompt, source),
+        )
+        target = min(common, limit)
         if target < checked:
             return 0
         restorable = Scheduler._restorable_prefix_len(
