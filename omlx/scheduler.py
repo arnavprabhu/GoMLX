@@ -12044,7 +12044,7 @@ class Scheduler:
 
     def _live_prefix_len(self, waiter: Request, producer: Request) -> int:
         if (
-            self.block_aware_cache is None
+            Scheduler._prefix_cache_for(self, waiter) is None
             or waiter.request_id in self._prefix_cache_prepared
             or not Scheduler._abort_keeps_cache(self, producer)
         ):
@@ -12157,7 +12157,10 @@ class Scheduler:
         )
 
     def _publish_live_prefix(self, waiter: Request) -> bool:
-        if getattr(self, "block_aware_cache", None) is None:
+        if (
+            getattr(self, "block_aware_cache", None) is None
+            or Scheduler._prefix_cache_for(self, waiter) is None
+        ):
             return False
         executor = getattr(self, "_store_cache_executor", None)
         if executor is None:
@@ -12275,6 +12278,9 @@ class Scheduler:
         on subsequent steps while the waiting head holds admission order.
         """
         if Scheduler._prefix_cache_for(self, request) is None:
+            waits = getattr(self, "_cache_freshness_waits", None)
+            if waits is not None:
+                waits.pop(request.request_id, None)
             return False
 
         now = time.monotonic()

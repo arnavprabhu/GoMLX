@@ -214,6 +214,10 @@ final class SystemStatsSampler {
 
     // MARK: - GPU
 
+    nonisolated static var gpuUsage: Double? {
+        readGPUStatistics()?.usage
+    }
+
     /// Reads the accelerator's PerformanceStatistics dictionary (public
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
     /// service conforming to IOAccelerator with "Device Utilization %" and
@@ -320,15 +324,5 @@ final class SystemStatsSampler {
     nonisolated static func formatLoadAverages(_ loads: [Double]) -> String {
         guard !loads.isEmpty else { return "–" }
         return loads.map { String(format: "%.2f", $0) }.joined(separator: " · ")
-    }
-
-    /// "237.29 GB" / "730 MB" — legend-row byte formatting, decimal units
-    /// to match how macOS reports memory sizes.
-    nonisolated static func formatBytes(_ bytes: UInt64) -> String {
-        let gb = Double(bytes) / 1_000_000_000
-        if gb >= 1 {
-            return String(format: "%.2f GB", gb)
-        }
-        return String(format: "%.0f MB", Double(bytes) / 1_000_000)
     }
 }

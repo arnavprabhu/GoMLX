@@ -131,6 +131,8 @@ from .api.markitdown import (
     request_has_file_parts,
     stream_messages_to_markdown_async,
 )
+from .api.mcp_routes import router as mcp_router
+from .api.mcp_routes import set_mcp_manager_getter, set_mcp_tools_exposed_getter
 
 # Import from new modular API
 from .api.openai_models import (
@@ -434,6 +436,15 @@ def mcp_tools_exposed() -> bool:
     if gs is None:
         return True
     return bool(getattr(gs.mcp, "expose_tools", True))
+
+
+async def require_mcp_tools_exposed() -> bool:
+    """Block /v1/mcp/* endpoints when backend MCP tools are not exposed."""
+    if not mcp_tools_exposed():
+        raise HTTPException(
+            status_code=403, detail="MCP tools are not exposed to clients"
+        )
+    return True
 
 
 def _accepts_requests_without_key() -> bool:
@@ -911,11 +922,15 @@ app = FastAPI(
 )
 
 # Include MCP routes
-from .api.mcp_routes import router as mcp_router
-from .api.mcp_routes import set_mcp_manager_getter
-
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+set_mcp_tools_exposed_getter(mcp_tools_exposed)
+app.include_router(
+    mcp_router,
+    dependencies=[
+        Depends(verify_inference_api_key),
+        Depends(require_mcp_tools_exposed),
+    ],
+)
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -2691,6 +2706,20 @@ def get_rerank_max_length(
     if settings is not None and settings.max_context_window is not None:
         return settings.max_context_window
     return None
+
+
+def _attach_prepared_prompt_kwargs(
+    chat_kwargs: dict[str, Any],
+    prepared_prompt: tuple[str, list[int]] | None,
+) -> None:
+    if prepared_prompt is None:
+        return
+    prepared_media = getattr(prepared_prompt, "media", None)
+    if prepared_media is not None:
+        chat_kwargs["_prepared_prompt"] = (prepared_prompt[0], prepared_prompt[1])
+        chat_kwargs["_prepared_media"] = prepared_media
+    else:
+        chat_kwargs["_prepared_prompt"] = prepared_prompt
 
 
 def _prepare_chat_prompt_for_request(
@@ -5064,7 +5093,9 @@ async def _chat_model_decisions(
         validate_context_window(num_prompt_tokens, request.model)
         if prepared is None:
             return chat_kwargs
-        return {**chat_kwargs, "_prepared_prompt": prepared}
+        readout_kwargs = dict(chat_kwargs)
+        _attach_prepared_prompt_kwargs(readout_kwargs, prepared)
+        return readout_kwargs
 
     async def _decide():
         await _raise_if_llm_lease_abort_requested(lease)
@@ -6425,8 +6456,7 @@ async def create_chat_completion(
             chat_kwargs["logprobs"] = True
             chat_kwargs["top_logprobs"] = request.top_logprobs or 0
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens
@@ -8923,8 +8953,7 @@ async def create_anthropic_message(
         )
         validate_context_window(num_prompt_tokens, request.model)
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
@@ -9514,8 +9543,7 @@ async def create_response(
             include_seed=True,
         )
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens

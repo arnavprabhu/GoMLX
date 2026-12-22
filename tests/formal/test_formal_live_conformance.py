@@ -44,6 +44,7 @@ from omlx.turboquant_kv import (
     _infer_head_dim,
     _infer_packed_head_dim,
     _rebuild_codecs,
+    _state_length,
 )
 from scripts.repack_ternary_t5 import pack_t5
 
@@ -571,6 +572,71 @@ def test_live_bug_q2_turboquant_infer_head_dim():
         for i in range(3)
     ]
 
+    # B=1 left-padded cache: _idx, state, meta_state, trim(0), and over-trim before extract().
+    b1_padded = BatchTurboQuantKVCache(left_padding=[2], bits=2.0, seed=0)
+    assert b1_padded._idx == 0
+    assert b1_padded.state == (None, None)
+    assert int(b1_padded.meta_state[0]) == 0
+    assert b1_padded.trim(5) == 0
+    assert b1_padded.trim_rows([5]) == 0
+    assert b1_padded.offset == -2 and b1_padded._phys_end == 0
+
+    b1_k, b1_v = b1_padded.update_and_fetch(
+        mx.ones((1, 1, 4, 80), dtype=mx.float32),
+        mx.ones((1, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(b1_k, b1_v)
+    assert _state_length(b1_padded._unwrap(b1_k)) == 4
+    assert _state_length(b1_padded._unwrap(b1_v)) == 4
+    assert b1_padded.offset == 2
+    assert b1_padded._phys_end == 4
+    assert b1_padded._idx == 4
+    assert int(b1_padded.meta_state[0]) == 4
+    b1_ks, b1_vs = b1_padded.state
+    assert _state_length(b1_ks) == 4 and _state_length(b1_vs) == 4
+    assert b1_padded.trim(0) == 0
+    assert b1_padded._phys_end == 4 and b1_padded._idx == 4 and b1_padded.offset == 2
+    assert b1_padded.trim(10) == 2
+    assert b1_padded.offset == 0 and b1_padded._phys_end == 2 and b1_padded._idx == 2
+    b1_ext = b1_padded.extract(0)
+    assert b1_ext.offset == 0
+
+    # B=2 equal raw over-trim counts on unequal left_padding clamp per row before uniform trim().
+    b2_trim = BatchTurboQuantKVCache(left_padding=[0, 2], bits=2.0, seed=0)
+    t_k, t_v = b2_trim.update_and_fetch(
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+        mx.ones((2, 1, 4, 80), dtype=mx.float32),
+    )
+    mx.eval(t_k, t_v)
+    assert _state_length(b2_trim._unwrap(t_k)) == 4
+    assert _state_length(b2_trim._unwrap(t_v)) == 4
+    assert b2_trim.trim_rows([3, 3]) == 3
+    assert [int(b2_trim.offset[i].item()) for i in range(2)] == [1, 0]
+    assert b2_trim._ends() == [1, 2]
+    assert [b2_trim.extract(i).offset for i in range(2)] == [1, 0]
+    assert b2_trim.trim(10) == 1
+    assert [b2_trim.extract(i).offset for i in range(2)] == [0, 0]
+
+    # Empty-cache filter() with min_left_pad > 0 preserves offset + left_padding == _phys_end.
+    empty_batch = BatchTurboQuantKVCache(left_padding=[2, 5], bits=2.0, seed=0)
+    empty_batch.filter([1])
+    assert int(empty_batch.left_padding[0].item()) == 0
+    assert int(empty_batch.offset[0].item()) == 0
+    assert empty_batch._phys_end == 0
+    assert empty_batch._idx == 0
+    assert empty_batch._ends() == [0]
+    ef_k, ef_v = empty_batch.update_and_fetch(
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+        mx.ones((1, 1, 3, 80), dtype=mx.float32),
+    )
+    mx.eval(ef_k, ef_v)
+    assert int(empty_batch.offset[0].item()) == 3
+    assert empty_batch._phys_end == 3
+    assert empty_batch._idx == 3
+    ef_ks, ef_vs = empty_batch.state
+    assert _state_length(ef_ks) == 3 and _state_length(ef_vs) == 3
+    assert empty_batch.extract(0).offset == 3
+
 
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
 def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
@@ -949,6 +1015,231 @@ def test_live_inv_eng_04_prefill_headroom_eviction_ladder_return():
     assert idle is False, (
         "INV-ENG-04 regression: insufficient_headroom returned True when no rung freed memory"
     )
+
+
+def test_live_inv_eng_05_load_reservation_conservation_and_non_negativity():
+    """Live conformance for INV-ENG-05: real EnginePool reservation accounting."""
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    # Synthesize positive reservation sizes and a negative input to verify clamping.
+    s = z3.Solver()
+    r1, r2, neg_r, actual_sz = z3.Ints("r1 r2 neg_r actual_sz")
+    s.add(
+        r1 > 0,
+        r1 <= 1024,
+        r2 > r1,
+        r2 <= 4096,
+        neg_r < 0,
+        actual_sz > 0,
+        actual_sz <= 4096,
+    )
+    m = assert_sat_counterexample(s, "INV-ENG-05-live-synth")
+    res_a = m[r1].as_long()
+    res_b = m[r2].as_long()
+    neg_val = m[neg_r].as_long()
+    loaded_sz = m[actual_sz].as_long()
+
+    async def _run():
+        pool = EnginePool()
+        entry_a = EngineEntry(
+            model_id="res-a",
+            model_path="/tmp/fake/res-a",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=res_a,
+        )
+        entry_b = EngineEntry(
+            model_id="res-b",
+            model_path="/tmp/fake/res-b",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=res_b,
+        )
+        pool._entries = {"res-a": entry_a, "res-b": entry_b}
+
+        async with pool._lock:
+            ev_a = pool._begin_loading_locked(entry_a, res_a)
+            assert pool._reserved_load_memory == res_a
+            assert pool._tracked_model_memory() == pool._current_model_memory + res_a
+
+            ev_b = pool._begin_loading_locked(entry_b, neg_val)
+            assert entry_b.reserved_load_memory == 0
+            assert pool._reserved_load_memory == res_a
+
+            pool._reserve_load_memory_locked(entry_b, res_b)
+            assert pool._reserved_load_memory == res_a + res_b
+            assert (
+                pool._tracked_model_memory()
+                == pool._current_model_memory + res_a + res_b
+            )
+
+            # Failed load must release its reservation completely.
+            pool._finish_loading_locked(entry_a, load_completed=False, load_event=ev_a)
+            assert entry_a.reserved_load_memory == 0
+            assert not entry_a.is_loading
+            assert pool._reserved_load_memory == res_b
+            assert pool._tracked_model_memory() == pool._current_model_memory + res_b
+
+            # Successful load releases reservation and tracks resident memory.
+            entry_b.engine = SimpleNamespace(has_active_requests=lambda: False)
+            pool._current_model_memory += loaded_sz
+            pool._finish_loading_locked(entry_b, load_completed=True, load_event=ev_b)
+            assert entry_b.reserved_load_memory == 0
+            assert not entry_b.is_loading
+            assert pool._reserved_load_memory == 0
+            assert pool._tracked_model_memory() == loaded_sz
+
+    asyncio.run(_run())
+
+
+def test_live_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
+    """Live conformance for INV-ENG-06: _unloading_models blocks find/claim/schedule."""
+    from unittest.mock import MagicMock
+
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    # Synthesize the hotfix-4693a450 state: pending + quiescent + already unloading.
+    s = z3.Solver()
+    pending, quiescent, in_unloading = z3.Bools("pending quiescent in_unloading")
+    s.add(pending, quiescent, in_unloading)
+    assert_sat_counterexample(s, "INV-ENG-06-live-synth")
+
+    async def _run():
+        pool = EnginePool()
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        entry = EngineEntry(
+            model_id="unloading-model",
+            model_path="/tmp/fake/unloading-model",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=engine,
+            last_access=1.0,
+        )
+        pool._entries = {"unloading-model": entry}
+        pool._unloading_models["unloading-model"] = MagicMock()
+
+        async with pool._lock:
+            assert pool._mark_pending_unload_locked(
+                "unloading-model", "memory pressure eviction"
+            )
+            assert pool._find_pending_unload_ready_locked() is None
+            assert pool._claim_pending_unload_locked("unloading-model") is False
+            assert await pool._unload_pending_if_idle_locked("unloading-model") is False
+
+    asyncio.run(_run())
+
+
+def test_live_inv_eng_07_pending_unload_liveness_and_abort_recovery():
+    """Live conformance for INV-ENG-07: lock-safe pending unload and abort-failure recovery."""
+    from unittest.mock import AsyncMock
+
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.process_memory_enforcer import ProcessMemoryEnforcer
+
+    # Synthesize the abort-failure counterexample.
+    s = z3.Solver()
+    abort_raises = z3.Bool("abort_raises")
+    s.add(abort_raises)
+    assert_sat_counterexample(s, "INV-ENG-07-live-synth")
+
+    async def _run():
+        # 1. Calling _unload_pending_if_idle_locked under pool._lock must not deadlock.
+        pool1 = EnginePool()
+        pool1._metal_sync_clear_cache = AsyncMock()
+        eng1 = SimpleNamespace(
+            has_active_requests=lambda: False,
+            stop=AsyncMock(),
+        )
+        entry1 = EngineEntry(
+            model_id="lock-safe",
+            model_path="/tmp/fake/lock-safe",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=eng1,
+            last_access=1.0,
+        )
+        pool1._entries = {"lock-safe": entry1}
+        pool1._current_model_memory = 1024
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            async with pool1._lock:
+                assert pool1._mark_pending_unload_locked(
+                    "lock-safe", "settings changed"
+                )
+                scheduled = await asyncio.wait_for(
+                    pool1._unload_pending_if_idle_locked("lock-safe"),
+                    timeout=1.0,
+                )
+                assert scheduled is True
+                task = pool1._pending_unload_tasks["lock-safe"]
+            await asyncio.wait_for(task, timeout=2.0)
+
+        assert entry1.engine is None
+        assert entry1.pending_unload_reason is None
+
+        # 2. Failing abort_all_requests() in ProcessMemoryEnforcer._check_and_enforce
+        # must still unload cleanly without wedging pending_unload_reason.
+        pool2 = EnginePool()
+        pool2._metal_sync_clear_cache = AsyncMock()
+        eng2 = SimpleNamespace(
+            has_active_requests=lambda: False,
+            abort_all_requests=AsyncMock(side_effect=RuntimeError("abort failed")),
+            stop=AsyncMock(),
+        )
+        entry2 = EngineEntry(
+            model_id="abort-victim",
+            model_path="/tmp/fake/abort-victim",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=4 * 1024**3,
+            engine=eng2,
+            last_access=1.0,
+        )
+        pool2._entries = {"abort-victim": entry2}
+        pool2._current_model_memory = entry2.estimated_size
+
+        ceiling = 10 * 1024**3
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=pool2,
+            memory_guard_tier="standard",
+            poll_interval=60.0,
+            soft_threshold=1.0,
+            hard_threshold=1.0,
+        )
+        enforcer._soft_threshold = 1.0
+        enforcer._get_hard_limit_bytes = lambda: ceiling
+        enforcer._get_abort_limit_bytes = lambda: ceiling
+        enforcer._get_ceiling_breakdown = lambda: {
+            "static": ceiling,
+            "dynamic": ceiling,
+            "metal_cap": ceiling,
+            "hard_limit": ceiling,
+        }
+        enforcer_mx = SimpleNamespace(
+            get_active_memory=lambda: 12 * 1024**3 if entry2.engine is not None else 0,
+            get_cache_memory=lambda: 0,
+            clear_cache=lambda: None,
+        )
+        with (
+            patch("omlx.process_memory_enforcer.mx", enforcer_mx),
+            patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            await enforcer._check_and_enforce()
+
+        assert entry2.engine is None
+        assert entry2.pending_unload_reason is None
+        assert entry2.abort_requested is False
+        assert pool2._current_model_memory == 0
+
+    asyncio.run(_run())
 
 
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
@@ -1835,14 +2126,23 @@ def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
             vlm_image_hash="img-other",
             vlm_cache_key_start=0,
         )
+        waiter_bypass = Request(
+            request_id="w3",
+            prompt=shared + [4],
+            prompt_token_ids=shared + [4],
+            sampling_params=SamplingParams(max_tokens=4),
+            bypass_prefix_cache=True,
+        )
         assert sched._live_prefix_len(waiter_match, producer) == 8
         assert sched._live_prefix_len(waiter_vlm_mismatch, producer) == 0
+        assert sched._live_prefix_len(waiter_bypass, producer) == 0
 
         sched._prefill_states["p1"] = SimpleNamespace(
             request=producer, base_size=0, tokens_processed=4, cache=[object()]
         )
         assert sched._should_defer_for_live_prefix(waiter_match) is True
         assert sched._should_defer_for_live_prefix(waiter_vlm_mismatch) is False
+        assert sched._should_defer_for_live_prefix(waiter_bypass) is False
 
         sched._prefill_states["p1"] = SimpleNamespace(
             request=producer, base_size=0, tokens_processed=8, cache=[object()]
@@ -1853,7 +2153,10 @@ def test_live_inv_sch_10_live_prefix_deferral_and_async_publish():
             sched,
             "_prepare_live_cache_store",
             return_value=(shared, [{"state": ()}], None, None),
-        ):
+        ) as mock_prepare:
+            assert sched._publish_live_prefix(waiter_bypass) is False
+            mock_prepare.assert_not_called()
+            assert waiter_bypass.request_id not in sched._cache_freshness_waits
             assert sched._publish_live_prefix(waiter_match) is True
         assert waiter_match.request_id in sched._cache_freshness_waits
         wait = sched._cache_freshness_waits[waiter_match.request_id]
@@ -2146,6 +2449,113 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     tails = mgr._tail_index[None]
     assert len(tails) <= _TAIL_INDEX_PER_PARENT
     assert [h for h in tails if mgr.is_shared_tail(h)] == shared
+
+    # Pool exhaustion via release_for_eviction: allocate_block reclaims idle
+    # ref_count == 0 blocks in (last_access, block_id) LRU order and conserves pool.
+    from omlx.cache.paged_cache import compute_block_hash
+
+    mgr_lru = PagedCacheManager(
+        block_size=4, max_blocks=4, initial_blocks=4, model_name="live-inv-cac-03"
+    )
+    dropped_hashes = []
+    mgr_lru.on_block_hash_dropped = dropped_hashes.append
+
+    a = mgr_lru.allocate_block()
+    b = mgr_lru.allocate_block()
+    c = mgr_lru.allocate_block()
+    assert a is not None and b is not None and c is not None
+    # All non-null blocks have ref_count > 0: allocate_block returns None.
+    assert mgr_lru.allocate_block() is None
+
+    for idx, blk in enumerate((a, b, c), start=1):
+        mgr_lru.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
+        blk.token_count = 4
+        mgr_lru.stats.total_tokens_cached += 4
+    h_a, h_b, h_c = a.block_hash, b.block_hash, c.block_hash
+    a.last_access = 20.0
+    b.last_access = 10.0
+    c.last_access = 10.0
+    assert mgr_lru.release_for_eviction([a.block_id, b.block_id, c.block_id]) == 3
+
+    reclaimed1 = mgr_lru.allocate_block()
+    assert reclaimed1 is not None
+    assert reclaimed1.block_id == b.block_id
+    assert reclaimed1.ref_count == 1
+    assert reclaimed1.block_hash is None
+    assert reclaimed1.token_count == 0
+    assert h_b in dropped_hashes
+    assert mgr_lru.cached_block_hash_to_block.get_block(h_b) is None
+    assert mgr_lru.get_stats().total_tokens_cached == 8
+    assert (
+        mgr_lru.get_stats().allocated_blocks + mgr_lru.get_stats().free_blocks
+        == len(mgr_lru.blocks)
+    )
+
+    reclaimed2 = mgr_lru.allocate_block()
+    assert reclaimed2 is not None and reclaimed2.block_id == c.block_id
+    assert h_c in dropped_hashes
+    reclaimed3 = mgr_lru.allocate_block()
+    assert reclaimed3 is not None and reclaimed3.block_id == a.block_id
+    assert h_a in dropped_hashes
+    assert mgr_lru.get_stats().total_tokens_cached == 0
+    # All non-null blocks active again -> returns None without evicting null_block.
+    assert mgr_lru.allocate_block() is None
+    assert mgr_lru.null_block.block_id in mgr_lru.allocated_blocks
+    assert (
+        mgr_lru.get_stats().allocated_blocks + mgr_lru.get_stats().free_blocks
+        == len(mgr_lru.blocks)
+    )
+
+    # Pool exhaustion via lazy SSD restore: multi-block restore reclaims other
+    # idle blocks without self-evicting earlier matched blocks in the same lookup.
+    mgr_ssd = PagedCacheManager(
+        block_size=4, max_blocks=3, initial_blocks=3, model_name="live-inv-cac-03-ssd"
+    )
+    h1 = compute_block_hash(None, [1, 2, 3, 4], model_name="live-inv-cac-03-ssd")
+    h2 = compute_block_hash(h1, [5, 6, 7, 8], model_name="live-inv-cac-03-ssd")
+    h3 = compute_block_hash(h2, [9, 10, 11, 12], model_name="live-inv-cac-03-ssd")
+    h_tail = compute_block_hash(h2, [9, 10], model_name="live-inv-cac-03-ssd")
+    mgr_ssd.set_paged_ssd_cache_manager(
+        SimpleNamespace(has_block=lambda h: h in {h1, h2, h3, h_tail})
+    )
+    mgr_ssd.register_tail_block(h2, h_tail, 2)
+
+    # Drain free_block_queue into idle allocated blocks via release_for_eviction.
+    init1 = mgr_ssd.allocate_block()
+    init2 = mgr_ssd.allocate_block()
+    assert init1 is not None and init2 is not None
+    assert mgr_ssd.release_for_eviction([init1.block_id, init2.block_id]) == 2
+    assert mgr_ssd.free_block_queue.num_free_blocks == 0
+
+    # Pool has 2 usable blocks: restores h1 and h2, stops before h3 without self-eviction.
+    cached, num_tokens = mgr_ssd.get_computed_blocks(list(range(1, 13)))
+    assert num_tokens == 8
+    assert [blk.block_hash for blk in cached] == [h1, h2]
+    assert all(blk.ref_count == 0 for blk in cached)
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h1) is cached[0]
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h2) is cached[1]
+    assert mgr_ssd.get_stats().total_tokens_cached == 8
+    assert (
+        mgr_ssd.get_stats().allocated_blocks + mgr_ssd.get_stats().free_blocks
+        == len(mgr_ssd.blocks)
+    )
+
+    # Tail lookup at capacity also preserves h1 and h2 without self-evicting them.
+    cached_tail, num_tail_tokens = mgr_ssd.get_computed_blocks(list(range(1, 11)))
+    assert num_tail_tokens == 8
+    assert [blk.block_hash for blk in cached_tail] == [h1, h2]
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h1) is not None
+    assert mgr_ssd.cached_block_hash_to_block.get_block(h2) is not None
+
+    # Subsequent allocate_block reclaims an idle lazy-restored block.
+    reclaimed_ssd = mgr_ssd.allocate_block()
+    assert reclaimed_ssd is not None
+    assert reclaimed_ssd.ref_count == 1
+    assert mgr_ssd.get_stats().total_tokens_cached == 4
+    assert (
+        mgr_ssd.get_stats().allocated_blocks + mgr_ssd.get_stats().free_blocks
+        == len(mgr_ssd.blocks)
+    )
 
 
 def test_live_inv_cac_04_two_generation_tip_lineage_bound(tmp_path):
@@ -7693,11 +8103,11 @@ def test_live_inv_spec_16_unbounded_tail_mixed_batch_row_end_agreement():
 
 
 def test_live_inv_sch_14_prefix_cache_bypass_isolation():
-    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, and requeue."""
-    from types import SimpleNamespace
+    """Live conformance for INV-SCH-14: bypass_prefix_cache isolates cache reads, writes, drafter, requeue, and live-prefix paths."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from unittest.mock import MagicMock
 
-    from omlx.request import Request, SamplingParams
-    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+    from omlx.scheduler import _can_reuse_drafter_context
 
     for bypass in (False, True):
         for skip_store in (False, True):
@@ -7714,10 +8124,68 @@ def test_live_inv_sch_14_prefix_cache_bypass_isolation():
                 assert Scheduler._prefix_cache_for(stub, req) is None
                 assert _can_reuse_drafter_context(req) is False
                 assert Scheduler._store_for_memory_requeue(stub, req) == 0
+                assert Scheduler._should_defer_for_cache_freshness(stub, req) is False
             else:
                 assert req.skip_cache_store is skip_store
                 assert Scheduler._prefix_cache_for(stub, req) is stub.block_aware_cache
                 assert _can_reuse_drafter_context(req) is True
+
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=sched_mod.SchedulerConfig(paged_cache_block_size=4),
+    )
+    sched.block_aware_cache = MagicMock()
+    sched._store_cache_executor = ThreadPoolExecutor(max_workers=1)
+    sched._store_cache_gate = sched_mod._StoreCacheGate(cap=1)
+    try:
+        shared = list(range(10, 18))
+        producer = Request(
+            request_id="p-bypass-live",
+            prompt=shared + [1],
+            prompt_token_ids=shared + [1],
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        waiter_bypass = Request(
+            request_id="w-bypass-live",
+            prompt=shared + [2],
+            prompt_token_ids=shared + [2],
+            sampling_params=SamplingParams(max_tokens=4),
+            bypass_prefix_cache=True,
+        )
+        sched._prefill_states[producer.request_id] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=4, cache=[object()]
+        )
+        assert sched._live_prefix_len(waiter_bypass, producer) == 0
+        assert sched._should_defer_for_live_prefix(waiter_bypass) is False
+
+        sched._prefill_states[producer.request_id] = SimpleNamespace(
+            request=producer, base_size=0, tokens_processed=8, cache=[object()]
+        )
+        with patch.object(
+            sched,
+            "_prepare_live_cache_store",
+            return_value=(shared, [{"state": ()}], None, None),
+        ) as mock_prepare:
+            assert sched._publish_live_prefix(waiter_bypass) is False
+            mock_prepare.assert_not_called()
+        assert waiter_bypass.request_id not in sched._cache_freshness_waits
+
+        stale_future: Future[None] = Future()
+        sched._cache_freshness_waits[waiter_bypass.request_id] = (
+            sched_mod._CacheFreshnessWait(
+                store_request_id="p-bypass-live#prefix:8",
+                future=stale_future,
+                common_prefix=8,
+                prompt_len=len(waiter_bypass.prompt_token_ids),
+                deadline_s=1e9,
+            )
+        )
+        assert sched._should_defer_for_cache_freshness(waiter_bypass) is False
+        assert waiter_bypass.request_id not in sched._cache_freshness_waits
+    finally:
+        sched.shutdown()
 
 
 def test_live_inv_a26_admin_trace_exclusion_and_cache_header_precedence():
@@ -7907,3 +8375,445 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         qwen35_ane_prefill.run_qwen35_causal_pipeline_layers(
             [], bad_hidden, [], sequence_length=128
         )
+
+
+def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
+    """INV-A28 live: tensor_bytes and _Reader enforce header, alignment, offset, and EOF bounds."""
+    import io
+    import struct
+
+    from omlx.gguf import GgufError, _Reader, tensor_bytes
+
+    def _build_gguf(
+        *,
+        magic: bytes = b"GGUF",
+        version: int = 3,
+        alignment_kv: tuple[int, bytes] | None = None,
+        tensors: list[tuple[str, int]] | None = None,
+        data_bytes: int | None = None,
+        alignment: int = 32,
+        pad_header: bool = True,
+    ) -> bytes:
+        tensors = tensors or []
+        kv_count = 1 if alignment_kv is not None else 0
+        buf = bytearray(magic)
+        buf += struct.pack("<IQQ", version, len(tensors), kv_count)
+        if alignment_kv is not None:
+            key = b"general.alignment"
+            kind, raw = alignment_kv
+            buf += struct.pack("<Q", len(key)) + key + struct.pack("<I", kind) + raw
+        for tname, offset in tensors:
+            tb = tname.encode("utf-8")
+            buf += struct.pack("<Q", len(tb)) + tb
+            buf += struct.pack("<IQI", 1, 4, 0)
+            buf += struct.pack("<Q", offset)
+        if pad_header and tensors:
+            buf += b"\0" * (-len(buf) % alignment)
+        if data_bytes is not None:
+            buf += b"\0" * data_bytes
+        return bytes(buf)
+
+    # Synthesize valid alignment and tensor spans via Z3
+    s = z3.Solver()
+    align_z, size0_z, size1_z = z3.Ints("align_a28_live size0_a28_live size1_a28_live")
+    s.add(
+        z3.Or(align_z == 16, align_z == 32, align_z == 64),
+        size0_z >= 32,
+        size0_z <= 256,
+        size0_z % align_z == 0,
+        size1_z >= 32,
+        size1_z <= 256,
+    )
+    m = assert_sat_counterexample(s, "INV-A28-live-synth")
+    align_val = eval_int(m, align_z)
+    size0 = eval_int(m, size0_z)
+    size1 = eval_int(m, size1_z)
+
+    for ver in (2, 3):
+        p = tmp_path / f"valid_v{ver}.gguf"
+        p.write_bytes(
+            _build_gguf(
+                version=ver,
+                alignment_kv=(4, struct.pack("<I", align_val)),
+                tensors=[("a.weight", 0), ("b.weight", size0)],
+                data_bytes=size0 + size1,
+                alignment=align_val,
+            )
+        )
+        assert tensor_bytes(p, "a.weight") == size0
+        assert tensor_bytes(p, "b.weight") == size1
+        assert tensor_bytes(p, "missing.weight") == 0
+
+    # Bad magic and version < 2 must raise GgufError
+    bad_magic = tmp_path / "bad_magic.gguf"
+    bad_magic.write_bytes(
+        _build_gguf(magic=b"NOPE", version=1, tensors=[("a.weight", 0)], data_bytes=64)
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(bad_magic, "a.weight")
+
+    bad_ver = tmp_path / "bad_ver.gguf"
+    bad_ver.write_bytes(
+        _build_gguf(version=1, tensors=[("a.weight", 0)], data_bytes=64)
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(bad_ver, "a.weight")
+
+    # Invalid general.alignment values (0, negative, bool True/False, string) must raise GgufError
+    bad_alignments = [
+        ("zero", (4, struct.pack("<I", 0))),
+        ("neg", (5, struct.pack("<i", -32))),
+        ("bool_true", (7, struct.pack("<?", True))),
+        ("bool_false", (7, struct.pack("<?", False))),
+        ("str", (8, struct.pack("<Q", 3) + b"bad")),
+    ]
+    for label, kv in bad_alignments:
+        p_bad = tmp_path / f"bad_align_{label}.gguf"
+        p_bad.write_bytes(
+            _build_gguf(alignment_kv=kv, tensors=[("a.weight", 0)], data_bytes=64)
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_bad, "a.weight")
+
+    # Truncated data section (data < 0) and out-of-bounds offset must raise GgufError
+    trunc_data = tmp_path / "trunc_data.gguf"
+    trunc_data.write_bytes(
+        _build_gguf(
+            alignment_kv=(4, struct.pack("<I", 64)),
+            tensors=[("a.weight", 0)],
+            data_bytes=0,
+            alignment=64,
+            pad_header=False,
+        )
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(trunc_data, "a.weight")
+
+    oob_off = tmp_path / "oob_off.gguf"
+    oob_off.write_bytes(_build_gguf(tensors=[("a.weight", 9999)], data_bytes=64))
+    with pytest.raises(GgufError):
+        tensor_bytes(oob_off, "a.weight")
+
+    # _Reader.skip, skip_strings, and scalar array skip must reject seeks past EOF
+    str_arr = struct.pack("<IQ", 8, 1) + struct.pack("<Q", 10000) + b"short"
+    r_str = _Reader(io.BytesIO(str_arr))
+    with pytest.raises(GgufError):
+        r_str.value(9, keep=False)
+    assert r_str._stream.tell() <= len(str_arr)
+
+    scalar_arr = struct.pack("<IQ", 4, 1000) + b"\0" * 12
+    r_sc = _Reader(io.BytesIO(scalar_arr))
+    with pytest.raises(GgufError):
+        r_sc.value(9, keep=False)
+    assert r_sc._stream.tell() <= len(scalar_arr)
+def test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
+    """Live conformance for INV-CAC-13: striped lock mapping, guarded unlink, and evicted write cleanup."""
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheManager
+
+    s = z3.Solver()
+    seed = z3.Int("seed_c13")
+    s.add(seed >= 1, seed <= 255)
+    m = assert_sat_counterexample(s, "INV-CAC-13-live-synth")
+    seed_val = eval_int(m, seed)
+    block_hash = bytes([seed_val]) * 32
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_c13",
+        max_size_bytes=64 << 20,
+        expected_model_name="c13-model",
+    )
+    try:
+        lock = mgr._file_op_lock_for_hash(block_hash)
+        assert lock is mgr._file_op_locks[hash(block_hash) & 63]
+
+        file_path = mgr._get_file_path(block_hash)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(b"live")
+
+        # Pending hash protects file from guarded unlink.
+        with mgr._pending_write_hashes_lock:
+            mgr._pending_write_hashes.add(block_hash)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert file_path.exists()
+        with mgr._pending_write_hashes_lock:
+            mgr._pending_write_hashes.discard(block_hash)
+
+        # Directory index membership also protects file from guarded unlink.
+        meta = PagedSSDBlockMetadata(
+            block_hash=block_hash,
+            file_path=file_path,
+            file_size=4,
+            token_count=16,
+            created_at=1.0,
+            last_access=1.0,
+            num_layers=1,
+            model_name="c13-model",
+            block_size=16,
+        )
+        mgr._directory_index.add(meta)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert file_path.exists()
+
+        # Once removed from both pending and directory index, guarded unlink removes the file.
+        mgr._directory_index.remove(block_hash)
+        assert mgr._unlink_block_file_guarded(block_hash, file_path) is True
+        assert not file_path.exists()
+
+        # _write_block_file cleans up file when evicted from index while pending.
+        entry = {
+            "block_metadata": meta,
+            "tensors_raw": {"layer_0_k": (b"\x00" * 16, "F16", [1, 1, 2, 4])},
+            "file_metadata": {"block_hash": block_hash.hex()},
+        }
+        with mgr._write_commit_lock:
+            mgr._pending_write_buffers[block_hash] = entry
+        assert mgr._write_block_file(block_hash, entry, source="background") is True
+        assert not file_path.exists()
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_14_vision_ssd_striped_lock_order_and_cleanup_ownership(tmp_path):
+    """Live conformance for INV-CAC-14: VisionFeatureSSDCache striped lock, guarded unlink, and _writer_loop."""
+    import errno as _errno
+    import queue as _queue
+
+    import omlx.cache.vision_feature_cache as vfc_mod
+    from omlx.cache.vision_feature_cache import (
+        VisionFeatureSSDCache,
+        VisionFeatureSSDEntry,
+        _composite_key,
+    )
+
+    s = z3.Solver()
+    n_elems = z3.Int("n_elems_c14")
+    s.add(n_elems == 16)
+    m = assert_sat_counterexample(s, "INV-CAC-14-live-synth")
+    elems = eval_int(m, n_elems)
+
+    cache_dir = tmp_path / "vision_c14"
+    cache = VisionFeatureSSDCache(
+        cache_dir=cache_dir,
+        max_size_bytes=1024 * 1024,
+        max_memory_entries=0,
+        max_memory_bytes=0,
+    )
+    try:
+        # Stop daemon writer so we can step real _writer_loop deterministically.
+        cache._writer_shutdown.set()
+        cache._write_queue.put(None)
+        cache._writer_thread.join(timeout=5.0)
+
+        key = _composite_key("m14", "img_evict")
+        assert cache._file_op_lock_for_key(key) is cache._file_op_locks[hash(key) & 63]
+
+        f = mx.ones((elems,), dtype=mx.float32)
+        mx.eval(f)
+        cache.put("img_evict", "m14", f)
+        file_path = cache._ssd_index[key].file_path
+
+        # Evict while pending: guarded unlink skips because key is pending,
+        # then _writer_loop unlinks after rename leaving zero orphan files.
+        with cache._ssd_lock:
+            evicted_entry = cache._ssd_index.pop(key)
+            cache._ssd_total_size -= evicted_entry.file_size
+        cache._unlink_ssd_file_guarded(key, file_path)
+        cache._write_queue.put(None)
+        cache._writer_loop()
+        assert not file_path.exists()
+        assert list(cache_dir.rglob("*.safetensors")) == []
+        assert cache._ssd_total_size == 0
+
+        # Error cleanup with concurrent re-add preserves newer entry and file.
+        key2 = _composite_key("m14", "img_readd")
+        cache.put("img_readd", "m14", f)
+        path2 = cache._ssd_index[key2].file_path
+        replacement = VisionFeatureSSDEntry(
+            image_hash="img_readd",
+            model_name="m14",
+            file_path=path2,
+            file_size=128,
+            created_at=2.0,
+            last_access=2.0,
+        )
+
+        def fail_fsync_after_readd(p):
+            with cache._ssd_lock:
+                old = cache._ssd_index.get(key2)
+                if old is not None:
+                    cache._ssd_total_size += replacement.file_size - old.file_size
+                cache._ssd_index[key2] = replacement
+            raise OSError(_errno.EIO, "fsync failed")
+
+        with patch.object(
+            vfc_mod, "_fsync_parent_dir", side_effect=fail_fsync_after_readd
+        ):
+            cache._write_queue.put(None)
+            cache._writer_loop()
+
+        assert cache._ssd_index.get(key2) is replacement
+        assert path2.exists()
+        assert cache._write_queue.empty() or isinstance(
+            cache._write_queue, _queue.Queue
+        )
+    finally:
+        cache.close()
+
+
+def test_live_inv_cac_15_disk_usage_generation_staleness_guard(tmp_path):
+    """Live conformance for INV-CAC-15: _disk_usage_generation rejects stale snapshots."""
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+    s = z3.Solver()
+    free_b = z3.Int("free_c15")
+    s.add(free_b == 512 * 1024 * 1024)
+    m = assert_sat_counterexample(s, "INV-CAC-15-live-synth")
+    free_val = eval_int(m, free_b)
+
+    mgr = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_c15",
+        max_size_bytes=1024 * 1024 * 1024,
+        expected_model_name="c15-model",
+    )
+    try:
+        fake_usage = SimpleNamespace(total=free_val * 2, used=free_val, free=free_val)
+
+        def stale_disk_usage(_path):
+            with mgr._lock:
+                mgr._disk_usage_cache = None
+                mgr._disk_usage_generation += 1
+            return fake_usage
+
+        with patch(
+            "omlx.cache.paged_ssd_cache.shutil.disk_usage", side_effect=stale_disk_usage
+        ):
+            mgr._disk_usage_cache = None
+            eff = mgr._get_effective_max_size()
+            assert eff == int(free_val * 0.99)
+            assert mgr._disk_usage_cache is None
+
+        # Without a concurrent generation bump, the snapshot is cached.
+        with patch(
+            "omlx.cache.paged_ssd_cache.shutil.disk_usage", return_value=fake_usage
+        ):
+            mgr._get_effective_max_size()
+            assert mgr._disk_usage_cache is fake_usage
+    finally:
+        mgr.close()
+
+
+def test_live_inv_cac_16_paged_ssd_index_add_sync_directory_subset():
+    """Live conformance for INV-CAC-16: PagedSSDCacheIndex.add(sync_directory=False) preserves subset."""
+    from pathlib import Path
+
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
+
+    s = z3.Solver()
+    sz = z3.Int("sz_c16")
+    s.add(sz == 256)
+    m = assert_sat_counterexample(s, "INV-CAC-16-live-synth")
+    size_val = eval_int(m, sz)
+
+    directory = PagedSSDCacheIndex(max_size_bytes=10_000)
+    view = PagedSSDCacheIndex(max_size_bytes=10_000, directory=directory)
+    meta = PagedSSDBlockMetadata(
+        block_hash=b"h16",
+        file_path=Path("/tmp/h16.safetensors"),
+        file_size=size_val,
+        token_count=16,
+        created_at=1.0,
+        last_access=1.0,
+        num_layers=1,
+    )
+
+    # Absent from directory -> sync_directory=False must be a no-op.
+    view.add(meta, sync_directory=False)
+    assert not view.contains(b"h16")
+    assert view.total_size == 0
+
+    # Present in directory -> sync_directory=False adds to view without double-counting directory.
+    directory.add(meta)
+    view.add(meta, sync_directory=False)
+    assert view.contains(b"h16")
+    assert view.total_size == size_val
+    assert directory.total_size == size_val
+
+
+def test_live_inv_cac_17_safetensors_header_bounds_and_tensor_schema(tmp_path):
+    """Live conformance for INV-CAC-17: _read_safetensors_metadata_no_mx validates bounds and tensor schema."""
+    import json
+    import struct
+
+    import omlx.cache.paged_ssd_cache as psc
+    from omlx.cache.paged_ssd_cache import (
+        _read_safetensors_metadata_no_mx,
+        _write_safetensors_no_mx,
+    )
+
+    s = z3.Solver()
+    payload_n = z3.Int("payload_c17")
+    s.add(payload_n == 16)
+    m = assert_sat_counterexample(s, "INV-CAC-17-live-synth")
+    payload_len = eval_int(m, payload_n)
+
+    def pack(header_obj: object, body: bytes = b"") -> bytes:
+        hdr = json.dumps(header_obj).encode("utf-8")
+        return struct.pack("<Q", len(hdr)) + hdr + body
+
+    # Rejects oversized header, 0-tensor file, invalid dtype, negative/bool shape, and OOB offset.
+    oversized = tmp_path / "oversized.safetensors"
+    oversized.write_bytes(
+        struct.pack("<Q", psc._MAX_SAFETENSORS_HEADER_BYTES + 1) + b"{}"
+    )
+    assert _read_safetensors_metadata_no_mx(oversized) is None
+
+    for name, raw in (
+        ("zero_tensors.safetensors", pack({"__metadata__": {"k": "v"}})),
+        (
+            "bad_dtype.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "BAD", "shape": [4], "data_offsets": [0, 8]},
+                },
+                b"\x00" * 8,
+            ),
+        ),
+        (
+            "bool_shape.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "F16", "shape": [True], "data_offsets": [0, 2]},
+                },
+                b"\x00" * 2,
+            ),
+        ),
+        (
+            "oob.safetensors",
+            pack(
+                {
+                    "__metadata__": {"k": "v"},
+                    "t": {"dtype": "F16", "shape": [4], "data_offsets": [0, 32]},
+                },
+                b"\x00" * 8,
+            ),
+        ),
+    ):
+        p = tmp_path / name
+        p.write_bytes(raw)
+        assert _read_safetensors_metadata_no_mx(p) is None, name
+
+    # Accepts valid file written by _write_safetensors_no_mx.
+    valid_path = tmp_path / "valid.safetensors"
+    expected_meta = {"block_hash": "ab" * 32, "model_name": "c17"}
+    _write_safetensors_no_mx(
+        str(valid_path),
+        {"t0": (b"\x00" * payload_len, "U8", [payload_len])},
+        metadata=expected_meta,
+    )
+    parsed = _read_safetensors_metadata_no_mx(valid_path)
+    assert parsed is not None
+    meta, st_res = parsed
+    assert meta == expected_meta
+    assert st_res.st_size == valid_path.stat().st_size

@@ -1014,6 +1014,7 @@ def test_detokenizer_out_of_range_token_index_error_resilience(
     published=st.integers(min_value=0, max_value=32),
     cached=st.integers(min_value=0, max_value=32),
     keys_match=st.booleans(),
+    waiter_bypass=st.booleans(),
 )
 def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
     block_size: int,
@@ -1023,6 +1024,7 @@ def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
     published: int,
     cached: int,
     keys_match: bool,
+    waiter_bypass: bool,
 ) -> None:
     """Zero-copy _live_prefix_len must match slice-based reference spec and block bounds."""
     tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
@@ -1053,13 +1055,19 @@ def test_prop_live_prefix_len_zero_copy_matches_slice_spec(
         sampling_params=SamplingParams(max_tokens=4),
         vlm_image_hash="img-b" if not keys_match else None,
         vlm_cache_key_start=0,
+        bypass_prefix_cache=waiter_bypass,
     )
 
     got = sched._live_prefix_len(waiter, producer)
     reusable = max(published, cached)
     checked = reusable + block_size
     limit = min(len(prompt), len(source) - 1)
-    if not keys_match or limit < checked or prompt[:checked] != source[:checked]:
+    if (
+        waiter_bypass
+        or not keys_match
+        or limit < checked
+        or prompt[:checked] != source[:checked]
+    ):
         expected = 0
     else:
         target = min(shared_len, limit)
@@ -1215,30 +1223,79 @@ def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation
     has_cache: bool,
     prompt_len: int,
 ) -> None:
-    """bypass_prefix_cache implies skip_cache_store, null cache lookup, no drafter reuse, and 0 requeue store."""
-    from omlx.request import Request, SamplingParams
-    from omlx.scheduler import Scheduler, _can_reuse_drafter_context
+    """bypass_prefix_cache implies skip_cache_store, null cache lookup, no drafter reuse, 0 requeue store, and live-prefix isolation."""
+    from concurrent.futures import Future
 
+    from omlx.scheduler import (
+        _CacheFreshnessWait,
+        _can_reuse_drafter_context,
+        _PrefillState,
+    )
+
+    shared = list(range(prompt_len))
     req = Request(
         request_id="prop-bypass",
-        prompt=list(range(prompt_len)),
+        prompt=shared,
+        prompt_token_ids=shared,
         sampling_params=SamplingParams(max_tokens=2),
         skip_cache_store=skip_store,
         bypass_prefix_cache=bypass,
         vlm_image_hash="img-hash" if has_vlm_hash else None,
     )
-    cache_obj = object() if has_cache else None
-    sched_stub = Scheduler.__new__(Scheduler)
-    sched_stub.block_aware_cache = cache_obj
+    producer = Request(
+        request_id="prop-producer",
+        prompt=shared + [999],
+        prompt_token_ids=shared + [999],
+        sampling_params=SamplingParams(max_tokens=2),
+        vlm_image_hash="img-hash" if has_vlm_hash else None,
+    )
+    tok = SimpleNamespace(encode=lambda text, **kw: [1, 2], eos_token_id=2)
+    sched = Scheduler(
+        model=SimpleNamespace(layers=[]),
+        tokenizer=tok,
+        config=SchedulerConfig(paged_cache_block_size=4),
+    )
+    cache_obj = MagicMock() if has_cache else None
+    sched.block_aware_cache = cache_obj
+    sched._store_cache_executor = MagicMock()
+    sched._store_cache_gate = _StoreCacheGate(cap=1)
+    sched._prefill_states[producer.request_id] = _PrefillState(
+        request=producer,
+        cache=[object()],
+        tokens_remaining=mx.array([shared]),
+        last_token=[999],
+        tokens_processed=0,
+        base_size=0,
+        emitted_boundaries={},
+        boundary_enabled=False,
+        block_size=4,
+        total_length=len(shared) + 1,
+    )
 
     if bypass:
         assert req.skip_cache_store is True
-        assert Scheduler._prefix_cache_for(sched_stub, req) is None
+        assert Scheduler._prefix_cache_for(sched, req) is None
         assert _can_reuse_drafter_context(req) is False
-        assert Scheduler._store_for_memory_requeue(sched_stub, req) == 0
+        assert Scheduler._store_for_memory_requeue(sched, req) == 0
+        assert Scheduler._live_prefix_len(sched, req, producer) == 0
+        assert Scheduler._should_defer_for_live_prefix(sched, req) is False
+        assert Scheduler._publish_live_prefix(sched, req) is False
+        sched._store_cache_executor.submit.assert_not_called()
+        assert req.request_id not in sched._cache_freshness_waits
+
+        stale_future: Future[None] = Future()
+        sched._cache_freshness_waits[req.request_id] = _CacheFreshnessWait(
+            store_request_id="prop-producer#prefix:4",
+            future=stale_future,
+            common_prefix=4,
+            prompt_len=prompt_len,
+            deadline_s=1e9,
+        )
+        assert Scheduler._should_defer_for_cache_freshness(sched, req) is False
+        assert req.request_id not in sched._cache_freshness_waits
     else:
         assert req.skip_cache_store is skip_store
-        assert Scheduler._prefix_cache_for(sched_stub, req) is cache_obj
+        assert Scheduler._prefix_cache_for(sched, req) is cache_obj
         assert _can_reuse_drafter_context(req) is (not has_vlm_hash)
 
 
@@ -1312,3 +1369,8 @@ def test_common_key_prefix_len_matches_store_info_and_respects_boundaries(
             expected = pos
             break
     assert got == expected
+        expected_live = (prompt_len // 4) * 4 if has_cache and prompt_len >= 4 else 0
+        assert Scheduler._live_prefix_len(sched, req, producer) == expected_live
+        assert Scheduler._should_defer_for_live_prefix(sched, req) is (
+            expected_live > 0
+        )

@@ -1415,6 +1415,143 @@ def test_bug_q2_and_inv_q9_turboquant_kv_invariants():
         mutated_violation=z3.Or(*[m_off_mut[b] != m_len[b] for b in range(B)]),
     )
 
+    # 8. B=1 left-padded cursor (_idx, state length, meta_state, trim(0)) invariant.
+    b1_lp = z3.Int("b1_lp")
+    b1_step = z3.Int("b1_step")
+    b1_off = -b1_lp + b1_step
+    b1_phys = b1_step
+    b1_idx_fixed = z3.If(b1_lp > 0, b1_phys, b1_off)
+    b1_idx_mut = b1_off
+    b1_phys_after_trim0 = b1_idx_fixed - 0
+    b1_phys_after_trim0_mut = b1_idx_mut - 0
+    assert_proven_invariant(
+        name="INV-Q9-b1-left-padded-cursor",
+        premises=[b1_lp >= 0, b1_step >= 0],
+        violation=z3.Or(
+            b1_idx_fixed != b1_phys,
+            b1_off + b1_lp != b1_phys,
+            b1_phys_after_trim0 != b1_phys,
+        ),
+        mutated_violation=z3.Or(
+            b1_idx_mut != b1_phys,
+            b1_phys_after_trim0_mut != b1_phys,
+        ),
+    )
+
+    # 9. trim(n) logical-offset clamping invariant (B=3, including negative initial offsets).
+    t_lp = [z3.Int(f"t_lp_{b}") for b in range(B)]
+    t_phys = z3.Int("t_phys")
+    t_req = z3.Int("t_req")
+    t_off = [t_phys - t_lp[b] for b in range(B)]
+    t_min_off = z3_min(t_off[0], z3_min(t_off[1], t_off[2]))
+    t_n_fixed = z3_max(0, z3_min(t_req, z3_min(t_phys, t_min_off)))
+    t_n_mut = z3_min(t_phys, z3_max(0, t_req))
+    t_phys_new = t_phys - t_n_fixed
+    t_off_new = [t_off[b] - t_n_fixed for b in range(B)]
+    t_phys_mut = t_phys - t_n_mut
+    t_off_mut = [t_off[b] - t_n_mut for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-trim-logical-clamp",
+        premises=[t_phys >= 0, *[t_lp[b] >= 0 for b in range(B)]],
+        violation=z3.Or(
+            t_n_fixed < 0,
+            t_phys_new < 0,
+            *[
+                z3.Or(
+                    t_off_new[b] + t_lp[b] != t_phys_new,
+                    z3.And(t_off[b] >= 0, t_off_new[b] < 0),
+                    z3.And(t_off[b] < 0, t_n_fixed != 0),
+                )
+                for b in range(B)
+            ],
+        ),
+        mutated_violation=z3.Or(
+            t_phys_mut < 0,
+            *[
+                z3.Or(
+                    z3.And(t_off[b] >= 0, t_off_mut[b] < 0),
+                    z3.And(t_off[b] < 0, t_n_mut != 0),
+                )
+                for b in range(B)
+            ],
+        ),
+    )
+
+    # 10. trim_rows(counts) per-row logical-offset clamping before uniform fast path (B=3).
+    tr_lp = [z3.Int(f"tr_lp_{b}") for b in range(B)]
+    tr_end = [z3.Int(f"tr_end_{b}") for b in range(B)]
+    tr_req = [z3.Int(f"tr_req_{b}") for b in range(B)]
+    tr_off = [tr_end[b] - tr_lp[b] for b in range(B)]
+    tr_c_fixed = [
+        z3_min(z3_max(0, tr_req[b]), z3_max(0, tr_end[b] - tr_lp[b])) for b in range(B)
+    ]
+    tr_c_mut = [z3_min(z3_max(0, tr_req[b]), tr_end[b]) for b in range(B)]
+    tr_end_new = [tr_end[b] - tr_c_fixed[b] for b in range(B)]
+    tr_off_new = [tr_off[b] - tr_c_fixed[b] for b in range(B)]
+    tr_off_mut = [tr_off[b] - tr_c_mut[b] for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-trim-rows-logical-clamp",
+        premises=[c for b in range(B) for c in (tr_lp[b] >= 0, tr_end[b] >= 0)],
+        violation=z3.Or(
+            *[
+                z3.Or(
+                    tr_c_fixed[b] < 0,
+                    tr_end_new[b] < 0,
+                    tr_off_new[b] + tr_lp[b] != tr_end_new[b],
+                    z3.And(tr_off[b] >= 0, tr_off_new[b] < 0),
+                    z3.And(tr_off[b] < 0, tr_c_fixed[b] != 0),
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(
+            *[
+                z3.Or(
+                    z3.And(tr_off[b] >= 0, tr_off_mut[b] < 0),
+                    z3.And(tr_off[b] < 0, tr_c_mut[b] != 0),
+                )
+                for b in range(B)
+            ]
+        ),
+    )
+
+    # 11. Empty-cache filter() invariant (keys is None) before and after update_and_fetch.
+    ef_lp = [z3.Int(f"ef_lp_{b}") for b in range(B)]
+    ef_off = [-ef_lp[b] for b in range(B)]
+    ef_keep = [z3.Bool(f"ef_keep_{b}") for b in range(B)]
+    ef_step = z3.Int("ef_step")
+    ef_big = z3_max(ef_lp[0], z3_max(ef_lp[1], ef_lp[2])) + 1
+    ef_min_lp = z3_min(
+        z3.If(ef_keep[0], ef_lp[0], ef_big),
+        z3_min(
+            z3.If(ef_keep[1], ef_lp[1], ef_big),
+            z3.If(ef_keep[2], ef_lp[2], ef_big),
+        ),
+    )
+    ef_lp_f = [ef_lp[b] - ef_min_lp for b in range(B)]
+    ef_off_f = [ef_off[b] + ef_min_lp for b in range(B)]
+    ef_off_after = [ef_off_f[b] + ef_step for b in range(B)]
+    assert_proven_invariant(
+        name="INV-Q9-empty-filter",
+        premises=[ef_step >= 1, z3.Or(*ef_keep), *[ef_lp[b] >= 0 for b in range(B)]],
+        violation=z3.Or(
+            *[
+                z3.And(
+                    ef_keep[b],
+                    z3.Or(
+                        ef_lp_f[b] < 0,
+                        ef_off_f[b] + ef_lp_f[b] != 0,
+                        ef_off_after[b] + ef_lp_f[b] != ef_step,
+                    ),
+                )
+                for b in range(B)
+            ]
+        ),
+        mutated_violation=z3.Or(
+            *[z3.And(ef_keep[b], ef_off[b] + ef_lp_f[b] != 0) for b in range(B)]
+        ),
+    )
+
 
 def test_inv_q10_oq_mixed_bit_decoder_equivalence_and_bounds():
     """INV-Q10: oq_decode4_aligned<BITS> == oq_decode4<BITS> and word bounds < group_words."""
@@ -4974,3 +5111,68 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
         violation=violation,
         mutated_violation=mutated_violation,
     )
+
+
+def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
+    """INV-A28: GGUF tensor_bytes alignment padding and offset bounds, plus _Reader.skip stream limit."""
+    # Part 1: alignment padding and non-negative bounded tensor span
+    file_size, header, alignment, start, next_off = z3.Ints(
+        "file_size_a28 header_a28 alignment_a28 start_a28 next_off_a28"
+    )
+    pad = (-header) % alignment
+    padded = header + pad
+    data = file_size - padded
+    base_premises = [
+        file_size >= 0,
+        header >= 0,
+        z3.Or(
+            alignment == 1,
+            alignment == 8,
+            alignment == 16,
+            alignment == 32,
+            alignment == 64,
+            alignment == 128,
+            alignment == 256,
+            alignment == 4096,
+        ),
+        data >= 0,
+        start >= 0,
+        next_off >= 0,
+        next_off <= data,
+    ]
+    span = z3.If(next_off > start, next_off - start, data - start)
+    violation_span = z3.Or(
+        pad < 0,
+        pad >= alignment,
+        padded < header,
+        padded % alignment != 0,
+        span < 0,
+        span > data,
+    )
+    # Mutation (pre-fix): omit start <= data bound -> negative byte count (data - start < 0).
+    m_span = assert_proven_invariant(
+        name="INV-A28-gguf-tensor-bytes-bounds",
+        premises=[*base_premises, start <= data],
+        violation=violation_span,
+        mutated_premises=base_premises,
+    )
+    assert eval_int(m_span, start) > eval_int(m_span, data)
+
+    # Part 2: _Reader.skip never advances past stream_size
+    stream_size, pos, skip_size = z3.Ints("stream_size_a28 pos_a28 skip_size_a28")
+    base_seek = [
+        stream_size >= 0,
+        pos >= 0,
+        pos <= stream_size,
+        skip_size >= 0,
+    ]
+    new_pos = pos + skip_size
+    violation_seek = z3.Or(new_pos < pos, new_pos > stream_size)
+    # Mutation (pre-fix): omit skip_size <= stream_size - pos guard -> seek past EOF.
+    m_seek = assert_proven_invariant(
+        name="INV-A28-gguf-reader-skip-bounds",
+        premises=[*base_seek, skip_size <= stream_size - pos],
+        violation=violation_seek,
+        mutated_premises=base_seek,
+    )
+    assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)
