@@ -28,6 +28,7 @@
 		2BB00000000000000000000C /* CodeChip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000C /* CodeChip.swift */; };
 		2BB00000000000000000000D /* ScreenScaffold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000D /* ScreenScaffold.swift */; };
 		2BB00000000000000000000E /* CountFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000E /* CountFormat.swift */; };
+		2BB000000000000000000010 /* ByteFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC000000000000000000010 /* ByteFormat.swift */; };
 		2BB00000000000000000000F /* MemoryFitBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC00000000000000000000F /* MemoryFitBadge.swift */; };
 		3BB000000000000000000001 /* AppConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC000000000000000000001 /* AppConfig.swift */; };
 		3BB000000000000000000002 /* MenubarStatsPoller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC000000000000000000002 /* MenubarStatsPoller.swift */; };
@@ -146,10 +147,12 @@
 		DBB000000000000000000114 /* UpdateInstallerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000114 /* UpdateInstallerTests.swift */; };
 		DBB000000000000000000115 /* AppUpdaterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000115 /* AppUpdaterTests.swift */; };
 		DBB000000000000000000116 /* CountFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000116 /* CountFormatTests.swift */; };
+		DBB000000000000000000126 /* ByteFormatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000126 /* ByteFormatTests.swift */; };
 		DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */; };
 		DBB000000000000000000118 /* MemoryFitEvaluatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */; };
 		DBB000000000000000000125 /* ClusterDTODecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000125 /* ClusterDTODecodeTests.swift */; };
 		DBB000000000000000000126 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000126 /* ClipboardTests.swift */; };
+		DBB000000000000000000127 /* SecurityScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000127 /* SecurityScreenVMTests.swift */; };
 		DBB000000000000000000119 /* QuantizationScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000119 /* QuantizationScreenVMTests.swift */; };
 		DBB000000000000000000121 /* ServerLifecycleErrorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000121 /* ServerLifecycleErrorTests.swift */; };
 		DBB000000000000000000120 /* AppControlServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000120 /* AppControlServerTests.swift */; };
@@ -202,6 +205,7 @@
 		1CCCCCCCCCCCCCCCCCCCCCC9 /* ServerProcess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerProcess.swift; sourceTree = "<group>"; };
 		2CC000000000000000000001 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000E /* CountFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CountFormat.swift; sourceTree = "<group>"; };
+		2CC000000000000000000010 /* ByteFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteFormat.swift; sourceTree = "<group>"; };
 		2CC000000000000000000002 /* Squircle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Squircle.swift; sourceTree = "<group>"; };
 		2CC000000000000000000003 /* Glass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glass.swift; sourceTree = "<group>"; };
 		2CC000000000000000000004 /* Button.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Button.swift; sourceTree = "<group>"; };
@@ -331,9 +335,11 @@
 		DCC000000000000000000114 /* UpdateInstallerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallerTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000115 /* AppUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdaterTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000116 /* CountFormatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CountFormatTests.swift; sourceTree = "<group>"; };
+		DCC000000000000000000126 /* ByteFormatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteFormatTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsScreenVMTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000125 /* ClusterDTODecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClusterDTODecodeTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000126 /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
+		DCC000000000000000000127 /* SecurityScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityScreenVMTests.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000F /* MemoryFitBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitBadge.swift; sourceTree = "<group>"; };
 		8CC0000000000000000000F8 /* MemoryFitEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitEvaluator.swift; sourceTree = "<group>"; };
 		DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitEvaluatorTests.swift; sourceTree = "<group>"; };
@@ -436,7 +442,9 @@
 				DCC000000000000000000114 /* UpdateInstallerTests.swift */,
 				DCC000000000000000000115 /* AppUpdaterTests.swift */,
 				DCC000000000000000000116 /* CountFormatTests.swift */,
+				DCC000000000000000000126 /* ByteFormatTests.swift */,
 				DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */,
+				DCC000000000000000000127 /* SecurityScreenVMTests.swift */,
 				DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */,
 				DCC000000000000000000119 /* QuantizationScreenVMTests.swift */,
 				DCC000000000000000000121 /* ServerLifecycleErrorTests.swift */,
@@ -531,6 +539,7 @@
 				2CC000000000000000000002 /* Squircle.swift */,
 				2CC000000000000000000003 /* Glass.swift */,
 				2CC00000000000000000000E /* CountFormat.swift */,
+				2CC000000000000000000010 /* ByteFormat.swift */,
 				2EE000000000000000000002 /* Components */,
 			);
 			path = Theme;
@@ -866,6 +875,7 @@
 				2BB00000000000000000000A /* SectionHeader.swift in Sources */,
 				2BB00000000000000000000D /* ScreenScaffold.swift in Sources */,
 				2BB00000000000000000000E /* CountFormat.swift in Sources */,
+				2BB000000000000000000010 /* ByteFormat.swift in Sources */,
 				2BB00000000000000000000B /* StatusPill.swift in Sources */,
 				2BB00000000000000000000F /* MemoryFitBadge.swift in Sources */,
 				AAD9D5172FE283D100FAEA05 /* ServerScreenVM.swift in Sources */,
@@ -990,7 +1000,9 @@
 				DBB000000000000000000114 /* UpdateInstallerTests.swift in Sources */,
 				DBB000000000000000000115 /* AppUpdaterTests.swift in Sources */,
 				DBB000000000000000000116 /* CountFormatTests.swift in Sources */,
+				DBB000000000000000000126 /* ByteFormatTests.swift in Sources */,
 				DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */,
+				DBB000000000000000000127 /* SecurityScreenVMTests.swift in Sources */,
 				DBB000000000000000000118 /* MemoryFitEvaluatorTests.swift in Sources */,
 				DBB000000000000000000119 /* QuantizationScreenVMTests.swift in Sources */,
 				DBB000000000000000000121 /* ServerLifecycleErrorTests.swift in Sources */,
