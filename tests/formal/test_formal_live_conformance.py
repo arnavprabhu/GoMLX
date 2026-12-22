@@ -8777,6 +8777,108 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
+def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
+    """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
+    from omlx.oqh import targets as oqh_targets
+
+    s = z3.Solver()
+    d0, d1, r0, r1 = z3.Ints("d0 d1 r0 r1")
+    s.add(d0 >= 1, d1 > d0, d1 <= 100, r1 >= 1, r0 > r1, r0 <= 100)
+    m = assert_sat_counterexample(s, "INV-A30-live-synth")
+    dense_scores = {"0": float(eval_int(m, d0)), "1": float(eval_int(m, d1))}
+    routed_scores = {"0": float(eval_int(m, r0)), "1": float(eval_int(m, r1))}
+
+    shapes = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 256, 256),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 256, 256),
+        "model.layers.0.self_attn.q_proj": (256, 256),
+        "model.layers.1.self_attn.q_proj": (256, 256),
+    }
+    planned = {p: {"bits": 3, "group_size": 64, "mode": "affine"} for p in shapes}
+    plan = oqh_targets.reinvest(
+        shapes,
+        planned,
+        dense_scores,
+        routed_scores=routed_scores,
+    )
+    affine_budget = sum(oqh_targets._affine_bytes(shapes[p], planned[p]) for p in plan)
+    used_bytes = sum(oqh_targets.price(shapes[p], plan[p]) for p in plan)
+    assert used_bytes <= affine_budget
+    assert (
+        plan["model.layers.0.mlp.switch_mlp.down_proj"]
+        >= plan["model.layers.1.mlp.switch_mlp.down_proj"]
+    )
+    assert (
+        plan["model.layers.1.self_attn.q_proj"]
+        >= plan["model.layers.0.self_attn.q_proj"]
+    )
+
+    # Also verify _apply_routed_layer_boosts picks layer 0 over layer 1 under tight budget.
+    routed_shapes = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 128, 256),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 128, 256),
+    }
+    config = {
+        "_oq_sensitivity_map": dense_scores,
+        "_oq_routed_sensitivity_map": routed_scores,
+    }
+    total_params = sum(math.prod(sh) for sh in routed_shapes.values())
+    cur_bpw = oq._estimate_effective_bpw(routed_shapes, 2, 64, "affine")
+    boost_map: dict[str, dict] = {}
+    # Budget for exactly one layer upgrade (0.5 bpw across 2 equal layers = 1.0 bpw on one).
+    _, out_bpw = oq._apply_routed_layer_boosts(
+        routed_shapes,
+        config,
+        2.5,
+        boost_map,
+        {},
+        2,
+        64,
+        "affine",
+        cur_bpw * total_params,
+        total_params,
+        cur_bpw,
+        cur_bpw + 0.55,
+        cur_bpw + 0.55,
+    )
+    assert out_bpw <= cur_bpw + 0.55 + 1e-12
+    assert "model.layers.0.mlp.switch_mlp.down_proj" in boost_map
+    assert "model.layers.1.mlp.switch_mlp.down_proj" not in boost_map
+
+
+def test_live_inv_a29_context_scoped_native_dispatch_bypass_restoration():
+    """INV-A29 live: Z3-synthesized nested bypass depth restores has_symbol after exception and isolates threads."""
+    s = z3.Solver()
+    depth = z3.Int("depth")
+    s.add(depth >= 2, depth <= 4)
+    m = assert_sat_counterexample(s, "INV-A29-live-synth")
+    nest_depth = eval_int(m, depth)
+
+    fake_ext = SimpleNamespace(affine_qmm_t=object())
+    worker_seen: list[bool] = []
+
+    def _enter_recursive(remaining: int) -> None:
+        with qmm_fast.bypass_native_dispatch():
+            assert qmm_fast.is_native_dispatch_bypassed()
+            assert qmm_fast.has_symbol("affine_qmm_t") is False
+            if remaining == 1:
+                t = threading.Thread(
+                    target=lambda: worker_seen.append(
+                        qmm_fast.has_symbol("affine_qmm_t")
+                    )
+                )
+                t.start()
+                t.join()
+                raise RuntimeError("calibration failure")
+            _enter_recursive(remaining - 1)
+
+    with patch.object(qmm_fast, "_ext", fake_ext):
+        assert qmm_fast.has_symbol("affine_qmm_t") is True
+        with pytest.raises(RuntimeError, match="calibration failure"):
+            _enter_recursive(nest_depth)
+        assert not qmm_fast.is_native_dispatch_bypassed()
+        assert qmm_fast.has_symbol("affine_qmm_t") is True
+        assert worker_seen == [True]
 def test_live_inv_cac_13_boundary_snapshot_live_peer_pid_isolation(tmp_path):
     """INV-CAC-13 live: _owned_by_live_peer and reset_boundary_snapshot_root preserve live peers and reclaim self/dead/unprefixed entries."""
     import os
@@ -8938,7 +9040,7 @@ def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
         size1_z >= 32,
         size1_z <= 256,
     )
-    m = assert_sat_counterexample(s, "INV-A28-live-synth")
+    m = assert_sat_counterexample(s, "INV-A30-live-synth")
     align_val = eval_int(m, align_z)
     size0 = eval_int(m, size0_z)
     size1 = eval_int(m, size1_z)
@@ -9020,14 +9122,14 @@ def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
     with pytest.raises(GgufError):
         r_sc.value(9, keep=False)
     assert r_sc._stream.tell() <= len(scalar_arr)
-def test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
-    """Live conformance for INV-CAC-13: striped lock mapping, guarded unlink, and evicted write cleanup."""
+def test_live_inv_cac_18_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
+    """Live conformance for INV-CAC-18: striped lock mapping, guarded unlink, and evicted write cleanup."""
     from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheManager
 
     s = z3.Solver()
     seed = z3.Int("seed_c13")
     s.add(seed >= 1, seed <= 255)
-    m = assert_sat_counterexample(s, "INV-CAC-13-live-synth")
+    m = assert_sat_counterexample(s, "INV-CAC-18-live-synth")
     seed_val = eval_int(m, seed)
     block_hash = bytes([seed_val]) * 32
 

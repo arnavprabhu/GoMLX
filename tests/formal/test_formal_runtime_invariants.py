@@ -3913,8 +3913,8 @@ def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
     )
 
 
-def test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink():
-    """INV-CAC-13: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
+def test_inv_cac_18_paged_ssd_striped_lock_order_and_guarded_unlink():
+    """INV-CAC-18: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
 
     def build_model(guard_pending_and_dir: bool):
         tag = "fix" if guard_pending_and_dir else "bug"
@@ -3949,7 +3949,7 @@ def test_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink():
     premises, violation = build_model(guard_pending_and_dir=True)
     mut_premises, mut_violation = build_model(guard_pending_and_dir=False)
     assert_proven_invariant(
-        name="INV-CAC-13",
+        name="INV-CAC-18",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -4170,7 +4170,7 @@ def test_inv_cac_13_boundary_snapshot_live_peer_pid_isolation():
     )
 
     assert_proven_invariant(
-        name="INV-CAC-13",
+        name="INV-CAC-18",
         premises=base_premises,
         violation=violation_fixed,
         mutated_premises=base_premises,
