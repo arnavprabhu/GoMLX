@@ -90,6 +90,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var prefillHelper: PrefillHelperStatusDTO? = nil
     /// "hf_cache" for models found in the shared Hugging Face Hub cache.
     var sourceType: String? = nil
+    var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
     /// GoMLX symmetric block-integer quantization metadata when the model uses SymBlock.

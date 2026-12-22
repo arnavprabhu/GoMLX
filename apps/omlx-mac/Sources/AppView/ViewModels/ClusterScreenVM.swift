@@ -713,13 +713,4 @@ final class ClusterScreenVM {
             )
         }
     }
-
-    static func formatGB(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "—" }
-        let gb = Double(bytes) / 1_073_741_824.0
-        if gb >= 10 {
-            return String(format: "%.0f GB", gb)
-        }
-        return String(format: "%.1f GB", gb)
-    }
 }

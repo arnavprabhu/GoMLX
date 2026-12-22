@@ -36,6 +36,7 @@ from omlx.gguf import (
     is_split_variant,
     projector_rank,
     split_file_groups,
+    tensor_bytes,
 )
 from omlx.model_discovery import VLM_NATIVE_TEXT_MODEL_TYPES, detect_model_type
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES
@@ -1058,14 +1059,22 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     r_skip.value(9, keep=False)
     assert r_skip._stream.tell() == pos_keep
 
-    # Truncated buffer must raise GgufError cleanly (never raw struct.error)
+    # Truncated buffer must raise GgufError cleanly for both keep=True and keep=False
     cut = max(0, len(buf) - truncate_by)
-    r_bad = _Reader(io.BytesIO(bytes(buf[:cut])))
-    try:
-        r_bad.value(9, keep=True)
-        raise AssertionError("Expected GgufError on truncated GGUF buffer")
-    except GgufError:
-        pass
+    for keep_flag in (True, False):
+        r_bad = _Reader(io.BytesIO(bytes(buf[:cut])))
+        with pytest.raises(GgufError):
+            r_bad.value(9, keep=keep_flag)
+        assert r_bad._stream.tell() <= cut
+
+    # Truncated scalar array with keep=False must also raise GgufError without seeking past EOF
+    scalar_buf = bytearray(struct.pack("<IQ", 4, len(strings)))
+    scalar_buf += struct.pack(f"<{len(strings)}I", *range(len(strings)))
+    sc_cut = max(0, len(scalar_buf) - truncate_by)
+    r_sc_bad = _Reader(io.BytesIO(bytes(scalar_buf[:sc_cut])))
+    with pytest.raises(GgufError):
+        r_sc_bad.value(9, keep=False)
+    assert r_sc_bad._stream.tell() <= sc_cut
 
     # Split variant + projector discovery inside tmp_path:
     # subfolder projectors pair with their own split variant, falling back to root projectors,
@@ -1098,6 +1107,161 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         if include_sibling_projector:
             q8_model = models["Q8_0"]
             assert q8_model.projectors == (tmp_dir / "Q8_0/mmproj-sibling-f16.gguf",)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    version=st.sampled_from([2, 3]),
+    alignment=st.one_of(st.none(), st.sampled_from([1, 8, 16, 32, 64, 128])),
+    tensor_sizes=st.lists(
+        st.integers(min_value=1, max_value=256), min_size=1, max_size=5
+    ),
+    bad_magic=st.binary(min_size=4, max_size=4).filter(lambda b: b != b"GGUF"),
+    bad_version=st.integers(min_value=0, max_value=1),
+    bad_align_case=st.sampled_from(
+        ["zero", "negative", "bool_true", "bool_false", "str", "float"]
+    ),
+    oob_delta=st.integers(min_value=1, max_value=4096),
+)
+def test_gguf_tensor_bytes_header_alignment_and_bounds(
+    version: int,
+    alignment: int | None,
+    tensor_sizes: list[int],
+    bad_magic: bytes,
+    bad_version: int,
+    bad_align_case: str,
+    oob_delta: int,
+) -> None:
+    def _pack_gguf(
+        *,
+        magic: bytes = b"GGUF",
+        ver: int = version,
+        align_kv: tuple[int, bytes] | None = None,
+        tensors: list[tuple[str, int]],
+        eff_align: int = 32,
+        data_len: int,
+        pad_header: bool = True,
+    ) -> bytes:
+        kv_count = 1 if align_kv is not None else 0
+        out = bytearray(magic)
+        out += struct.pack("<IQQ", ver, len(tensors), kv_count)
+        if align_kv is not None:
+            k = b"general.alignment"
+            kind, raw = align_kv
+            out += struct.pack("<Q", len(k)) + k + struct.pack("<I", kind) + raw
+        for name, off in tensors:
+            nb = name.encode("utf-8")
+            out += struct.pack("<Q", len(nb)) + nb
+            out += struct.pack("<IQI", 1, 4, 0)
+            out += struct.pack("<Q", off)
+        if pad_header and tensors:
+            out += b"\0" * (-len(out) % eff_align)
+        out += b"\0" * data_len
+        return bytes(out)
+
+    eff_align = 32 if alignment is None else alignment
+    align_kv = None if alignment is None else (4, struct.pack("<I", alignment))
+    offsets: list[int] = []
+    cur = 0
+    for sz in tensor_sizes:
+        offsets.append(cur)
+        cur += sz
+    tensors = [(f"t{i}.weight", off) for i, off in enumerate(offsets)]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gguf_tb_"))
+    try:
+        valid_path = tmp_dir / "valid.gguf"
+        valid_path.write_bytes(
+            _pack_gguf(
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        for i, sz in enumerate(tensor_sizes):
+            got = tensor_bytes(valid_path, f"t{i}.weight")
+            assert got == sz
+            assert 0 <= got <= cur
+        assert tensor_bytes(valid_path, "absent.weight") == 0
+
+        # Bad magic must raise GgufError
+        p_magic = tmp_dir / "bad_magic.gguf"
+        p_magic.write_bytes(
+            _pack_gguf(
+                magic=bad_magic,
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_magic, "t0.weight")
+
+        # Version < 2 must raise GgufError
+        p_ver = tmp_dir / "bad_ver.gguf"
+        p_ver.write_bytes(
+            _pack_gguf(
+                ver=bad_version,
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_ver, "t0.weight")
+
+        # Invalid general.alignment must raise GgufError
+        bad_align_map = {
+            "zero": (4, struct.pack("<I", 0)),
+            "negative": (5, struct.pack("<i", -16)),
+            "bool_true": (7, struct.pack("<?", True)),
+            "bool_false": (7, struct.pack("<?", False)),
+            "str": (8, struct.pack("<Q", 3) + b"bad"),
+            "float": (6, struct.pack("<f", 32.0)),
+        }
+        p_align = tmp_dir / "bad_align.gguf"
+        p_align.write_bytes(
+            _pack_gguf(
+                align_kv=bad_align_map[bad_align_case],
+                tensors=tensors,
+                eff_align=32,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_align, "t0.weight")
+
+        # Out-of-bounds tensor offset must raise GgufError
+        oob_tensors = [(tensors[0][0], cur + oob_delta)]
+        p_oob = tmp_dir / "oob.gguf"
+        p_oob.write_bytes(
+            _pack_gguf(
+                align_kv=align_kv,
+                tensors=oob_tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_oob, tensors[0][0])
+
+        # Truncated data section (data < 0) when header needs alignment padding must raise GgufError
+        raw_unpadded = _pack_gguf(
+            align_kv=(4, struct.pack("<I", 64)),
+            tensors=tensors,
+            eff_align=64,
+            data_len=0,
+            pad_header=False,
+        )
+        if len(raw_unpadded) % 64 != 0:
+            p_trunc = tmp_dir / "trunc.gguf"
+            p_trunc.write_bytes(raw_unpadded)
+            with pytest.raises(GgufError):
+                tensor_bytes(p_trunc, "t0.weight")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

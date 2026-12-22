@@ -2259,6 +2259,119 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_vlm_chat_routes_extract_request_media_once(
+    monkeypatch, served_vlm_engine, path, stream
+):
+    import base64
+    import io
+
+    from PIL import Image
+
+    from omlx.engine.vlm import PreparedRequestMedia
+
+    served = served_vlm_engine
+    engine = srv.get_engine_for_model.__closure__[0].cell_contents
+    engine._vlm_model = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_vl", vision_config=object())
+    )
+    engine._prepare_vision_inputs = MagicMock(
+        return_value=([11, 12, 13], None, None, None, 0, [])
+    )
+
+    extract_calls = 0
+    orig_extract = engine._extract_request_media
+
+    def _counting_extract(messages):
+        nonlocal extract_calls
+        extract_calls += 1
+        return orig_extract(messages)
+
+    monkeypatch.setattr(engine, "_extract_request_media", _counting_extract)
+
+    output = GenerationOutput(
+        text="Done.", new_text="Done.", prompt_tokens=3, completion_tokens=1
+    )
+
+    async def _chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        return output
+
+    async def _stream_chat(messages, tools=None, **kwargs):
+        served.generated.append(dict(kwargs))
+        engine._process_chat_messages(messages, tools, kwargs)
+        yield output
+
+    engine.chat = _chat
+    engine.stream_chat = _stream_chat
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(buf, format="PNG")
+    b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+    data_uri = f"data:image/png;base64,{b64_png}"
+
+    body: dict[str, object] = {"model": "test-model", "stream": stream}
+    if path == "/v1/responses":
+        body.update(
+            input=[
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Describe"},
+                        {"type": "input_image", "image_url": data_uri},
+                    ],
+                }
+            ],
+            store=False,
+        )
+    elif path == "/v1/messages":
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64_png,
+                            },
+                        },
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+    else:
+        body.update(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ],
+                }
+            ],
+            max_tokens=16,
+        )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert extract_calls == 1
+    assert isinstance(served.generated[0]["_prepared_media"], PreparedRequestMedia)
+    assert len(served.generated[0]["_prepared_media"].images) == 1
+
+
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     served = served_vlm_engine
 
