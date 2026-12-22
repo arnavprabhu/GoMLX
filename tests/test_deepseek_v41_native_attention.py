@@ -10,10 +10,13 @@ from omlx.patches.deepseek_v41.kernels import packed_sparse_attention
 from omlx.patches.deepseek_v41.packed_attention import nax_packed_sparse_attention
 from omlx.patches.deepseek_v41.quantization import pack_activation
 
-pytestmark = pytest.mark.skipif(
-    not fast.has_symbol("packed_sparse_attention"),
-    reason="Packed attention extension is not built",
-)
+pytestmark = [
+    pytest.mark.native_kernel,
+    pytest.mark.skipif(
+        not fast.has_symbol("packed_sparse_attention"),
+        reason="Packed attention extension is not built",
+    ),
+]
 
 
 @pytest.mark.parametrize(

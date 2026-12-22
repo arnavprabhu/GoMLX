@@ -798,15 +798,19 @@ jobs:
               omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
               omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
               omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
-              setup.py | pyproject.toml | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
-              tests/test_custom_kernel_*.py | tests/test_oqh.py | tests/formal/test_formal_live_conformance.py | \
-              tests/test_sym_block_int.py | tests/test_decode_fast_sdpa.py | \
-              tests/test_qwen4_qsa_native_indexer.py | tests/test_qwen4_qsa_native_topk.py | tests/test_qwen4_qsa_sparse_gqa.py | \
-              tests/test_dsa_indexer_scores_mma.py | tests/test_deepseek_v41_native_attention.py | \
-              tests/property/test_prop_quantization_and_kernels.py | tests/property/conftest.py)
+              setup.py | pyproject.toml | pytest.ini | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
+              tests/property/conftest.py)
                 matched=true
                 echo "Matched kernel-relevant path: $path"
                 break
+                ;;
+              tests/*.py)
+                if { [ -f "$path" ] && grep -q 'native_kernel' "$path"; } || \
+                   git grep -q 'native_kernel' "$BASE_REF" -- "$path"; then
+                  matched=true
+                  echo "Matched native_kernel test path: $path"
+                  break
+                fi
                 ;;
             esac
           done <<< "$changed_files"
@@ -855,21 +859,10 @@ jobs:
             && 'deep' || 'ci' }}
         run: >-
           python -m pytest
-          -m "not slow and not integration"
+          -m "native_kernel and not slow and not integration"
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=custom-kernels-test-results.xml
-          tests/test_custom_kernel_abi_probe.py
-          tests/test_custom_kernel_import_warning.py
-          tests/test_oqh.py
-          tests/formal/test_formal_live_conformance.py
-          tests/test_sym_block_int.py
-          tests/test_decode_fast_sdpa.py
-          tests/test_qwen4_qsa_native_indexer.py
-          tests/test_qwen4_qsa_native_topk.py
-          tests/test_qwen4_qsa_sparse_gqa.py
-          tests/test_dsa_indexer_scores_mma.py
-          tests/test_deepseek_v41_native_attention.py
-          tests/property/test_prop_quantization_and_kernels.py
+          $(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
 
       - name: Verify native kernel property test execution
         if: steps.changes.outputs.run == 'true'
