@@ -60,7 +60,13 @@ struct MemoryFitBudget: Equatable, Sendable {
         }
         let bytes = effectiveUsableBytes
         guard bytes > 0 else { return nil }
-        return MemoryFitEvaluator.formatMemoryBytes(bytes)
+        return ByteFormat.binary(
+            bytes,
+            units: .mb ... .gb,
+            precision: .memoryFit,
+            locale: ByteFormat.posixLocale,
+            zeroPolicy: .nonPositive("0 GB")
+        )
     }
 }
 
@@ -151,8 +157,20 @@ struct MemoryFitEvaluator: Sendable {
               assessment.usableBytes > 0 else {
             return ""
         }
-        let estimated = formatMemoryBytes(assessment.estimatedBytes)
-        let usable = formatMemoryBytes(assessment.usableBytes)
+        let estimated = ByteFormat.binary(
+            assessment.estimatedBytes,
+            units: .mb ... .gb,
+            precision: .memoryFit,
+            locale: ByteFormat.posixLocale,
+            zeroPolicy: .nonPositive("0 GB")
+        )
+        let usable = ByteFormat.binary(
+            assessment.usableBytes,
+            units: .mb ... .gb,
+            precision: .memoryFit,
+            locale: ByteFormat.posixLocale,
+            zeroPolicy: .nonPositive("0 GB")
+        )
         if assessment.bindingLimit == "metal" {
             return String(
                 localized: "downloads.memory_fit.tooltip.metal",
@@ -165,25 +183,6 @@ struct MemoryFitEvaluator: Sendable {
             localized: "downloads.memory_fit.tooltip.guard",
             defaultValue: "Est. \(estimated) vs \(usable) usable (Memory guard: \(tier))",
             comment: "Tooltip on a memory fit badge when the memory guard tier is binding. Placeholders: estimated model memory, usable memory budget, guard tier name."
-        )
-    }
-
-    /// Formats a byte count using binary GB/MB units with consistent US decimal formatting.
-    static func formatMemoryBytes(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "0 GB" }
-        let gib = Double(bytes) / 1_073_741_824.0
-        if gib >= 1.0 {
-            return String(
-                format: gib >= 10.0 ? "%.1f GB" : "%.2f GB",
-                locale: Locale(identifier: "en_US_POSIX"),
-                gib
-            )
-        }
-        let mib = Double(bytes) / 1_048_576.0
-        return String(
-            format: "%.0f MB",
-            locale: Locale(identifier: "en_US_POSIX"),
-            mib
         )
     }
 

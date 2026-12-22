@@ -2362,9 +2362,7 @@ class _NestedInteractiveParser(HTMLParser):
 
 
 def test_log_rows_separate_disclosure_button_from_action_controls():
-    logs_html = (ROOT / "omlx_web/templates/dashboard/_logs.html").read_text(
-        encoding="utf-8"
-    )
+    logs_html = _render_template("dashboard/_logs.html")
     parser = _NestedInteractiveParser()
     parser.feed(logs_html)
 
@@ -2378,7 +2376,8 @@ def test_log_rows_separate_disclosure_button_from_action_controls():
     trigger = parser.log_triggers[0]
     assert trigger.get("type") == "button"
     assert ":aria-expanded" in trigger
-    assert trigger.get("@click") == "selectLogRow(row)"
+    assert trigger.get("@click") == "selectLogRow(row, $event.currentTarget)"
+    assert trigger.get("aria-controls") == "logs-detail-panel"
     assert len(parser.log_actions) == 1
     assert parser.log_actions[0].get("type") == "button"
 
