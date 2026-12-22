@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1582,6 +1583,8 @@ class ClusterStageRequest(BaseModel):
 _STAGING_JOBS: dict[str, dict[str, Any]] = {}
 _STAGING_JOBS_LOCK = threading.Lock()
 _MAX_STAGING_JOBS = 32
+_MAX_STAGING_PEER_WORKERS = 8
+_MAX_TOTAL_STAGING_STREAMS = 16
 
 
 def _staging_job_snapshot(job_id: str) -> dict[str, Any] | None:
@@ -1656,14 +1659,12 @@ def _run_staging_job(
         source_entry = next(
             (item for item in deployment.hosts if item.ssh == source_host), None
         )
-        failed_nodes: list[str] = []
-        for host, assignment in zip(deployment.hosts, assignments):
-            # Files land at the node's path_map entry when one
-            # exists. Otherwise preserve the cross-account behavior by
-            # resolving the portable model path in the remote Mac's home.
-            explicit_destination = deployment.path_map.get(host.node_id)
+        peer_targets = list(zip(deployment.hosts, assignments))
+        local_destinations: dict[str, Path] = {}
+        for host, _assignment in peer_targets:
             if _local_ssh_target(host.ssh):
-                destination_path = _resolve_local_model_path(
+                explicit_destination = deployment.path_map.get(host.node_id)
+                local_destinations[host.node_id] = _resolve_local_model_path(
                     explicit_destination or model_path,
                     label=(
                         f"path_map path for {host.node_id!r}"
@@ -1671,126 +1672,170 @@ def _run_staging_job(
                         else "Model path"
                     ),
                 )
-                destination_dir = str(destination_path)
-                present = (
-                    {
-                        path.name: path.stat().st_size
-                        for path in destination_path.iterdir()
-                        if path.is_file()
-                    }
-                    if destination_path.is_dir()
-                    else {}
-                )
-            else:
-                destination_dir = explicit_destination or remote_model_dir(
-                    host.ssh, portable_model_path
-                )
-                present = remote_file_sizes(host.ssh, destination_dir)
-            plan = plan_staging(
-                model_path,
-                node_id=assignment.node_id,
-                start_layer=assignment.start_layer,
-                end_layer=assignment.end_layer,
-                present=present,
-                shards=shards,
-            )
-            needed = tuple(
-                name
-                for name in (*plan.missing, *sidecars)
-                if present.get(name)
-                != (shard_sizes | sidecar_sizes).get(name)
-            )
-            total_bytes = sum((shard_sizes | sidecar_sizes)[name] for name in needed)
 
-            def prepare(
-                job: dict[str, Any],
-                *,
-                node_id=assignment.node_id,
-                filenames=needed,
-                bytes_total=total_bytes,
-            ) -> None:
-                node = job["nodes"][node_id]
-                node.update(
-                    status="copying",
-                    files_total=len(filenames),
-                    files_completed=0,
-                    bytes_total=bytes_total,
-                    bytes_completed=0,
-                    files={name: "queued" for name in filenames},
+        peer_workers = max(1, min(_MAX_STAGING_PEER_WORKERS, len(peer_targets)))
+        per_node_parallel = max(
+            1, min(parallel, _MAX_TOTAL_STAGING_STREAMS // peer_workers)
+        )
+        all_sizes = shard_sizes | sidecar_sizes
+
+        def _stage_peer(host: ClusterHost, assignment: Any) -> bool:
+            try:
+                explicit_destination = deployment.path_map.get(host.node_id)
+                if _local_ssh_target(host.ssh):
+                    destination_path = local_destinations[host.node_id]
+                    destination_dir = str(destination_path)
+                    present = (
+                        {
+                            path.name: path.stat().st_size
+                            for path in destination_path.iterdir()
+                            if path.is_file()
+                        }
+                        if destination_path.is_dir()
+                        else {}
+                    )
+                else:
+                    destination_dir = explicit_destination or remote_model_dir(
+                        host.ssh, portable_model_path
+                    )
+                    present = remote_file_sizes(host.ssh, destination_dir)
+                plan = plan_staging(
+                    model_path,
+                    node_id=assignment.node_id,
+                    start_layer=assignment.start_layer,
+                    end_layer=assignment.end_layer,
+                    present=present,
+                    shards=shards,
                 )
+                needed = tuple(
+                    name
+                    for name in (*plan.missing, *sidecars)
+                    if present.get(name) != all_sizes.get(name)
+                )
+                total_bytes = sum(all_sizes[name] for name in needed)
 
-            _update_staging_job(job_id, prepare)
-
-            def progress(
-                filename: str,
-                status: str,
-                bytes_copied: int,
-                *,
-                node_id=assignment.node_id,
-            ) -> None:
-                def apply(job: dict[str, Any]) -> None:
+                def prepare(
+                    job: dict[str, Any],
+                    *,
+                    node_id: str = assignment.node_id,
+                    filenames: tuple[str, ...] = needed,
+                    bytes_total: int = total_bytes,
+                ) -> None:
                     node = job["nodes"][node_id]
-                    previous = node["files"].get(filename)
-                    node["files"][filename] = status
-                    if status == "copied" and previous != "copied":
-                        node["files_completed"] += 1
-                        node["bytes_completed"] += bytes_copied
-
-                _update_staging_job(job_id, apply)
-
-            expected_sizes = {
-                name: (shard_sizes | sidecar_sizes)[name]
-                for name in needed
-            }
-            # When this Mac is one end, the data takes the address the
-            # collectives verified (Thunderbolt first) if SSH answers there.
-            source_address = destination_address = None
-            if needed and _local_ssh_target(source_host) != _local_ssh_target(host.ssh):
-                if not _local_ssh_target(host.ssh):
-                    destination_address = fabric_transfer_address(host.ssh, host.ips)
-                elif source_entry is not None:
-                    source_address = fabric_transfer_address(
-                        source_host, source_entry.ips
+                    node.update(
+                        status="copying",
+                        files_total=len(filenames),
+                        files_completed=0,
+                        bytes_total=bytes_total,
+                        bytes_completed=0,
+                        files={name: "queued" for name in filenames},
                     )
-            result = stage_files_from_source(
-                plan,
-                model_path=model_path,
-                source_host=source_host,
-                destination_host=host.ssh,
-                expected_sizes=expected_sizes,
-                destination_dir=destination_dir,
-                parallel=parallel,
-                progress=progress,
-                source_address=source_address,
-                destination_address=destination_address,
-            )
-            if result.bytes_copied:
-                logger.info(
-                    "Staged %.1f GB to %s over %s in %.0f s (%.2f GB/s)",
-                    result.bytes_copied / 1024**3,
-                    assignment.node_id,
-                    destination_address or source_address or "the paired address",
-                    result.seconds,
-                    result.gigabytes_per_second,
+
+                _update_staging_job(job_id, prepare)
+
+                def progress(
+                    filename: str,
+                    status: str,
+                    bytes_copied: int,
+                    *,
+                    node_id: str = assignment.node_id,
+                ) -> None:
+                    def apply(job: dict[str, Any]) -> None:
+                        node = job["nodes"][node_id]
+                        previous = node["files"].get(filename)
+                        node["files"][filename] = status
+                        if status == "copied" and previous != "copied":
+                            node["files_completed"] += 1
+                            node["bytes_completed"] += bytes_copied
+
+                    _update_staging_job(job_id, apply)
+
+                expected_sizes = {name: all_sizes[name] for name in needed}
+                # When this Mac is one end, the data takes the address the
+                # collectives verified (Thunderbolt first) if SSH answers there.
+                source_address = destination_address = None
+                if needed and _local_ssh_target(source_host) != _local_ssh_target(
+                    host.ssh
+                ):
+                    if not _local_ssh_target(host.ssh):
+                        destination_address = fabric_transfer_address(
+                            host.ssh, host.ips
+                        )
+                    elif source_entry is not None:
+                        source_address = fabric_transfer_address(
+                            source_host, source_entry.ips
+                        )
+                result = stage_files_from_source(
+                    plan,
+                    model_path=model_path,
+                    source_host=source_host,
+                    destination_host=host.ssh,
+                    expected_sizes=expected_sizes,
+                    destination_dir=destination_dir,
+                    parallel=per_node_parallel,
+                    progress=progress,
+                    source_address=source_address,
+                    destination_address=destination_address,
                 )
-
-            def finish(
-                job: dict[str, Any],
-                *,
-                node_id=assignment.node_id,
-                staging_result=result,
-            ) -> None:
-                node = job["nodes"][node_id]
-                node["status"] = "ready" if staging_result.ok else "failed"
-                node["result"] = staging_result.to_dict()
-                if not staging_result.ok:
-                    node["error"] = (
-                        "Failed to copy: " + ", ".join(staging_result.failed)
+                if result.bytes_copied:
+                    logger.info(
+                        "Staged %.1f GB to %s over %s in %.0f s (%.2f GB/s)",
+                        result.bytes_copied / 1024**3,
+                        assignment.node_id,
+                        destination_address or source_address or "the paired address",
+                        result.seconds,
+                        result.gigabytes_per_second,
                     )
 
-            _update_staging_job(job_id, finish)
-            if not result.ok:
-                failed_nodes.append(assignment.node_id)
+                def finish(
+                    job: dict[str, Any],
+                    *,
+                    node_id: str = assignment.node_id,
+                    staging_result: Any = result,
+                ) -> None:
+                    node = job["nodes"][node_id]
+                    node["status"] = "ready" if staging_result.ok else "failed"
+                    node["result"] = staging_result.to_dict()
+                    if not staging_result.ok:
+                        node["error"] = "Failed to copy: " + ", ".join(
+                            staging_result.failed
+                        )
+
+                _update_staging_job(job_id, finish)
+                return result.ok
+            except Exception as exc:
+
+                def fail_node(
+                    job: dict[str, Any],
+                    *,
+                    node_id: str = assignment.node_id,
+                    error: str = str(exc),
+                ) -> None:
+                    node = job["nodes"].get(node_id)
+                    if node is not None:
+                        node["status"] = "failed"
+                        node["error"] = error
+
+                _update_staging_job(job_id, fail_node)
+                return False
+
+        if len(peer_targets) <= 1:
+            outcomes = [
+                _stage_peer(host, assignment) for host, assignment in peer_targets
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=peer_workers) as pool:
+                futures = [
+                    pool.submit(_stage_peer, host, assignment)
+                    for host, assignment in peer_targets
+                ]
+                outcomes = [future.result() for future in futures]
+
+        failed_nodes = [
+            assignment.node_id
+            for (_host, assignment), ok in zip(peer_targets, outcomes)
+            if not ok
+        ]
 
         def complete(job: dict[str, Any]) -> None:
             job["status"] = "failed" if failed_nodes else "completed"
