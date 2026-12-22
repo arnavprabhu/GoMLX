@@ -6830,8 +6830,6 @@ class Scheduler:
     def _clear_vlm_transient_model_state(self) -> None:
         if hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
-        if hasattr(self.model, "clear_pending_embeddings"):
-            self.model.clear_pending_embeddings()
 
     def _finalize_request_teardown(
         self,

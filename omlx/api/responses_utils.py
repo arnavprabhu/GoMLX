@@ -814,14 +814,6 @@ class ResponseStore:
                 evicted_ids,
             )
 
-    def get_record(self, response_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a stored response-state record."""
-        data = self._store.get(response_id)
-        if data is not None:
-            self._store.move_to_end(response_id)
-            return copy.deepcopy(data)
-        return None
-
     def get(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve the public response object for a stored record."""
         record = self._store.get(response_id)
@@ -889,15 +881,6 @@ class ResponseStore:
 # =============================================================================
 # Previous Response Conversion
 # =============================================================================
-
-
-def convert_stored_response_to_messages(
-    response_data: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Convert a stored public response or state record back to messages."""
-    if "output_messages" in response_data:
-        return copy.deepcopy(response_data.get("output_messages", []))
-    return normalize_response_output_to_messages(response_data.get("output", []))
 
 
 def normalize_response_output_to_messages(

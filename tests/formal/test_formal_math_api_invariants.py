@@ -3732,6 +3732,44 @@ def test_bug_q12_and_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
         mutated_violation=_lut_guard_violation(guard_lut=False),
     )
 
+    # (d) FP16 scale clamping across initial, MSE candidate, and output casts:
+    fp16_max = z3.RealVal(65504)
+    s_init_raw, s_mse_raw, s_out_raw = z3.Reals(
+        "s_init_raw_q31 s_mse_raw_q31 s_out_raw_q31"
+    )
+    fp16_clamp_premises = [
+        s_init_raw >= 0,
+        s_mse_raw >= 0,
+        s_out_raw >= 0,
+    ]
+
+    def _fp16_clamp_violation(*, clamp_fp16: bool):
+        def _cast(raw):
+            return (
+                z3_clamp(raw, z3.RealVal(0), fp16_max)
+                if clamp_fp16
+                else z3_max(raw, z3.RealVal(0))
+            )
+
+        s_init = _cast(s_init_raw)
+        s_mse = _cast(s_mse_raw)
+        s_out = _cast(s_out_raw)
+        return z3.Or(
+            s_init < 0,
+            s_init > fp16_max,
+            s_mse < 0,
+            s_mse > fp16_max,
+            s_out < 0,
+            s_out > fp16_max,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q31-fp16-scale-clamping",
+        premises=fp16_clamp_premises,
+        violation=_fp16_clamp_violation(clamp_fp16=True),
+        mutated_violation=_fp16_clamp_violation(clamp_fp16=False),
+    )
+
 
 def test_inv_a19_splash_nvfp4_kv_byte_sizing():
     """INV-A18: Splash nvfp4 KV bytes/token strictly beats int8 and bf16 with exact 9/16 ratio."""

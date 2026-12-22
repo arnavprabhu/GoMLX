@@ -194,7 +194,6 @@ from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
     format_json_error_body,
-    format_openai_sse_error_body,
     format_sse_error_frames,
     resolve_stream_protocol,
 )
@@ -1344,12 +1343,6 @@ def _log_stream_exception(e: Exception, context: str) -> None:
         logger.warning(f"{context} aborted/failed: {e}")
     else:
         logger.error(f"Error during {context}: {e}")
-
-
-def _streaming_error_payload(e: Exception, context: str) -> dict:
-    """Error body for a failure inside an OpenAI SSE generator."""
-    _log_stream_exception(e, context)
-    return format_openai_sse_error_body(e)
 
 
 @app.exception_handler(PrefillMemoryExceededError)
@@ -9287,14 +9280,6 @@ def _prepare_response_store_record(
         input_messages=input_messages,
         output_messages=output_messages,
     )
-
-
-def _store_response_state(
-    public_response: dict[str, Any],
-    input_messages: list[dict[str, Any]],
-) -> None:
-    record = _prepare_response_store_record(public_response, input_messages)
-    _server_state.responses_store.put(public_response["id"], record, copy_record=False)
 
 
 async def _store_response_state_async(
