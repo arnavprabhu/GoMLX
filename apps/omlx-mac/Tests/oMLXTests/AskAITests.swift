@@ -846,7 +846,8 @@ final class AskAITests: XCTestCase {
         XCTAssertFalse(threadJSON.contains(fileData.base64EncodedString()))
 
         // Hydration loads raw bytes and decodes thumbnails off @MainActor.
-        let hydrated = try XCTUnwrap(await store.loadHydratedThread(id: threadID))
+        let hydratedResult = await store.loadHydratedThread(id: threadID)
+        let hydrated = try XCTUnwrap(hydratedResult)
         XCTAssertEqual(hydrated.turns.first?.files, [file])
         XCTAssertEqual(hydrated.turns.first?.images.first?.id, image.id)
         XCTAssertEqual(hydrated.turns.first?.images.first?.jpegData, image.jpegData)
@@ -1099,7 +1100,8 @@ final class AskAITests: XCTestCase {
         }
 
         // Updated thread reloads with both turns and its original file bytes intact.
-        let hydrated = try XCTUnwrap(await reloaded.loadHydratedThread(id: targetThread.id))
+        let hydratedResult = await reloaded.loadHydratedThread(id: targetThread.id)
+        let hydrated = try XCTUnwrap(hydratedResult)
         XCTAssertEqual(hydrated.turns.count, 2)
         XCTAssertEqual(hydrated.turns[1].answer, "Follow-up answer")
         XCTAssertEqual(hydrated.turns[0].files, targetThread.turns[0].files)
@@ -1120,7 +1122,8 @@ final class AskAITests: XCTestCase {
             bitsPerPixel: 0
         ))
         let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-        return try XCTUnwrap(await AskAIImage.make(from: .data(pngData)))
+        let image = await AskAIImage.make(from: .data(pngData))
+        return try XCTUnwrap(image)
     }
 
     func testPartitionModelsAndPreferredVisionModel() {

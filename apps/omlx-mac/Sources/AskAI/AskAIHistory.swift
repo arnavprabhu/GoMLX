@@ -342,11 +342,11 @@ fileprivate struct PersistenceBatch: Sendable {
 }
 
 actor AskAIHistoryPersistence {
-    let legacyURL: URL
-    let directoryURL: URL
-    let indexURL: URL
-    let threadsDirectoryURL: URL
-    let blobsDirectoryURL: URL
+    nonisolated let legacyURL: URL
+    nonisolated let directoryURL: URL
+    nonisolated let indexURL: URL
+    nonisolated let threadsDirectoryURL: URL
+    nonisolated let blobsDirectoryURL: URL
 
     private let maxThreads: Int
     private var directoriesEnsured = false
