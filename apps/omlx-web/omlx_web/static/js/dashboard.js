@@ -10494,7 +10494,9 @@
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const row = sourceEl?.closest?.('[data-model-row]') || null;
                 const listEl = row?.closest?.('[data-model-list]')
-                    || (typeof document !== 'undefined' ? document.querySelector('[data-model-list]') : null);
+                    || (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+                        ? document.querySelector('[data-model-list]')
+                        : null);
                 const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
                 const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
                 const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;

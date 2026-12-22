@@ -112,7 +112,8 @@
                                     input_cls='w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white',
                                     clear_aria_label=t('chat.clear_search'),
                                     clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all',
-                                    clear_icon_cls='w-3.5 h-3.5'
+                                    clear_icon_cls='w-3.5 h-3.5',
+                                    input_id='models-manager-search'
                                 ) }}
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
                                         class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap self-start sm:self-auto">
