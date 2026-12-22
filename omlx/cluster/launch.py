@@ -24,16 +24,17 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from omlx.utils import hardware
 
 from .collective import run_process_group_command
 from .coordinator_route import listen_addresses
-from .deployment import ClusterDeployment, validate_ssh_target
+from .deployment import ClusterDeployment, ClusterHost, validate_ssh_target
 from .liveness import (
     _LOOPBACK_TARGETS,
     _pid_is_live,
@@ -43,6 +44,7 @@ from .liveness import (
 )
 from .models import CLUSTER_PROTOCOL_VERSION, atomic_write_json
 from .performance import performance_profiles_from_records
+from .planner import PipelineAssignment
 from .runtime import read_runtime_markers
 from .ssh_policy import cluster_ssh_options
 from .staging import home_relative_model_path, validate_staged_model
@@ -54,6 +56,9 @@ _LOG_LINE_LIMIT = 8192
 _LOG_HISTORY = 200
 _FAILURE_OUTPUT_GRACE_SECONDS = 2.0
 _REMOTE_OUTPUT_LIMIT = 64 * 1024
+_MAX_REMOTE_SSH_WORKERS = 8
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 _LAUNCHER_RANK_EXIT_RE = re.compile(
     r"Node with rank\s+(?P<rank>\d+)\s+exited with code\s+(?P<code>-?\d+)"
 )
@@ -240,6 +245,22 @@ _LAUNCH_MANIFEST_PREFIX = "launch-"
 _LOOPBACK_SSH_TARGETS = {"127.0.0.1", "localhost", "::1"}
 
 
+def _map_remote_hosts(
+    items: Sequence[_T],
+    fn: Callable[[_T], _R],
+    *,
+    max_workers: int = _MAX_REMOTE_SSH_WORKERS,
+) -> list[_R]:
+    if not items:
+        return []
+    if len(items) == 1:
+        return [fn(items[0])]
+    workers = min(max_workers, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(fn, item) for item in items]
+        return [future.result() for future in futures]
+
+
 def _launch_manifest_path(state_dir: str | Path, deployment_id: str) -> Path:
     return (
         Path(state_dir).expanduser() / f"{_LAUNCH_MANIFEST_PREFIX}{deployment_id}.json"
@@ -299,25 +320,31 @@ def _set_serve_release(
             stream.write(encoded)
         os.replace(temporary, local_path)
 
+    if local_only:
+        return
+    remote_hosts = [
+        host for host in deployment.hosts if host.ssh not in _LOOPBACK_SSH_TARGETS
+    ]
+    if not remote_hosts:
+        return
     remote_root = str(state_dir).rstrip("/") or "."
     remote_path = f"{remote_root}/{filename}"
-    for host in deployment.hosts:
-        if local_only or host.ssh in _LOOPBACK_SSH_TARGETS:
-            continue
-        script = (
-            _REMOTE_CLEAR_SERVE_MARKER_SCRIPT
-            if encoded is None
-            else _REMOTE_SERVE_MARKER_SCRIPT
-        )
-        arguments = [remote_path] if encoded is None else [remote_path, encoded]
-        # Absolute interpreter like the staging transfers: a bare "python3"
-        # resolves through the remote login shell's PATH, where a modified
-        # environment can shadow it. The marker script is stdlib-only, so
-        # /usr/bin/python3 suffices.
-        command = " ".join(
-            ["/usr/bin/python3", "-c", shlex.quote(script)]
-            + [shlex.quote(item) for item in arguments]
-        )
+    script = (
+        _REMOTE_CLEAR_SERVE_MARKER_SCRIPT
+        if encoded is None
+        else _REMOTE_SERVE_MARKER_SCRIPT
+    )
+    arguments = [remote_path] if encoded is None else [remote_path, encoded]
+    # Absolute interpreter like the staging transfers: a bare "python3"
+    # resolves through the remote login shell's PATH, where a modified
+    # environment can shadow it. The marker script is stdlib-only, so
+    # /usr/bin/python3 suffices.
+    command = " ".join(
+        ["/usr/bin/python3", "-c", shlex.quote(script)]
+        + [shlex.quote(item) for item in arguments]
+    )
+
+    def _update_remote_host(host: ClusterHost) -> None:
         completed = _run_cluster_ssh(
             host.ssh,
             command,
@@ -330,6 +357,8 @@ def _set_serve_release(
             raise DistributedLaunchError(
                 f"Could not update serve gate on {host.ssh}: {detail}"
             )
+
+    _map_remote_hosts(remote_hosts, _update_remote_host)
 
 
 def _write_launch_manifest(
@@ -544,32 +573,48 @@ def _reap_stale_remote_workers(
     reloads, so every live worker with this ID is stale at that point.
     """
 
-    failures: list[str] = []
-    for host in deployment.hosts:
-        if host.ssh in _LOOPBACK_SSH_TARGETS:
-            continue
+    remote_hosts = [
+        host for host in deployment.hosts if host.ssh not in _LOOPBACK_SSH_TARGETS
+    ]
+
+    def _reap_host(
+        host: ClusterHost,
+    ) -> tuple[ClusterHost, str, list[int], list[str]]:
         pids, scan_error = _remote_deployment_worker_pids(
             host.ssh,
             deployment.deployment_id,
             runner=runner,
         )
         if scan_error:
+            return host, scan_error, [], []
+        reaped: list[int] = []
+        host_failures: list[str] = []
+        for pid in pids or ():
+            if _kill_remote_pid(host.ssh, pid, grace=kill_grace, runner=runner):
+                reaped.append(pid)
+            else:
+                host_failures.append(
+                    f"stale rank worker pid {pid} on {host.node_id} survived SIGKILL"
+                )
+        return host, "", reaped, host_failures
+
+    failures: list[str] = []
+    for host, scan_error, reaped, host_failures in _map_remote_hosts(
+        remote_hosts, _reap_host
+    ):
+        if scan_error:
             raise DistributedLaunchError(
                 f"could not scan {host.node_id} for stale rank workers of "
                 f"{deployment.deployment_id}: {scan_error}"
             )
-        for pid in pids or ():
-            if _kill_remote_pid(host.ssh, pid, grace=kill_grace, runner=runner):
-                logger.warning(
-                    "Reaped stale remote rank worker pid %d of deployment %s on %s",
-                    pid,
-                    deployment.deployment_id,
-                    host.node_id,
-                )
-            else:
-                failures.append(
-                    f"stale rank worker pid {pid} on {host.node_id} survived SIGKILL"
-                )
+        for pid in reaped:
+            logger.warning(
+                "Reaped stale remote rank worker pid %d of deployment %s on %s",
+                pid,
+                deployment.deployment_id,
+                host.node_id,
+            )
+        failures.extend(host_failures)
     if failures:
         raise DistributedLaunchError(
             f"previous launch of {deployment.deployment_id} left rank workers "
@@ -615,14 +660,17 @@ def _sweep_rank_processes(
     except (OSError, KeyError, TypeError) as exc:
         failures.append(f"could not read local runtime markers: {exc}")
 
-    for host in hosts:
+    per_index_failures: dict[int, list[str]] = {}
+    remote_entries: list[tuple[int, int, str, str, str]] = []
+    for idx, host in enumerate(hosts):
         rank = host.get("rank")
         ssh_target = host.get("ssh")
-        node_id = host.get("node_id", "?")
+        node_id = str(host.get("node_id", "?"))
         if not isinstance(rank, int) or not isinstance(ssh_target, str):
             continue
         filename = f"{deployment_id}-rank-{rank}.json"
         if ssh_target in _LOOPBACK_SSH_TARGETS:
+            local_failures: list[str] = []
             marker = local_markers.get(rank)
             if marker is None:
                 marker = read_marker(local_root / filename)
@@ -637,14 +685,18 @@ def _sweep_rank_processes(
                 continue
             pid = marker.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                failures.append(f"rank {rank} ({node_id}) marker has an invalid pid")
+                local_failures.append(
+                    f"rank {rank} ({node_id}) marker has an invalid pid"
+                )
+                per_index_failures[idx] = local_failures
                 continue
             process_state = processes_by_pid.get(pid)
             if process_state is None:
-                failures.append(
+                local_failures.append(
                     f"rank {rank} ({node_id}) pid {pid} is addressable but "
                     "absent from the process table; refusing an unverified signal"
                 )
+                per_index_failures[idx] = local_failures
                 continue
             if process_state.zombie:
                 continue
@@ -652,10 +704,11 @@ def _sweep_rank_processes(
                 process_state,
                 deployment_id=deployment_id,
             ) and not _is_macos_exit_wedge(process_state):
-                failures.append(
+                local_failures.append(
                     f"rank {rank} ({node_id}) pid {pid} identity changed; "
                     "refusing to signal a reused PID"
                 )
+                per_index_failures[idx] = local_failures
                 continue
             attempted_local_pids.add(pid)
             if _kill_local_pid(pid, grace=kill_grace):
@@ -667,8 +720,19 @@ def _sweep_rank_processes(
                     deployment_id,
                 )
             else:
-                failures.append(f"rank {rank} ({node_id}) pid {pid} survived SIGKILL")
+                local_failures.append(
+                    f"rank {rank} ({node_id}) pid {pid} survived SIGKILL"
+                )
+                per_index_failures[idx] = local_failures
             continue
+        remote_entries.append((idx, rank, ssh_target, node_id, filename))
+
+    def _sweep_remote(
+        entry: tuple[int, int, str, str, str],
+    ) -> tuple[int, int, str, list[int], list[str]]:
+        idx, rank, ssh_target, node_id, filename = entry
+        reaped: list[int] = []
+        host_failures: list[str] = []
         # Remote rank: its marker lives on the peer.
         marker, process_live, _, error = read_remote_marker(
             ssh_target,
@@ -681,11 +745,11 @@ def _sweep_rank_processes(
                 runner=runner,
             )
             if scan_error:
-                failures.append(
+                host_failures.append(
                     f"rank {rank} ({node_id}) marker unreadable ({error}) and "
                     f"worker scan failed: {scan_error}"
                 )
-                continue
+                return idx, rank, node_id, reaped, host_failures
             for pid in pids or ():
                 if not _kill_remote_pid(
                     ssh_target,
@@ -693,34 +757,52 @@ def _sweep_rank_processes(
                     grace=kill_grace,
                     runner=runner,
                 ):
-                    failures.append(
+                    host_failures.append(
                         f"remote rank {rank} ({node_id}) pid {pid} could not be killed"
                     )
-            continue
+            return idx, rank, node_id, reaped, host_failures
         if not _rank_marker_matches(
             marker,
             deployment_id=deployment_id,
             plan_hash=plan_hash,
             rank=rank,
         ):
-            continue
-        if process_live is not True:
-            continue
+            return idx, rank, node_id, reaped, host_failures
+        if process_live is not True or marker is None:
+            return idx, rank, node_id, reaped, host_failures
         pid = marker.get("pid")
         if not isinstance(pid, int) or pid <= 0:
-            continue
+            return idx, rank, node_id, reaped, host_failures
         if _kill_remote_pid(ssh_target, pid, grace=kill_grace, runner=runner):
-            logger.warning(
-                "Reaped leftover remote rank %d (%s) pid %d of deployment %s",
-                rank,
-                node_id,
-                pid,
-                deployment_id,
-            )
+            reaped.append(pid)
         else:
-            failures.append(
+            host_failures.append(
                 f"remote rank {rank} ({node_id}) pid {pid} could not be killed"
             )
+        return idx, rank, node_id, reaped, host_failures
+
+    remote_reaped_by_index: dict[int, tuple[int, str, list[int]]] = {}
+    for idx, rank, node_id, reaped, host_failures in _map_remote_hosts(
+        remote_entries, _sweep_remote
+    ):
+        if reaped:
+            remote_reaped_by_index[idx] = (rank, node_id, reaped)
+        if host_failures:
+            per_index_failures[idx] = host_failures
+
+    for idx in range(len(hosts)):
+        if idx in remote_reaped_by_index:
+            rank, node_id, reaped = remote_reaped_by_index[idx]
+            for pid in reaped:
+                logger.warning(
+                    "Reaped leftover remote rank %d (%s) pid %d of deployment %s",
+                    rank,
+                    node_id,
+                    pid,
+                    deployment_id,
+                )
+        if idx in per_index_failures:
+            failures.extend(per_index_failures[idx])
 
     # Markers and successful signal calls are not exit evidence. Sweep any
     # markerless local worker by its exact deployment argv, then require a
@@ -2120,30 +2202,37 @@ def preflight_remote_hosts(
             f"{deployment.hosts[0].node_id}: {exc}"
         ) from exc
 
-    for rank, host in enumerate(deployment.hosts):
-        assignment = assignments[rank]
-        if rank == 0:
-            if local_model_exists and not local_validation.get("stage_ready"):
-                detail = _staged_model_failure(local_validation)
-                raise DistributedLaunchError(
-                    f"model stage is incomplete on {host.node_id}: {detail}"
-                )
-            results.append(
-                {
-                    "rank": rank,
-                    "node_id": host.node_id,
-                    "ssh": host.ssh,
-                    "runtime": expected
-                    | {"cluster-protocol": CLUSTER_PROTOCOL_VERSION},
-                    "model_exists": local_model_exists,
-                    "model_identity": local_identity,
-                    "stage_ready": local_validation.get("stage_ready"),
-                    "admission_ceiling_bytes": local_admission_ceiling,
-                    "runtime_warnings": [],
-                    "local": True,
-                }
-            )
-            continue
+    local_host = deployment.hosts[0]
+    if local_model_exists and not local_validation.get("stage_ready"):
+        detail = _staged_model_failure(local_validation)
+        raise DistributedLaunchError(
+            f"model stage is incomplete on {local_host.node_id}: {detail}"
+        )
+    results.append(
+        {
+            "rank": 0,
+            "node_id": local_host.node_id,
+            "ssh": local_host.ssh,
+            "runtime": expected | {"cluster-protocol": CLUSTER_PROTOCOL_VERSION},
+            "model_exists": local_model_exists,
+            "model_identity": local_identity,
+            "stage_ready": local_validation.get("stage_ready"),
+            "admission_ceiling_bytes": local_admission_ceiling,
+            "runtime_warnings": [],
+            "local": True,
+        }
+    )
+
+    remote_entries = [
+        (rank, host, assignments[rank])
+        for rank, host in enumerate(deployment.hosts)
+        if rank != 0
+    ]
+
+    def _probe_remote(
+        entry: tuple[int, ClusterHost, PipelineAssignment],
+    ) -> dict[str, Any]:
+        rank, host, assignment = entry
         remote_python = host.python_executable or python_executable
         # A path_map entry is already absolute on this peer. Without one, send
         # the portable ~-form so peers with different macOS accounts resolve
@@ -2227,22 +2316,22 @@ def preflight_remote_hosts(
                 f"model stage is incomplete on {host.node_id}: "
                 f"{_staged_model_failure(versions)}"
             )
-        results.append(
-            {
-                "rank": rank,
-                "node_id": host.node_id,
-                "ssh": host.ssh,
-                "runtime": versions,
-                "model_exists": True,
-                "model_identity": versions.get("model_identity"),
-                "stage_ready": versions.get("stage_ready"),
-                "admission_ceiling_bytes": int(
-                    versions.get("admission-ceiling-bytes") or 0
-                ),
-                "runtime_warnings": runtime_warnings,
-                "local": False,
-            }
-        )
+        return {
+            "rank": rank,
+            "node_id": host.node_id,
+            "ssh": host.ssh,
+            "runtime": versions,
+            "model_exists": True,
+            "model_identity": versions.get("model_identity"),
+            "stage_ready": versions.get("stage_ready"),
+            "admission_ceiling_bytes": int(
+                versions.get("admission-ceiling-bytes") or 0
+            ),
+            "runtime_warnings": runtime_warnings,
+            "local": False,
+        }
+
+    results.extend(_map_remote_hosts(remote_entries, _probe_remote))
     _validate_deployment_admission(deployment, results)
     return results
 
@@ -2867,9 +2956,16 @@ class DistributedJobSupervisor:
         """
         if not self.deployment or not self.deployment.hosts:
             return
-        for rank, host in enumerate(self.deployment.hosts):
-            if host.ssh in _LOOPBACK_TARGETS:
-                continue
+        remote_entries = [
+            (rank, host)
+            for rank, host in enumerate(self.deployment.hosts)
+            if host.ssh not in _LOOPBACK_TARGETS
+        ]
+
+        def _reap_host(
+            entry: tuple[int, ClusterHost],
+        ) -> tuple[int, str, str, int | None, Exception | None]:
+            rank, host = entry
             filename = f"{self.deployment.deployment_id}-rank-{rank}.json"
             script = (
                 "import json,os,pathlib,signal,subprocess,sys,time\n"
@@ -2948,16 +3044,7 @@ class DistributedJobSupervisor:
                     runner=runner,
                 )
             except (DistributedLaunchError, OSError) as exc:
-                # Best effort: an unreachable peer or disconnected link
-                # cannot leave a resident rank behind. Still say so — a
-                # reap that never ran must not read as a clean stop.
-                logger.warning(
-                    "remote rank reap unreachable for rank %d on %s: %s",
-                    rank,
-                    host.ssh,
-                    exc,
-                )
-                continue
+                return rank, host.ssh, "", None, exc
             action = ""
             for line in reversed(completed.stdout.strip().splitlines()):
                 try:
@@ -2967,28 +3054,46 @@ class DistributedJobSupervisor:
                 if isinstance(payload, dict) and payload.get("action"):
                     action = str(payload["action"])
                     break
+            return rank, host.ssh, action, completed.returncode, None
+
+        for rank, ssh_target, action, returncode, exc in _map_remote_hosts(
+            remote_entries, _reap_host
+        ):
+            if exc is not None:
+                # Best effort: an unreachable peer or disconnected link
+                # cannot leave a resident rank behind. Still say so -- a
+                # reap that never ran must not read as a clean stop.
+                logger.warning(
+                    "remote rank reap unreachable for rank %d on %s: %s",
+                    rank,
+                    ssh_target,
+                    exc,
+                )
+                continue
             if action == "kill-failed":
                 logger.warning(
                     "remote rank %d on %s survived SIGKILL; its memory stays "
                     "resident until cleaned up manually",
                     rank,
-                    host.ssh,
+                    ssh_target,
                 )
             elif action in ("terminated", "killed"):
-                logger.info("reaped remote rank %d on %s (%s)", rank, host.ssh, action)
+                logger.info(
+                    "reaped remote rank %d on %s (%s)", rank, ssh_target, action
+                )
             elif action:
                 logger.debug(
                     "remote rank reap for rank %d on %s: %s",
                     rank,
-                    host.ssh,
+                    ssh_target,
                     action,
                 )
             else:
                 logger.warning(
                     "remote rank reap for rank %d on %s returned no report (exit %s)",
                     rank,
-                    host.ssh,
-                    completed.returncode,
+                    ssh_target,
+                    returncode,
                 )
 
     def _exit_detail(self, returncode: int | None) -> str:

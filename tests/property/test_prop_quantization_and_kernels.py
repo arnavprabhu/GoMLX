@@ -36,6 +36,7 @@ from omlx.gguf import (
     is_split_variant,
     projector_rank,
     split_file_groups,
+    tensor_bytes,
 )
 from omlx.model_discovery import VLM_NATIVE_TEXT_MODEL_TYPES, detect_model_type
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES
@@ -48,8 +49,11 @@ from omlx.oq import (
     validate_gemma4_assistant_pair,
 )
 from omlx.oqh import format as oqh_fmt
+from omlx.oqh import loading as oqh_loading
 from omlx.oqh import modules as oqh_modules
+from omlx.oqh import runtime as oqh_runtime
 from omlx.oqh import targets as oqh_targets
+from omlx.oqh import writer as oqh_writer
 from omlx.oqh.quantize import (
     dequantize,
     dequantize_affine,
@@ -312,18 +316,27 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
     group_size=st.sampled_from((32, 64)),
     degenerate_last_row=st.booleans(),
+    subnormal_fp16_row=st.booleans(),
     seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     bits: int,
     group_size: int,
     degenerate_last_row: bool,
+    subnormal_fp16_row: bool,
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
     out_dim, n_groups = 6, 2
     in_dim = group_size * n_groups
     w_np = (rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32)
+    if subnormal_fp16_row:
+        half_gs = group_size // 2
+        w_np[0, :half_gs] = -(2.0**-24)
+        w_np[0, half_gs:group_size] = -8.0 * (2.0**-24)
+        w_np[0, group_size:] = rng.integers(-16, 17, size=(group_size,)).astype(
+            np.float32
+        ) * (2.0**-24)
     if degenerate_last_row:
         w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
     w = mx.array(w_np, dtype=mx.float16)
@@ -353,8 +366,9 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
+    assert bool(mx.all(mx.isfinite(err1)).item())
     assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
-    assert bool(mx.all(err1 <= err0 + 1e-6).item())
+    assert bool(mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
     mx.eval(packed, scales, biases)
@@ -363,6 +377,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     assert tuple(biases.shape) == (out_dim, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(np.asarray(mx.min(mx.abs(scales)).item()).item()) > 0.0
 
 
 @profile_settings(ci_max_examples=12, deadline=None)
@@ -531,6 +546,395 @@ def test_oqh_reinvest_block_for_and_from_tensors_invariants(
                 "m.oqh_biases": mx.zeros((16, 7), dtype=mx.bfloat16),
             },
         )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    in_dim=st.sampled_from([128, 256]),
+    out_dim=st.sampled_from([8, 16]),
+    num_experts=st.sampled_from([2, 4]),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+    bad_bits=st.sampled_from([0, 1, 7, 9, 12]),
+    bad_block=st.sampled_from([-8, 0, 3, 12, 48, 96, 192, 512]),
+    is_switch=st.booleans(),
+)
+def test_oqh_dequantize_and_from_tensors_malformed_rejection(
+    in_dim: int,
+    out_dim: int,
+    num_experts: int,
+    bits: int,
+    bad_bits: int,
+    bad_block: int,
+    is_switch: bool,
+) -> None:
+    block = oqh_fmt.block_for(in_dim)
+    packed_cols = (in_dim * bits) // 32
+    lead = (num_experts, out_dim) if is_switch else (out_dim,)
+    w = mx.zeros((*lead, packed_cols), dtype=mx.uint32)
+    signs_2d = mx.ones((in_dim // block, block), dtype=mx.bfloat16)
+    signs_1d = mx.ones((in_dim,), dtype=mx.float32)
+    rscale = mx.ones(lead, dtype=mx.bfloat16)
+    scales = mx.ones((*lead, in_dim // 64), dtype=mx.bfloat16)
+    biases = mx.zeros((*lead, in_dim // 64), dtype=mx.bfloat16)
+
+    # 1. dequantize and dequantize_affine reject unsupported bits, bad blocks,
+    #    non-divisible packed widths, and invalid affine group counts.
+    with pytest.raises(ValueError):
+        dequantize(w, rscale, bits=bad_bits, signs=signs_1d, block=block)
+    with pytest.raises(ValueError):
+        dequantize_affine(w, scales, biases, bits=bad_bits, signs=signs_1d, block=block)
+    with pytest.raises(ValueError):
+        dequantize(w, rscale, bits=bits, signs=signs_1d, block=bad_block)
+    with pytest.raises(ValueError):
+        dequantize_affine(w, scales, biases, bits=bits, signs=signs_1d, block=bad_block)
+    # Packed width 1 * 32 is not divisible by 3 or 5 or 6
+    w_trunc = mx.zeros((*lead, 1), dtype=mx.uint32)
+    with pytest.raises(ValueError):
+        dequantize(w_trunc, rscale, bits=3, signs=signs_1d, block=32)
+    with pytest.raises(ValueError):
+        dequantize_affine(w_trunc, scales, biases, bits=3, signs=signs_1d, block=32)
+    # Invalid affine scale groups (0 or non-dividing 3)
+    for bad_g in (0, 3):
+        with pytest.raises(ValueError):
+            dequantize_affine(
+                w,
+                mx.ones((*lead, bad_g), dtype=mx.bfloat16),
+                mx.zeros((*lead, bad_g), dtype=mx.bfloat16),
+                bits=bits,
+                signs=signs_1d,
+                block=block,
+            )
+
+    # 2. from_tensors rejects non-power-of-two/out-of-range blocks, bad ranks,
+    #    missing/mismatched rscale, and missing/mismatched oqh_biases/oqh_scales.
+    if bad_block > 0:
+        with pytest.raises(ValueError):
+            oqh_modules.from_tensors(
+                "p",
+                {
+                    "p.weight": w,
+                    "p.oqh_signs": mx.ones((2, bad_block), dtype=mx.bfloat16),
+                    "p.rscale": rscale,
+                },
+            )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "p",
+            {
+                "p.weight": w,
+                "p.oqh_signs": signs_1d.astype(mx.bfloat16),
+                "p.rscale": rscale,
+            },
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros((1, 1, out_dim, packed_cols), dtype=mx.uint32),
+                "p.oqh_signs": signs_2d,
+                "p.rscale": rscale,
+            },
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors("p", {"p.weight": w, "p.oqh_signs": signs_2d})
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "p",
+            {
+                "p.weight": w,
+                "p.oqh_signs": signs_2d,
+                "p.rscale": mx.ones((out_dim + 1,), dtype=mx.bfloat16),
+            },
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "p", {"p.weight": w, "p.oqh_signs": signs_2d, "p.oqh_scales": scales}
+        )
+    with pytest.raises(ValueError):
+        oqh_modules.from_tensors(
+            "p",
+            {
+                "p.weight": w,
+                "p.oqh_signs": signs_2d,
+                "p.oqh_scales": scales,
+                "p.oqh_biases": mx.zeros((*lead, 1), dtype=mx.bfloat16),
+            },
+        )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    version=st.integers(min_value=-1, max_value=4),
+    has_native=st.booleans(),
+    swap_mask=st.tuples(st.booleans(), st.booleans(), st.booleans()),
+    use_affine=st.booleans(),
+    bits=st.sampled_from(oqh_fmt.SUPPORTED_BITS),
+)
+def test_oqh_loading_swap_modules_and_require_native_properties(
+    version: int,
+    has_native: bool,
+    swap_mask: tuple[bool, bool, bool],
+    use_affine: bool,
+    bits: int,
+) -> None:
+    from omlx.custom_kernels.oqh import fast as oqh_fast
+
+    # 1. require_native accepts non-oQh configs and gates oQh configs on v1 + native
+    oqh_loading.require_native({})
+    cfg = {oqh_fmt.CONFIG_KEY: {"version": version}}
+    with patch.object(oqh_fast, "has_native", return_value=has_native):
+        if version == oqh_fmt.FORMAT_VERSION and has_native:
+            oqh_loading.require_native(cfg)
+        else:
+            with pytest.raises(ValueError):
+                oqh_loading.require_native(cfg)
+
+    # 2. _swap_modules swaps exactly the targeted leaves and rejects unknown prefixes
+    class _ThreeProjModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p0 = nn.Linear(128, 16)
+            self.p1 = nn.Linear(128, 16)
+            self.p2 = nn.Linear(128, 16)
+
+    model = _ThreeProjModel()
+    weights: dict[str, mx.array] = {}
+    packed_cols = (128 * bits) // 32
+    for idx, do_swap in enumerate(swap_mask):
+        prefix = f"p{idx}"
+        if do_swap:
+            weights[f"{prefix}.weight"] = mx.zeros((16, packed_cols), dtype=mx.uint32)
+            weights[f"{prefix}.oqh_signs"] = mx.ones((1, 128), dtype=mx.bfloat16)
+            if use_affine:
+                weights[f"{prefix}.oqh_scales"] = mx.ones((16, 2), dtype=mx.bfloat16)
+                weights[f"{prefix}.oqh_biases"] = mx.zeros((16, 2), dtype=mx.bfloat16)
+            else:
+                weights[f"{prefix}.rscale"] = mx.ones((16,), dtype=mx.bfloat16)
+        else:
+            weights[f"{prefix}.weight"] = mx.zeros((16, 128), dtype=mx.float32)
+
+    expected_count = sum(1 for flag in swap_mask if flag)
+    assert oqh_loading._swap_modules(model, weights) == expected_count
+    expected_cls = oqh_modules.OqhAffineLinear if use_affine else oqh_modules.OqhLinear
+    for idx, do_swap in enumerate(swap_mask):
+        mod = getattr(model, f"p{idx}")
+        if do_swap:
+            assert isinstance(mod, expected_cls)
+            assert mod.bits == bits
+        else:
+            assert isinstance(mod, nn.Linear)
+
+    # Unknown prefix raises ValueError
+    with pytest.raises(ValueError, match="has no matching module"):
+        oqh_loading._swap_modules(
+            model,
+            {
+                "unknown.weight": mx.zeros((16, packed_cols), dtype=mx.uint32),
+                "unknown.oqh_signs": mx.ones((1, 128), dtype=mx.bfloat16),
+                "unknown.rscale": mx.ones((16,), dtype=mx.bfloat16),
+            },
+        )
+
+
+class _OqhWriterStateMachine(RuleBasedStateMachine):
+    """Stateful model checking OqhWriter shard flushes, weight_map, and finish completeness."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._tmpdir = Path(tempfile.mkdtemp(prefix="oqh_writer_sm_"))
+        self.targets = {f"layer.{i}.proj": 4 for i in range(4)}
+        self.refine = SimpleNamespace(
+            output=self._tmpdir,
+            weight_map={},
+            layers_done=[],
+            finished=False,
+        )
+        self.refine.layer_done = lambda idx: self.refine.layers_done.append(idx)
+        self.refine.finish = lambda: setattr(self.refine, "finished", True)
+        scheme = SimpleNamespace(rotation=lambda name, in_dim: (f"k_{name}", 64))
+        self.writer = oqh_writer.OqhWriter(
+            refine=self.refine,
+            target_bits=self.targets,
+            dtype=mx.bfloat16,
+            shard_index=0,
+            scheme=scheme,
+        )
+        self.emitted: set[str] = set()
+        self.prev_shard_index = 0
+        self.layer_counter = 0
+
+    @rule(idx=st.integers(min_value=0, max_value=3))
+    def emit_target(self, idx: int) -> None:
+        name = f"layer.{idx}.proj"
+        if name in self.emitted:
+            return
+        signs = mx.ones((64,), dtype=mx.float32)
+        packed = mx.zeros((8, 8), dtype=mx.uint32)
+        rscale = mx.ones((8,), dtype=mx.bfloat16)
+        self.writer._emit(name, {"weight": packed, "rscale": rscale}, signs, 64, 4)
+        self.emitted.add(name)
+
+    @rule(force_threshold=st.booleans())
+    def layer_done(self, force_threshold: bool) -> None:
+        threshold = 1 if force_threshold else 1 << 30
+        with patch.object(oq, "_MAX_SHARD_BYTES", threshold):
+            self.writer.layer_done(self.layer_counter)
+        self.layer_counter += 1
+
+    @rule()
+    def explicit_flush(self) -> None:
+        had_pending = bool(self.writer._out)
+        before_idx = self.writer.shard_index
+        self.writer._flush_oqh()
+        assert self.writer.shard_index == before_idx + (1 if had_pending else 0)
+        assert self.writer._out == {}
+
+    @rule()
+    def try_finish(self) -> None:
+        if len(self.emitted) < len(self.targets):
+            with pytest.raises(RuntimeError, match="got no calibration input"):
+                self.writer.finish()
+        else:
+            self.writer.finish()
+            assert self.refine.finished
+            assert self.writer._out == {}
+
+    @invariant()
+    def shard_and_manifest_invariants(self) -> None:
+        assert self.writer.shard_index >= self.prev_shard_index
+        self.prev_shard_index = self.writer.shard_index
+        assert set(self.writer.entries) == self.emitted
+        expected_keys = {
+            f"{name}.{suffix}"
+            for name in self.emitted
+            for suffix in ("weight", "rscale", "oqh_signs")
+        }
+        assert set(self.refine.weight_map) | set(self.writer._out) == expected_keys
+        for shard in set(self.refine.weight_map.values()):
+            assert (self._tmpdir / shard).is_file()
+
+    def teardown(self) -> None:
+        try:
+            for name in sorted(set(self.targets) - self.emitted):
+                signs = mx.ones((64,), dtype=mx.float32)
+                packed = mx.zeros((8, 8), dtype=mx.uint32)
+                rscale = mx.ones((8,), dtype=mx.bfloat16)
+                self.writer._emit(
+                    name, {"weight": packed, "rscale": rscale}, signs, 64, 4
+                )
+                self.emitted.add(name)
+            self.writer.finish()
+            assert self.writer._out == {}
+            assert set(self.writer.entries) == set(self.targets)
+        finally:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+
+def test_oqh_writer_shard_flush_state_machine() -> None:
+    """Run _OqhWriterStateMachine under the active profile_settings budget."""
+    run_state_machine_as_test(_OqhWriterStateMachine)
+
+
+class _OqhRuntimeInstallReleaseStateMachine(RuleBasedStateMachine):
+    """Stateful model checking runtime.install, runtime.release_wrapped, and handoff keys."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        class _MLP(nn.Module):
+            def __init__(self):
+                super().__init__()
+                signs = mx.ones((1, 256), dtype=mx.bfloat16)
+                self.gate_proj = oqh_modules.OqhLinear(256, 32, 4, 256)
+                self.up_proj = oqh_modules.OqhLinear(256, 32, 4, 256)
+                self.down_proj = oqh_modules.OqhLinear(256, 32, 4, 256)
+                self.gate_proj.oqh_signs = signs
+                self.up_proj.oqh_signs = signs
+                self.down_proj.oqh_signs = signs
+
+        class _Mixer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.RMSNorm(128)
+                self.out_proj = oqh_modules.OqhLinear(256, 32, 4, 256)
+
+        class _Layer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.input_layernorm = nn.RMSNorm(256)
+                self.post_attention_layernorm = nn.RMSNorm(256)
+                self.linear_attn = _Mixer()
+                self.mlp = _MLP()
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layer0 = _Layer()
+
+        self.orig_mlp_cls = _MLP
+        self.model = _Model()
+        self.saved_projs = {
+            "gate_proj": self.model.layer0.mlp.gate_proj,
+            "up_proj": self.model.layer0.mlp.up_proj,
+            "down_proj": self.model.layer0.mlp.down_proj,
+        }
+        self.layer_installed = False
+        self.mlp_installed = False
+        self.wrapped: set[str] = set()
+
+    @rule()
+    def call_install(self) -> None:
+        count = oqh_runtime.install(self.model)
+        if not self.layer_installed:
+            assert count == 1
+            self.layer_installed = True
+            if not self.wrapped:
+                self.mlp_installed = True
+        elif not self.mlp_installed and not self.wrapped:
+            assert count == 1
+            self.mlp_installed = True
+        else:
+            assert count == 0
+
+    @rule(proj=st.sampled_from(["gate_proj", "up_proj", "down_proj"]))
+    def wrap_projection(self, proj: str) -> None:
+        setattr(self.model.layer0.mlp, proj, nn.Linear(256, 32))
+        self.wrapped.add(proj)
+
+    @rule(proj=st.sampled_from(["gate_proj", "up_proj", "down_proj"]))
+    def unwrap_projection(self, proj: str) -> None:
+        setattr(self.model.layer0.mlp, proj, self.saved_projs[proj])
+        self.wrapped.discard(proj)
+
+    @rule()
+    def call_release_wrapped(self) -> None:
+        was_fused = isinstance(self.model.layer0.mlp, oqh_runtime._FusedMLP)
+        released = oqh_runtime.release_wrapped(self.model)
+        if was_fused and self.wrapped:
+            assert released == 1
+            assert type(self.model.layer0.mlp) is self.orig_mlp_cls
+        else:
+            assert released == 0
+
+    @invariant()
+    def runtime_invariants(self) -> None:
+        mlp = self.model.layer0.mlp
+        # Never double-rebased
+        if isinstance(mlp, oqh_runtime._FusedMLP):
+            assert type(mlp).__bases__[1] is self.orig_mlp_cls
+        else:
+            assert type(mlp) is self.orig_mlp_cls
+        # Once layer is installed, gated norm and out_proj share a positive handoff key
+        if self.layer_installed:
+            norm = self.model.layer0.linear_attn.norm
+            out_proj = self.model.layer0.linear_attn.out_proj
+            assert norm._oqh_handoff is not None
+            assert norm._oqh_handoff == out_proj._oqh_handoff
+
+
+def test_oqh_runtime_install_release_state_machine() -> None:
+    """Run _OqhRuntimeInstallReleaseStateMachine under the active profile_settings budget."""
+    run_state_machine_as_test(_OqhRuntimeInstallReleaseStateMachine)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,14 +1451,22 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
     r_skip.value(9, keep=False)
     assert r_skip._stream.tell() == pos_keep
 
-    # Truncated buffer must raise GgufError cleanly (never raw struct.error)
+    # Truncated buffer must raise GgufError cleanly for both keep=True and keep=False
     cut = max(0, len(buf) - truncate_by)
-    r_bad = _Reader(io.BytesIO(bytes(buf[:cut])))
-    try:
-        r_bad.value(9, keep=True)
-        raise AssertionError("Expected GgufError on truncated GGUF buffer")
-    except GgufError:
-        pass
+    for keep_flag in (True, False):
+        r_bad = _Reader(io.BytesIO(bytes(buf[:cut])))
+        with pytest.raises(GgufError):
+            r_bad.value(9, keep=keep_flag)
+        assert r_bad._stream.tell() <= cut
+
+    # Truncated scalar array with keep=False must also raise GgufError without seeking past EOF
+    scalar_buf = bytearray(struct.pack("<IQ", 4, len(strings)))
+    scalar_buf += struct.pack(f"<{len(strings)}I", *range(len(strings)))
+    sc_cut = max(0, len(scalar_buf) - truncate_by)
+    r_sc_bad = _Reader(io.BytesIO(bytes(scalar_buf[:sc_cut])))
+    with pytest.raises(GgufError):
+        r_sc_bad.value(9, keep=False)
+    assert r_sc_bad._stream.tell() <= sc_cut
 
     # Split variant + projector discovery inside tmp_path:
     # subfolder projectors pair with their own split variant, falling back to root projectors,
@@ -1087,6 +1499,161 @@ def test_gguf_reader_roundtrip_skip_strings_and_split_discovery(
         if include_sibling_projector:
             q8_model = models["Q8_0"]
             assert q8_model.projectors == (tmp_dir / "Q8_0/mmproj-sibling-f16.gguf",)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    version=st.sampled_from([2, 3]),
+    alignment=st.one_of(st.none(), st.sampled_from([1, 8, 16, 32, 64, 128])),
+    tensor_sizes=st.lists(
+        st.integers(min_value=1, max_value=256), min_size=1, max_size=5
+    ),
+    bad_magic=st.binary(min_size=4, max_size=4).filter(lambda b: b != b"GGUF"),
+    bad_version=st.integers(min_value=0, max_value=1),
+    bad_align_case=st.sampled_from(
+        ["zero", "negative", "bool_true", "bool_false", "str", "float"]
+    ),
+    oob_delta=st.integers(min_value=1, max_value=4096),
+)
+def test_gguf_tensor_bytes_header_alignment_and_bounds(
+    version: int,
+    alignment: int | None,
+    tensor_sizes: list[int],
+    bad_magic: bytes,
+    bad_version: int,
+    bad_align_case: str,
+    oob_delta: int,
+) -> None:
+    def _pack_gguf(
+        *,
+        magic: bytes = b"GGUF",
+        ver: int = version,
+        align_kv: tuple[int, bytes] | None = None,
+        tensors: list[tuple[str, int]],
+        eff_align: int = 32,
+        data_len: int,
+        pad_header: bool = True,
+    ) -> bytes:
+        kv_count = 1 if align_kv is not None else 0
+        out = bytearray(magic)
+        out += struct.pack("<IQQ", ver, len(tensors), kv_count)
+        if align_kv is not None:
+            k = b"general.alignment"
+            kind, raw = align_kv
+            out += struct.pack("<Q", len(k)) + k + struct.pack("<I", kind) + raw
+        for name, off in tensors:
+            nb = name.encode("utf-8")
+            out += struct.pack("<Q", len(nb)) + nb
+            out += struct.pack("<IQI", 1, 4, 0)
+            out += struct.pack("<Q", off)
+        if pad_header and tensors:
+            out += b"\0" * (-len(out) % eff_align)
+        out += b"\0" * data_len
+        return bytes(out)
+
+    eff_align = 32 if alignment is None else alignment
+    align_kv = None if alignment is None else (4, struct.pack("<I", alignment))
+    offsets: list[int] = []
+    cur = 0
+    for sz in tensor_sizes:
+        offsets.append(cur)
+        cur += sz
+    tensors = [(f"t{i}.weight", off) for i, off in enumerate(offsets)]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_gguf_tb_"))
+    try:
+        valid_path = tmp_dir / "valid.gguf"
+        valid_path.write_bytes(
+            _pack_gguf(
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        for i, sz in enumerate(tensor_sizes):
+            got = tensor_bytes(valid_path, f"t{i}.weight")
+            assert got == sz
+            assert 0 <= got <= cur
+        assert tensor_bytes(valid_path, "absent.weight") == 0
+
+        # Bad magic must raise GgufError
+        p_magic = tmp_dir / "bad_magic.gguf"
+        p_magic.write_bytes(
+            _pack_gguf(
+                magic=bad_magic,
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_magic, "t0.weight")
+
+        # Version < 2 must raise GgufError
+        p_ver = tmp_dir / "bad_ver.gguf"
+        p_ver.write_bytes(
+            _pack_gguf(
+                ver=bad_version,
+                align_kv=align_kv,
+                tensors=tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_ver, "t0.weight")
+
+        # Invalid general.alignment must raise GgufError
+        bad_align_map = {
+            "zero": (4, struct.pack("<I", 0)),
+            "negative": (5, struct.pack("<i", -16)),
+            "bool_true": (7, struct.pack("<?", True)),
+            "bool_false": (7, struct.pack("<?", False)),
+            "str": (8, struct.pack("<Q", 3) + b"bad"),
+            "float": (6, struct.pack("<f", 32.0)),
+        }
+        p_align = tmp_dir / "bad_align.gguf"
+        p_align.write_bytes(
+            _pack_gguf(
+                align_kv=bad_align_map[bad_align_case],
+                tensors=tensors,
+                eff_align=32,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_align, "t0.weight")
+
+        # Out-of-bounds tensor offset must raise GgufError
+        oob_tensors = [(tensors[0][0], cur + oob_delta)]
+        p_oob = tmp_dir / "oob.gguf"
+        p_oob.write_bytes(
+            _pack_gguf(
+                align_kv=align_kv,
+                tensors=oob_tensors,
+                eff_align=eff_align,
+                data_len=cur,
+            )
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_oob, tensors[0][0])
+
+        # Truncated data section (data < 0) when header needs alignment padding must raise GgufError
+        raw_unpadded = _pack_gguf(
+            align_kv=(4, struct.pack("<I", 64)),
+            tensors=tensors,
+            eff_align=64,
+            data_len=0,
+            pad_header=False,
+        )
+        if len(raw_unpadded) % 64 != 0:
+            p_trunc = tmp_dir / "trunc.gguf"
+            p_trunc.write_bytes(raw_unpadded)
+            with pytest.raises(GgufError):
+                tensor_bytes(p_trunc, "t0.weight")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2492,7 +3059,10 @@ def _make_v4_fault_stubs(fault_mode: str):
 
 @given(
     seed=st.integers(min_value=0, max_value=1000),
-    bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
+    bits=st.sampled_from([4, 6, 8, 2, 3, 5, 14, 22, 23, 25]),
+    weight_scale=st.sampled_from([0.05, 45000.0]),
+    hadamard=st.booleans(),
+    mse_clip=st.booleans(),
     extreme_rhs=st.booleans(),
     fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
 )
@@ -2500,6 +3070,9 @@ def _make_v4_fault_stubs(fault_mode: str):
 def test_prop_v4_batched_expert_scale_refit_finiteness(
     seed: int,
     bits: int,
+    weight_scale: float,
+    hadamard: bool,
+    mse_clip: bool,
     extreme_rhs: bool,
     fault_mode: str,
 ) -> None:
@@ -2510,7 +3083,12 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
 
     mx.random.seed(seed)
     e_cnt, n_out, k_in = 1, 2, 128
-    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    base_w = mx.random.normal((e_cnt, n_out, k_in)).astype(mx.float32)
+    w_all = (
+        (mx.abs(base_w) + 1.0) * weight_scale
+        if weight_scale > 1.0
+        else base_w * weight_scale
+    )
     h_sh = mx.eye(k_in, dtype=mx.float32)
     h_qq = [mx.eye(k_in, dtype=mx.float32)]
     h_qb = [
@@ -2534,17 +3112,20 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
             h_qb,
             [1],
             h_sh,
-            hadamard=False,
-            mse_clip=True,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
             alpha=1.0 if extreme_rhs else 0.0,
             scale_dtype=mx.float16,
             batch_experts=1,
         )
     mx.eval(pw, sc)
+    assert sc.dtype == mx.float16
     assert bool(mx.all(mx.isfinite(sc)).item())
-    assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
-    if extreme_rhs:
-        assert float(mx.max(sc.astype(mx.float32))) < 10.0
+    sc_f32 = sc.astype(mx.float32)
+    assert bool(mx.all(sc_f32 >= 0.0).item())
+    assert float(mx.max(sc_f32)) <= 65504.0
+    if extreme_rhs and weight_scale < 1.0:
+        assert float(mx.max(sc_f32)) < 10.0
 
     if fault_mode != "noop":
         noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
@@ -2560,8 +3141,8 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
                 h_qb,
                 [1],
                 h_sh,
-                hadamard=False,
-                mse_clip=True,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
                 alpha=1.0 if extreme_rhs else 0.0,
                 scale_dtype=mx.float16,
                 batch_experts=1,

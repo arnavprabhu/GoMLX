@@ -1,12 +1,15 @@
+import Darwin
 import SwiftUI
 
 @MainActor
 @Observable
-final class SecurityScreenVM: SettingsBindable {
+final class SecurityScreenVM {
     var apiKeySet: Bool = false
     var skipApiKeyVerification: Bool = false
     var allowUnauthenticatedInference: Bool = false
+    var isLoopbackBindHost: Bool = true
     var subKeys: [SubKeyDTO] = []
+    var revokingSubKeys: Set<String> = []
     var lastError: String?
 
     func load(client: OMLXClient) async {
@@ -16,6 +19,7 @@ final class SecurityScreenVM: SettingsBindable {
             self.skipApiKeyVerification = settings.auth?.skipApiKeyVerification ?? false
             self.allowUnauthenticatedInference =
                 settings.auth?.allowUnauthenticatedInference ?? false
+            self.isLoopbackBindHost = Self.isLoopbackBind(settings.server.host)
             self.subKeys = settings.auth?.subKeys ?? []
             self.lastError = nil
         } catch {
@@ -63,13 +67,16 @@ final class SecurityScreenVM: SettingsBindable {
         }
     }
 
-    func saveSkipApiKeyVerification(client: OMLXClient) async {
+    func setSkipApiKeyVerification(_ enabled: Bool, client: OMLXClient) async {
+        let previous = skipApiKeyVerification
+        skipApiKeyVerification = enabled
         do {
             _ = try await client.updateGlobalSettings(
-                GlobalSettingsPatch(skipApiKeyVerification: skipApiKeyVerification)
+                GlobalSettingsPatch(skipApiKeyVerification: enabled)
             )
             self.lastError = nil
         } catch {
+            skipApiKeyVerification = previous
             self.lastError = error.omlxDescription
         }
     }
@@ -100,12 +107,72 @@ final class SecurityScreenVM: SettingsBindable {
     }
 
     func deleteSubKey(key: String, client: OMLXClient) async {
+        guard !revokingSubKeys.contains(key) else { return }
+        revokingSubKeys.insert(key)
+        defer { revokingSubKeys.remove(key) }
         do {
             _ = try await client.deleteSubKey(key: key)
             await load(client: client)
         } catch {
             self.lastError = error.omlxDescription
         }
+    }
+
+    /// Mirrors `omlx.utils.network.is_loopback_bind`: every comma-separated
+    /// host must be `localhost`, IPv4 `127.0.0.0/8`, IPv6 `::1`, or
+    /// IPv4-mapped IPv6 `::ffff:127.0.0.0/8`.
+    nonisolated static func isLoopbackBind(_ value: String) -> Bool {
+        let hosts = value
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !hosts.isEmpty else { return false }
+        return hosts.allSatisfy(isLoopbackBindHost)
+    }
+
+    private nonisolated static func isLoopbackBindHost(_ host: String) -> Bool {
+        var trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        if trimmed.lowercased() == "localhost" {
+            return true
+        }
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            return (UInt32(bigEndian: addr4.s_addr) >> 24) == 127
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            let isIPv6Loopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            let isIPv4MappedLoopback =
+                bytes[0..<10].allSatisfy { $0 == 0 }
+                && bytes[10] == 0xff
+                && bytes[11] == 0xff
+                && bytes[12] == 127
+            return isIPv6Loopback || isIPv4MappedLoopback
+        }
+
+        return false
+    }
+
+    nonisolated static func subKeyDisplayLabel(_ subKey: SubKeyDTO) -> String {
+        let trimmedName = subKey.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        if subKey.key.count > 8 {
+            return "\(subKey.key.prefix(4))…\(subKey.key.suffix(4))"
+        }
+        if subKey.key.count > 4 {
+            return "…\(subKey.key.suffix(4))"
+        }
+        return subKey.key
     }
 
 }

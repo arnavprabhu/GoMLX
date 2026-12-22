@@ -27,6 +27,7 @@ from .shared_models import IDPrefix, generate_id
 from .utils import (
     _consolidate_system_messages,
     _extract_text_from_content_list,
+    _flush_pending_tool_images,
     _try_parse_json,
 )
 
@@ -97,20 +98,6 @@ def _extract_tool_output_text(
         else:
             text_parts.append(str(part))
     return "\n".join(p for p in text_parts if p)
-
-
-def _flush_pending_tool_images(
-    messages: List[Dict[str, Any]],
-    pending_images: List[Dict[str, Any]],
-) -> None:
-    """Flush tool-output images as a user message after a tool run.
-
-    Emitted only once the consecutive function_call_output items end so
-    tool messages stay contiguous for strict chat templates.
-    """
-    if pending_images:
-        messages.append({"role": "user", "content": list(pending_images)})
-        pending_images.clear()
 
 
 def _flush_pending_tool_calls(
@@ -814,14 +801,6 @@ class ResponseStore:
                 evicted_ids,
             )
 
-    def get_record(self, response_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a stored response-state record."""
-        data = self._store.get(response_id)
-        if data is not None:
-            self._store.move_to_end(response_id)
-            return copy.deepcopy(data)
-        return None
-
     def get(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve the public response object for a stored record."""
         record = self._store.get(response_id)
@@ -889,15 +868,6 @@ class ResponseStore:
 # =============================================================================
 # Previous Response Conversion
 # =============================================================================
-
-
-def convert_stored_response_to_messages(
-    response_data: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Convert a stored public response or state record back to messages."""
-    if "output_messages" in response_data:
-        return copy.deepcopy(response_data.get("output_messages", []))
-    return normalize_response_output_to_messages(response_data.get("output", []))
 
 
 def normalize_response_output_to_messages(
