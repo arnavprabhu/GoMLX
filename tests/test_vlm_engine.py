@@ -4524,3 +4524,222 @@ class TestUnifiedLiteralMediaGuard:
         assert OCR_MODEL_PROMPTS["paddleocr_vl"] == "OCR:"
         assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["temperature"] == 0.0
         assert OCR_MODEL_GENERATION_DEFAULTS["paddleocr_vl"]["max_tokens"] == 8192
+
+
+class TestPreparedRequestMediaPropagation:
+    """Regression tests for single-pass media extraction and digest reuse."""
+
+    @pytest.mark.asyncio
+    async def test_single_pass_media_extraction_and_zero_tobytes_on_vision_hash(
+        self, monkeypatch
+    ):
+        from PIL import Image
+
+        from omlx.engine.vlm import PreparedRequestMedia
+
+        engine = _make_loaded_engine()
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(model_type="qwen3_vl", vision_config=object())
+        )
+        engine._processor = SimpleNamespace(image_processor=_QWEN_IP)
+        engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
+        engine._preflight_or_raise_with_eviction = AsyncMock()
+        engine._vision_cache = MagicMock()
+        engine._vision_cache.get.return_value = None
+        engine._vision_cache_enabled = True
+
+        extract_calls = 0
+        orig_extract = engine._extract_request_media
+
+        def _counting_extract(msgs):
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(msgs)
+
+        monkeypatch.setattr(engine, "_extract_request_media", _counting_extract)
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe"},
+                    _image_part(32, 32),
+                ],
+            }
+        ]
+        prepared_prompt = engine.prepare_chat_prompt(messages)
+        prepared_media = getattr(prepared_prompt, "media", None)
+        assert isinstance(prepared_media, PreparedRequestMedia)
+        assert len(prepared_media.images) == 1
+        assert len(prepared_media.image_digests) == 1
+        assert prepared_media.image_digests[0] is not None
+
+        chat_kwargs = {
+            "_prepared_prompt": (prepared_prompt[0], prepared_prompt[1]),
+            "_prepared_media": prepared_media,
+            "seed": 7,
+        }
+        await engine.preflight_chat(messages, **chat_kwargs)
+
+        captured_prepare: dict[str, object] = {}
+
+        def _fake_prepare_vision(vlm_messages, images, **kw):
+            from omlx.utils.image import compute_per_image_hashes, image_hash_prefixes
+
+            captured_prepare["images"] = images
+            captured_prepare["image_digests"] = kw.get("image_digests")
+            captured_prepare["prefixes"] = image_hash_prefixes(
+                images, image_digests=kw.get("image_digests")
+            )
+            captured_prepare["per_hashes"] = compute_per_image_hashes(
+                images, image_digests=kw.get("image_digests")
+            )
+            return ([1, 2, 3], None, None, captured_prepare["prefixes"][-1], 0, [])
+
+        engine._prepare_vision_inputs = _fake_prepare_vision
+
+        def _forbid_tobytes(*_args, **_kwargs):
+            raise AssertionError("tobytes() must not be called on data-URI images")
+
+        monkeypatch.setattr(Image.Image, "tobytes", _forbid_tobytes)
+        engine._process_chat_messages(messages, tools=None, kwargs=chat_kwargs)
+
+        assert extract_calls == 1
+        assert "_prepared_media" not in chat_kwargs
+        assert "_prepared_prompt" not in chat_kwargs
+        assert chat_kwargs == {"seed": 7}
+        assert captured_prepare["image_digests"] == prepared_media.image_digests
+        assert len(captured_prepare["prefixes"]) == 1
+        assert len(captured_prepare["per_hashes"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_mimo_video_runs_expand_video_parts_once_per_request(
+        self, monkeypatch
+    ):
+        from PIL import Image
+
+        from omlx.engine import vlm as vlm_mod
+        from omlx.engine.vlm import PreparedRequestMedia
+
+        engine = _make_loaded_engine()
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(model_type="mimo_v2", vision_config=object())
+        )
+        engine._processor = SimpleNamespace(image_processor=_QWEN_IP)
+        engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
+        engine._preflight_or_raise_with_eviction = AsyncMock()
+        engine._prepare_vision_inputs = MagicMock(
+            return_value=([1, 2, 3], None, None, None, 0, [])
+        )
+
+        expand_calls = 0
+        frame = Image.new("RGB", (16, 16), "blue")
+
+        def _fake_expand(msgs, **_kw):
+            nonlocal expand_calls
+            expand_calls += 1
+            return [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Watch"},
+                        {"type": "image", "image": frame},
+                    ],
+                }
+            ]
+
+        monkeypatch.setattr(vlm_mod, "expand_video_parts", _fake_expand)
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Watch"}, _video_part()],
+            }
+        ]
+
+        prepared_prompt = engine.prepare_chat_prompt(messages)
+        prepared_media = getattr(prepared_prompt, "media", None)
+        assert isinstance(prepared_media, PreparedRequestMedia)
+        chat_kwargs = {
+            "_prepared_prompt": (prepared_prompt[0], prepared_prompt[1]),
+            "_prepared_media": prepared_media,
+        }
+        await engine.preflight_chat(messages, **chat_kwargs)
+        engine._process_chat_messages(messages, tools=None, kwargs=chat_kwargs)
+
+        assert expand_calls == 1
+        assert len(engine._prepare_vision_inputs.call_args[0][1]) == 1
+
+    @pytest.mark.asyncio
+    async def test_native_video_probes_once_and_cleans_temp_files(self, monkeypatch):
+        from omlx.engine import vlm as vlm_mod
+
+        engine = _make_loaded_engine()
+        engine._native_video = True
+        engine._vlm_model = SimpleNamespace(
+            config=SimpleNamespace(model_type="qwen3_5", vision_config=object())
+        )
+        engine._processor = SimpleNamespace(
+            image_processor=_QWEN_IP, video_processor=object()
+        )
+        engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
+        engine._preflight_or_raise_with_eviction = AsyncMock()
+
+        written_paths = []
+        orig_write = vlm_mod.write_video_data_uri
+
+        def _spy_write(uri):
+            path, digest = orig_write(uri)
+            written_paths.append(path)
+            return path, digest
+
+        probe_calls = 0
+        count_calls = 0
+        sample_info = vlm_mod.VideoInfo(frame_count=16, fps=4.0, width=320, height=240)
+
+        def _spy_probe(path):
+            nonlocal probe_calls
+            probe_calls += 1
+            assert path.exists()
+            return sample_info
+
+        def _spy_count(info, proc):
+            nonlocal count_calls
+            count_calls += 1
+            assert info == sample_info
+            return 256
+
+        monkeypatch.setattr(vlm_mod, "write_video_data_uri", _spy_write)
+        monkeypatch.setattr(vlm_mod, "probe_video", _spy_probe)
+        monkeypatch.setattr(vlm_mod, "native_video_token_count", _spy_count)
+        engine._prepare_vision_inputs = MagicMock(
+            return_value=([1, 2, 3], None, None, None, 0, [])
+        )
+
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Summarize"}, _video_part()],
+            }
+        ]
+        prepared_prompt = engine.prepare_chat_prompt(messages)
+        prepared_media = getattr(prepared_prompt, "media", None)
+        assert isinstance(prepared_media, vlm_mod.PreparedRequestMedia)
+        chat_kwargs = {
+            "_prepared_prompt": (prepared_prompt[0], prepared_prompt[1]),
+            "_prepared_media": prepared_media,
+        }
+
+        await engine.preflight_chat(messages, **chat_kwargs)
+        assert probe_calls == 1
+        assert count_calls == 1
+        assert prepared_media.video_infos == [sample_info]
+        assert prepared_media.video_digests is not None
+        assert len(prepared_media.video_digests) == 1
+        assert len(written_paths) == 1
+        assert not written_paths[0].exists()
+
+        engine._process_chat_messages(messages, tools=None, kwargs=chat_kwargs)
+        assert probe_calls == 1
+        assert count_calls == 1
+        assert len(written_paths) == 2
+        assert all(not p.exists() for p in written_paths)

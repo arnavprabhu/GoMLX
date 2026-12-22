@@ -54,8 +54,6 @@ class TestVLMModelAdapter:
 
         assert adapter._vlm_model is vlm
         assert adapter._language_model is vlm.language_model
-        assert adapter._pending_embeds is None
-        assert adapter._embed_offset == 0
 
     def test_prefill_prompt_ids_reach_only_the_first_chunk(self):
         """Bound ids replace another request's stash at offset 0, nowhere else."""
@@ -94,13 +92,11 @@ class TestVLMModelAdapter:
                 assert seen[-1].tolist() == expected
 
     def test_release_resources_drops_model_references(self):
-        """release_resources drops raw VLM/language model and pending arrays."""
+        """release_resources drops raw VLM/language model and mRoPE state."""
         from omlx.models.vlm import VLMModelAdapter
 
         vlm = self._make_mock_vlm_model()
         adapter = VLMModelAdapter(vlm)
-        adapter._pending_embeds = MockMXArray()
-        adapter._pending_kwargs = {"position_ids": MockMXArray()}
         adapter._uid_rope_deltas[1] = 2.0
         adapter._batch_rope_deltas = MockMXArray()
 
@@ -108,8 +104,6 @@ class TestVLMModelAdapter:
 
         assert adapter._vlm_model is None
         assert adapter._language_model is None
-        assert adapter._pending_embeds is None
-        assert adapter._pending_kwargs == {}
         assert adapter._uid_rope_deltas == {}
         assert adapter._batch_rope_deltas is None
 
@@ -162,42 +156,8 @@ class TestVLMModelAdapter:
         vlm.language_model.make_cache.assert_called_once()
         assert cache is vlm.language_model.make_cache.return_value
 
-    def test_set_pending_embeddings(self):
-        """Test set_pending_embeddings stores state."""
-        from omlx.models.vlm import VLMModelAdapter
-
-        vlm = self._make_mock_vlm_model()
-        adapter = VLMModelAdapter(vlm)
-
-        embeds = MockMXArray(shape=(1, 20, 128))
-        kwargs = {"position_ids": MockMXArray()}
-
-        adapter.set_pending_embeddings(embeds, kwargs)
-
-        assert adapter._pending_embeds is embeds
-        assert adapter._pending_kwargs == kwargs
-        assert adapter._embed_offset == 0
-        assert adapter.has_pending_embeddings is True
-
-    def test_clear_pending_embeddings(self):
-        """Test clear_pending_embeddings resets state."""
-        from omlx.models.vlm import VLMModelAdapter
-
-        vlm = self._make_mock_vlm_model()
-        adapter = VLMModelAdapter(vlm)
-
-        embeds = MockMXArray(shape=(1, 20, 128))
-        adapter.set_pending_embeddings(embeds)
-
-        adapter.clear_pending_embeddings()
-
-        assert adapter._pending_embeds is None
-        assert adapter._pending_kwargs == {}
-        assert adapter._embed_offset == 0
-        assert adapter.has_pending_embeddings is False
-
     def test_forward_without_embeddings(self):
-        """Test forward pass without pending embeddings delegates to language_model."""
+        """Test forward pass without inputs_embeds delegates to language_model."""
         from omlx.models.vlm import VLMModelAdapter
 
         vlm = self._make_mock_vlm_model()
@@ -230,52 +190,6 @@ class TestVLMModelAdapter:
         vlm.language_model.assert_called_once()
         call_args = vlm.language_model.call_args
         assert call_args[1]["cache"] is cache
-
-    def test_forward_with_embeddings(self):
-        """Test forward pass with pending embeddings injects inputs_embeds."""
-        from omlx.models.vlm import VLMModelAdapter
-
-        vlm = self._make_mock_vlm_model()
-        adapter = VLMModelAdapter(vlm)
-
-        # Set up pending embeddings (batch=1, seq=20, hidden=128)
-        embeds = MockMXArray(shape=(1, 20, 128))
-        adapter.set_pending_embeddings(embeds)
-
-        # Call with chunk of 10 tokens
-        input_ids = MockMXArray(shape=(1, 10))
-        cache = [MagicMock()]
-        adapter(input_ids, cache=cache)
-
-        # Should call language_model with inputs_embeds chunk
-        call_args = vlm.language_model.call_args
-        assert "inputs_embeds" in call_args.kwargs or len(call_args.args) > 1
-        assert adapter._embed_offset == 10
-
-    def test_embedding_offset_tracks_chunks(self):
-        """Test that embed_offset correctly tracks through chunked prefill."""
-        from omlx.models.vlm import VLMModelAdapter
-
-        vlm = self._make_mock_vlm_model()
-        adapter = VLMModelAdapter(vlm)
-
-        embeds = MockMXArray(shape=(1, 30, 128))
-        adapter.set_pending_embeddings(embeds)
-
-        # Chunk 1: 10 tokens
-        adapter(MockMXArray(shape=(1, 10)), cache=[MagicMock()])
-        assert adapter._embed_offset == 10
-        assert adapter.has_pending_embeddings is True
-
-        # Chunk 2: 10 tokens
-        adapter(MockMXArray(shape=(1, 10)), cache=[MagicMock()])
-        assert adapter._embed_offset == 20
-        assert adapter.has_pending_embeddings is True
-
-        # Chunk 3: 10 tokens (final, should clear)
-        adapter(MockMXArray(shape=(1, 10)), cache=[MagicMock()])
-        # After consuming all embeddings, should be cleared
-        assert adapter._pending_embeds is None
 
     def test_get_input_embeddings_delegates(self):
         """Test get_input_embeddings delegates to vlm_model."""
@@ -312,28 +226,6 @@ class TestVLMModelAdapter:
         call_args = vlm.language_model.call_args
         assert call_args.kwargs.get("inputs_embeds") is embeds
         assert call_args.kwargs.get("position_ids") is extra["position_ids"]
-        # _pending_embeds should NOT be set (batched path doesn't use it)
-        assert adapter._pending_embeds is None
-
-    def test_inputs_embeds_kwarg_takes_priority_over_pending(self):
-        """Test that inputs_embeds kwarg takes priority over _pending_embeds."""
-        from omlx.models.vlm import VLMModelAdapter
-
-        vlm = self._make_mock_vlm_model()
-        adapter = VLMModelAdapter(vlm)
-
-        # Set pending embeddings (legacy path)
-        pending = MockMXArray(shape=(1, 20, 128))
-        adapter.set_pending_embeddings(pending)
-
-        # Call with explicit inputs_embeds kwarg (batched path)
-        batched = MockMXArray(shape=(2, 10, 128))
-        input_ids = MockMXArray(shape=(2, 10))
-        adapter(input_ids, cache=[MagicMock()], inputs_embeds=batched)
-
-        # Batched path should be used, not legacy path
-        call_args = vlm.language_model.call_args
-        assert call_args.kwargs.get("inputs_embeds") is batched
 
 
 class TestMRoPEDetection:

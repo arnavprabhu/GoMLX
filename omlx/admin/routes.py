@@ -4443,7 +4443,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                    "Muse Glimmer models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4808,7 +4809,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                "Muse Glimmer models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -9440,7 +9442,7 @@ async def delete_hf_model(
 async def _refresh_pool_after_delete_async(
     model_name: str, engine_pool, global_settings
 ) -> None:
-    """Async wrapper for ``_refresh_pool_after_delete`` keeping disk I/O off the loop."""
+    """Forget a deleted model's entry and settings, then re-discover off the loop."""
     if engine_pool is None:
         return
     settings_manager = _get_settings_manager()
@@ -9455,31 +9457,6 @@ async def _refresh_pool_after_delete_async(
         _release_unused_helper(settings_manager, helper)
     await asyncio.to_thread(
         engine_pool.discover_models,
-        [str(d) for d in global_settings.get_effective_model_dirs()],
-        pinned_models,
-    )
-    if settings_manager:
-        engine_pool.apply_settings_overrides(settings_manager)
-    logger.info("Model pool refreshed after deletion")
-
-
-def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
-    """Forget a deleted model's entry and settings, then re-discover."""
-    if engine_pool is None:
-        return
-    settings_manager = _get_settings_manager()
-    pinned_models = []
-    if settings_manager:
-        pinned_models = settings_manager.get_pinned_model_ids()
-
-    engine_pool._entries.pop(model_name, None)
-    # Release the deleted model's persisted settings (including its alias)
-    # so they can be reused by another model.
-    if settings_manager:
-        helper = settings_manager.get_settings(model_name).prefill_helper_node_id
-        settings_manager.delete_settings(model_name)
-        _release_unused_helper(settings_manager, helper)
-    engine_pool.discover_models(
         [str(d) for d in global_settings.get_effective_model_dirs()],
         pinned_models,
     )
