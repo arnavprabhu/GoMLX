@@ -10,10 +10,13 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Expert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection
 
-pytestmark = pytest.mark.skipif(
-    not fast.has_symbol("grouped_expert"),
-    reason="Grouped expert extension is not built",
-)
+pytestmark = [
+    pytest.mark.native_kernel,
+    pytest.mark.skipif(
+        not fast.has_symbol("grouped_expert"),
+        reason="Grouped expert extension is not built",
+    ),
+]
 
 
 def make_graph():

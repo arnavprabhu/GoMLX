@@ -3924,3 +3924,259 @@ def test_prop_oq_budget_plan_mtp_head_invariants(
     assert math.isclose(
         mtp_plan.effective_bpw, expected_bpw, rel_tol=1e-9, abs_tol=1e-9
     )
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    dense_s0=st.floats(
+        min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False
+    ),
+    dense_s1=st.floats(
+        min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False
+    ),
+    routed_s0=st.floats(
+        min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False
+    ),
+    routed_s1=st.floats(
+        min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False
+    ),
+    base_bits=st.sampled_from([3, 4]),
+    group_size=st.sampled_from([None, 128]),
+)
+def test_prop_oqh_reinvest_sensitivity_monotonicity_and_budget_conservation(
+    dense_s0: float,
+    dense_s1: float,
+    routed_s0: float,
+    routed_s1: float,
+    base_bits: int,
+    group_size: int | None,
+) -> None:
+    """oQh targets.reinvest conserves affine byte budget, couples gate/up, and respects routed_scores."""
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.layers.0.self_attn.q_proj": (256, 256),
+        "model.layers.1.self_attn.q_proj": (256, 256),
+        "model.layers.0.mlp.gate_proj": (512, 256),
+        "model.layers.0.mlp.up_proj": (512, 256),
+        "model.layers.1.mlp.gate_proj": (512, 256),
+        "model.layers.1.mlp.up_proj": (512, 256),
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 256, 256),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 256, 256),
+    }
+    planned = {
+        p: {"bits": base_bits, "group_size": 64, "mode": "affine"} for p in shapes
+    }
+    layer_scores = {"0": dense_s0, "1": dense_s1}
+    routed_scores = {"0": routed_s0, "1": routed_s1}
+
+    plan = oqh_targets.reinvest(
+        shapes,
+        planned,
+        layer_scores,
+        group_size=group_size,
+        routed_scores=routed_scores,
+    )
+
+    affine_budget = sum(oqh_targets._affine_bytes(shapes[p], planned[p]) for p in plan)
+    used_bytes = sum(oqh_targets.price(shapes[p], plan[p], group_size) for p in plan)
+    assert used_bytes <= affine_budget
+    assert all(plan[p] >= base_bits for p in plan)
+    for layer_idx in (0, 1):
+        assert (
+            plan[f"model.layers.{layer_idx}.mlp.gate_proj"]
+            == plan[f"model.layers.{layer_idx}.mlp.up_proj"]
+        )
+
+    if routed_s0 > routed_s1:
+        assert (
+            plan["model.layers.0.mlp.switch_mlp.down_proj"]
+            >= plan["model.layers.1.mlp.switch_mlp.down_proj"]
+        )
+    elif routed_s1 > routed_s0:
+        assert (
+            plan["model.layers.1.mlp.switch_mlp.down_proj"]
+            >= plan["model.layers.0.mlp.switch_mlp.down_proj"]
+        )
+
+    if dense_s0 > dense_s1:
+        assert (
+            plan["model.layers.0.self_attn.q_proj"]
+            >= plan["model.layers.1.self_attn.q_proj"]
+        )
+    elif dense_s1 > dense_s0:
+        assert (
+            plan["model.layers.1.self_attn.q_proj"]
+            >= plan["model.layers.0.self_attn.q_proj"]
+        )
+
+
+@profile_settings(ci_max_examples=25, deadline=None)
+@given(
+    dense_scores=st.lists(
+        st.floats(
+            min_value=0.01, max_value=50.0, allow_nan=False, allow_infinity=False
+        ),
+        min_size=4,
+        max_size=4,
+    ),
+    routed_scores=st.lists(
+        st.floats(
+            min_value=0.01, max_value=50.0, allow_nan=False, allow_infinity=False
+        ),
+        min_size=4,
+        max_size=4,
+    ),
+    target_bump=st.floats(
+        min_value=0.1, max_value=0.8, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_prop_oq_routed_layer_boost_tiebreak_and_budget(
+    dense_scores: list[float],
+    routed_scores: list[float],
+    target_bump: float,
+) -> None:
+    """_apply_routed_layer_boosts ranks routed layers by _oq_routed_sensitivity_map and stays within hard_cap_bpw."""
+    named_shapes = {
+        f"model.layers.{i}.mlp.switch_mlp.down_proj": (4, 128, 256) for i in range(4)
+    }
+    config = {
+        "_oq_sensitivity_map": {str(i): dense_scores[i] for i in range(4)},
+        "_oq_routed_sensitivity_map": {str(i): routed_scores[i] for i in range(4)},
+    }
+    base_bits = 2
+    base_gs = 64
+    base_mode = "affine"
+    total_params = sum(math.prod(s) for s in named_shapes.values())
+    current_bpw = oq._estimate_effective_bpw(
+        named_shapes, base_bits, base_gs, base_mode
+    )
+    hard_cap_bpw = current_bpw + target_bump
+    boost_map: dict[str, dict] = {}
+    out_bits, out_bpw = oq._apply_routed_layer_boosts(
+        named_shapes,
+        config,
+        2.5,
+        boost_map,
+        {},
+        base_bits,
+        base_gs,
+        base_mode,
+        current_bpw * total_params,
+        total_params,
+        current_bpw,
+        hard_cap_bpw,
+        hard_cap_bpw,
+    )
+    assert out_bpw <= hard_cap_bpw + 1e-12
+    assert math.isclose(out_bits, out_bpw * total_params, rel_tol=1e-9, abs_tol=1e-5)
+
+    boosted = [
+        i for i in range(4) if f"model.layers.{i}.mlp.switch_mlp.down_proj" in boost_map
+    ]
+    unboosted = [
+        i
+        for i in range(4)
+        if f"model.layers.{i}.mlp.switch_mlp.down_proj" not in boost_map
+    ]
+    if boosted and unboosted:
+        min_boosted = min(routed_scores[i] for i in boosted)
+        max_unboosted = max(routed_scores[i] for i in unboosted)
+        assert min_boosted >= max_unboosted - 1e-12
+
+
+@profile_settings(ci_max_examples=10, deadline=None)
+@given(
+    dense_s0=st.floats(
+        min_value=0.1, max_value=20.0, allow_nan=False, allow_infinity=False
+    ),
+    dense_s1=st.floats(
+        min_value=0.1, max_value=20.0, allow_nan=False, allow_infinity=False
+    ),
+    routed_s0=st.floats(
+        min_value=0.1, max_value=20.0, allow_nan=False, allow_infinity=False
+    ),
+    routed_s1=st.floats(
+        min_value=0.1, max_value=20.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_prop_sym_block_sensitivity_monotonicity_and_default_yaqa(
+    dense_s0: float,
+    dense_s1: float,
+    routed_s0: float,
+    routed_s1: float,
+) -> None:
+    """plan_sym_bits_by_sensitivity preserves YAQA default and allocates monotonically with layer/routed scores."""
+    w_dense = mx.random.normal((128, 256), key=mx.random.key(3)).astype(mx.float16)
+    w_routed = mx.random.normal((2, 128, 256), key=mx.random.key(5)).astype(mx.float16)
+    packed_experts = [
+        pack_sym_weights(w_routed[e], bits=6, hadamard=False) for e in range(2)
+    ]
+    sw_w = mx.stack([p for p, _ in packed_experts], axis=0)
+    sw_s = mx.stack([s for _, s in packed_experts], axis=0)
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(256, 128, bias=False)
+            self.self_attn.q_proj.weight = w_dense
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = nn.Module()
+            sw = SymSwitchLinear(256, 128, 2, bits=6, hadamard=False)
+            sw.weight = sw_w
+            sw.scales = sw_s
+            self.mlp.switch_mlp.down_proj = sw
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = [_Layer(), _Layer()]
+
+    model = _Model()
+    eye = mx.eye(256, dtype=mx.float32)
+    hessians = {
+        "model.layers.0.self_attn.q_proj": eye,
+        "model.layers.1.self_attn.q_proj": eye,
+        "model.layers.0.mlp.switch_mlp.down_proj": eye,
+        "model.layers.1.mlp.switch_mlp.down_proj": eye,
+    }
+
+    default_plan = plan_sym_bits_by_sensitivity(model, hessians, 5.0, hadamard=False)
+    none_plan = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        5.0,
+        hadamard=False,
+        layer_scores=None,
+        routed_scores=None,
+    )
+    assert default_plan == none_plan
+
+    scored = plan_sym_bits_by_sensitivity(
+        model,
+        hessians,
+        5.0,
+        hadamard=False,
+        layer_scores={"0": dense_s0, "1": dense_s1},
+        routed_scores={"0": routed_s0, "1": routed_s1},
+    )
+    if dense_s0 > dense_s1 * 1.05:
+        assert (
+            scored["model.layers.0.self_attn.q_proj"]
+            >= scored["model.layers.1.self_attn.q_proj"]
+        )
+    elif dense_s1 > dense_s0 * 1.05:
+        assert (
+            scored["model.layers.1.self_attn.q_proj"]
+            >= scored["model.layers.0.self_attn.q_proj"]
+        )
+    if routed_s0 > routed_s1 * 1.05:
+        assert (
+            scored["model.layers.0.mlp.switch_mlp.down_proj"]
+            >= scored["model.layers.1.mlp.switch_mlp.down_proj"]
+        )
+    elif routed_s1 > routed_s0 * 1.05:
+        assert (
+            scored["model.layers.1.mlp.switch_mlp.down_proj"]
+            >= scored["model.layers.0.mlp.switch_mlp.down_proj"]
+        )
