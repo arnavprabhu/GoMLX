@@ -634,6 +634,8 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("minimax_m3_vl", True),
         ("MiniMax-M3", True),
         ("minimax_m2", False),
+        ("muse_glimmer", True),
+        ("muse_spark", False),
         ("llama", False),
         (None, False),
     ],
@@ -1241,7 +1243,9 @@ async def test_deleting_a_model_releases_its_helper():
         patch("omlx.admin.routes._get_settings_manager", return_value=manager),
         patch.object(admin_routes, "release_prefill_helper", released.append),
     ):
-        admin_routes._refresh_pool_after_delete("ling", MagicMock(), MagicMock())
+        await admin_routes._refresh_pool_after_delete_async(
+            "ling", MagicMock(), MagicMock()
+        )
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
